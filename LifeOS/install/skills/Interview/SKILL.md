@@ -6,7 +6,7 @@ evals:
     falsifier: "the principal rejects a proposed correction as unsupported, stale, or wrongly scoped"
 metadata:
   short-description: "Refresh TELOS and current/ideal state through an evidence-grounded interview; ratify corrections and configure fresh installs. Use Telos for single edits."
-version: 1.0.2.11
+version: 1.0.2.12
 description: Refreshes TELOS and current-state claims against observed evidence (Oura, Conduit, git, expenses) and drafts corrections for ratification. USE WHEN /interview, resume interview, context check-in, telos check-in, what's stale, stale data, freshness check, update current state, update my current state, state sync, statusline says interview due, interview due, review TELOS, update ideal state, quarterly context refresh, fresh LifeOS install, configure DA name. NOT FOR single edits (Telos), bulk intake (Migrate), identity-only.
 ---
 

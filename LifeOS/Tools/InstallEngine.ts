@@ -1758,13 +1758,36 @@ function normalizeCommand(cmd: string, configRoot?: string): string {
   // An already-installed entry carries the resolved configRoot literal while the
   // incoming payload entry still carries the $HOME form. Both must collapse to
   // the same token or a second run duplicates every hook.
-  if (configRoot) out = out.split(configRoot).join("§ROOT§");
+  // A Windows root is also spelled with forward slashes (what the installer writes now) and backslash-escaped
+  // (what it wrote before public issue #3202); all three are the same hook, so a reinstall dedupes them.
+  if (configRoot) for (const spelling of rootSpellings(configRoot)) out = out.split(spelling).join("§ROOT§");
   out = out
     .replace(ROOT_PATTERN, "§ROOT§")
     .replace(/\s+/g, " ")
     .trim()
     .replace(BUN_PREFIX, "");
   return out.replace(QUOTED_HEAD, "$2");
+}
+
+/** True for a Windows root: a drive path (`C:\Users\u\.claude`, `C:/Users/u/.claude`) or a UNC path. */
+function isWindowsRoot(root: string): boolean {
+  return /^(?:[A-Za-z]:[\\/]|\\\\)/.test(root);
+}
+
+/** The root as a hook command writes it: a Windows root with forward slashes (Git Bash, cmd and bun all read it, and no shell has a backslash to eat), any other root unchanged. */
+function hookRootPath(root: string): string {
+  return isWindowsRoot(root) ? root.replace(/\\/g, "/") : root;
+}
+
+/** The spelling an install before public issue #3202 wrote for a Windows root: native backslashes, each one shell-escaped. */
+function legacyEscapedRoot(root: string): string {
+  return shellQuoteRoot(root, "none");
+}
+
+/** Every spelling of the install root a hook command may carry, longest first so one never eats part of another. */
+function rootSpellings(root: string): string[] {
+  const all = isWindowsRoot(root) ? [legacyEscapedRoot(root), root, hookRootPath(root)] : [root];
+  return [...new Set(all)].sort((a, b) => b.length - a.length);
 }
 
 /** Identity key for a hook entry: http → url, else normalized command. */
@@ -1953,7 +1976,8 @@ const HOME_FORMS = /(?:~|\$HOME|\$\{HOME\})\/\.claude/g;
 
 /** One command with every HOME-relative `.claude` root resolved to `configRoot`, quoted for its shell position. */
 function rewriteHomeRoot(cmd: string, configRoot: string): string {
-  return cmd.replace(HOME_FORMS, (_m, offset: number) => shellQuoteRoot(configRoot, quoteStateAt(cmd, offset)));
+  const root = hookRootPath(configRoot);
+  return cmd.replace(HOME_FORMS, (_m, offset: number) => shellQuoteRoot(root, quoteStateAt(cmd, offset)));
 }
 
 /**
@@ -1968,7 +1992,11 @@ function rewriteHomeRoot(cmd: string, configRoot: string): string {
  */
 export function repointHookRoots(existing: HooksMap, incoming: HooksMap, configRoot: string, home: string): { hooks: HooksMap; repointed: number } {
   const hooks: HooksMap = JSON.parse(JSON.stringify(existing ?? {}));
-  if (resolve(configRoot) === resolve(claudeDirFor({}, home))) return { hooks, repointed: 0 };
+  const isDefaultRoot = resolve(configRoot) === resolve(claudeDirFor({}, home));
+  // A Windows install before public issue #3202 wrote the root backslash-escaped; the shell ate the backslashes, so
+  // those hooks never ran. They are repaired here, default root or not.
+  const legacy = isWindowsRoot(configRoot) ? [legacyEscapedRoot(configRoot), configRoot] : [];
+  if (isDefaultRoot && !legacy.length) return { hooks, repointed: 0 };
   const shipped = new Set(
     Object.values(incoming ?? {})
       .flatMap((groups) => (Array.isArray(groups) ? groups : []))
@@ -1983,7 +2011,9 @@ export function repointHookRoots(existing: HooksMap, incoming: HooksMap, configR
       if (!Array.isArray(g?.hooks)) continue;
       for (const h of g.hooks) {
         if (typeof h.command !== "string") continue;
-        const rewritten = rewriteHomeRoot(h.command, configRoot);
+        const base = legacy.reduce((c, spelling) => c.split(spelling).join("$HOME/.claude"), h.command);
+        if (isDefaultRoot && base === h.command) continue;
+        const rewritten = rewriteHomeRoot(base, configRoot);
         if (rewritten !== h.command && shipped.has(rewritten)) {
           h.command = rewritten;
           repointed++;

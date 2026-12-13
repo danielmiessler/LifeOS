@@ -59,12 +59,14 @@ const kindParts = (s: SectionSummary, live = false): Part[] =>
 
 /** The estate's key numbers for the page header, each a coloured bead and a mono reading. */
 export function AtlasHeaderStats({ estate, snapshotAgeMin, unregistered }: { estate: Estate; snapshotAgeMin: number; unregistered: number }) {
-  const notSeen = estate.status.stale + estate.status.expired + estate.status.other;
+  // Only stale assets: expired ones are history nothing purges, so folded in here the bead only ever grows and reads
+  // as work to do (public discussion 3208, @gjaworski86). The census bar shows expired on its own.
+  const stale = estate.status.stale;
   const beads: Array<{ k: string; v: string; c: string; first?: boolean }> = [
     { k: "assets", v: fmt(estate.total), c: "var(--halo)" },
     { k: "kinds", v: String(estate.sections.reduce((s, x) => s + x.kinds.length, 0)), c: SERIES[1] },
     { k: "live links", v: fmt(estate.edges.live), c: SERIES[2] },
-    { k: "stale", v: fmt(notSeen), c: notSeen ? WARN : GOOD },
+    { k: "stale", v: fmt(stale), c: stale ? WARN : GOOD },
     { k: "sites without a sign-in check", v: String(unregistered), c: unregistered ? WARN : GOOD },
     { k: "snapshot", v: ageWords(snapshotAgeMin), c: snapshotAgeMin > 180 ? WARN : SERIES[5], first: true },
   ];

@@ -1,8 +1,9 @@
 /**
- * PagePresence.ts — the presence layer inside the HyperFrames page: the DA's essay badge and the voice badges
- * (a, b, c, d, d-dark, e) that carry the reader's portrait over the author's words (the author's own portrait, or the
- * DA's on a DA-read run), each signal driven by the narration spectrum precomputed at build time. Every word a badge
- * prints about the run (whose words, the header, the struck claim) comes from Config.json `badge` (Theme BadgeCopy).
+ * PagePresence.ts — the presence layer inside the HyperFrames page: the DA's essay badge and the voice badges (the
+ * default byline, and the card designs a, b, c, d, d-dark, e) that carry the reader's portrait over the author's words
+ * (the author's own portrait, or the DA's on a DA-read run), each signal driven by the narration spectrum precomputed
+ * at build time. Every word a badge prints about the run (the byline's lines, a card's headline and header, any struck
+ * claim) comes from Config.json `badge` (Theme BadgeCopy); with no `struck` configured no design draws a strike.
  *
  * Compose.ts runs the seam's `audioBands()` once and ships its `spectrum` lane (32 bins per frame), so the bars move
  * with the voice and nothing decodes audio at render time.
@@ -10,8 +11,8 @@
  * Geometry is fixed and shared with the verifier: the essay bars sit where Verify.ts PRESENCE_REGION crops, and
  * every badge draws its signal inside Theme VOICE_LAYOUT.badge.signals[variant], the rect Verify crops.
  */
-import { css, enterStyle, h, img, setAttrs, svg, type Part, type Style, readableOn } from "./PageVisuals.ts";
-import { DEFAULT_BADGE_COPY, DEFAULT_POSSESSIVE, FACES, family, isSelfRead, VOICE_CREDIT, VOICE_LAYOUT, type BadgeCopy, type BadgeVariant, type FaceId, type Ink, type Rect } from "./Theme.ts";
+import { contrastRatio, css, enterStyle, h, img, mixColor, setAttrs, svg, type Part, type Style, readableOn } from "./PageVisuals.ts";
+import { badgeGeometry, BYLINE, bylineLines, DEFAULT_BADGE_COPY, DEFAULT_PALETTE, DEFAULT_POSSESSIVE, FACES, family, isSelfRead, PLATE_PAPER, VOICE_LAYOUT, type BadgeCopy, type BadgeVariant, type FaceId, type Ink, type PaperInk, type Rect } from "./Theme.ts";
 
 export const PRESENCE = { size: 200, ring: 2, right: 40, bottom: 40, bars: 9, barWidth: 6, barGap: 5, barMin: 6, barRise: 40, barBaseline: 20, scrimHeight: 96, gain: 9, labelPx: 22, tie: 28 } as const;
 
@@ -89,17 +90,18 @@ export function readByLine(reader: string, self = false, possessive: string = DE
   return self ? "READ BY THE AUTHOR" : `READ BY ${name}`;
 }
 
-/** What a design's credit band shows: a line (the clone credit, a recorded run's claim or the DA's read-by), or nothing. */
+/** What a design's credit band shows: a line (a recorded run's claim or the DA's read-by), or nothing (a clone run). */
 export type CreditContent = { kind: "line"; text: string } | { kind: "none" };
 
 /**
- * A clone run ALWAYS carries the vendor-neutral "AI VOICE CLONE" label. A DA-read run ALWAYS carries its read-by
+ * A clone run carries no credit line: the byline's own lines already say "My cloned voice", and a vendor name on the
+ * badge is noise. A DA-read run ALWAYS carries its read-by
  * line and NEVER a clone credit, whatever the design. A recorded run NEVER carries the clone credit: it shows the
  * design's own line when it has one.
  */
 export function creditContent(_variant: BadgeVariant, voice: BadgeVoice, recordedLine?: string): CreditContent {
   switch (voice.narrator) {
-    case "clone": return { kind: "line", text: VOICE_CREDIT.label };
+    case "clone": return { kind: "none" };
     case "da": return { kind: "line", text: readByLine(voice.reader, voice.self, voice.possessive) };
     case "recorded": return recordedLine ? { kind: "line", text: recordedLine } : { kind: "none" };
   }
@@ -190,13 +192,16 @@ function badgeA({ name, accent, voice, copy, dark }: BadgeArgs): Badge {
   const s = VOICE_LAYOUT.badge.signals.a;
   const [first, ...rest] = name.split(" ");
   const bars = mirrorBars(46, s.w, s.h, (i) => (i % 3 === 0 ? 4 : 2), accent, 4);
-  // The struck claim inside the no-sign, its first word over the rest, both fitted inside the ring.
-  const [claimFirst, ...claimRest] = copy.struck.split(" ");
-  const claimLines = claimRest.length ? [claimFirst, claimRest.join(" ")] : [claimFirst];
-  const claimPx = Math.min(...claimLines.map((l) => fitBold(l, 45, 112)));
-  const slop = h("div", { position: "absolute", left: 200, top: 131, width: 136, height: 136 },
-    h("div", { position: "absolute", inset: 0, fontFamily: CONDENSED, fontWeight: 700, fontSize: claimPx, lineHeight: 0.86, color: INK, textAlign: "center", paddingTop: 38 }, ...claimLines.flatMap((l, i) => (i ? [h("br"), l] : [l]))));
-  slop.append(noSign(136, 10));
+  // The struck claim inside the no-sign, its first word over the rest, both fitted inside the ring; only when configured.
+  const slop = copy.struck ? (() => {
+    const [claimFirst, ...claimRest] = copy.struck.split(" ");
+    const claimLines = claimRest.length ? [claimFirst, claimRest.join(" ")] : [claimFirst];
+    const claimPx = Math.min(...claimLines.map((l) => fitBold(l, 45, 112)));
+    const el = h("div", { position: "absolute", left: 200, top: 131, width: 136, height: 136 },
+      h("div", { position: "absolute", inset: 0, fontFamily: CONDENSED, fontWeight: 700, fontSize: claimPx, lineHeight: 0.86, color: INK, textAlign: "center", paddingTop: 38 }, ...claimLines.flatMap((l, i) => (i ? [h("br"), l] : [l]))));
+    el.append(noSign(136, 10));
+    return el;
+  })() : null;
   return {
     nodes: [
       h("div", { position: "absolute", left: 150, top: 0, width: 60, height: 34, borderRadius: 8, background: "linear-gradient(#C9C6CF, #8C8894)", boxShadow: "0 2px 4px rgba(0,0,0,0.3)" }),
@@ -206,7 +211,7 @@ function badgeA({ name, accent, voice, copy, dark }: BadgeArgs): Badge {
           h("div", { fontSize: 38, letterSpacing: 2 }, first),
           h("div", { fontSize: 38, letterSpacing: 2, marginTop: 2 }, rest.join(" ")))),
       portrait(dark.ground, { left: 26, top: 130, width: 156, height: 138, borderRadius: 10, boxShadow: "inset 0 0 0 1px rgba(0,0,0,0.2)" }),
-      slop,
+      ...(slop ? [slop] : []),
       wrapSvg(signalBox("a"), bars.el),
       creditBand("a", voice, monoCredit("#6E6878"), "VOICEPRINT · UNEDITED"),
     ],
@@ -232,9 +237,9 @@ function badgeB({ name, accent, voice, copy, dark }: BadgeArgs): Badge {
         portrait(dark.ground, { left: 12, top: 50, width: 290, height: s.h, borderRadius: 8 }, "50% 34%"),
         h("div", { position: "absolute", left: s.x, top: s.y - 20, width: s.w, height: s.h }, ...cells.flat()),
         h("div", { position: "absolute", left: 0, right: 0, top: 284, bottom: 0, background: "#F4F1EA", display: "flex", alignItems: "center", gap: 14, padding: "0 16px" },
-          wrapSvg({ position: "relative", width: 58, height: 58, borderRadius: 8, background: STRIKE_RED, flexShrink: 0 }, x),
-          h("div", { position: "relative", fontFamily: CONDENSED, fontWeight: 700, fontSize: fitBold(copy.struck, 64, 246), lineHeight: 1, color: INK, paddingTop: 10, whiteSpace: "nowrap" }, copy.struck,
-            h("div", { position: "absolute", left: -5, right: -5, top: 31, height: 7, borderRadius: 4, background: STRIKE_RED })))),
+          ...(copy.struck ? [wrapSvg({ position: "relative", width: 58, height: 58, borderRadius: 8, background: STRIKE_RED, flexShrink: 0 }, x),
+            h("div", { position: "relative", fontFamily: CONDENSED, fontWeight: 700, fontSize: fitBold(copy.struck, 64, 246), lineHeight: 1, color: INK, paddingTop: 10, whiteSpace: "nowrap" }, copy.struck,
+              h("div", { position: "absolute", left: -5, right: -5, top: 31, height: 7, borderRadius: 4, background: STRIKE_RED }))] : []))),
       creditBand("b", voice, monoCredit("rgba(255,255,255,0.72)")),
     ],
     draw(levels) {
@@ -266,7 +271,7 @@ function stampPath(w: number, hh: number, r: number, pitch: number): string {
 
 /**
  * Badge C's denomination. "100% HUMAN" is a claim about the voice, so it prints only on a real human recording.
- * A voice-clone run reads "AI CLONE", matching its AI VOICE CLONE credit, and a DA-read run reads "AI VOICE".
+ * A voice-clone run reads "AI CLONE", as the byline's own lines say it is a cloned voice, and a DA-read run reads "AI VOICE".
  */
 export function stampDenomination(voice: BadgeVoice): { amount: string; percent: boolean; unit: string } {
   if (voice.narrator === "recorded") return { amount: "100", percent: true, unit: "HUMAN" };
@@ -294,8 +299,8 @@ function badgeC({ name, accent, voice, copy, dark }: BadgeArgs): Badge {
         h("div", { fontFamily: CONDENSED, fontWeight: 700, fontSize: 25, letterSpacing: 2, marginTop: 4 }, denom.unit),
         h("div", { ...typeFace("caps"), fontSize: 13, letterSpacing: 2, marginTop: 10, color: "#6E6878", textTransform: "lowercase" }, "FIRST CLASS")),
       wrapSvg(signalBox("c"), env.el),
-      h("div", { position: "absolute", left: 70, top: 270, width: 220, height: 40, transform: "rotate(-4deg)", border: `4px solid ${STRIKE_RED}`, borderRadius: 6, boxShadow: `inset 0 0 0 3px #FBF7EC, inset 0 0 0 5px ${STRIKE_RED}`, display: "flex", alignItems: "center", justifyContent: "center", color: STRIKE_RED, fontFamily: CONDENSED, fontWeight: 700, fontSize: fitBold(copy.struck, 34, 196, 4 / 34), letterSpacing: 4, paddingTop: 5, opacity: 0.92, whiteSpace: "nowrap" },
-        copy.struck, h("div", { position: "absolute", left: 10, right: 10, top: "50%", height: 5, marginTop: -3, background: STRIKE_RED })),
+      ...(copy.struck ? [h("div", { position: "absolute", left: 70, top: 270, width: 220, height: 40, transform: "rotate(-4deg)", border: `4px solid ${STRIKE_RED}`, borderRadius: 6, boxShadow: `inset 0 0 0 3px #FBF7EC, inset 0 0 0 5px ${STRIKE_RED}`, display: "flex", alignItems: "center", justifyContent: "center", color: STRIKE_RED, fontFamily: CONDENSED, fontWeight: 700, fontSize: fitBold(copy.struck, 34, 196, 4 / 34), letterSpacing: 4, paddingTop: 5, opacity: 0.92, whiteSpace: "nowrap" },
+        copy.struck, h("div", { position: "absolute", left: 10, right: 10, top: "50%", height: 5, marginTop: -3, background: STRIKE_RED }))] : []),
       creditBand("c", voice, { ...monoCredit("#6E6878"), fontSize: 12, letterSpacing: 1.5 }),
     ],
     draw: (levels) => env.draw(levels(28)),
@@ -304,7 +309,7 @@ function badgeC({ name, accent, voice, copy, dark }: BadgeArgs): Badge {
 
 
 /** Badge type sizes are frame pixels at 1080p (Style.md § Badge); the design space is drawn at 1 / scale of that. */
-const px = (framePx: number) => framePx / VOICE_LAYOUT.badge.scale;
+const px = (framePx: number) => framePx / VOICE_LAYOUT.badge.card.scale;
 
 /** The largest size up to `max` (design px) at which a line fits `width` in a face with em tracking, measured on the embedded face. */
 function fitSize(line: string, id: FaceId, max: number, width: number, tracking: number): number {
@@ -339,7 +344,7 @@ function strikeTile({ name, accent, voice, copy, dark }: BadgeArgs, variant: "d"
   // The credit is set at 22 px; a line too long for the band steps down until it fits (badge text is furniture, exempt from the insert floor).
   const creditPx = c.kind === "line" ? fitSize(c.text.toLowerCase(), "caps", px(22), band.w - 24, 0.08) : px(22);
   const credit = creditBand(variant, voice, { ...typeFace("caps"), fontSize: creditPx, letterSpacing: "0.08em", color: p.credit, textTransform: "lowercase" }, recorded);
-  const slop = h("span", { ...typeFace("kickerBold"), fontSize: fitSize(copy.struck, "kickerBold", px(40), 328, 0), lineHeight: 1, color: p.slop, whiteSpace: "nowrap", textDecoration: "line-through", textDecorationColor: STRIKE_RULE, textDecorationThickness: px(4), textDecorationSkipInk: "none" }, copy.struck);
+  const slop = copy.struck ? h("span", { ...typeFace("kickerBold"), fontSize: fitSize(copy.struck, "kickerBold", px(40), 328, 0), lineHeight: 1, color: p.slop, whiteSpace: "nowrap", textDecoration: "line-through", textDecorationColor: STRIKE_RULE, textDecorationThickness: px(4), textDecorationSkipInk: "none" }, copy.struck) : null;
   return {
     nodes: [
       h("div", { position: "absolute", left: 0, top: tileTop, width: 360, height: 390, background: p.tile, borderRadius: 4, outline: `1px solid ${p.hairline}`, outlineOffset: -1 },
@@ -349,10 +354,10 @@ function strikeTile({ name, accent, voice, copy, dark }: BadgeArgs, variant: "d"
         h("div", { position: "absolute", left: 162, top: 44, width: 188, ...typeFace("kickerBold"), fontSize: px(36), lineHeight: 0.95, letterSpacing: "0.04em", color: p.name }, ...name.split(" ").map((w) => h("div", {}, w))),
         h("div", { position: "absolute", left: 16, right: 16, top: 186, height: 2, background: p.rule }),
         // Both lines on a 1.0 line box: `andNot` ends at 222, `struck` runs 230–281, clear of the signal row at 286 (tile space).
-        h("div", { position: "absolute", left: 16, top: 194, ...typeFace("kicker"), fontSize: fitSize(copy.andNot, "kicker", px(22), 328, 0.12), lineHeight: 1, letterSpacing: "0.12em", color: p.andNot, whiteSpace: "nowrap" }, copy.andNot),
+        ...(copy.andNot ? [h("div", { position: "absolute", left: 16, top: 194, ...typeFace("kicker"), fontSize: fitSize(copy.andNot, "kicker", px(22), 328, 0.12), lineHeight: 1, letterSpacing: "0.12em", color: p.andNot, whiteSpace: "nowrap" }, copy.andNot)] : []),
         // The strike is the text's own line-through, so no element sits over the words (HyperFrames' layout audit
         // refuses text under an opaque box).
-        h("div", { position: "absolute", left: 16, width: 328, top: 230, lineHeight: 1 }, slop)),
+        ...(slop ? [h("div", { position: "absolute", left: 16, width: 328, top: 230, lineHeight: 1 }, slop)] : [])),
       wrapSvg(signalBox(variant), bars.el),
       credit,
     ],
@@ -379,10 +384,10 @@ function badgeE({ name, accent, voice, copy, dark }: BadgeArgs): Badge {
           h("div", { fontWeight: 900, fontSize: 27, lineHeight: 1.02, letterSpacing: -0.5, whiteSpace: "nowrap" }, first, h("br"), rest.join(" ")),
           h("div", { fontWeight: 900, fontSize: 36, letterSpacing: -1 }, "100%")),
         rule(194, 2),
-        h("div", { position: "absolute", left: 15, top: 204, right: 15, display: "flex", justifyContent: "space-between", alignItems: "center" },
+        ...(copy.struck ? [h("div", { position: "absolute", left: 15, top: 204, right: 15, display: "flex", justifyContent: "space-between", alignItems: "center" },
           h("div", { position: "relative", fontWeight: 900, fontSize: fitBold(copy.struck, 38, 220), lineHeight: 1, whiteSpace: "nowrap" }, copy.struck,
             h("div", { position: "absolute", left: -4, right: -4, top: "50%", height: 6, marginTop: -4, borderRadius: 3, background: STRIKE_RED })),
-          h("div", { fontWeight: 900, fontSize: 36, letterSpacing: -1, color: STRIKE_RED }, "0%")),
+          h("div", { fontWeight: 900, fontSize: 36, letterSpacing: -1, color: STRIKE_RED }, "0%"))] : []),
         rule(254, 6),
         h("div", { position: "absolute", left: 15, top: 268, fontSize: 14, fontWeight: 700, letterSpacing: 0.5 }, "% DAILY VOICE"),
         h("div", { position: "absolute", left: s.x - inset.x, top: s.y - inset.y, width: s.w, height: s.h, display: "flex", alignItems: "flex-end", justifyContent: "space-between" }, ...bars),
@@ -393,19 +398,134 @@ function badgeE({ name, accent, voice, copy, dark }: BadgeArgs): Badge {
   };
 }
 
-const BADGES: Record<BadgeVariant, (a: BadgeArgs) => Badge> = { a: badgeA, b: badgeB, c: badgeC, d: (a) => strikeTile(a, "d"), e: badgeE, "d-dark": (a) => strikeTile(a, "d-dark") };
+/** The byline's colours on one skin: plate fill and hairline, type, credit rule and voice trace. */
+export interface BylineSkin { plate: string; hairline: string; ink: string; secondary: string; rule: string; trace: string }
+
+/** Which skin a ground takes: paper on a light ground, dark on a dark one. */
+export const skinOf = (ground: string): "paper" | "dark" => (contrastRatio(ground, "#000000") >= contrastRatio(ground, "#ffffff") ? "paper" : "dark");
+
+/**
+ * The byline's two skins from the run's palette (Style.md § Badge): on paper, PLATE_PAPER with the paper ink tokens; on
+ * dark, the dark palette's code ground with its ink tokens. Type is held to 4.5:1 and the trace to 3:1 on the plate.
+ */
+export function bylineSkin(kind: "paper" | "dark", paperInk: PaperInk, dark: Ink): BylineSkin {
+  const t = kind === "dark"
+    ? { plate: dark.codeGround, hairline: dark.rule, ink: dark.ink, secondary: dark.secondary, rule: BYLINE.creditRule.dark, trace: dark.accent }
+    : { plate: PLATE_PAPER, hairline: paperInk.rule, ink: paperInk.ink, secondary: paperInk.secondary, rule: BYLINE.creditRule.paper, trace: paperInk.accent };
+  return { ...t, ink: readableOn(t.ink, t.plate, 4.5), secondary: readableOn(t.secondary, t.plate, 4.5), trace: readableOn(t.trace, t.plate, 3) };
+}
+
+/**
+ * How dark the byline's skin is at `frame` (0 paper, 1 dark): the skin of the ground on that frame, cross-faded linearly
+ * over BYLINE.fade from the cut frame of the last ground change. A pure function of the frame, so any seek repaints it.
+ */
+export function skinWeight(frame: number, fps: number, groundAt: (frame: number) => string): number {
+  const key = (f: number) => (skinOf(groundAt(Math.max(0, f))) === "dark" ? 1 : 0);
+  const n = Math.max(1, Math.round(BYLINE.fade * fps));
+  const cur = key(frame);
+  for (let c = frame; c > Math.max(0, frame - n); c--) {
+    const prev = key(c - 1);
+    if (key(c) !== prev) return prev + (cur - prev) * ((frame - c) / n);
+  }
+  return cur;
+}
+
+/**
+ * The byline trace's shown level per frame and bar: the strip levels with an instant attack and a release of
+ * BYLINE.trace.release seconds (each bar keeps max(level, previous × e^(−1/(fps × release)))), computed once from frame 0.
+ */
+export function releasedTrace(spectrum: Spectrum, fps: number): number[][] {
+  const T = BYLINE.trace;
+  const decay = Math.exp(-1 / (fps * T.release));
+  const out: number[][] = [];
+  let prev = Array<number>(T.bars).fill(0);
+  for (let f = 0; f < spectrum.length; f++) {
+    prev = stripLevels(spectrum[f], T.bars, T.gain).map((l, i) => Math.max(l, prev[i] * decay));
+    out.push(prev);
+  }
+  return out;
+}
+
+/** The largest whole size from `max` down to `min` at which a line fits `width` in a face; `min` when none does. */
+function stepFit(line: string, id: FaceId, max: number, min: number, width: number, tracking = 0): number {
+  for (let s = max; s > min; s--) if (fitSize(line, id, s, width, tracking) >= s) return s;
+  return min;
+}
+
+interface BylineArgs { label: string; voice: BadgeVoice; copy: BadgeCopy; paperInk: PaperInk; dark: Ink; fps: number; spectrum: Spectrum; groundAt: (frame: number) => string }
+
+/**
+ * The byline (Style.md § Badge): an opaque plate standing on PLATE_FOOT, bottom-right. The portrait as a small mounted
+ * print (no ring, mask or crop shape), the label as a small-caps kicker, the configured lines in the serif italic with
+ * the voice trace after the last one, and the credit band under a hairline rule. Nothing moves but the trace; the skin
+ * follows the frame's ground and cross-fades at a change.
+ */
+function bylineBadge(a: BylineArgs): Part {
+  const B = BYLINE, box = VOICE_LAYOUT.badge.box;
+  const sig: Rect = VOICE_LAYOUT.badge.signals.byline, cr: Rect = VOICE_LAYOUT.badge.credits.byline;
+  const skins = { paper: bylineSkin("paper", a.paperInk, a.dark), dark: bylineSkin("dark", a.paperInk, a.dark) };
+  const at = (rect: Rect): Style => ({ position: "absolute", left: rect.x, top: rect.y, width: rect.w, height: rect.h });
+  const portrait = img("avatar.png", { ...at(B.portrait), objectFit: "cover", objectPosition: "50% 50%", borderRadius: B.portrait.radius, display: "block" });
+  const kicker = h("div", { ...at(B.kicker), ...typeFace("caps"), fontSize: B.kicker.size, lineHeight: `${B.kicker.leading}px`, letterSpacing: `${B.kicker.tracking}em`, textTransform: "lowercase", whiteSpace: "nowrap" }, a.label.trim());
+  // One line sits in the second row, beside the trace; two fill both rows. The last row leaves room for the trace.
+  const lines = bylineLines(a.copy, a.label);
+  const rows = lines.length === 1 ? [B.lines[1]] : B.lines.slice(0, lines.length);
+  const lineEls = lines.map((l, i) => {
+    const last = i === lines.length - 1;
+    const width = rows[i].w - (last ? sig.w + B.line.traceGap : 0);
+    return h("div", { ...at(rows[i]), ...typeFace("serifItalic"), fontSize: stepFit(l, "serifItalic", B.line.size, B.line.min, width), lineHeight: `${B.line.leading}px`, whiteSpace: "nowrap", fontKerning: "normal" }, l);
+  });
+  const c = creditContent("byline", a.voice, RECORDED_VOICE_LINE);
+  const creditText = c.kind === "line" ? c.text : "";
+  const credit = h("div", { ...at(cr), boxSizing: "border-box", borderTop: "1px solid transparent", paddingTop: B.credit.padTop, ...typeFace("caps"), fontSize: stepFit(creditText.toLowerCase(), "caps", B.credit.size, 11, cr.w, B.credit.tracking), lineHeight: `${B.credit.leading}px`, letterSpacing: `${B.credit.tracking}em`, textTransform: "lowercase", whiteSpace: "nowrap" }, creditText);
+  const T = B.trace;
+  const bars = Array.from({ length: T.bars }, (_, i) => svg("rect", { x: i * T.pitch, width: T.barW, rx: T.rx }));
+  const trace = svg("svg", { width: sig.w, height: sig.h, viewBox: `0 0 ${sig.w} ${sig.h}`, style: `position: absolute; left: ${sig.x}px; top: ${sig.y}px; overflow: visible` }, ...bars);
+  trace.setAttribute("data-ve-badge-trace", "");
+  const plate = h("div", { position: "absolute", left: 0, top: 0, width: box.w, height: box.h, borderRadius: B.radius, outlineStyle: "solid", outlineWidth: 1, outlineOffset: -1 },
+    portrait, kicker, ...lineEls, trace, credit);
+  const el = h("div", { position: "absolute", left: box.x, top: box.y, width: box.w, height: box.h }, plate);
+  el.setAttribute("data-ve-badge", "byline");
+  el.setAttribute("data-ve-furniture", "");
+  const shown = releasedTrace(a.spectrum, a.fps);
+  let lastW = -1;
+  const paint = (w: number) => {
+    const k = (key: keyof BylineSkin) => mixColor(skins.paper[key], skins.dark[key], w);
+    css(plate, { background: k("plate"), outlineColor: k("hairline") });
+    css(kicker, { color: k("secondary") });
+    for (const l of lineEls) css(l, { color: k("ink") });
+    css(credit, { color: k("secondary"), borderTopColor: k("rule") });
+    for (const r of bars) setAttrs(r, { fill: k("trace") });
+  };
+  return {
+    el,
+    update(f) {
+      const w = skinWeight(f, a.fps, a.groundAt);
+      if (w !== lastW) { paint(w); lastW = w; }
+      const levels = shown[Math.min(f, shown.length - 1)] ?? Array<number>(T.bars).fill(0);
+      bars.forEach((r, i) => { const bh = T.floor + T.rise * levels[i]; setAttrs(r, { y: ((sig.h - bh) / 2).toFixed(2), height: bh.toFixed(2) }); });
+    },
+  };
+}
+
+const BADGES: Record<Exclude<BadgeVariant, "byline">, (a: BadgeArgs) => Badge> = { a: badgeA, b: badgeB, c: badgeC, d: (a) => strikeTile(a, "d"), e: badgeE, "d-dark": (a) => strikeTile(a, "d-dark") };
 
 
 /**
  * `essay`: the DA badge (accent ring and glow, bars over the avatar) with the DA label beside it, in the dark ink
- * `dark`. `voice`: the reader's badge floating over the author's page, in the design `badge` names, printing `copy`.
- * Driven by the global frame.
+ * `dark`. `voice`: the reader's badge over the author's page, in the design `badge` names, printing `copy` (the run's
+ * narrator's copy, Theme resolveBadgeCopy). The byline takes its skin from `ground` (a colour, or the ground on each
+ * frame) with `paperInk` and `dark`. Driven by the global frame.
  */
-export function presence(a: { fps: number; spectrum: Spectrum; label: string; accent: string; dark: Ink; variant: "essay" | "voice"; badge: BadgeVariant; copy: BadgeCopy; voice: BadgeVoice }): Part {
+export function presence(a: { fps: number; spectrum: Spectrum; label: string; accent: string; dark: Ink; paperInk?: PaperInk; ground?: string | ((frame: number) => string); variant: "essay" | "voice"; badge: BadgeVariant; copy: BadgeCopy; voice: BadgeVoice }): Part {
   const at = (f: number) => a.spectrum[f];
+  if (a.variant === "voice" && a.badge === "byline") {
+    const g = a.ground ?? DEFAULT_PALETTE.paper;
+    return bylineBadge({ label: a.label, voice: a.voice, copy: a.copy, paperInk: a.paperInk ?? DEFAULT_PALETTE.paperInk, dark: a.dark, fps: a.fps, spectrum: a.spectrum, groundAt: typeof g === "string" ? () => g : g });
+  }
   if (a.variant === "voice") {
-    const { box, scale } = VOICE_LAYOUT.badge;
-    const design = BADGES[a.badge]({ name: actualWordsLine(a.label, a.copy), accent: a.accent, voice: a.voice, copy: a.copy, dark: a.dark });
+    const { box, scale } = badgeGeometry(a.badge);
+    const design = BADGES[a.badge as Exclude<BadgeVariant, "byline">]({ name: actualWordsLine(a.label, a.copy), accent: a.accent, voice: a.voice, copy: a.copy, dark: a.dark });
     // Designs draw in 360x400 design space; the inner sheet scales them into the (smaller) frame box.
     const sheet = h("div", { position: "absolute", left: 0, top: 0, width: 360, height: 400, transform: `scale(${scale})`, transformOrigin: "0 0" }, ...design.nodes);
     const el = h("div", { position: "absolute", left: box.x, top: box.y, width: box.w, height: box.h }, sheet);

@@ -4,7 +4,7 @@ last_updated_by: da
 last_reviewed: 2026-11-10
 last_reviewed_by: da
 convention: lifeos-freshness-v1
-version: 3.0.1.4
+version: 3.0.1.5
 ---
 
 # The Router — who runs what, on which model, at what effort
@@ -31,30 +31,32 @@ The session applies the installation's routing rules from `LIFEOS/USER/CONFIG/PR
 | **Roster** | `agents/*.md` | One file per dispatchable agent, named for its model. A codex-backed agent's lane is its name (or an explicit `lane:` key); a Claude-side agent carries a tier alias in `model:` or inherits the session carrier. |
 | **Status** | `LIFEOS/ROUTER/Router.ts` | `lanes` prints every agent's runtime, lane, vendor, effort and access; `status` exits 1 when an agent resolves to no lane, a spoken level dangles, the ladder breaks its policy (the low rung is Haiku in-process at effort high; Haiku is never a codex wrapper or an `EFFORT_MODEL` level), or a setting, agent, command or skill sets effort below medium or to max, an agent file sets anything but high, or a settings file sets a standing xhigh. |
 | **Dispatch resolution** | `hooks/AgentInvocation.hook.ts`, `LIFEOS/TOOLS/HookBridge.ts codex-lanes`, the `LifeOSHooks` plugin `agent.spawn` | At the moment of an `Agent()` call the lane resolves the same way in all three places: `lane:` frontmatter wins, else the type's lower-cased name, looked up in `CROSS_VENDOR`; otherwise the Claude tier or inheritance. The plugin draws the `⑂ ROUTER` line naming the model (`hooks/lib/route-label.ts`, with a byte-identical copy in the plugin). |
-| **Helper** | `LIFEOS/TOOLS/Worker.ts <sol\|astra\|neon\|carbon\|argon>`, over `CodexProgress.ts` and `GeminiProgress.ts` | The one way a worker lane runs: resolves the lane to an ID, spawns `codex exec` (Sol, Astra) or the Gemini CLI inside `lib/gemini-worker.sb` (Neon, Carbon, Argon) at the stated effort and sandbox, and writes the same result files for each, so `wait` and `check-handback` read every lane alike. `--host <fleet machine|auto>` runs a codex lane on a fleet machine while its files and record stay here (`Fleet/FleetSystem.md` § How a worker lane runs remotely). Agent files name lanes, never IDs. |
+| **Helper** | `LIFEOS/TOOLS/Worker.ts <sol\|astra\|neon\|carbon>`, over `CodexProgress.ts` and `GeminiProgress.ts` | The one way a worker lane runs: resolves the lane to an ID, spawns `codex exec` (Sol, Astra) or agy on the Antigravity plan (Neon and Carbon, with Carbon builds on Orchestrator (Carbon)), with the Gemini CLI on the key as the fallback only where Router R450 allows the key (never for a lost sign-in), at the stated effort and sandbox, and writes the same result files for each, so `wait` and `check-handback` read every lane alike. `--host <fleet machine|auto>` runs a codex lane on a fleet machine while its files and record stay here (`Fleet/FleetSystem.md` § How a worker lane runs remotely). Agent files name lanes, never IDs. |
 | **Codex-side router** | none | The Codex ModelRouter was removed 2026-10-16: Codex runs no model router and picks its own agents and effort. |
 | **Eval routing** | `LIFEOS/ROUTER/EvalRoute.ts` | Which model an eval uses. The model under test is the carrier on the anthropic vendor with no fallback, and a trial served by another tier is voided; judges ride the helper lanes in `USER/CONFIG/inference-vendor.json`. |
 | **Request shape** | `LIFEOS/ROUTER/Shape.ts`, `hooks/lib/prompt-shape.ts` | Reads the tokens in the principal's own prompt that set a request's shape (`dw`, a trailing time such as `10m`, `uc`, the `p` levels), draws one ⏱️ SHAPE line, logs ids and times to `deadlines.jsonl`, and keeps the session-shape file the statusline reads. It never starts a Workflow. |
 | **Fable budget** | `LIFEOS/ROUTER/FableBudget.ts` | How much Fable room the principal's subscriptions have (§ Fable budget). The open status gates `FableRoute.ts`. |
 | **Fable routing** | `LIFEOS/ROUTER/FableRoute.ts`, `hooks/TimeContext.hook.ts` | One fast Assay judgment per prompt (caller `fable-route`, 1.5 s, fails open): does the work earn Fable? Draws one 🟠 Fable line when the score clears the caller's threshold and the budget is open; skipped in a text-message session and for continuations, agent messages, slash commands and prompts of three words or fewer (a code pre-check, F29). |
 | **Router modes** | `LIFEOS/ROUTER/Mode.ts`, `hooks/TimeContext.hook.ts` | A second routing card the principal turns on for a while (§ Router modes): one state file every door reads, a card on every prompt, a hold on the Fable judge and the thinking lane, a statusline chip, and one Replay row per flip. |
+| **Minds on the session line** | `LIFEOS/ROUTER/Minds.ts`, `hooks/MindsRecord.hook.ts` | Which thinking skills and second minds this turn used (Router ISA F46). A `Skill` call of a thinking skill, an `Agent` call of Fable, a `Worker.ts` lane run and a `GeminiSearch.ts` Google call each note themselves in `MEMORY/STATE/session-minds/<session>.json`; the SESSION line draws them as a thinking-skills chip and one chip per model in its maker's brand colours (`✦ FirstPrinciples·Council`, `◈ NEON` `FABLE`, a running model followed by `…`, a failed or empty one by `!`), and the next typed prompt clears them. Display only: nothing reads the file to start, block or ask for a skill or a model. `Minds.ts` also holds the one list of thinking skills. |
 | **Model retro** | `LIFEOS/ROUTER/ModelRetro.ts` | Which models we liked, looking back over the transcripts and codex rollouts (the Assay skill's ModelRetro intent). |
 | **Skill-pick recount** | `LIFEOS/ROUTER/SkillPickRecount.ts` | Counts the thinking skills the main session picked without the principal naming one, per interactive turn, over a window (`bun LIFEOS/ROUTER/SkillPickRecount.ts <days> [endDate]`). Router ISA R304. |
-| **Freshness** | `ModelSync.ts --daily`, the weekly `model-freshness` workflow, `UpdateModels.ts --check`, `CarrierProbe.ts --check`, `hooks/ModelDriftGuard.hook.ts` | Same class means latest: pins move forward automatically; a pinned ID in prose, a stale lane, or a serving model that is not the configured one is flagged. A lane a whole generation behind under a renamed family is reported daily, and the lanes whose vendor lists no models are researched weekly on the vendor's own pages; both report and never move a lane. The plugin prints one line when the session switches model. |
-| **Unattended lanes** | `LIFEOS/TOOLS/AgentJob.ts`, `Inference.ts` | Scheduled jobs and helper inference run on subscriptions, never a LifeOS API key: Haiku and Sonnet on the Claude subscription, Sol through codex on the ChatGPT plan. A job's own `vendor`, `lane` and `fallback` override this. |
-| **Side lanes** | `LIFEOS/TOOLS/LocalModel.ts` (`agents/Qwen.md`, `agents/Inkling.md`), `agents/Grok.md` | Never a rung and never picked automatically. The local lane runs only when the principal says so (`Security/DataClassification.md`). |
+| **Unattended lanes** | `LIFEOS/TOOLS/AgentJob.ts`, `Inference.ts` | Scheduled jobs and helper inference run on subscriptions, never a LifeOS API key: Haiku and Sonnet on the Claude subscription, Astra through codex on the ChatGPT plan. A job's own `vendor`, `lane` and `fallback` override this. |
+| **Side lanes** | `LIFEOS/TOOLS/LocalModel.ts` (`agents/Qwen.md`, `agents/Inkling.md`) | Never a rung and never picked automatically. The local lane runs only when the principal says so (`Security/DataClassification.md`). |
+| **The fourth lab** | `LIFEOS/TOOLS/GrokQuery.ts`, `agents/Grok.md`, the Council's xAI seat | Grok reads from the brief alone: a seat on every council and a read on deep analysis where PREFERENCES § Routing places it (ISA F49). Never a rung, a build or an audit. It has no subscription path, so it is the one mind billed per call, and its run shows on the SESSION line's minds chip. |
 
 ## Asking for it by name
 
 | You say | What runs |
 |---|---|
 | "Max intelligence on this" | resolves through `INTELLIGENCE_AGENT` → Fable today |
-| "Deep analysis" | the session runs more of the thinking skills, and the two strongest other models read beside it, Fable and Carbon today; the rule is one sentence in PREFERENCES § Routing, and no code reads the phrase |
+| "Deep analysis" | the session runs more of the thinking skills, and the two strongest other models read beside it, Fable and Neon today; the rule is one sentence in PREFERENCES § Routing, and no code reads the phrase |
 | "Fable, second look" | the top model, read-only |
 | "Opus, build this" | the Anthropic `opus` alias in-process |
 | "Give it to Sonnet", "Give it to Haiku" | a native in-process dispatch, `Agent({ subagent_type: "general-purpose", model: "sonnet" \| "haiku" })` |
-| "Give it to Sol", "Sol, audit" | the OpenAI Sol worker through codex; `--mode audit` is read-only. Astra runs only when named |
-| "Give it to Neon", "Carbon, audit this" | the Google worker through the Gemini CLI (`Worker.ts neon` / `carbon` / `argon`); `--mode audit` is read-only, and a quick question stays a grounded `GeminiSearch.ts` read |
+| "Give it to Astra", "Astra, audit" | the OpenAI Astra worker through codex; `--mode audit` is read-only. Astra is a thinking mind beside Neon and Fable on judgment work and carries the OpenAI builds, audits and exhaustive sweeps, by the install's routing preferences |
+| "Give it to Sol" | the Sol worker through codex; out of routing since 2026-12-13 (F48): it runs on {{PRINCIPAL_NAME}}'s word for Sol or a bench pin, and nothing routes to it |
+| "Give it to Neon", "Carbon, audit this" | the Google worker (`Worker.ts neon` / `carbon`: agy on the plan first, the Gemini CLI on the key when the plan cannot serve the model); `--mode audit` is read-only, and a quick question stays a grounded `GeminiSearch.ts` read. Gemini 4 Argon is retired. |
 | "Qwen, draft this", "Inkling, read this" | the local side lane, only on these words |
 
 ```sh
@@ -83,7 +85,7 @@ Fable is the top model and its weekly window runs out faster than any other, but
 | unknown | no poll, or one older than 30 minutes |
 | out | no polled subscription under 99% on its 5-hour, weekly and Fable windows |
 
-When the budget is not open or behind, the work Fable would have taken goes to Opus at high, and a second look goes to Sol in audit mode.
+When the budget is not open or behind, the work Fable would have taken goes to Opus at high, and a second look goes to Astra in audit mode.
 
 ## Router modes
 

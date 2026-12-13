@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { PRIVATE_SKILL_NAMES } from "./CodeDataBoundary.ts";
 /**
- * @version 1.0.1.49
+ * @version 1.0.1.50
  * 1.1.42 (2026-10-28): uninstall without --yes is a dry preview (public issue #2423, @jacobo-ortiz); a failed install or
  *   uninstall prints the first non-banner error line (public issue #2416, @selinium).
  * 1.1.39 (2026-10-13): install and uninstall run as argument arrays
@@ -29,7 +29,8 @@ import { PRIVATE_SKILL_NAMES } from "./CodeDataBoundary.ts";
  * itself platform-dispatching inside the Install*.ts script; its one platform
  * check is a row's `platforms` list, so a row with no installer for this
  * platform (the macOS menu-bar app on Linux) is reported unavailable instead of
- * run (public issues #2993, #3030). `uninstall` DOES branch: most entries define no explicit
+ * run (public issues #2993, #3030). A row with no list means macOS and Linux;
+ * on Windows only Pulse installs, through manage.ps1 (discussion #2994). `uninstall` DOES branch: most entries define no explicit
  * `uninstall:`, so the default command is written here and must speak systemd
  * on Linux and launchd on macOS. The macOS menu-bar app has no systemd unit
  * (launchd-only by design) and correctly reports "✗ missing" on Linux; that's
@@ -39,7 +40,9 @@ import { PRIVATE_SKILL_NAMES } from "./CodeDataBoundary.ts";
  * ported from public PR #1705, @takanorinishida
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { invariant } from "./Invariant";
+import { atomicWriteJSON } from "../PULSE/lib/atomic-write";
+import { existsSync, lstatSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
@@ -118,7 +121,8 @@ export interface Svc {
   perInstance?: boolean;
   /** Document a conditional maintainer service without exposing its unshipped installer path. */
   maintainerOnly?: boolean;
-  /** Platforms this row has an installer for. Absent: every platform (each Install*.ts dispatches itself). Public issues #2993, #3030. */
+  /** Platforms this row has an installer for. Absent: macOS and Linux (DEFAULT_PLATFORMS), since the Install*.ts scripts speak launchd
+   *  and systemd only; a row with a Windows installer lists win32 itself (public issues #2993, #3030, discussion #2994). */
   platforms?: NodeJS.Platform[];
   /** A host tool the installer cannot work without. When it is missing the row is skipped and reported, never run. */
   needs?: Needs;
@@ -134,9 +138,19 @@ export const SWIFTC: Needs = {
     && spawnSync("xcrun", ["--find", "swiftc"], { stdio: "ignore" }).status === 0,
 };
 
-/** True when the row names its platforms and this one is not among them (public issues #2993, #3030). */
+/** The platforms a row with no `platforms` list has an installer for: launchd and systemd --user (discussion #2994). */
+export const DEFAULT_PLATFORMS: readonly NodeJS.Platform[] = ["darwin", "linux"];
+
+/** True when this platform is not among the row's platforms, DEFAULT_PLATFORMS when it names none (public issues #2993, #3030, discussion #2994). */
 export function unavailableOn(s: Pick<Svc, "platforms">, platform: NodeJS.Platform = process.platform): boolean {
-  return Array.isArray(s.platforms) && !s.platforms.includes(platform);
+  return !(Array.isArray(s.platforms) ? s.platforms : DEFAULT_PLATFORMS).includes(platform);
+}
+
+/** Pulse's install or uninstall command: manage.ps1 (a per-user logon task) on Windows, manage.sh everywhere else (discussion #2994). */
+export function pulseCommand(verb: "install" | "uninstall", platform: NodeJS.Platform = process.platform): string {
+  return platform === "win32"
+    ? cmd("powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(PULSE, "manage.ps1"), verb)
+    : cmd("bash", join(PULSE, "manage.sh"), verb);
 }
 
 /** The install line for such a row. No "⏭": InstallAll.parseSkippedInstallers reads ⏭ lines as absent installers. */
@@ -149,7 +163,9 @@ export function unavailableLine(label: string, platform: NodeJS.Platform = proce
 export const SERVICES: Svc[] = [
   { label: "com.lifeos.pulse", title: "Pulse (dashboard server)", category: "pulse", optIn: false,
     purpose: "The Life Dashboard HTTP server on :31337 — Pulse, the visible surface onto LifeOS.",
-    install: cmd("bash", join(PULSE, "manage.sh"), "install") },
+    platforms: ["darwin", "linux", "win32"], // Windows installs through manage.ps1 (discussion #2994)
+    install: pulseCommand("install"),
+    ...(process.platform === "win32" ? { uninstall: pulseCommand("uninstall") } : {}) },
   { label: "com.lifeos.pulse-menubar", title: "Pulse menu-bar app", category: "pulse", optIn: false,
     purpose: "macOS menu-bar app for Pulse — quick status + open the dashboard.",
     platforms: ["darwin"], needs: SWIFTC, // its installer builds with swiftc; on Linux it failed the core install (public issues #2993, #3030)
@@ -157,12 +173,6 @@ export const SERVICES: Svc[] = [
   { label: "com.lifeos.deriver", title: "Pulse deriver", category: "pulse", optIn: true,
     purpose: "Once a day, LearningPatternSynthesis --hypothesize turns the learning record into hypotheses (nightly; the Data-Plane pages it once rebuilt were retired 2026-10-14).", // public issue #2725, @drpaulobernardy
     install: cmd("bash", join(PULSE, "manage-deriver.sh"), "install") },
-  // Maintainer-side: remote terminal control stays out of the public payload.
-  ...(existsSync(join(PULSE, "HerdrBridge", "manage.ts")) ? [
-  { label: "com.lifeos.herdr-bridge", title: "Herdr web bridge", category: "pulse" as Cat, optIn: true, maintainerOnly: true,
-    purpose: "Phone-browser view and control of herdr agent panes, on loopback behind tailnet-only Tailscale serve, refusing any caller but the principal's Tailscale login.",
-    install: cmd("bun", join(PULSE, "HerdrBridge/manage.ts"), "install"),
-    uninstall: cmd("bun", join(PULSE, "HerdrBridge/manage.ts"), "uninstall") }] : []),
   { label: "com.lifeos.conduit", title: "Conduit (sensory capture)", category: "capture", optIn: true,
     purpose: "Local current-state capture — feeds memory + TELOS current state.",
     install: cmd("bun", join(PULSE, "Conduit/InstallConduit.ts")) },
@@ -274,7 +284,7 @@ export const SERVICES: Svc[] = [
     install: cmd("bun", join(TOOLS, "InstallPegWatch.ts")),
     uninstall: cmd("bun", join(TOOLS, "InstallPegWatch.ts"), "--uninstall") },
   { label: "com.lifeos.bunkermonitor", title: "Bunker app monitor", category: "sweep", optIn: true,
-    purpose: "Every 5 min: re-runs every Bunker app's ISA Test Strategy probes; emails on green→red / red→green transitions.",
+    purpose: "Re-runs each Bunker app’s ISA Test Strategy probes every 15 minutes and emails on status changes.",
     install: cmd("bun", join(TOOLS, "InstallBunkerMonitor.ts")),
     uninstall: cmd("bun", join(TOOLS, "InstallBunkerMonitor.ts"), "--uninstall") },
 ];
@@ -291,7 +301,7 @@ const USER_SERVICES_PATH = join(LIFEOS, "USER/CONFIG/services.json");
  * schedule installer (engine/schedule-install.ts) both ask it, so they cannot disagree on an edge row.
  *   service  — a non-empty string `label` and a string `install`: something this registry can install.
  *   sidecar  — a non-empty string `label` and no `install` key: a third-party service the registry
- *              names but has nothing to run for (sh.brew.moshi-hook). Listed, never launched.
+ *              names but has nothing to run for. Listed, never launched.
  *   metadata — neither a `label` nor an `install` key: the template's docs entry, the `_declined` record.
  *   invalid  — anything else: an `install` with no label (a real service that lost its label), an empty
  *              or non-string label, a non-string install, or a row that is not an object.
@@ -337,11 +347,113 @@ export function loadUserServices(): Svc[] {
 export function movedToWorkflow(label: string, defsDir: string = join(LIFEOS, "USER", "WORKFLOWS"), platform: NodeJS.Platform = process.platform): boolean {
   if (platform !== "darwin") return false;
   if (!label.startsWith("com.lifeos.")) return false;
-  return existsSync(join(defsDir, `${label.slice("com.lifeos.".length).replaceAll(".", "-")}.workflow.yaml`));
+  return existsSync(join(defsDir, `${workflowNameFor(label)}.workflow.yaml`));
+}
+
+/** The workflow a `com.lifeos.<x>` service runs as once it has moved: `<x>`, dots as dashes. */
+export function workflowNameFor(label: string): string {
+  return label.slice("com.lifeos.".length).replaceAll(".", "-");
+}
+
+export type InstallStep =
+  | { kind: "workflow"; name: string; argvs: string[][]; retire: string }
+  | { kind: "service"; command: string };
+
+/**
+ * What `install` does for one row. On macOS a row whose work has a Workflow definition (movedToWorkflow) is switched on
+ * there: the definition is resumed (the shipped ones ship paused), registered with the dispatcher, and the row's launchd
+ * job is retired so the work never runs on two clocks. Every other row runs its own installer. Public discussion #3116,
+ * @glitchking1337: the shipped scheduled jobs moved into shipped definitions, and the installer has to use them.
+ */
+export function installPlan(
+  s: Pick<Svc, "label" | "install">,
+  opts: { defsDir?: string; platform?: NodeJS.Platform; bun?: string; lifeos?: string } = {},
+): InstallStep {
+  const lifeos = opts.lifeos ?? LIFEOS;
+  if (!movedToWorkflow(s.label, opts.defsDir ?? join(lifeos, "USER", "WORKFLOWS"), opts.platform ?? process.platform)) {
+    return { kind: "service", command: s.install };
+  }
+  const name = workflowNameFor(s.label);
+  const bun = opts.bun ?? process.execPath;
+  return {
+    kind: "workflow",
+    name,
+    argvs: [
+      [bun, join(lifeos, "WORKFLOWS", "workflow.ts"), "resume", name, "--json"],
+      [bun, join(lifeos, "WORKFLOWS", "engine", "schedule-install.ts"), "install", name],
+    ],
+    retire: s.label,
+  };
 }
 
 export function allServices(): Svc[] {
   return registryServices().filter((s) => !movedToWorkflow(s.label));
+}
+
+/** Whether a workflow definition is switched on: its workflow-level `enabled` is not false (the shipped ones ship
+ *  `enabled: false`; `workflow resume` sets it true). A definition that cannot be read or parsed is off, since the
+ *  dispatcher cannot run it either. */
+export function workflowEnabled(defPath: string): boolean {
+  try {
+    const def = Bun.YAML.parse(readFileSync(defPath, "utf8")) as { enabled?: unknown } | null;
+    return typeof def === "object" && def !== null && !Array.isArray(def) && def.enabled !== false;
+  } catch { return false; }
+}
+
+/** One `status --json` row. `workflow` is present only on a row whose work runs as a Workflow definition here (movedToWorkflow). */
+export interface StatusRow {
+  label: string;
+  title: string;
+  category: Cat;
+  optIn: boolean;
+  loaded: boolean;
+  installed: boolean;
+  available: boolean;
+  cadence: string | null;
+  platformUnavailable?: true;
+  workflow?: { name: string; enabled: boolean };
+}
+
+/**
+ * The rows `status --json` prints: every registry row, the moved ones included and marked with their workflow. Which
+ * services are core (optIn:false) is a fact of the registry, never of which definitions sit in USER/WORKFLOWS when the
+ * question is asked: FirstRun and the release boot ask the payload copy before ScaffoldUser places the shipped
+ * definitions and InstallAll asks again after it, so a filtered list named a moved service core in the first answer and
+ * unknown in the second, and a decline of it stopped the install (the 10.0.311 release candidate: "--decline-services names no core
+ * service: com.lifeos.modelsync"). Moved or not is reported beside core, so each reader can tell a declined row from
+ * a launchd job to load and a workflow to switch on.
+ */
+export function statusRows(o: {
+  services?: Svc[];
+  defsDir?: string;
+  platform?: NodeJS.Platform;
+  loaded?: Set<string>;
+  plist?: (label: string) => { path: string; installed: boolean } | null;
+  cadence?: (unitPath: string) => string;
+} = {}): StatusRow[] {
+  const defsDir = o.defsDir ?? join(LIFEOS, "USER", "WORKFLOWS");
+  const platform = o.platform ?? process.platform;
+  const loaded = o.loaded ?? loadedLabels();
+  const plist = o.plist ?? findPlist;
+  const cadence = o.cadence ?? cadenceOf;
+  return (o.services ?? registryServices()).map((s) => {
+    const pl = plist(s.label);
+    const moved = movedToWorkflow(s.label, defsDir, platform);
+    const name = workflowNameFor(s.label);
+    return {
+      label: s.label,
+      title: s.title,
+      category: s.category,
+      optIn: s.optIn,
+      loaded: loaded.has(s.label),
+      installed: pl?.installed ?? false,
+      available: Boolean(pl),
+      cadence: pl ? cadence(pl.path) : null,
+      // Only on a row with no installer for this platform, so every other row prints exactly as before (public issues #2993, #3030).
+      ...(unavailableOn(s, platform) ? { platformUnavailable: true as const } : {}),
+      ...(moved ? { workflow: { name, enabled: workflowEnabled(join(defsDir, `${name}.workflow.yaml`)) } } : {}),
+    };
+  });
 }
 
 /**
@@ -388,12 +500,63 @@ export function firstErrorLine(out: string): string {
 /** A service label becomes a plist or unit file name and a launchctl target: letters, digits, dot, underscore, dash only. */
 export const SAFE_LABEL = /^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$/;
 
+/** A sidecar registration belongs to the install. Its daemon does not.
+ * Never run a free-form uninstall command when retiring just the listed wiring. */
+export function retirementServices(path: string, namesTool: (name: string) => boolean, system: string[]) {
+  const matchesLabel = (label: string) => namesTool(label.replace(/^com\.lifeos\./, ""));
+  const jobs = new Set(system.filter(label => SAFE_LABEL.test(label) && label.startsWith("com.lifeos.") && matchesLabel(label)));
+  const before = () => {
+    if (!lstatSync(path, { throwIfNoEntry: false })) return null;
+    if (!lstatSync(path).isFile()) throw new Error("expected regular services file: " + path);
+    return readFileSync(path, "utf8");
+  };
+  const raw = before();
+  const source = raw === null ? null : realpathSync(path);
+  const rows = JSON.parse(raw ?? "[]");
+  if (!Array.isArray(rows)) throw new Error("expected a services array: " + path);
+  const labels: string[] = [];
+  const actions: string[] = [];
+  const kept = rows.filter((row: Svc, i: number) => {
+    const kind = classifyServiceRow(row);
+    if (kind === "invalid") throw new Error("invalid service row " + i);
+    if (kind === "metadata" || !(matchesLabel(row.label) || typeof row.title === "string" && namesTool(row.title))) return true;
+    if (!SAFE_LABEL.test(row.label)) throw new Error("unsafe service label at row " + i);
+    labels.push(row.label);
+    actions.push("remove " + path + "[" + i + "] " + row.label);
+    if (kind === "service" && row.label.startsWith("com.lifeos.") && row.install.trim()) jobs.add(row.label);
+    return false;
+  });
+  const verify = () => invariant(before() === raw && (raw === null || realpathSync(path) === source),
+    "service registrations changed since preview");
+  return { jobs, labels, actions, verify, apply() {
+    verify();
+    invariant(kept.length + actions.length === rows.length, "only listed service registrations can be removed");
+    if (actions.length) atomicWriteJSON(path, kept);
+  } };
+}
+
+export interface RetirementUninstall {
+  loaded: boolean;
+  park?: () => void;
+  bootout?: (label: string) => { code: number; out: string };
+}
+
 /**
  * The default uninstall, run as argument arrays and direct file removal: the label is validated, never
  * interpolated into a shell string. Returns the result the CLI prints.
  */
-export function defaultUninstall(label: string, opts: { linux: boolean; uid?: number } = { linux: IS_LINUX }): { code: number; out: string } {
+export function defaultUninstall(label: string, opts: { linux: boolean; uid?: number; retirement?: RetirementUninstall } = { linux: IS_LINUX }): { code: number; out: string } {
   if (!SAFE_LABEL.test(label)) return { code: 1, out: `refusing to uninstall: unsafe service label ${JSON.stringify(label.slice(0, 80))}` };
+  if (opts.retirement) {
+    const { loaded, park, bootout } = opts.retirement;
+    invariant(!opts.linux && label.startsWith("com.lifeos.") && (loaded || !!park), "only a listed LifeOS launchd job can be retired");
+    if (loaded) {
+      const result = bootout ? bootout(label) : runArgv(["launchctl", "bootout", `gui/${opts.uid ?? process.getuid?.()}/${label}`]);
+      if (result.code !== 0) return result;
+    }
+    park?.();
+    return { code: 0, out: "" };
+  }
   const rm = (p: string) => { try { rmSync(p, { force: true }); } catch { /* absent or unremovable: the launchctl/systemctl result below is the signal */ } };
   if (opts.linux) {
     runArgv(["systemctl", "--user", "disable", "--now", `${label}.path`, `${label}.timer`, `${label}.service`]);
@@ -578,27 +741,9 @@ const REGISTRY = allServices();
 if ((cmd === "status" || cmd === "list") && process.argv.includes("--json")) {
   // Machine-readable status, for probes that need one service's state rather than
   // a human table (People ISC-26 is the first). Same three facts the table shows:
-  // is it loaded, is a plist installed, what cadence does that plist declare.
-  const loaded = loadedLabels();
-  console.log(JSON.stringify(
-    REGISTRY.map((s) => {
-      const pl = findPlist(s.label);
-      return {
-        label: s.label,
-        title: s.title,
-        category: s.category,
-        optIn: s.optIn,
-        loaded: loaded.has(s.label),
-        installed: pl?.installed ?? false,
-        available: Boolean(pl),
-        cadence: pl ? cadenceOf(pl.path) : null,
-        // Only on a row with no installer for this platform, so every other row prints exactly as before (public issues #2993, #3030).
-        ...(unavailableOn(s) ? { platformUnavailable: true } : {}),
-      };
-    }),
-    null,
-    2,
-  ));
+  // is it loaded, is a plist installed, what cadence does that plist declare. Unlike the
+  // table it keeps the rows that moved into a Workflow, marked `workflow` (statusRows).
+  console.log(JSON.stringify(statusRows(), null, 2));
 } else if (cmd === "status" || cmd === "list") {
   const loaded = loadedLabels();
   console.log(`LifeOS background services (${REGISTRY.length})\n`);
@@ -635,14 +780,17 @@ if ((cmd === "status" || cmd === "list") && process.argv.includes("--json")) {
   if (perInstance) console.log("\n_Per-install private services are defined in `LIFEOS/USER/CONFIG/services.json` and are not listed here._");
   console.log("\n_On macOS a service whose work has a same-named definition in `LIFEOS/USER/WORKFLOWS` (`com.lifeos.<x>` → `<x>.workflow.yaml`) runs as that workflow instead; `Services.ts status` and `install` then skip it._");
 } else if (cmd === "install") {
-  const targets = REGISTRY.filter(pick).filter((s) => (all || onlyArg ? true : !s.optIn) && !s.install.startsWith("#"));
+  // The unfiltered registry: a row that moved into a Workflow definition is installed as that workflow (installPlan),
+  // so it must stay selectable here even though status hides it (public discussion #3116).
+  const INSTALLABLE = registryServices();
+  const targets = INSTALLABLE.filter(pick).filter((s) => (all || onlyArg ? true : !s.optIn) && !s.install.startsWith("#"));
   // An explicit --only that matches nothing installable is a caller error, not a
   // no-op: DeployComponents delegates here per component and read exit 0 as
   // "installed" for labels this registry does not have, or has only as a
   // `#`-prefixed note (public issue #1872, @GRyndStone). Name each label and why.
   if (onlyArg && targets.length === 0) {
     const why = onlyArg.map((want) => {
-      const hit = REGISTRY.find((s) => s.label === want || s.label.replace(/^com\.lifeos\./, "") === want);
+      const hit = INSTALLABLE.find((s) => s.label === want || s.label.replace(/^com\.lifeos\./, "") === want);
       if (!hit) return `${want}: no such service in the registry`;
       if (hit.install.startsWith("#")) return `${want}: not installable here — ${hit.install.slice(1).trim()}`;
       return `${want}: matched but filtered out`;
@@ -651,7 +799,14 @@ if ((cmd === "status" || cmd === "list") && process.argv.includes("--json")) {
     process.exit(1);
   }
   console.log(`Installing ${targets.length} service(s):`);
-  if (!yes) { console.log("  (dry preview — re-run with --yes to execute)"); for (const s of targets) console.log(`  ${s.label}: ${s.install.replace(HOME, "~")}`); process.exit(0); }
+  if (!yes) {
+    console.log("  (dry preview — re-run with --yes to execute)");
+    for (const s of targets) {
+      const plan = installPlan(s);
+      console.log(`  ${s.label}: ${plan.kind === "workflow" ? `the ${plan.name} workflow (resume, register with the dispatcher, retire the launchd job)` : s.install.replace(HOME, "~")}`);
+    }
+    process.exit(0);
+  }
   // Some services install from a script that lives in a private, release-stripped
   // skill, so on a public install the script simply is not there. Skipping those
   // explicitly beats running them: the bare failure was an opaque exit 1 that read
@@ -679,6 +834,18 @@ if ((cmd === "status" || cmd === "list") && process.argv.includes("--json")) {
       console.log(`  ${s.label} … ⏭  skipped${requested ? " — REQUESTED, NOT INSTALLED" : ""} (needs ${s.needs.what})`);
       skipped++;
       if (requested) skippedRequested++;
+      continue;
+    }
+    const plan = installPlan(s);
+    if (plan.kind === "workflow") {
+      process.stdout.write(`  ${s.label} … `);
+      const bad = plan.argvs.map((argv) => runArgv(argv)).find((r) => r.code !== 0);
+      if (bad) { console.log(`⚠️ (${firstErrorLine(bad.out)})`); failed++; continue; }
+      if (existsSync(join(LAUNCH_AGENTS, `${plan.retire}.plist`))) {
+        const r = defaultUninstall(plan.retire);
+        if (r.code !== 0) { console.log(`⚠️ (workflow on, launchd job not retired: ${firstErrorLine(r.out)})`); failed++; continue; }
+      }
+      console.log(`✅ (the ${plan.name} workflow)`);
       continue;
     }
     const script = installerScript(s.install);

@@ -84,23 +84,24 @@ function neonRankAfter(): "low" | "medium" | "high" | "max" | undefined {
  * `drawLast` is drawn rightmost, as the smartest, whatever the ladder-rank scores say. A configured
  * `rankAfter` places the lane just right of its anchor rung. Otherwise its score determines its rank.
  */
+/** Each lane wears its maker's brand (Router ISA R450): Google lanes the Gemini blue, violet and rose; OpenAI lanes white, grey and ChatGPT green; xAI silver; Qwen its indigo; Nemotron NVIDIA green. */
 export const LANE_ROSTER = [
   // Match Neon before the broader Gemini matcher.
-  { lane: "neon", label: "NEON", slot: 11, rgb: [185, 245, 70], dim: [140, 170, 90], matches: (m: string) => m.includes("gemini-4-neon"), get rankAfter() { return neonRankAfter(); } },
+  { lane: "neon", label: "NEON", slot: 11, rgb: [71, 150, 227], dim: [85, 120, 160], matches: (m: string) => m.includes("gemini-4-neon"), get rankAfter() { return neonRankAfter(); } },
   // Carbon sits ahead of the gemini catch-all so its tokens are never drawn as Argon's (2026-11-11).
-  { lane: "carbon", label: "CARBON", slot: 12, rgb: [40, 210, 170], dim: [75, 165, 145], matches: (m: string) => m.includes("gemini-4-carbon") },
-  { lane: "gemini", label: "ARGON", slot: 10, rgb: [215, 105, 35], dim: [165, 110, 70], matches: (m: string) => m.includes("gemini") },
-  { lane: "grok", label: "GROK", slot: 20, rgb: [210, 175, 30], dim: [160, 140, 70], matches: (m: string) => m.includes("grok") },
+  { lane: "carbon", label: "CARBON", slot: 12, rgb: [145, 119, 199], dim: [115, 105, 150], matches: (m: string) => m.includes("gemini-4-carbon") },
+  { lane: "gemini", label: "ARGON", slot: 10, rgb: [202, 102, 115], dim: [150, 100, 108], matches: (m: string) => m.includes("gemini") },
+  { lane: "grok", label: "GROK", slot: 20, rgb: [200, 202, 212], dim: [135, 137, 145], matches: (m: string) => m.includes("grok") },
   // Local lanes (Router ISA R185): the top three mainstream models on our Ollama hosts, drawn while the local-host cache
   // shows an up host with one installed.
   { lane: "nemotron", label: "NEMOTRON", slot: 32, rgb: [118, 185, 0], dim: [110, 145, 70], matches: (m: string) => m.startsWith("nemotron-3.5-super"), local: true },
-  { lane: "qwen", label: "QWEN", slot: 34, rgb: [140, 120, 240], dim: [120, 110, 175], matches: (m: string) => m.startsWith("qwen3.8-flash-next"), local: true },
+  { lane: "qwen", label: "QWEN", slot: 34, rgb: [97, 92, 237], dim: [100, 98, 170], matches: (m: string) => m.startsWith("qwen3.8-flash-next"), local: true },
   // Inkling 2 Mini (Agents F13, Fleet alias `inkling`): without a lane here the ladder and the Fleet SERVING cell never
   // name it, though the local lane serves it.
   { lane: "inkling", label: "INKLING", slot: 38, rgb: [255, 170, 210], dim: [175, 130, 155], matches: (m: string) => m.startsWith("inkling-"), local: true },
-  { lane: "luna", label: "LUNA", slot: 60, rgb: [185, 195, 215], dim: [140, 150, 170], matches: (m: string) => m.startsWith("gpt-") && m.includes("-luna") },
-  { lane: "sol", label: "SOL", slot: 70, rgb: [50, 160, 210], dim: [70, 130, 165], matches: (m: string) => m.startsWith("gpt-") && m.includes("-sol") },
-  { lane: "astra", label: "ASTRA", slot: 90, rgb: [95, 200, 215], dim: [85, 160, 175], matches: (m: string) => m.startsWith("gpt-") && m.includes("-astra") },
+  { lane: "luna", label: "LUNA", slot: 60, rgb: [170, 170, 170], dim: [115, 115, 115], matches: (m: string) => m.startsWith("gpt-") && m.includes("-luna") },
+  { lane: "sol", label: "SOL", slot: 70, rgb: [16, 163, 127], dim: [65, 125, 110], matches: (m: string) => m.startsWith("gpt-") && m.includes("-sol") },
+  { lane: "astra", label: "ASTRA", slot: 90, rgb: [245, 245, 245], dim: [150, 150, 150], matches: (m: string) => m.startsWith("gpt-") && m.includes("-astra") },
 ] as const;
 
 export type UseLane = (typeof LANE_ROSTER)[number]["lane"];

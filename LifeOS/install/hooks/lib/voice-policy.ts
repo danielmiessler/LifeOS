@@ -1,5 +1,5 @@
 /**
- * @version 1.0.1.1
+ * @version 1.0.1.2
  * voice-policy.ts — when a finished turn is spoken (interaction-upgrade ISA ISC-9).
  *
  * A line is spoken only when it changes what the principal does next: the turn is blocked on
@@ -15,9 +15,9 @@
  */
 
 import { blockedOnPrincipal, turnEndState } from './rex-status';
+import { LONG_RUN_MS, speechStanding } from '../../LIFEOS/TOOLS/VoiceMode';
 
-/** A turn longer than this is spoken even in the tab in front: he has looked away by then. */
-export const LONG_RUN_MS = 60_000;
+export { LONG_RUN_MS };
 
 export type SpeechReason = 'voice-mode' | 'blocker' | 'failure' | 'long-run' | 'unwatched' | 'background' | 'quiet' | 'peer-turn' | 'repeat';
 
@@ -96,11 +96,11 @@ export function attentionKey(answer: string): string {
 }
 
 export function decideSpeech(f: SpeechFacts): SpeechDecision {
-  if (f.voiceMode) return { speak: true, reason: 'voice-mode', nameTab: false };
+  if (speechStanding({ voiceMode: f.voiceMode }) === 'always') return { speak: true, reason: 'voice-mode', nameTab: false };
   const nameTab = f.watched === false;
   const text = outsideFences(f.answer);
   // Blocked on the principal is the narrow reading the sidebar's orange also starts from: a ⛔ or
-  // 🚨 open item, or a closer that says the work waits on him. A closer that only asks or offers
+  // 🚨 open item, or a closer that says the work waits on the principal. A closer that only asks or offers
   // ("Want me to rename the backup too?") turns the tab's light, and is never worth saying aloud.
   const peer = f.peerWoken === true;
   const heard = peer && f.repeat === true;

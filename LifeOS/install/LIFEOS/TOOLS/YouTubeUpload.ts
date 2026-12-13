@@ -11,7 +11,8 @@
  * Usage:
  *   bun YouTubeUpload.ts upload --file <mp4> --title "<t>" [--description-file <txt>]
  *       [--tags "a,b,c"] [--category 28] [--privacy private|unlisted|public]
- *       --thumbnail <png|jpg> [--language en] [--json] [--pii-reviewed | --skip-pii --reason "<why>"]
+ *       --thumbnail <png|jpg> [--language en] [--synthetic] [--json] [--pii-reviewed | --skip-pii --reason "<why>"]
+ *     → --synthetic declares YouTube's altered-or-synthetic content setting (a voice-clone read); privacy flips carry it.
  *     → refuses (exit 2) without --thumbnail; then runs the video PII gate (LIFEOS/TOOLS/VideoPiiGate.ts) on the file BEFORE anything leaves
  *       the machine; findings refuse the upload until the principal has read them and it is re-run
  *       with --pii-reviewed. --skip-pii bypasses the scan (Gemini down), never routine: it needs --reason "<why>"
@@ -62,11 +63,12 @@
  * the post-upload integrity check (stat and sha256 of the scanned snapshot) passes. Default privacy is PRIVATE: the sanctioned shape is upload private → thumbnail →
  * read back → `publish --privacy public --yes` once the watch page has been checked.
  */
+import "./LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { createHash } from "node:crypto";
 import { deadShortLinks, describeDead, shortLinkHost } from "./lib/ShortLinks";
 import {
   appendFileSync, chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync,
-  readSync, readFileSync, rmSync, statSync,
+  readSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -77,6 +79,7 @@ import {
   admitReceipt, receiptId, refusalText, releaseAdmission, videoEvalCommand, type PresentVerdict, type ProofReceipt, type ReleaseAdmission, type ReleaseBoundary,
 } from "./lib/ProofReceipt";
 import { recordOutput, type RecordResult } from "./lib/OutputLedger";
+import { ledgeredFetch } from "./lib/YouTubeQuota";
 import { discardSent, formatBlocked, sendGate } from "./lib/SendGate.ts";
 import { recheckCodeTier, recheckLine, recheckProblem, speakersFlagRefusal } from "./lib/VideoRecheck";
 
@@ -84,6 +87,8 @@ const CLIENT_PATH = lifeosPath("USER", "CONFIG", "CREDENTIALS", "google", "clien
 const ENV_PATH = join(getClaudeDir(), ".env");
 const CHUNK = 8 * 1024 * 1024;
 const API = "https://www.googleapis.com/youtube/v3";
+/** Every Data API call (api(), thumbnails.set, the videos.insert session open) is recorded in the YouTube quota ledger. */
+const ytFetch = ledgeredFetch("YouTubeUpload", "oauth");
 
 type Args = Record<string, string | boolean>;
 function parseArgs(argv: string[]): { cmd: string; args: Args } {
@@ -491,8 +496,49 @@ async function accessToken(): Promise<string> {
   return j.access_token;
 }
 
+/** YouTube's daily Data API quota is spent: the request is sound and only has to wait for the reset (midnight Pacific). */
+export class QuotaExceeded extends Error {}
+
+/** True when a YouTube API error body says the daily quota is spent. */
+export function isQuotaError(status: number, json: any, text: string): boolean {
+  if (status !== 403) return false;
+  const reasons: string[] = (json?.error?.errors ?? []).map((e: any) => String(e?.reason ?? ""));
+  return reasons.includes("quotaExceeded") || reasons.includes("dailyLimitExceeded") || /exceeded your <a[^>]*>quota<\/a>|exceeded your quota/i.test(json?.error?.message ?? text);
+}
+
+/** A publish the principal asked for that YouTube's daily quota held: `drain` runs it again, gates and all, after the reset. */
+export interface QueuedPublish { id: string; privacy: string; synthetic: boolean; noPromote: boolean; file?: string; queuedAt: string; attempts: number }
+export function publishQueuePath(): string {
+  return process.env.LIFEOS_YOUTUBE_PUBLISH_QUEUE || lifeosPath("MEMORY", "STATE", "youtube-publish-queue.jsonl");
+}
+export function readPublishQueue(path = publishQueuePath()): QueuedPublish[] {
+  if (!existsSync(path)) return [];
+  return readFileSync(path, "utf8").split("\n").filter(Boolean).flatMap((l) => { try { return [JSON.parse(l) as QueuedPublish]; } catch { return []; } });
+}
+export function writePublishQueue(items: QueuedPublish[], path = publishQueuePath()): void {
+  invariant(items.every((q) => /^[A-Za-z0-9_-]{11}$/.test(q.id) && ["private", "unlisted", "public"].includes(q.privacy)), "a queued publish names a video id and a privacy");
+  mkdirSync(dirname(path), { recursive: true });
+  const tmp = path + ".tmp";
+  writeFileSync(tmp, items.map((q) => JSON.stringify(q)).join("\n") + (items.length ? "\n" : ""));
+  renameSync(tmp, path);
+}
+/** Queue one publish; a second request for the same video replaces the first (the newest ask wins). */
+export function queuePublish(q: Omit<QueuedPublish, "queuedAt" | "attempts">, path = publishQueuePath(), now = new Date()): QueuedPublish {
+  const rest = readPublishQueue(path).filter((x) => x.id !== q.id);
+  const entry: QueuedPublish = { ...q, queuedAt: now.toISOString(), attempts: 0 };
+  writePublishQueue([...rest, entry], path);
+  return entry;
+}
+/** The argv that re-runs a queued publish exactly as it was asked for; the publish gates run again on it. */
+export function queuedPublishArgv(q: QueuedPublish): string[] {
+  return ["publish", "--id", q.id, "--privacy", q.privacy, "--yes", ...(q.synthetic ? ["--synthetic"] : []), ...(q.noPromote ? ["--no-promote"] : []), ...(q.file ? ["--file", q.file] : [])];
+}
+function replayEvent(severity: string, title: string, summary: string): void {
+  try { Bun.spawnSync(["bun", lifeosPath("REPLAY", "Replay.ts"), "event", "--source", "youtube-upload", "--kind", "youtube-publish", "--severity", severity, "--title", title, "--summary", summary], { stdout: "ignore", stderr: "ignore" }); } catch { /* the publish result stands; the event is a report */ }
+}
+
 async function api(token: string, method: string, path: string, body?: unknown, raw?: { data: Uint8Array; contentType: string }) {
-  const r = await fetch(`${API}${path}`, {
+  const r = await ytFetch(`${API}${path}`, {
     method,
     headers: {
       Authorization: `Bearer ${token}`,
@@ -503,8 +549,17 @@ async function api(token: string, method: string, path: string, body?: unknown, 
   });
   const text = await r.text();
   let json: any = null; try { json = text ? JSON.parse(text) : null; } catch { /* non-JSON */ }
+  if (!r.ok && isQuotaError(r.status, json, text)) throw new QuotaExceeded(`${method} ${path} → ${r.status}: YouTube's daily API quota is spent`);
   if (!r.ok) die(`${method} ${path} → ${r.status}: ${json?.error?.message ?? text.slice(0, 300)}`, 1);
   return json;
+}
+
+/** The status body for a privacy change. videos.update replaces the whole status part, so the synthetic-content
+ * setting the upload declared is read back and carried, never silently cleared by a later flip. */
+async function statusFor(token: string, id: string, privacy: string, declare = false) {
+  const j = await api(token, "GET", `/videos?part=status&id=${encodeURIComponent(id)}`);
+  const synthetic = declare || j?.items?.[0]?.status?.containsSyntheticMedia === true;
+  return { privacyStatus: privacy, selfDeclaredMadeForKids: false, embeddable: true, license: "youtube", containsSyntheticMedia: synthetic };
 }
 
 async function readBack(token: string, id: string) {
@@ -517,6 +572,7 @@ async function readBack(token: string, id: string) {
     processing: v.processingDetails?.processingStatus, duration: v.contentDetails?.duration,
     thumbnail: v.snippet?.thumbnails?.maxres?.url ?? v.snippet?.thumbnails?.high?.url ?? null,
     madeForKids: v.status?.selfDeclaredMadeForKids ?? null, category: v.snippet?.categoryId,
+    syntheticMedia: v.status?.containsSyntheticMedia ?? null,
   };
 }
 
@@ -550,7 +606,7 @@ async function setThumbnail(token: string, id: string, file: string, admittedSha
   const ct = /\.png$/i.test(file) ? "image/png" : "image/jpeg";
   const data = new Uint8Array(readFileSync(file));
   invariant(createHash("sha256").update(data).digest("hex") === admittedSha256, `thumbnail ${file} changed after its Assay receipt was checked; nothing was sent`);
-  const r = await fetch(`https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(id)}&uploadType=media`, {
+  const r = await ytFetch(`https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(id)}&uploadType=media`, {
     method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": ct }, body: data, signal: AbortSignal.timeout(120000),
   });
   const j: any = await r.json().catch(() => ({}));
@@ -684,7 +740,7 @@ export async function scanAndUploadSnapshot<T>(
   }
 }
 /** `thumbnailSha256` is the sha256 the thumbnail's Assay receipt was admitted for; a thumbnail without it is never sent. */
-export interface UploadOptions { title: string; description: string; tags: string[]; privacy: string; category: string; language: string; thumbnailFile?: string; thumbnailSha256?: string; /** What the Assay gate admitted: the upload writes its output line with it. */ admitted?: AdmittedVideo }
+export interface UploadOptions { title: string; description: string; tags: string[]; privacy: string; category: string; language: string; thumbnailFile?: string; thumbnailSha256?: string; /** YouTube's altered-or-synthetic content setting (status.containsSyntheticMedia): a voice-clone read sets it. */ synthetic?: boolean; /** What the Assay gate admitted: the upload writes its output line with it. */ admitted?: AdmittedVideo }
 
 /**
  * The visibility every upload is created with. Bytes leave the machine private no matter what was requested; the requested
@@ -707,7 +763,7 @@ export function __setPrivacyPollMs(ms: number): void { PRIVACY_POLL_MS = ms; }
 /** Flip a private upload to the requested visibility and confirm by read-back. A no-op for private. */
 export async function applyRequestedVisibility(token: string, id: string, privacy: string): Promise<void> {
   if (privacy === UPLOAD_INITIAL_PRIVACY) return;
-  await api(token, "PUT", `/videos?part=status`, { id, status: { privacyStatus: privacy, selfDeclaredMadeForKids: false, embeddable: true, license: "youtube" } });
+  await api(token, "PUT", `/videos?part=status`, { id, status: await statusFor(token, id, privacy) });
   // the status write is accepted before videos.list reflects it; poll briefly
   let back = await readBack(token, id);
   for (let i = 0; i < 6 && back.privacy !== privacy; i++) {
@@ -725,10 +781,10 @@ async function resumableSend(token: string, scanned: ScannedFile, o: UploadOptio
   const meta = {
     snippet: { title: o.title, description: o.description, tags: o.tags, categoryId: o.category, defaultLanguage: o.language, defaultAudioLanguage: o.language },
     // Always private on the way in: a public or unlisted video must not be reachable before the integrity check passes.
-    status: { privacyStatus: UPLOAD_INITIAL_PRIVACY, selfDeclaredMadeForKids: false, embeddable: true, license: "youtube" },
+    status: { privacyStatus: UPLOAD_INITIAL_PRIVACY, selfDeclaredMadeForKids: false, embeddable: true, license: "youtube", containsSyntheticMedia: o.synthetic === true },
   };
   // 1. open a resumable session
-  const init = await fetch(`https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status`, {
+  const init = await ytFetch(`https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${token}`, "Content-Type": "application/json; charset=UTF-8",
@@ -863,7 +919,7 @@ async function upload(token: string, scanned: ScannedFile, thumbnailSha256?: str
   invariant(["private", "unlisted", "public"].includes(privacy), "--privacy must be private|unlisted|public");
   const category = str("category", false) || "28";
   const language = str("language", false) || "en";
-  const out = await performUpload(token, scanned, { title, description, tags, privacy, category, language, thumbnailFile: str("thumbnail", false) || undefined, thumbnailSha256, ...(uploadAdmitted ? { admitted: uploadAdmitted } : {}) });
+  const out = await performUpload(token, scanned, { title, description, tags, privacy, category, language, thumbnailFile: str("thumbnail", false) || undefined, thumbnailSha256, synthetic: args.synthetic === true, ...(uploadAdmitted ? { admitted: uploadAdmitted } : {}) });
   if (asJson) console.log(JSON.stringify(out, null, 2));
   else {
     console.log(`✅ uploaded ${out.id}  ${out.url}`);
@@ -875,6 +931,7 @@ async function upload(token: string, scanned: ScannedFile, thumbnailSha256?: str
 }
 
 async function main() {
+  if (cmd === "drain") return drainPublishQueue();
   const retired = speakersFlagRefusal(ARGV);
   if (retired) die(retired, 2);
   if (!cmd) die("command required: upload | thumbnail | status | set-description | set-title | comment | publish | delete");
@@ -973,7 +1030,7 @@ async function main() {
       await assertShortLinksResolve(live?.items?.[0]?.snippet?.description ?? "", `publish to ${privacy}`);
     }
     const before = await readBack(token, id);
-    await api(token, "PUT", `/videos?part=status`, { id, status: { privacyStatus: privacy, selfDeclaredMadeForKids: false, embeddable: true, license: "youtube" } });
+    await api(token, "PUT", `/videos?part=status`, { id, status: await statusFor(token, id, privacy, args.synthetic === true) });
     // the status write is accepted before videos.list reflects it — poll briefly
     let after = await readBack(token, id);
     for (let i = 0; i < 6 && after.privacy !== privacy; i++) {
@@ -1028,4 +1085,39 @@ async function main() {
   }
   die(`unknown command ${cmd}`);
 }
-if (import.meta.main) main().catch((e) => { console.error(`YouTubeUpload: ${e?.message ?? e}`); process.exit(1); });
+/**
+ * Run every queued publish again, each as its own `publish` call so its gates run on it. One still held by the quota stays
+ * queued; one that publishes leaves the queue and texts the principal through Vigil; one that fails for any other reason
+ * leaves the queue and is reported, because re-running a refused publish cannot fix it.
+ */
+async function drainPublishQueue(): Promise<void> {
+  const queue = readPublishQueue();
+  if (!queue.length) { console.log("publish queue empty"); return; }
+  const keep: QueuedPublish[] = [];
+  for (const q of queue) {
+    const r = Bun.spawnSync(["bun", import.meta.path, ...queuedPublishArgv(q)], { stdout: "pipe", stderr: "pipe", env: process.env });
+    const out = new TextDecoder().decode(r.stdout) + new TextDecoder().decode(r.stderr);
+    if (r.exitCode === 0) {
+      console.log(`✅ queued publish of ${q.id} done`);
+      replayEvent("high", "Video published", `The video held by YouTube's daily limit is now ${q.privacy}: https://www.youtube.com/watch?v=${q.id}`);
+    } else if (r.exitCode === 3) {
+      keep.push({ ...q, attempts: q.attempts + 1 });
+      console.log(`⏳ ${q.id} still held by the daily quota`);
+    } else {
+      console.log(`❌ queued publish of ${q.id} failed: ${out.trim().split("\n").slice(-3).join(" | ").slice(0, 400)}`);
+      replayEvent("high", "Video publish failed", `The held publish of https://www.youtube.com/watch?v=${q.id} failed after the quota reset and was not retried.`);
+    }
+  }
+  writePublishQueue(keep);
+}
+
+if (import.meta.main) main().catch((e) => {
+  // a publish the principal asked for waits out the quota instead of failing: it is queued and finished after the reset
+  if (e instanceof QuotaExceeded && cmd === "publish" && args.yes === true) {
+    const q = queuePublish({ id: str("id"), privacy: str("privacy"), synthetic: args.synthetic === true, noPromote: args["no-promote"] === true, ...(str("file", false) ? { file: resolve(str("file")) } : {}) });
+    console.error(`⏳ YouTube's daily API quota is spent; ${q.id} is queued and publishes as ${q.privacy} after the reset at midnight Pacific (the youtube-publish-queue workflow runs it, gates and all).`);
+    replayEvent("medium", "Video publish queued", `YouTube's daily limit held the publish of https://www.youtube.com/watch?v=${q.id}; it runs after the reset.`);
+    process.exit(3);
+  }
+  console.error(`YouTubeUpload: ${e?.message ?? e}`); process.exit(1);
+});

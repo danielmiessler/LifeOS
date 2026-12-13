@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 2.0.0.5
+ * @version 2.0.0.6
  * SessionTree.ts — the stray-process reaper for a Claude session: which processes the session
  * started, which of them outlived their purpose, and which of those it kills.
  *
@@ -214,11 +214,43 @@ export function psArgs(platform: NodeJS.Platform = process.platform): { plain: s
 
 export function readProcsPs(platform: NodeJS.Platform = process.platform): Proc[] {
   const opts = { encoding: "utf8" as const, maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] as ["ignore", "pipe", "ignore"] };
+  if (platform === "win32") return windowsRows(execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_PROCS], { ...opts, timeout: 30_000, windowsHide: true }));
   const args = psArgs(platform);
   const plain = execFileSync("ps", args.plain, opts);
   const env = execFileSync("ps", args.env, opts);
   const rows = parseTables(plain, env);
   return platform === "linux" ? linuxRows(rows) : rows;
+}
+
+/**
+ * The Windows process table (public discussion #3104): the `ps` on a Windows PATH is Git's, which has none of
+ * the flags above, so the table comes from CIM `Win32_Process` instead. The age is computed in PowerShell so
+ * the JSON carries a plain number whichever PowerShell serializes the date.
+ */
+const WINDOWS_PROCS = "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine,@{n='AgeS';e={if ($_.CreationDate) {[int]((Get-Date) - $_.CreationDate).TotalSeconds} else {0}}} | ConvertTo-Json -Compress";
+
+/**
+ * Rows from the `WINDOWS_PROCS` JSON. Windows exposes no controlling tty and no other process's environment, so
+ * every row reads as detached (`??`) with no session tag, the same as a process whose environment macOS hides. A
+ * command line Windows withholds reads as `(name)`, which is what `ps` prints when it cannot read the arguments.
+ */
+export function windowsRows(json: string): Proc[] {
+  const text = json.trim();
+  if (!text) return [];
+  const parsed: unknown = JSON.parse(text);
+  const items = Array.isArray(parsed) ? parsed : [parsed];
+  const out: Proc[] = [];
+  for (const it of items) {
+    if (!it || typeof it !== "object") continue;
+    const r = it as Record<string, unknown>;
+    const pid = Number(r.ProcessId), ppid = Number(r.ParentProcessId);
+    if (!Number.isInteger(pid) || !Number.isInteger(ppid)) continue;
+    const cmd = typeof r.CommandLine === "string" ? r.CommandLine.trim() : "";
+    const command = cmd || `(${typeof r.Name === "string" ? r.Name : "?"})`;
+    const age = Number(r.AgeS);
+    out.push({ pid, ppid, tty: "??", ageS: Number.isFinite(age) && age > 0 ? age : 0, command, detachOk: false });
+  }
+  return out;
 }
 
 /** A per-user service manager: `/usr/lib/systemd/systemd --user` and its spellings. */

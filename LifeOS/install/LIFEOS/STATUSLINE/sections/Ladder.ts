@@ -15,12 +15,12 @@ type Rung = ClaudeRung | UseLane;
 
 const MODELS_LABEL = T.muted;
 const esc = (r: number, g: number, b: number, dim = false): string => `\x1b[${dim ? "2;" : ""}38;2;${r};${g};${b}m`;
-/** USED is the plain hue, dim the muted tint (bash _ar_rung_c). */
+/** USED is the plain hue, dim the muted tint. Claude rungs wear Anthropic's palette (Router ISA R450): Haiku manilla, Sonnet kraft, Opus clay, Fable rust. */
 const CLAUDE_COLORS: Record<ClaudeRung, [string, string]> = {
-  low: [esc(60, 190, 110), esc(86, 164, 110, true)],
-  medium: [esc(70, 140, 225), esc(90, 130, 185, true)],
-  high: [esc(215, 80, 80), esc(180, 95, 95, true)],
-  max: [esc(155, 95, 225), esc(150, 110, 195, true)],
+  low: [esc(235, 219, 188), esc(165, 155, 135, true)],
+  medium: [esc(212, 162, 127), esc(160, 130, 110, true)],
+  high: [esc(217, 119, 87), esc(165, 110, 90, true)],
+  max: [esc(189, 83, 52), esc(150, 90, 70, true)],
 };
 const RUNG_COLORS = { ...CLAUDE_COLORS, ...Object.fromEntries(LANE_ROSTER.map((r) => [r.lane, [esc(...r.rgb), esc(...r.dim, true)]])) } as Record<Rung, [string, string]>;
 /** Draw slots of the Claude rungs among the roster lanes (lib/ModelUse.ts LANE_ROSTER). */

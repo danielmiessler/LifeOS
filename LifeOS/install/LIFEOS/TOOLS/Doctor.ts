@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0.16
+ * @version 1.0.0.17
  * Doctor — LifeOS capability prober and manifest writer.
  *
  * Probes the external tools that LifeOS doctrine depends on (cross-vendor
@@ -42,6 +42,7 @@ import { join, basename, dirname, delimiter, isAbsolute, resolve, sep } from 'pa
 import { createHash, randomBytes } from 'crypto';
 import { homedir } from "node:os";
 import { userDataRoot } from './lib/ForeignDataCheck';
+import { treeWalk } from './lib/TreeWalk';
 import { installHint, liveProbeTimeoutDetail, liveProbeTimeoutMs } from './lib/DoctorPlatform';
 import { PAGER_OFF_DETAIL, pagerChannel, pagerDoctor, readPagerFailure } from './SchedulerWatch'; // public issue #2780, @jeroensangers
 import { getClaudeDir, getLifeosDir } from './Paths'; // public issue #1968 @bytebyrobert, #1974 @sabo961
@@ -231,6 +232,19 @@ function envKey(name: string): string | null {
   return null;
 }
 
+// ── Research engines (public discussion #3144, @MaswekGit) ───────────────────
+// The vendors Research fans out to, each read from local configuration only: a key in the env or .env, or a CLI
+// and its login. Claude's web search comes with the harness, so it is always configured.
+interface ResearchEngine { name: string; configured: boolean; needs: string }
+function researchEngines(): ResearchEngine[] {
+  return [
+    { name: 'Claude', configured: true, needs: 'built in' },
+    { name: 'Perplexity', configured: !!envKey('PERPLEXITY_API_KEY'), needs: 'PERPLEXITY_API_KEY' },
+    { name: 'Gemini', configured: !!envKey('GOOGLE_API_KEY') || which('gemini') || which('agy'), needs: 'the Gemini CLI or GOOGLE_API_KEY' },
+    { name: 'Codex', configured: which('codex') && existsSync(join(HOME, '.codex', 'auth.json')), needs: 'codex login' },
+  ];
+}
+
 // ── shadow-$HOME trees (public issue #1485, @vanvonlj; class: #1404/#1451) ───
 // Pre-#1451 installs interpolated the literal string "$HOME" into paths, so
 // every project directory a session ran in grew a `$HOME/.claude/LIFEOS/MEMORY`
@@ -322,7 +336,7 @@ async function findShadowHomeDirs(): Promise<string[]> {
 
 /** Search result that says whether the scan finished; incomplete is unknown, never "none found". */
 async function searchShadowHomeDirs(): Promise<{ found: string[]; incomplete: string[] }> {
-  // `find` for guaranteed availability; prune heavy/irrelevant dirs and our
+  // The in-process walk (lib/TreeWalk.ts, machine-overload ISA ISC-12), no spawned `find`; prune heavy/irrelevant dirs and our
   // own reclaim backups (which contain moved '$HOME' dirs by construction —
   // without the prune every past reclaim would re-trigger detection forever).
   // Scoped to the roots above rather than $HOME: the old $HOME-wide walk tripped
@@ -334,23 +348,20 @@ async function searchShadowHomeDirs(): Promise<{ found: string[]; incomplete: st
     console.error(
       `doctor: skipped ${skipped.length} search root(s) under macOS-protected folders (${skipped.join(', ')}) — ` +
       `scanning them would prompt for privacy access. To check them yourself:\n` +
-      `  find ${skipped.map(s => `"${s}"`).join(' ')} -maxdepth 6 -type d -name '$HOME' -print`,
+      `  fd --hidden --no-ignore --case-sensitive --type d --max-depth 6 --exclude node_modules --exclude .git --exclude Library --glob '$HOME' ${skipped.map(s => `"${s}"`).join(' ')}`,
     );
   }
   const found = new Set<string>();
   const incomplete: string[] = [];
   for (const root of roots) {
-    const r = await run([
-      'find', root, '-maxdepth', '6',
-      '(', '-name', 'node_modules', '-o', '-name', '.git', '-o', '-name', 'Library', '-o', '-path', RECLAIM_BACKUP_DIR, ')', '-prune',
-      '-o', '-type', 'd', '-name', '$HOME', '-print',
-    ], 60_000);
-    // Any unsuccessful exit (124 timed out, 127 could not spawn, 1 unreadable
-    // subtree, 2 bad invocation, a signal) means the root was not fully searched,
-    // so it is unknown, never "none found".
-    if (r.code !== 0) incomplete.push(root);
-    for (const line of r.out.split('\n')) {
-      if (!line) continue;
+    const r = treeWalk(root, {
+      type: 'd', names: ['$HOME'], maxDepth: 6, deadline: Date.now() + 60_000,
+      prune: (path, name) => name === 'node_modules' || name === '.git' || name === 'Library' || path === RECLAIM_BACKUP_DIR,
+    });
+    // An unreadable subtree, a root that cannot be read, or the 60 s deadline means the
+    // root was not fully searched, so it is unknown, never "none found".
+    if (r.failures.length || r.timedOut) incomplete.push(root);
+    for (const line of r.paths) {
       try { if (shadowMemoryDir(line)) found.add(line); }
       catch { if (!incomplete.includes(root)) incomplete.push(root); }
     }
@@ -899,6 +910,28 @@ const CAPS: CapSpec[] = [
     fixCmd: 'bun install -g @openai/codex && codex login',
   },
   {
+    // public discussion #3144, @MaswekGit: Doctor read every capability live while Research ran on one vendor, because
+    // nothing listed its engines. This lists the ones configured on this machine (a key or a signed-in CLI) and makes
+    // no live call: a call per vendor would spend quota on every Doctor run. Claude's own web search is always there,
+    // so the row is off, never broken, while it is the only engine: Research is optional (skills/Research/Setup.md).
+    id: 'research-engines',
+    title: 'Research engines',
+    powers: 'Research runs that ask more than one vendor (Standard depth and deeper)',
+    ttlHours: 24,
+    configured: () => researchEngines().some((e) => e.configured && e.name !== 'Claude'),
+    offWhenUnconfigured: `off — Research: 1 of ${researchEngines().length} engines configured (Claude web search only), so every depth reads one vendor. To add one: set PERPLEXITY_API_KEY, sign in the Gemini CLI (or set GOOGLE_API_KEY), or run codex login (skills/Research/Setup.md)`,
+    probeOffline: async () => {
+      const engines = researchEngines();
+      const on = engines.filter((e) => e.configured).map((e) => e.name);
+      const missing = engines.filter((e) => !e.configured).map((e) => `${e.name} (${e.needs})`);
+      return {
+        ok: on.length >= 2,
+        detail: `Research: ${on.length} of ${engines.length} engines configured (${on.join(', ')})` + (missing.length ? `; not configured: ${missing.join(', ')}` : '') + '; configuration only, no live call',
+      };
+    },
+    fixCmd: 'add an engine per skills/Research/Setup.md (PERPLEXITY_API_KEY, the Gemini CLI or GOOGLE_API_KEY, codex login), then: bun LIFEOS/TOOLS/Doctor.ts',
+  },
+  {
     id: 'interceptor',
     title: 'Browser verification (Interceptor)',
     powers: 'real-browser verification of all web/UI claims',
@@ -1071,6 +1104,37 @@ const CAPS: CapSpec[] = [
     configured: () => true, // shipped code shells out to `rg`; absence is broken, not unconfigured
     probeOffline: async () => probeLive({ bin: 'rg' }),
     fixCmd: installHint('rg', 'brew install ripgrep  (Linux: sudo apt-get install ripgrep)'),
+  },
+  // AD-3 (LifeosSystemArchitecture.md) and the identity template tell the model to prefer fd, bat and eza in shell
+  // work, and native builds route search through Bash with rg and fd. A missing one fails quietly: `fd … 2>/dev/null`
+  // prints nothing and the session concludes a file does not exist. Probed like rg so absence shows (public issue
+  // #3261, @gjaworski86). fd skips symlinks without -L, and LIFEOS/USER is one, so search under LIFEOS/ with `fd -L`.
+  {
+    id: 'fd',
+    title: 'Fast file finding (fd)',
+    powers: 'shell file search the model is told to prefer over find (AD-3); under LIFEOS/ use fd -L, since LIFEOS/USER is a symlink',
+    ttlHours: 24 * 7,
+    configured: () => true, // the model is told to shell out to `fd`; absence is broken, not unconfigured
+    probeOffline: async () => probeLive({ bin: 'fd' }),
+    fixCmd: installHint('fd', 'brew install fd  (Linux: sudo apt-get install fd-find, then link fdfind to fd on PATH)'),
+  },
+  {
+    id: 'bat',
+    title: 'File viewing (bat)',
+    powers: 'shell file reads the model is told to prefer over cat (AD-3)',
+    ttlHours: 24 * 7,
+    configured: () => true,
+    probeOffline: async () => probeLive({ bin: 'bat' }),
+    fixCmd: installHint('bat', 'brew install bat  (Linux: sudo apt-get install bat, then link batcat to bat on PATH)'),
+  },
+  {
+    id: 'eza',
+    title: 'Directory listing (eza)',
+    powers: 'shell directory listings the model is told to prefer over ls (AD-3)',
+    ttlHours: 24 * 7,
+    configured: () => true,
+    probeOffline: async () => probeLive({ bin: 'eza' }),
+    fixCmd: installHint('eza', 'brew install eza  (Linux: sudo apt-get install eza)'),
   },
   {
     id: 'imagemagick',

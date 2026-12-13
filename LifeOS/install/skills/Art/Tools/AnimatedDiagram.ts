@@ -73,6 +73,8 @@ export interface DiagramSpec {
   subScale?: number;
   /** Palette overrides, so a diagram can sit on a page's own colors (a dark site, a brand). Keys: ground, ink, charcoal (sub lines), purple, teal, paper (box fill), purpleFill, tealFill, signature. Default: DiagramTheme.json over the shipped neutral palette. */
   theme?: Partial<Palette>;
+  /** Per-diagram font faces, same shape as DiagramFonts.json (roles: title, subtitle, label, insight, signature; each { path, weight?, style? }). A role named here replaces that role's face from the install file for this diagram only, so one install can draw for more than one brand. */
+  fonts?: Partial<Record<Role, { path: string; weight?: number; style?: "normal" | "italic" }>>;
   /** Opacity of the underdrawing: a faint copy of the finished diagram the ink draws over, so no frame is ever blank (first frame, exports, loop seam). 0 turns it off. Default 0.13. */
   ghost?: number;
 }
@@ -126,6 +128,10 @@ export function validateSpec(raw: unknown): Required<Pick<DiagramSpec, "width" |
       // `gif` pins the ground into the palette through colourToHex; refuse here what it would refuse there.
       try { colourToHex(value); } catch (e) { problems.push(`theme.ground: ${(e as Error).message}`); }
     }
+  }
+  if (s.fonts !== undefined) {
+    if (typeof s.fonts !== "object" || s.fonts === null || Array.isArray(s.fonts)) problems.push(`fonts must be an object of font roles (${ROLES.join(", ")})`);
+    else for (const key of Object.keys(s.fonts)) if (!(ROLES as readonly string[]).includes(key)) problems.push(`fonts.${key} is not a font role (${ROLES.join(", ")})`);
   }
   // The title block is part of the TechnicalDiagrams type hierarchy. A header or deck can omit it when
   // the surrounding layout already carries the heading.
@@ -352,10 +358,11 @@ export function loadUserTheme(path = themeConfigPath()): Partial<Palette> {
   return out;
 }
 
-export type DiagramFonts = { faces: FontFaceSpec[]; stacks: Record<Role, string>; code?: string };
+/** `titleStyle` is the configured title face's own style ("normal" unless it names italic), so an upright display face is never slanted by the browser. */
+export type DiagramFonts = { faces: FontFaceSpec[]; stacks: Record<Role, string>; titleStyle: "normal" | "italic"; code?: string };
 
-/** Every role's face: the install's DiagramFonts.json where it names one, the bundled stand-in otherwise, plus the code role for backticked spans. */
-export function loadFontFaces(path = fontConfigPath(), opts: RoleOptions = {}): DiagramFonts {
+/** Every role's face: the spec's own `fonts` where it names one, else the install's DiagramFonts.json, else the bundled stand-in, plus the code role for backticked spans. */
+export function loadFontFaces(path = fontConfigPath(), opts: RoleOptions = {}, specFonts: DiagramSpec["fonts"] = {}): DiagramFonts {
   const stacks = { ...FALLBACK } as Record<Role, string>;
   let parsed: unknown = {};
   if (existsSync(path)) try {
@@ -364,23 +371,27 @@ export function loadFontFaces(path = fontConfigPath(), opts: RoleOptions = {}): 
     throw new DiagramError(`${path} is not valid JSON: ${(e as Error).message}`);
   }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new DiagramError(`${path} must hold a JSON object of font roles (${ROLES.join(", ")})`);
-  const cfg = parsed as Partial<Record<Role, { path: string; weight?: number; style?: "normal" | "italic" }>>;
+  const cfg = { ...(parsed as NonNullable<DiagramSpec["fonts"]>), ...specFonts };
   const faces: FontFaceSpec[] = [];
+  let titleStyle: "normal" | "italic" = "normal";
   for (const role of ROLES) {
     const c = cfg[role];
+    const source = specFonts?.[role] === undefined ? path : "spec fonts";
     if (c === undefined) {
       const [pkg, family] = STAND_IN[role];
       for (const f of bundledFaces(pkg, family, [400, 700], opts)) if (!faces.some((x) => x.family === f.family && x.weight === f.weight)) faces.push(f);
       stacks[role] = `"${family}", ${FALLBACK[role]}`;
       continue;
     }
-    if (typeof c !== "object" || c === null || typeof c.path !== "string" || !c.path) throw new DiagramError(`${path}: "${role}" must be { "path": "<font file>", "weight"?, "style"? }`);
+    if (typeof c !== "object" || c === null || typeof c.path !== "string" || !c.path) throw new DiagramError(`${source}: "${role}" must be { "path": "<font file>", "weight"?, "style"? }`);
+    if (c.style !== undefined && c.style !== "normal" && c.style !== "italic") throw new DiagramError(`${source}: "${role}" style must be "normal" or "italic", got ${JSON.stringify(c.style)}`);
+    if (role === "title") titleStyle = c.style ?? "normal";
     faces.push({ family: FAMILY[role], path: c.path, weight: c.weight ?? 400, style: c.style ?? "normal" });
     stacks[role] = `"${FAMILY[role]}", ${FALLBACK[role]}`;
   }
   const code = roleFaces("code", opts);
   faces.push(...code.faces);
-  return { faces, stacks, code: `"${code.family}", monospace` };
+  return { faces, stacks, titleStyle, code: `"${code.family}", monospace` };
 }
 
 // ── Composition ─────────────────────────────────────────────────────────────
@@ -392,7 +403,7 @@ const rich = (t: string) => esc(t).replace(/`([^`]+)`/g, (_m, c: string) => `<co
 export interface Built { html: string; duration: number; holdStart: number }
 
 /** The composition HTML. Pure: the same spec and fonts give the same bytes. */
-export function buildHtml(raw: unknown, fonts: DiagramFonts = { faces: [], stacks: { ...FALLBACK } }, signer = "DA"): Built {
+export function buildHtml(raw: unknown, fonts: DiagramFonts = { faces: [], stacks: { ...FALLBACK }, titleStyle: "normal" }, signer = "DA"): Built {
   const s = validateSpec(raw);
   const P: Palette = { ...PALETTE, ...(s.theme ?? {}) };
   const STROKE: Record<Tone, string> = { ink: P.ink, purple: P.purple, teal: P.teal };
@@ -503,7 +514,7 @@ body { margin: 0; background: ${P.ground}; }
 #art, #ghost { position: absolute; inset: 0; }
 svg { position: absolute; inset: 0; }
 .draw { stroke-dasharray: 1 1; stroke-dashoffset: 1; }
-#title, #g-title { position: absolute; left: ${px(80)}; top: ${px(56)}; margin: 0; font-family: ${fonts.stacks.title}; font-style: italic; font-weight: 400; font-size: ${px(66 * ts)}; line-height: 1.05; color: ${P.ink}; }
+#title, #g-title { position: absolute; left: ${px(80)}; top: ${px(56)}; margin: 0; font-family: ${fonts.stacks.title}; font-style: ${fonts.titleStyle}; font-weight: 400; font-size: ${px(66 * ts)}; line-height: 1.05; color: ${P.ink}; }
 #subtitle, #g-subtitle { position: absolute; left: ${px(82)}; top: ${px(56 + 82 * ts)}; margin: 0; font-family: ${fonts.stacks.subtitle}; font-size: ${px(30 * ts)}; color: ${P.charcoal}; }
 .label { position: absolute; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; box-sizing: border-box; padding: 8px 14px; font-family: ${fonts.stacks.label}; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; line-height: 1.1; }
 .label small { margin-top: 6px; font-weight: 400; text-transform: none; letter-spacing: 0; color: ${P.charcoal}; }
@@ -542,7 +553,7 @@ export async function build(specPath: string, dir: string, force = false): Promi
   const spec = Object.keys(userTheme).length && raw && typeof raw === "object" && !Array.isArray(raw)
     ? { ...raw, theme: { ...userTheme, ...((raw as DiagramSpec).theme ?? {}) } }
     : raw;
-  const built = buildHtml(spec, loadFontFaces(), getDAName());
+  const built = buildHtml(spec, loadFontFaces(undefined, {}, (spec as DiagramSpec).fonts), getDAName());
   const project = resolve(dir), index = join(project, "index.html");
   if (existsSync(index) && !force) throw new DiagramError(`${index} exists; pass --force to rebuild it`);
   invariant(built.html.includes('data-composition-id="main"') && built.html.includes('window.__timelines'), "diagram HTML lost its root or timeline registration");

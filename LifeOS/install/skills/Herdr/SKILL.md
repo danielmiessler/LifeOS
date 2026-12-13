@@ -2,7 +2,7 @@
 name: Herdr
 metadata:
   short-description: "Operates the herdr terminal workspace manager for coding agents, explains and edits the local herdr setup, and checks it against upstream."
-version: 1.0.1.5
+version: 1.0.1.6
 description: Operates herdr, the terminal workspace manager for coding agents, through its CLI and socket API, explains and edits the local herdr setup (config.toml key mirror, shell wrapper, terminal passthrough maps, sidebar naming, agent-state integrations), and checks the install against upstream. USE WHEN herdr, herder, herd, herdr command, herdr pane, herdr tab, herdr workspace, herdr worktree, start an agent in a pane, prompt the agent in the other pane, read that pane, what are my other agents doing, herdr config, herdr keybinding, herdr sidebar, herdr integration, herdr docs, update herdr, is herdr up to date, herdr remote, herdr machine. NOT FOR in-harness subagents (Agent or Workflow), the Helm terminal itself outside herdr (Helm docs).
 evals:
   deterministic:
@@ -14,7 +14,7 @@ evals:
 
 **Contents:** Ideal State · Intent Routing · Sources of Truth · This Install · Data & Config · Gotchas · Examples
 
-Herdr documents itself for agents, so this skill holds no command syntax. It names where the syntax lives, what is custom about this install, and how to tell when either has drifted.
+This skill applies only to installations that use herdr. Rex sessions use the Rex CLI. Herdr documents itself for agents, so this skill holds no command syntax. It names where the syntax lives, what is custom about this install, and how to tell when either has drifted.
 
 ## Ideal State
 

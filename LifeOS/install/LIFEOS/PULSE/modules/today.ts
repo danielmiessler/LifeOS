@@ -398,7 +398,7 @@ export interface HorizonGoal {
   moving: boolean;
 }
 export interface HorizonItem {
-  /** Names the source row: rec:<id>, card:<number>, pace:<row>:<period>, matter:<key>:<when>:<label>, goal:<id>:<date> (ISC-1388). */
+  /** Names the source row: todo:<follow-up name>, rec:<id>, card:<number>, pace:<row>:<period>, matter:<key>:<when>:<label>, goal:<id>:<date> (ISC-1388). */
   key: string;
   kind: "do" | "count" | "date" | "milestone";
   text: string; sub: string | null;
@@ -508,10 +508,12 @@ export interface HorizonInputs {
   lane: string;
   /** null when the Matters store could not be read: its steps are then left out. */
   matters: MatterLike[] | null;
+  /** The to-do list as buildTodos ranked it; what is due today goes in the Today column (ISC-1488). Absent or null: none. */
+  todos?: TodoItem[] | null;
 }
 
 const ITEM_RANK = (i: HorizonItem): number =>
-  i.kind === "do" ? (i.owner === "you" ? 0 : 5) : i.kind === "count" ? (i.done ? 4 : 1) : i.kind === "milestone" ? 2 : 3;
+  i.key.startsWith("todo:") ? -1 : i.kind === "do" ? (i.owner === "you" ? 0 : 5) : i.kind === "count" ? (i.done ? 4 : 1) : i.kind === "milestone" ? 2 : 3;
 
 /** The horizons (ISC-1375 to ISC-1381, ISC-1388). Pure: the clock and zone are arguments, and it reads nothing. */
 export function buildHorizons(input: HorizonInputs, now: Date, timeZone?: string): Horizons {
@@ -580,8 +582,18 @@ export function buildHorizons(input: HorizonInputs, now: Date, timeZone?: string
     }
   }
 
-  // The dated steps of his matters, in the horizon each falls in (ISC-1379).
+  // What he asked to be put on his list and is due today, in the Today column ahead of the rest of his moves (ISC-1488).
+  // A follow-up names no goal, so these sit in the no-goal row's Today cell, first.
+  const todayTodos = dueToday(input.todos ?? []);
+  for (const t of todayTodos) {
+    out.today.push({ key: "todo:" + t.key, kind: "do", text: t.title, full: t.title, sub: null, goal: null, owner: "you", when: t.when, days: t.days, count: null, done: false, href: null });
+  }
+  const sameThing = (title: string) => { const m = title.toLowerCase().trim(); return m.length > 0 && todayTodos.some((t) => t.title.toLowerCase().includes(m)); };
+
+  // The dated steps of his matters, in the horizon each falls in (ISC-1379). A step today whose matter is a to-do due
+  // today is the same thing under another store's id: drawn once, as the to-do (ISC-1488).
   for (const st of matterSteps(input.matters ?? [], now, timeZone, MONTH_DAYS)) {
+    if (st.days <= 0 && sameThing(st.title)) continue;
     out[horizonOf(st.days)].push({
       key: "matter:" + st.key + ":" + st.when + ":" + st.label, kind: "date", text: st.label, sub: st.title, goal: null, owner: "you",
       when: st.when, days: st.days, count: null, done: false, href: null,
@@ -680,8 +692,28 @@ export interface Todos {
 /** A reminder that fired stays on the list this many days; an unanswered wait this many days past its date. The rule and its numbers are FollowUpRetire's, which also closes them. */
 export const TODO_REMINDED_DAYS = REMINDED_DAYS;
 export const TODO_OVERDUE_DAYS = OVERDUE_DAYS;
-// A reply that is in, then a reminder that has fired (his own to-do), then a wait gone quiet.
-const TODO_RANK: Record<TodoItem["state"], number> = { answered: 0, reminded: 1, overdue: 2, upcoming: 3, waiting: 4, watching: 5 };
+/** "Due soon": a reminder this many days ahead or fewer, after today. */
+export const TODO_SOON_DAYS = 2;
+/**
+ * Where a to-do ranks (ISC-1390):
+ * what is his to do today leads (a reminder due today, fired or not), then a reply that came in, then what is due in the
+ * next two days, then reminders that fired on an earlier day (their moment has passed, so they stop crowding the top),
+ * then waits gone overdue, reminders further out, waits still in time, and watches. Pure.
+ */
+export function todoTier(i: Pick<TodoItem, "state" | "days">): number {
+  const d = i.days ?? null;
+  if ((i.state === "upcoming" || i.state === "reminded") && d === 0) return 0;
+  if (i.state === "answered") return 1;
+  if (i.state === "upcoming" && d !== null && d <= TODO_SOON_DAYS) return 2;
+  if (i.state === "reminded") return 3;
+  if (i.state === "overdue") return 4;
+  if (i.state === "upcoming") return 5;
+  return i.state === "waiting" ? 6 : 7;
+}
+/** The to-dos that are his to do today: tier 0, in list order. What Line of sight's Today column draws (ISC-1488). */
+export function dueToday(items: ReadonlyArray<TodoItem>): TodoItem[] {
+  return items.filter((i) => todoTier(i) === 0);
+}
 
 /** A follow-up definition's fields from its YAML; null when it is not readable as one. */
 export function parseFollowup(name: string, yaml: string): FollowupLike | null {
@@ -744,9 +776,10 @@ export function buildTodos(followups: FollowupLike[], answered: ReadonlyMap<stri
       items.push({ ...base, kind: "watching", when: null, days: null, state: "watching" });
     } else watching++;
   }
-  // What needs him first; within a state the nearest date leads (the most recent for what is behind him).
-  items.sort((a, b) => TODO_RANK[a.state] - TODO_RANK[b.state]
-    || (a.state === "reminded" || a.state === "overdue" || a.state === "answered" ? (b.when ?? "").localeCompare(a.when ?? "") : (a.when ?? "9999").localeCompare(b.when ?? "9999"))
+  // What needs him first (todoTier); within a tier the nearest date leads, the most recent for what is behind him.
+  const behind = (t: number) => t === 1 || t === 3 || t === 4;
+  items.sort((a, b) => todoTier(a) - todoTier(b)
+    || (behind(todoTier(a)) ? (b.when ?? "").localeCompare(a.when ?? "") : (a.when ?? "9999").localeCompare(b.when ?? "9999"))
     || a.title.localeCompare(b.title));
   return { items, older, watching };
 }
@@ -1031,7 +1064,7 @@ export function inMotion(flat: WorkIssue[], launches: LaunchLike[], blockers: Bl
 const SEV_RANK: Record<Severity, number> = { critical: 0, high: 1, medium: 2 };
 
 /** The fields of a Vigil event a blocker reads: `ref` and `dedup_key` are the emitter's own (`event()` in VIGIL/adapters/common.ts). */
-export interface VigilEventLike { id: string; ts: string; title: string; summary?: string | null; severity: string; source?: string; kind?: string; ref?: string | null; dedup_key?: string }
+export interface VigilEventLike { id: string; ts: string; title: string; summary?: string | null; severity: string; source?: string; kind?: string; ref?: string | null; dedup_key?: string; meta?: { kind?: unknown } | null }
 
 export interface BlockerInputs {
   workColumns?: Record<string, WorkIssue[] | Array<Omit<WorkIssue, "column">>> | null;
@@ -1111,6 +1144,16 @@ export function mergeBlockers(input: BlockerInputs, now: Date, limit = 12): { it
     const at = `${ev.source}|${ev.ref}`;
     if (t > (recoveredAt.get(at) ?? -Infinity)) recoveredAt.set(at, t);
   }
+  // A summary event (meta.kind "summary", the security audit's roll-up) states the current state rather than reporting
+  // an incident, and its title carries the counts, so each run's roll-up was its own blocker. Only the newest summary
+  // per source counts, at any severity; a future-dated row replaces nothing. public PR #3159 (item 8), @photomohsen
+  const newestSummary = new Map<string, number>();
+  for (const ev of input.vigilEvents ?? []) {
+    const t = Date.parse(ev.ts);
+    if (ev.meta?.kind !== "summary" || !(t <= now.getTime())) continue;
+    const src = ev.source ?? "";
+    if (t > (newestSummary.get(src) ?? -Infinity)) newestSummary.set(src, t);
+  }
   const vigil = new Map<string, Blocker>();
   for (const ev of input.vigilEvents ?? []) {
     if (ev.severity !== "critical" && ev.severity !== "high") continue;
@@ -1118,6 +1161,7 @@ export function mergeBlockers(input: BlockerInputs, now: Date, limit = 12): { it
     const t = Date.parse(ev.ts);
     if (!(t >= since && t <= now.getTime())) continue; // future-dated test rows never count
     if (typeof ev.ref === "string" && t <= (recoveredAt.get(`${ev.source}|${ev.ref}`) ?? -Infinity)) continue; // it has passed again since
+    if (ev.meta?.kind === "summary" && t < (newestSummary.get(ev.source ?? "") ?? -Infinity)) continue; // a newer roll-up replaced it
     const key = `${ev.source ?? ""}|${ev.title}`;
     const prev = vigil.get(key);
     if (prev) {
@@ -1604,8 +1648,10 @@ export async function compose(probes: Probes, now = new Date(), timeZone?: strin
     recommendation.goal = citedGoal((advice.latest?.recommendations ?? []).find((r) => r.id === recommendation.id)?.evidence);
   }
   // What today, this week and this month ask of him, tied to his goals; null when the goals are unset or unreadable (F70).
+  // The to-do list, built once: its own card and the Today column of Line of sight read the same ranking (ISC-1390, ISC-1488).
+  const todos = tracked ? buildTodos(tracked.followups, tracked.answered, now, timeZone) : null;
   const horizons = goalsIn
-    ? buildHorizons({ goals: goalsIn.goals, pace: goalsIn.pace, recs: advice.latest?.recommendations ?? [], focus: advice.latest?.focus ?? [], cards: flat, lane: probes.lane(), matters }, now, timeZone)
+    ? buildHorizons({ goals: goalsIn.goals, pace: goalsIn.pace, recs: advice.latest?.recommendations ?? [], focus: advice.latest?.focus ?? [], cards: flat, lane: probes.lane(), matters, todos: todos?.items ?? null }, now, timeZone)
     : null;
   // Your call's first row: the top-ranked move the assistant makes once he okays it (ISC-1400, ISC-1405).
   const call = advice.latest
@@ -1656,7 +1702,7 @@ export async function compose(probes: Probes, now = new Date(), timeZone?: strin
     week: matters ? buildWeek(matters, now, timeZone) : null,
     horizons,
     // The reminders and follow-ups being tracked for him, as a to-do list; null when none exist or they cannot be read (ISC-1390).
-    todos: tracked ? buildTodos(tracked.followups, tracked.answered, now, timeZone) : null,
+    todos,
     health,
     mood,
     // Present only when a source that was set up failed; a source never set up is under `unavailable`.

@@ -2,24 +2,29 @@
 /**
  * DocRender.ts — render any Markdown document to a designed, readable HTML page.
  *
- * Documents (analyses, reports, lists, write-ups) get their own theme,
- * `LIFEOS/TOOLS/DocRender/theme.css`: a blue accent on a dark ground, a serif body
- * set for long reading, a centered hero, section nav, numbered sections,
- * card tables and callouts. ISAs keep the technical ISA theme through
- * ISARender.ts; the two are separate on purpose.
+ * Every document (an analysis, report, list or write-up) gets one theme, `LIFEOS/TOOLS/DocRender/theme.css`:
+ * a single centred sheet on a dark navy ground, a cover with the title, lede and meta line, a contents
+ * list when there are three or more sections, one reading column, ruled tables and plain lists.
+ * One layout, two voices, set on <body data-kind>: "reading" sets prose and headings in the serif
+ * (essays, narrative write-ups) and "technical" sets them in the sans (documents carried by tables,
+ * code and figures). In both, tables, navigation, labels and metadata are sans and code is mono.
+ * detectKind picks the voice; a "kind:" frontmatter key or --kind overrides it. ISAs keep the
+ * technical ISA theme through ISARender.ts; the two are separate on purpose.
  *
  * Brand (name, byline, licensed fonts) comes from the private USER config
  * `LIFEOS/USER/CUSTOMIZATIONS/DocRender/brand.json` and its fonts/ folder;
  * without it the page falls back to system faces and a plain "LifeOS" label.
  *
  * Usage:
- *   bun DocRender.ts <markdown-path> [--title "…"] [--label "…"] [--output <path>] [--stdout] [--allow-remote-images] [--share [--expire 30d]]
+ *   bun DocRender.ts <markdown-path> [--title "…"] [--label "…"] [--output <path>] [--stdout] [--allow-remote-images] [--kind reading|technical] [--share [--expire 30d]]
  *
  * --title   overrides the H1 (default: the document's first `# ` heading)
  * --label   the context word in the top bar (default: "Document", e.g. "Report")
  * --output  output HTML path (default: sibling .html next to the input)
  * --stdout  write HTML to stdout instead of a file
  * --allow-remote-images  let the viewer's browser load remote HTTPS images
+ * --kind    force the voice: reading | technical (default: detectKind, or a "kind:" key in the
+ *           document's YAML frontmatter)
  * --share   after rendering, upload the page with the `share` CLI and print its link: one step from a Markdown
  *           document to a designed page someone can open. --expire passes through (7d, 30d, 2w).
  */
@@ -33,12 +38,18 @@ import { writeFileNoFollow } from "./lib/NoFollowWrite";
 const THEME_CSS = join(lifeosPath("TOOLS"), "DocRender/theme.css");
 const BRAND_DIR = lifeosPath("USER", "CUSTOMIZATIONS", "DocRender");
 
-interface Args { input: string; title: string | null; label: string; output: string | null; stdout: boolean; allowRemoteImages: boolean; share: boolean; expire: string | null; }
+interface Args { input: string; title: string | null; label: string; output: string | null; stdout: boolean; allowRemoteImages: boolean; share: boolean; expire: string | null; kind: string | null; }
+
+/** One layout, two voices. reading: prose set in the Valkyrie serif, for essays and narrative write-ups.
+ * technical: prose set in the Concourse sans, for documents carried by tables, code and figures. */
+export type Kind = "reading" | "technical";
+export const KINDS: readonly Kind[] = ["reading", "technical"];
+const isKind = (s: string | null | undefined): s is Kind => !!s && (KINDS as readonly string[]).includes(s);
 type FontFile = [file: string, weight: number, style: string];
 interface Brand { name: string; byline: string; fonts: Record<string, [family: string, files: FontFile[]]>; }
 
 function parseArgs(argv: string[]): Args {
-  const args: Args = { input: "", title: null, label: "Document", output: null, stdout: false, allowRemoteImages: false, share: false, expire: null };
+  const args: Args = { input: "", title: null, label: "Document", output: null, stdout: false, allowRemoteImages: false, share: false, expire: null, kind: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--stdout") args.stdout = true;
@@ -48,6 +59,7 @@ function parseArgs(argv: string[]): Args {
     else if (a === "--title" && argv[i + 1]) args.title = argv[++i];
     else if (a === "--label" && argv[i + 1]) args.label = argv[++i];
     else if (a === "--output" && argv[i + 1]) args.output = argv[++i];
+    else if (a === "--kind" && argv[i + 1]) args.kind = argv[++i];
     else if (!a.startsWith("--") && !args.input) args.input = a;
   }
   return args;
@@ -115,11 +127,12 @@ function sanitizePreview(html: string, allowRemoteImages: boolean): string {
       for (const [name, value] of [...el.attributes]) {
         const allowed = COMMON_ATTRS.has(name) || PREVIEW_ATTRS[tag]?.includes(name);
         const valid = name === "href" || name === "src" ? allowedPreviewUrl(value, tag === "img", allowRemoteImages)
-          : name !== "target" || value === "_blank";
+          : name !== "target" || value === "_top" || value === "_blank";
         if (!allowed || !valid) el.removeAttribute(name);
       }
       if (tag === "input") el.setAttribute("disabled", "");
-      if (tag === "a" && el.hasAttribute("target")) el.setAttribute("rel", "noopener noreferrer");
+      // A shared page is served sandboxed, where a new-tab link does nothing: every targeted link opens in this tab.
+      if (tag === "a" && el.hasAttribute("target")) { el.setAttribute("target", "_top"); el.setAttribute("rel", "noopener noreferrer"); }
     },
   }).onDocument({ comments(comment) { comment.remove(); } }).transform(html);
 }
@@ -143,84 +156,138 @@ export const LONG_TITLE_CHARS = 48;
 /** The longest line that still reads as a section deck (about two lines at the deck size). */
 export const DECK_MAX_CHARS = 160;
 
+const plain = (s: string) => unesc(s).replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/\s+/g, " ").trim();
+const wordCount = (s: string) => plain(s).split(" ").filter(Boolean).length;
+
+/**
+ * Pick the voice from the document's structure alone (the Markdown parser's HTML). Pure.
+ * technical: tables and code blocks hold at least 30% of the words. reading: everything else, including messy or empty input.
+ */
+export function detectKind(html: string): Kind {
+  const total = wordCount(html);
+  const blocks = html.match(/<table>[\s\S]*?<\/table>|<pre>[\s\S]*?<\/pre>/g) ?? [];
+  const inBlocks = blocks.reduce((n, t) => n + wordCount(t), 0);
+  return total > 0 && inBlocks / total >= 0.3 ? "technical" : "reading";
+}
+
+/** The kind a document asks for in its YAML frontmatter ("kind: technical"), or null. */
+export function frontmatterKind(raw: string): string | null {
+  const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n/);
+  return fm?.[1].match(/^kind:\s*["']?([A-Za-z]+)["']?\s*$/m)?.[1].toLowerCase() ?? null;
+}
+
+const NUMERIC_CELL = /^(?:[-+−]?[$€£]?\d[\d,]*(?:\.\d+)?%?|\d+ of \d+|n\/a|—|-)$/i;
+/** A column whose cells average past this many characters is running text, not a value. */
+const LONG_CELL_CHARS = 60;
+/**
+ * Mark columns by what they hold. A column of numbers aligns right ("num"), so figures line up on their last digit.
+ * A column of running text is "long", and a table of three or more columns that has one is "stack": on a phone each
+ * of its rows restacks into a ruled entry, short cells on one line and the long text below.
+ */
+function markColumns(table: string): string {
+  const body = table.match(/<tbody>[\s\S]*?<\/tbody>/)?.[0];
+  if (!body) return table;
+  const rows = [...body.matchAll(/<tr>([\s\S]*?)<\/tr>/g)].map(r => [...r[1].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map(c => plain(c[1])));
+  const width = Math.max(0, ...rows.map(r => r.length));
+  const cls = new Map<number, "num" | "long">();
+  for (let c = 0; c < width; c++) {
+    const cells = rows.map(r => r[c] ?? "").filter(Boolean);
+    if (!cells.length) continue;
+    if (cells.some(v => /\d/.test(v)) && cells.every(v => NUMERIC_CELL.test(v))) cls.set(c, "num");
+    else if (cells.reduce((n, v) => n + v.length, 0) / cells.length >= LONG_CELL_CHARS) cls.set(c, "long");
+  }
+  if (!cls.size) return table;
+  const marked = table.replace(/<tr>([\s\S]*?)<\/tr>/g, (_m, inner: string) => {
+    let c = 0;
+    return "<tr>" + inner.replace(/<(td|th)([^>]*)>/g, (t, tag: string, attrs: string) => {
+      const k = cls.get(c++);
+      return k ? "<" + tag + ' class="' + k + '"' + attrs + ">" : t;
+    }) + "</tr>";
+  });
+  return width >= 3 && [...cls.values()].includes("long") ? marked.replace("<table>", '<table class="stack">') : marked;
+}
+
 function enhance(body: string) {
   let html = body;
 
-  // Links: bare URLs become short labelled links; emails become chips.
-  html = html.replace(/<a href="mailto:([^"]+)">([^<]+)<\/a>/g, (_m, h, t) => `<a class="mail" href="mailto:${h}">${t}</a>`);
+  // Links: bare URLs become short labelled links. An outside link opens in the same tab (target="_top"):
+  // a shared page is served sandboxed, where a new-tab link does nothing when clicked.
+  html = html.replace(/<a href="mailto:([^"]+)">([^<]+)<\/a>/g, (_m, h, t) => '<a class="mail" href="mailto:' + h + '">' + t + "</a>");
   html = html.replace(/<a href="(https?:[^"]+)">([^<]+)<\/a>/g, (m, h, t) => {
     const href = unesc(h), text = unesc(t);
-    if (text !== href && text.replace(/\/$/, "") !== href.replace(/\/$/, "")) return m.replace("<a ", '<a target="_blank" rel="noopener" ');
-    return `<a class="url" href="${h}" target="_blank" rel="noopener" title="${h}">${esc(shortUrl(href))}</a>`;
+    if (text !== href && text.replace(/\/$/, "") !== href.replace(/\/$/, "")) return m.replace("<a ", '<a target="_top" rel="noopener" ');
+    return '<a class="url" href="' + h + '" target="_top" rel="noopener" title="' + h + '">' + esc(shortUrl(href)) + "</a>";
   });
 
-  // Tables: wrap for scrolling; a ⭐ cell marks a pick row.
-  html = html.replace(/<table>/g, '<div class="table-wrap"><table>').replace(/<\/table>/g, "</table></div>");
+  // Tables: columns marked by what they hold; wrap for scrolling; a ⭐ cell marks a pick row.
+  html = html.replace(/<table>[\s\S]*?<\/table>/g, markColumns);
+  html = html.replace(/<table([^>]*)>/g, '<div class="table-wrap"><table$1>').replace(/<\/table>/g, "</table></div>");
   html = html.replace(/<tr>([\s\S]*?)<\/tr>/g, (_m, inner: string) => {
     const pick = /<td[^>]*>\s*⭐\s*<\/td>/.test(inner);
-    let row = inner
-      .replace(/<td([^>]*)>\s*⭐\s*<\/td>/, '<td class="mark"$1><span class="star" aria-label="top pick">★</span></td>')
+    const row = inner
+      .replace(/<td( class="num")?([^>]*)>\s*⭐\s*<\/td>/, '<td class="mark"$2><span class="star" aria-label="top pick">★</span></td>')
       .replace(/^(\s*)<td([^>]*)>\s*<\/td>/, '$1<td class="mark"$2></td>')
       .replace(/^(\s*)<th([^>]*)>\s*<\/th>/, '$1<th class="mark"$2></th>');
-    return `<tr${pick ? ' class="pick"' : ""}>${row}</tr>`;
+    return "<tr" + (pick ? ' class="pick"' : "") + ">" + row + "</tr>";
   });
   html = html.replace(/⭐/g, '<span class="star" aria-hidden="true">★</span>');
 
   // Ordered-list numbers as real DOM text: CSS counters vanish from DOM-render captures and text extraction.
-  html = html.replace(/<ol>([\s\S]*?)<\/ol>/g, (_m, inner: string) => {
-    let k = 0;
-    return "<ol>" + inner.replace(/<li>/g, () => `<li><span class="num">${++k}</span>`) + "</ol>";
+  html = html.replace(/<ol( start="(\d+)")?>([\s\S]*?)<\/ol>/g, (_m, startAttr: string | undefined, start: string | undefined, inner: string) => {
+    let k = start ? Number(start) - 1 : 0;
+    return "<ol" + (startAttr ?? "") + ">" + inner.replace(/<li>/g, () => '<li><span class="num">' + (++k) + "</span>") + "</ol>";
   });
 
-  // Callouts: a paragraph that opens on 💡, ⚠️ or 🎯.
+  // Callouts: a paragraph that opens on 💡, ⚠️ or 🎯. The marker becomes a coloured rule; the words stay as written.
   const kinds: [string, string][] = [["💡", "insight"], ["⚠️", "caution"], ["🎯", "lead"]];
   for (const [icon, cls] of kinds) {
-    html = html.replace(new RegExp(`<p>\\s*${icon}\\s*([\\s\\S]*?)</p>`, "g"), (_m, t) => `<div class="callout ${cls}"><span class="ic">${icon}</span><p>${t}</p></div>`);
+    html = html.replace(new RegExp("<p>\\s*" + icon + "\\s*([\\s\\S]*?)</p>", "g"), (_m, t) => '<div class="callout ' + cls + '"><p>' + t + "</p></div>");
   }
 
-  // Sections: number every H2, give it an id, build the nav.
-  const toc: { id: string; n: string; text: string }[] = [];
+  // Sections: give every H2 an id and build the contents.
+  const toc: { id: string; text: string }[] = [];
   let i = 0;
   html = html.replace(/<h2[^>]*>([\s\S]*?)<\/h2>/g, (_m, inner: string) => {
     i++;
-    const n = String(i).padStart(2, "0");
     const clean = inner.replace(/^\s*\d+[.)]\s*/, "");
     const text = stripTags(unesc(clean)).trim();
     const id = "s" + i + "-" + text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40);
-    toc.push({ id, n, text: text.split(/[:—–(]/)[0].trim() });
-    return `<h2 id="${id}"><span class="n">${n}</span><span>${clean}</span></h2>`;
+    toc.push({ id, text: text.split(/[:—–(]/)[0].trim() || text });
+    return '<h2 id="' + id + '">' + clean + "</h2>";
   });
 
   // Deck: a short line right under a section title is set as its deck; a full paragraph there stays prose.
-  html = html.replace(/(<\/h2>\s*)<p>([\s\S]*?)<\/p>/g, (m, lead: string, inner: string) => stripTags(inner).trim().length <= DECK_MAX_CHARS ? `${lead}<p class="deck">${inner}</p>` : m);
+  html = html.replace(/(<\/h2>\s*)<p>([\s\S]*?)<\/p>/g, (m, lead: string, inner: string) => stripTags(inner).trim().length <= DECK_MAX_CHARS ? lead + '<p class="deck">' + inner + "</p>" : m);
 
-  // Lede: the first paragraph before the first section moves into the hero.
+  // Lede: the first paragraph before the first section moves onto the cover.
   let lede = "";
   const firstH2 = html.indexOf("<h2");
   const pre = firstH2 === -1 ? html : html.slice(0, firstH2);
   const pm = pre.match(/^\s*<p>([\s\S]*?)<\/p>/);
   if (pm) { lede = pm[1]; html = html.replace(pm[0], ""); }
 
-  const words = stripTags(body).split(/\s+/).filter(Boolean).length;
-  const rows = (html.match(/<tbody>[\s\S]*?<\/tbody>/g) ?? []).reduce((a, tb) => a + (tb.match(/<tr/g) ?? []).length, 0);
+  const words = stripTags(body.replace(/<details[\s\S]*?<\/details>/g, "")).split(/\s+/).filter(Boolean).length;
+  const rows = (html.match(/<tbody>[\s\S]*?<\/tbody>/g) ?? []).reduce((n, tb) => n + (tb.match(/<tr/g) ?? []).length, 0);
   const picks = (html.match(/<tr class="pick">/g) ?? []).length;
   return { html, toc, lede, words, rows, picks };
 }
 
-function buildPage(o: { title: string; label: string; brand: Brand; fontCss: string; css: string; e: ReturnType<typeof enhance>; allowRemoteImages: boolean }): string {
-  const { title, label, brand, fontCss, css, e, allowRemoteImages } = o;
+function buildPage(o: { title: string; label: string; brand: Brand; fontCss: string; css: string; e: ReturnType<typeof enhance>; kind: Kind; allowRemoteImages: boolean }): string {
+  const { title, label, brand, fontCss, css, e, kind, allowRemoteImages } = o;
   const date = new Date().toISOString().slice(0, 10);
   const mins = Math.max(1, Math.round(e.words / 230));
   const meta = [
-    `<span>${date}</span>`,
-    e.toc.length ? `<span><b>${e.toc.length}</b> sections</span>` : "",
-    e.rows ? `<span><b>${e.rows}</b> entries</span>` : "",
-    e.picks ? `<span><b>${e.picks}</b> top picks ★</span>` : "",
-    `<span>${mins} min read</span>`,
+    "<span>" + date + "</span>",
+    e.toc.length ? "<span>" + e.toc.length + (e.toc.length === 1 ? " section" : " sections") + "</span>" : "",
+    e.rows ? "<span>" + e.rows + (e.rows === 1 ? " table row" : " table rows") + "</span>" : "",
+    e.picks ? '<span><span class="star" aria-hidden="true">★</span> ' + e.picks + (e.picks === 1 ? " top pick" : " top picks") + "</span>" : "",
+    "<span>" + mins + " min read</span>",
   ].filter(Boolean).join("");
   const nav = e.toc.length >= 3
-    ? `<nav class="toc">${e.toc.map(t => `<a href="#${t.id}"><span class="n">${t.n}</span>${esc(t.text)}</a>`).join("")}</nav>`
+    ? '<nav class="toc" aria-label="Contents">' + e.toc.map(t => '<a href="#' + t.id + '">' + esc(t.text) + "</a>").join("") + "</nav>"
     : "";
+  const m = title.match(/^(.+?)\s+[—–-]\s+(.+)$/);
+  const titleHtml = m ? esc(m[1]) + '<span class="sub">' + esc(m[2]) + "</span>" : esc(title);
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -235,17 +302,19 @@ ${fontCss}
 ${css}
 </style>
 </head>
-<body>
-<header class="bar"><div class="brand"><span class="dot"></span>${esc(brand.name)} <span class="ctx">· ${esc(label)}</span></div></header>
-<section class="hero">
-  <h1${title.length > LONG_TITLE_CHARS ? ' class="long"' : ""}>${(() => { const m = title.match(/^(.+?)\s+[—–-]\s+(.+)$/); return m ? `${esc(m[1])}<span class="sub">${esc(m[2])}</span>` : esc(title); })()}</h1>
-  ${e.lede ? `<p class="lede">${sanitizePreview(e.lede, allowRemoteImages)}</p>` : ""}
-  <div class="meta">${meta}</div>
-</section>
+<body data-kind="${kind}">
+<header class="bar"><div class="brand">${esc(brand.name)} <span class="ctx">${esc(label)}</span></div></header>
+<div class="page">
+<header class="cover">
+  <h1${title.length > LONG_TITLE_CHARS ? ' class="long"' : ""}>${titleHtml}</h1>
+  ${e.lede ? '<p class="lede' + (plain(e.lede).length > DECK_MAX_CHARS ? " long" : "") + '">' + sanitizePreview(e.lede, allowRemoteImages) + "</p>" : ""}
+  <p class="meta">${meta}</p>
+</header>
 ${nav}
 <main>
 ${sanitizePreview(e.html, allowRemoteImages)}
 </main>
+</div>
 <footer><span>${esc(brand.byline)}</span><span>Rendered ${date}</span></footer>
 </body>
 </html>
@@ -255,22 +324,29 @@ ${sanitizePreview(e.html, allowRemoteImages)}
 function main() {
   const args = parseArgs(process.argv.slice(2));
   if (!args.input) {
-    console.error('Usage: bun DocRender.ts <markdown-path> [--title "…"] [--label "…"] [--output <path>] [--stdout] [--allow-remote-images] [--share [--expire 30d]]');
+    console.error('Usage: bun DocRender.ts <markdown-path> [--title "…"] [--label "…"] [--output <path>] [--stdout] [--allow-remote-images] [--kind reading|technical] [--share [--expire 30d]]');
     process.exit(1);
+  }
+  if (args.kind !== null && !isKind(args.kind)) {
+    console.error("--kind must be one of " + KINDS.join(", ") + '; got "' + args.kind + '"');
+    process.exit(2);
   }
   const inPath = resolve(args.input);
   invariant(existsSync(inPath), `input markdown not found: ${inPath}`);
   invariant(existsSync(THEME_CSS), `document theme missing: ${THEME_CSS}`);
 
-  // Strip YAML frontmatter before the Markdown parser interprets it as a heading.
-  const src = readFileSync(inPath, "utf-8").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "");
+  // Read the frontmatter's kind, then strip the frontmatter before the Markdown parser interprets it as a heading.
+  const raw = readFileSync(inPath, "utf-8");
+  const fmKind = frontmatterKind(raw);
+  const src = raw.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "");
   const h1 = src.match(/^#\s+(.+?)\s*$/m)?.[1]?.trim();
   const title = args.title ?? h1 ?? basename(inPath).replace(/\.md$/i, "");
 
   const body = renderMarkdown(src.replace(/^#\s+.+?\r?\n/m, ""));
   invariant(body.trim().length > 0, "the Markdown parser produced an empty HTML body");
+  const kind: Kind = isKind(args.kind) ? args.kind : isKind(fmKind) ? fmKind : detectKind(body);
   const brand = loadBrand();
-  const html = buildPage({ title, label: args.label, brand, fontCss: brandFontCss(brand), css: readFileSync(THEME_CSS, "utf-8"), e: enhance(body), allowRemoteImages: args.allowRemoteImages });
+  const html = buildPage({ title, label: args.label, brand, fontCss: brandFontCss(brand), css: readFileSync(THEME_CSS, "utf-8"), e: enhance(body), kind, allowRemoteImages: args.allowRemoteImages });
 
   if (args.stdout) { process.stdout.write(html); return; }
   const outPath = args.output ? resolve(args.output) : join(dirname(inPath), basename(inPath).replace(/\.md$/i, "") + ".html");
@@ -287,4 +363,4 @@ function main() {
   console.log(JSON.stringify({ status: link ? "shared" : "rendered", path: outPath, bytes: html.length, title, ...(link ? { link } : {}) }, null, 2));
 }
 
-main();
+if (import.meta.main) main();

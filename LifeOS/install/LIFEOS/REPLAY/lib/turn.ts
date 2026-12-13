@@ -12,7 +12,10 @@
  * built only when the tree's fingerprint moved since this session's last turn, and a body over the cap is recorded
  * as `too-large`, never stored in part. Bodies are local: the object store is never shipped, and the encrypted
  * backup copies only objects a row's `obj` names, so a body is not in it.
- * @version 1.0.3.0
+ * 1.0.4.0 (public discussion #3108): UserPromptSubmit input carries neither effort nor model, so effort comes from the
+ * session's previous Stop (TurnOutcome.hook.ts remembers it) and a first prompt's model from SessionStart
+ * (KittyEnvPersist.hook.ts remembers it), both kept per session in the Replay state dir (turn-cond/<session>.json).
+ * @version 1.0.4.0
  */
 import { createHash } from "node:crypto";
 import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, writeFileSync } from "node:fs";
@@ -68,10 +71,10 @@ export interface TurnData {
    * Listing every segment grew this row with the record's whole history.
    */
   segments: Record<string, number>;
-  /** The model the turn ran on: the hook input's, else the transcript's last assistant message's. */
-  model?: { id: string; source: "hook-input" | "transcript" } | null;
-  /** The reasoning effort: the hook input's `effort.level`, else `$CLAUDE_EFFORT`. */
-  effort?: { level: string; source: "hook-input" | "env" } | null;
+  /** The model the turn ran on: the hook input's, else the transcript's last assistant message's, else the one SessionStart reported. */
+  model?: { id: string; source: "hook-input" | "transcript" | "session-start" } | null;
+  /** The reasoning effort: the hook input's `effort.level`, else the session's previous Stop's, else `$CLAUDE_EFFORT`. */
+  effort?: { level: string; source: "hook-input" | "previous-stop" | "env" } | null;
   /** The notification channel the session resolved to (desktop, headless …); guards read it. */
   channel?: string | null;
   /** Per repo with a body scope: the uncommitted diff and untracked files under the scope, by hash. */
@@ -158,11 +161,60 @@ export interface TurnHookInput {
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,79}$/;
 const EFFORT = /^[a-z]{1,16}$/;
 
-/** The model id from the hook input (`model` as a string or `{ id }`), else the last assistant message in the transcript tail. */
-export function turnModel(hook: TurnHookInput | undefined, transcriptPath: string): TurnData["model"] {
-  const m = hook?.model;
-  const fromHook = typeof m === "string" ? m : m && typeof m === "object" && typeof (m as { id?: unknown }).id === "string" ? (m as { id: string }).id : null;
-  if (fromHook && MODEL_ID.test(fromHook)) return { id: fromHook, source: "hook-input" };
+/** A model id from a hook input's `model` (a string or `{ id }`), or null. */
+function modelId(m: unknown): string | null {
+  const id = typeof m === "string" ? m : m && typeof m === "object" && typeof (m as { id?: unknown }).id === "string" ? (m as { id: string }).id : null;
+  return id && MODEL_ID.test(id) ? id : null;
+}
+
+/** What earlier hooks of this session reported for a later turn row: the last Stop's effort and SessionStart's model. */
+export interface TurnConditions { effort?: string; model?: string }
+
+function conditionsPath(session: string): string | null {
+  return /^[A-Za-z0-9_-]{1,80}$/.test(session) ? join(replayStateDir(), "turn-cond", `${session}.json`) : null;
+}
+
+/** The conditions remembered for a session; empty when none were, or the session id cannot name a state file. */
+export function readTurnConditions(session: string | undefined): TurnConditions {
+  const p = session ? conditionsPath(session) : null;
+  if (!p) return {};
+  try {
+    const s = JSON.parse(readFileSync(p, "utf8")) as Record<string, unknown>;
+    const out: TurnConditions = {};
+    if (typeof s.effort === "string" && EFFORT.test(s.effort)) out.effort = s.effort;
+    if (typeof s.model === "string" && MODEL_ID.test(s.model)) out.model = s.model;
+    return out;
+  } catch { return {}; }
+}
+
+/**
+ * Remember what a Stop (`effort`) or SessionStart (`model`) hook input reported, for the session's next turn row
+ * (public discussion #3108). Values that are absent or malformed change nothing. Returns what is now stored, or null
+ * when nothing was written.
+ */
+export function rememberTurnConditions(session: string | undefined, input: { effort?: unknown; model?: unknown }): TurnConditions | null {
+  const p = session ? conditionsPath(session) : null;
+  if (!p) return null;
+  const level = input.effort && typeof input.effort === "object" ? (input.effort as { level?: unknown }).level : undefined;
+  const effort = typeof level === "string" && EFFORT.test(level) ? level : null;
+  const model = modelId(input.model);
+  if (!effort && !model) return null;
+  const next: TurnConditions = { ...readTurnConditions(session), ...(effort ? { effort } : {}), ...(model ? { model } : {}) };
+  invariant((next.effort === undefined || EFFORT.test(next.effort)) && (next.model === undefined || MODEL_ID.test(next.model)), "turn conditions hold an effort level and a model id");
+  mkdirSync(dirname(p), { recursive: true });
+  const tmp = `${p}.tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(next), { mode: 0o600 });
+  renameSync(tmp, p);
+  return next;
+}
+
+/**
+ * The model id from the hook input, else the last assistant message in the transcript tail, else the model SessionStart
+ * reported (a session's first prompt, before the transcript holds an assistant message).
+ */
+export function turnModel(hook: TurnHookInput | undefined, transcriptPath: string, remembered: TurnConditions = {}): TurnData["model"] {
+  const fromHook = modelId(hook?.model);
+  if (fromHook) return { id: fromHook, source: "hook-input" };
   let fd: number | null = null;
   try {
     fd = openSync(transcriptPath, "r");
@@ -181,13 +233,15 @@ export function turnModel(hook: TurnHookInput | undefined, transcriptPath: strin
       } catch { /* the first line of the tail may be cut: skip it */ }
     }
   } catch { /* no transcript yet */ } finally { if (fd !== null) closeSync(fd); }
+  if (remembered.model && MODEL_ID.test(remembered.model)) return { id: remembered.model, source: "session-start" };
   return null;
 }
 
-/** The effort level from the hook input, else `$CLAUDE_EFFORT`. */
-export function turnEffort(hook: TurnHookInput | undefined, env: Record<string, string | undefined> = process.env): TurnData["effort"] {
+/** The effort level from the hook input, else the session's previous Stop's, else `$CLAUDE_EFFORT`. */
+export function turnEffort(hook: TurnHookInput | undefined, env: Record<string, string | undefined> = process.env, remembered: TurnConditions = {}): TurnData["effort"] {
   const level = hook?.effort?.level;
   if (typeof level === "string" && EFFORT.test(level)) return { level, source: "hook-input" };
+  if (remembered.effort && EFFORT.test(remembered.effort)) return { level: remembered.effort, source: "previous-stop" };
   const e = env.CLAUDE_EFFORT;
   if (typeof e === "string" && EFFORT.test(e)) return { level: e, source: "env" };
   return null;
@@ -296,14 +350,15 @@ export async function turnData(opts: {
     if (!days.has(s.date)) continue;
     try { segments[s.rel] = statSync(s.abs).size; } catch { /* a segment sealed and moved mid-read is skipped */ }
   }
+  const remembered = readTurnConditions(opts.session);
   const data: TurnData = {
     transcript_path: opts.transcriptPath,
     transcript_offset: offset,
     heads: Object.fromEntries(names.map((n, i) => [n, states[i] ?? null])),
     seat_idle_min: opts.idle(),
     segments,
-    model: turnModel(opts.hook, opts.transcriptPath),
-    effort: turnEffort(opts.hook),
+    model: turnModel(opts.hook, opts.transcriptPath, remembered),
+    effort: turnEffort(opts.hook, process.env, remembered),
     channel: opts.channel ?? null,
     asked_at: askedAt,
   };

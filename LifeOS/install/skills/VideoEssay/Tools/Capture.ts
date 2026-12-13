@@ -17,13 +17,17 @@
  */
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { CHROME_NO_KEYCHAIN_ARGS, ensureInstalled } from "../../../LIFEOS/TOOLS/HyperFrames/run.ts";
 import { CdpClient, descendants, devtoolsEndpoint } from "./DesignAudit.ts";
 import { getSkillsDir } from "../../../LIFEOS/TOOLS/Paths.ts";
 import { lifeosUserDir } from "../../../LIFEOS/TOOLS/LifeosConfig.ts";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
-import { argValue, capturePresetFor, ensureDir, hasFlag, loadScript, readJson, resolveRunDir, runPaths, validCaptureUrl, writeJson, sentencesOf, sha256, type Beat, type Post, type RunMeta } from "./Lib.ts";
+import { parsePostSentences, rectOnPage, SENTENCE_COVERAGE_MIN } from "./ReadSync.ts";
+import { argValue, capturePresetFor, ensureDir, hasFlag, loadScript, readJson, resolveRunDir, runPaths, runPicture, validCaptureUrl, writeJson, sentencesOf, sha256, type Beat, type Post, type RunMeta } from "./Lib.ts";
+
+/** The one line a concept run's capture and capture check print: its scenes draw from nothing on the web. */
+export const CONCEPT_SKIP = "· concept run: bespoke scenes need no post capture or sentence map; nothing to capture";
 
 export interface Region { x: number; y: number; w: number; h: number; pageWidth: number; pageHeight: number }
 export interface CaptureMeta { url: string; selector?: string; file: string; capturedAt: string; width: number; height: number; cssWidth?: number; cssHeight?: number }
@@ -553,9 +557,10 @@ async function imageSize(png: string): Promise<{ width: number; height: number }
   return { width: w, height: h };
 }
 
-interface SentenceRegion { id: string; p: string; i0: number; i1: number; rects: { x: number; y: number; w: number; h: number }[] }
-/** Bumped when the marker pass measures something new (2: the title box; 3: the web-font proof), so an older cache re-captures. */
-const SENTENCE_CAPTURE_VERSION = 5;
+/** A sentence's line boxes on the capture; `unplaced` (rects empty) when no line of it was found on the page. */
+interface SentenceRegion { id: string; p: string; i0: number; i1: number; rects: { x: number; y: number; w: number; h: number }[]; unplaced?: true }
+/** Bumped when the marker pass measures something new (2: the title box; 3: the web-font proof; 6: unplaced sentences marked), so an older cache re-captures. */
+const SENTENCE_CAPTURE_VERSION = 6;
 /**
  * The post page is rendered at 3 image px per CSS px, whatever the display's ratio, so the reading camera only ever
  * shrinks it (READ.maxScale: an enlarged capture reads as pixelated text). At a display ratio of 2, ordinary body
@@ -680,7 +685,7 @@ function markSentencesJs(post: Post): string {
   })()`;
 }
 
-function sentenceColor(i: number): number[] {
+export function sentenceColor(i: number): number[] {
   // Up to 4,096 distinct saturated markers, never inferred from CSS coordinates.
   return [16 + (i % 16) * 15, 16 + (Math.floor(i / 16) % 16) * 15, 16 + (Math.floor(i / 256) % 16) * 15];
 }
@@ -717,7 +722,7 @@ function probeColors(post: Post, count: number): number[][] {
   return Array.from({ length: count }, (_, i) => sentenceColor(base + i));
 }
 
-async function sentenceRegions(clean: string, marked: string, post: Post, probeCount: number): Promise<SentenceCapture & { probeInk: (number | null)[] }> {
+export async function sentenceRegions(clean: string, marked: string, post: Post, probeCount: number): Promise<SentenceCapture & { probeInk: (number | null)[] }> {
   const size = await imageSize(clean), markedSize = await imageSize(marked);
   invariant(size.width === markedSize.width && size.height === markedSize.height, `sentence pass reflowed between captures: clean ${size.width}×${size.height}, marked ${markedSize.width}×${markedSize.height}`);
   const sentences: SentenceRegion[] = sentenceData(post).flatMap(p => p.sentences.map(({ text: _text, ...s }) => ({ ...s, rects: [] })));
@@ -748,7 +753,11 @@ async function sentenceRegions(clean: string, marked: string, post: Post, probeC
       } else rects.push({ x: r.x, y, w: r.end - r.x + 1, h: 1 });
     }
   }
-  for (const s of sentences) s.rects = dropStrayRects(s.rects);
+  for (const s of sentences) {
+    s.rects = dropStrayRects(s.rects);
+    // Recorded, never silently empty: Build reads a marked sentence with no highlight and refuses an unmarked empty one.
+    if (!s.rects.length) s.unplaced = true;
+  }
   const title = titleSlot.rects.length ? unionRect(titleSlot.rects) : undefined;
   const probeInk = probeSlots.map((p) => (p.rects.length ? unionRect(p.rects).w : null));
   return { version: SENTENCE_CAPTURE_VERSION, pageWidth: size.width, pageHeight: size.height, sentences, postHash: sha256(JSON.stringify(post)), ...(title ? { title } : {}), probeInk };
@@ -821,7 +830,8 @@ async function shootPost(post: Post, url: string, assets: string, ctx: string, c
     writeJson(regions, { ...result, fonts: check } satisfies SentenceCapture);
     writeJson(meta, { url, file: png, capturedAt: new Date().toISOString(), width: result.pageWidth, height: result.pageHeight } satisfies CaptureMeta);
     console.log(`post fonts: ${fonts.faces} faces embedded (${(fonts.bytes / 1024).toFixed(0)} KiB); ${checked.filter((p) => p.ok).length}/${checked.length} probes drawn in the web font${table ? ` — ${table}` : ""}`);
-    console.log(`post sentence regions: ${result.sentences.filter(s => s.rects.length).length}/${result.sentences.length}${result.title ? " + title" : " (title not found)"}`);
+    const unplaced = result.sentences.filter((s) => s.unplaced).map((s) => s.id);
+    console.log(`post sentence regions: ${result.sentences.length - unplaced.length}/${result.sentences.length}${result.title ? " + title" : " (title not found)"}${unplaced.length ? `; unplaced (read with no highlight): ${unplaced.join(", ")}` : ""}`);
   } finally {
     await evalJs(CLEAR_MARKS_JS, ctx);
     await evalJs(REMOVE_FONTS_JS, ctx);
@@ -833,6 +843,7 @@ async function shootPost(post: Post, url: string, assets: string, ctx: string, c
 
 export async function capture(runDir: string, opts: { force?: boolean; only?: string; log?: (s: string) => void } = {}): Promise<void> {
   const log = opts.log ?? ((s) => console.log(s));
+  if (runPicture(runDir) === "concept") { log(CONCEPT_SKIP); return; }
   const paths = runPaths(runDir);
   ensureDir(paths.assets);
   const ctx = testContextId();
@@ -899,7 +910,8 @@ export async function capture(runDir: string, opts: { force?: boolean; only?: st
   log(`✓ ${beats.length} capture beats ready`);
 }
 
-export async function verifyCaptures(runDir: string): Promise<{ ok: boolean; problems: string[] }> {
+export async function verifyCaptures(runDir: string, log: (s: string) => void = (s) => console.log(s)): Promise<{ ok: boolean; problems: string[] }> {
+  if (runPicture(runDir) === "concept") { log(CONCEPT_SKIP); return { ok: true, problems: [] }; }
   const paths = runPaths(runDir);
   const problems: string[] = [];
   if (existsSync(paths.meta) && readJson<RunMeta>(paths.meta).mode === "voice") {
@@ -908,10 +920,12 @@ export async function verifyCaptures(runDir: string): Promise<{ ok: boolean; pro
     if (![regionPath, join(paths.assets, "post.png"), join(paths.assets, "post.meta.json")].every(existsSync)) problems.push("post capture or sentence regions missing");
     else {
       const r = readJson<SentenceCapture>(regionPath), expected = sentenceData(post).flatMap(p => p.sentences);
-      const found = expected.filter(s => r.sentences.some(x => x.id === s.id && x.i0 === s.i0 && x.i1 === s.i1 && x.rects.some(b => b.w > 0 && b.h > 0 && b.x >= 0 && b.y >= 0 && b.x + b.w <= r.pageWidth && b.y + b.h <= r.pageHeight))).length;
+      const found = expected.filter(s => r.sentences.some(x => x.id === s.id && x.i0 === s.i0 && x.i1 === s.i1 && x.rects.some(b => rectOnPage(b, r.pageWidth, r.pageHeight)))).length;
       const coverage = found / Math.max(1, expected.length);
       console.log(`post sentence coverage: ${found}/${expected.length} (${(100 * coverage).toFixed(2)}%)`);
-      if (coverage < 0.9) problems.push("post sentence coverage below 90%");
+      if (coverage < SENTENCE_COVERAGE_MIN) problems.push(`post sentence coverage below ${Math.round(SENTENCE_COVERAGE_MIN * 100)}%`);
+      // The map Build will stage: the same parse, so a capture this verify passes is one Build accepts.
+      else { try { parsePostSentences(r); } catch (e) { problems.push((e as Error).message); } }
       if (r.postHash !== sha256(JSON.stringify(post))) problems.push("post sentence capture is stale");
       if (r.version !== SENTENCE_CAPTURE_VERSION) problems.push(`post capture is version ${r.version ?? 1}, want ${SENTENCE_CAPTURE_VERSION} — re-capture with --force`);
       if (r.fonts?.ok !== true) problems.push("post capture carries no passing web-font check");
@@ -942,8 +956,71 @@ export async function verifyCaptures(runDir: string): Promise<{ ok: boolean; pro
   return { ok: problems.length === 0, problems };
 }
 
+/** What a real-thing capture hands the house engine's source layer (LIFEOS/TOOLS/HyperFrames/House/Source.ts). */
+export interface SourceCapture { id: string; url: string; file: string; sha256: string; width: number; height: number; region: { x: number; y: number; w: number; h: number }; textCapPx: number }
+/** The share of a font's size its capital letters stand: what the source layer's legibility check reads (house faces sit near 0.7). */
+const CAP_RATIO = 0.7;
+/** The capture scale for a source: image px per CSS px. 2 keeps body text sharp after the source layer scales it into view. */
+const SOURCE_SCALE = 2;
+/** Marks the smallest element on the page whose text holds the given passage, so a capture can find it; returns its body font size. */
+function findTextJs(text: string, id: string): string {
+  return `(() => { const want = ${JSON.stringify(text.replace(/\s+/g, " ").trim().toLowerCase())};
+    const norm = (s) => (s || "").replace(/\\s+/g, " ").trim().toLowerCase();
+    let best = null;
+    for (const el of document.querySelectorAll("pre,blockquote,figure,table,ol,ul,li,p,div,section,article")) {
+      if (!norm(el.textContent).includes(want)) continue;
+      const r = el.getBoundingClientRect(); if (r.width < 40 || r.height < 12) continue;
+      if (!best || r.width * r.height < best.r.width * best.r.height) best = { el, r };
+    }
+    if (!best) return { found: false };
+    best.el.setAttribute("data-src-target", ${JSON.stringify(id)});
+    const body = best.el.querySelector("code,p,li,span") || best.el;
+    return { found: true, fontPx: parseFloat(getComputedStyle(body).fontSize) || 16, tag: best.el.tagName.toLowerCase() };
+  })()`;
+}
+/**
+ * A real thing for a house video: the page at url captured whole in the Interceptor test context, and the region of
+ * the element that holds text (or matches selector) read off the pixels, the same marked-capture method the beats use.
+ * Writes <outDir>/<id>.png and returns the facts a Sources.json row needs. The render later reads only these bytes.
+ */
+export async function captureSource(spec: { id: string; url: string; text?: string; selector?: string }, outDir: string): Promise<SourceCapture> {
+  invariant(/^[a-z0-9-]+$/.test(spec.id), `source id ${spec.id} must be lowercase letters, digits and hyphens`);
+  invariant(validCaptureUrl(spec.url), `source ${spec.id}: ${spec.url} is not a capturable http(s) URL`);
+  invariant(!!spec.text !== !!spec.selector, `source ${spec.id}: give text or selector, one of them`);
+  ensureDir(outDir);
+  const ctx = testContextId();
+  const captureSh = join(getSkillsDir(), "Interceptor", "Tools", "Capture.sh");
+  invariant(existsSync(captureSh), `Interceptor Capture.sh missing at ${captureSh}`);
+  await openSettled(spec.url, ctx, SOURCE_SCALE);
+  await run(["interceptor", "wait", "1200", "--context", ctx], { allowFail: true });
+  const dims = (await evalJs(NEUTRALIZE_JS, ctx)) as { w?: number } | null;
+  await embedFonts(ctx);
+  const selector = spec.selector ?? `[data-src-target="${spec.id}"]`;
+  const found = (await evalJs(spec.text ? findTextJs(spec.text, spec.id) : `(() => { const e = document.querySelector(${JSON.stringify(spec.selector)}); if (!e) return { found: false }; const b = e.querySelector("code,p,li,span") || e; return { found: true, fontPx: parseFloat(getComputedStyle(b).fontSize) || 16 }; })()`, ctx)) as { found: boolean; fontPx?: number } | null;
+  invariant(found?.found, `source ${spec.id}: ${spec.text ? `no element on ${spec.url} holds "${spec.text.slice(0, 60)}"` : `selector ${spec.selector} not found`}`);
+  const png = join(outDir, `${spec.id}.png`), markedPng = join(outDir, `${spec.id}.marked.png`);
+  const r = await run([captureSh, "--current", "--full", "--out", png], { allowFail: true });
+  invariant(r.code === 0 && existsSync(png), `source ${spec.id}: Capture.sh exit ${r.code}: ${r.err.slice(-300)}`);
+  await evalJs(markJs(selector, true), ctx);
+  const rm = await run([captureSh, "--current", "--full", "--out", markedPng], { allowFail: true });
+  await evalJs(markJs(selector, false), ctx);
+  invariant(rm.code === 0 && existsSync(markedPng), `source ${spec.id}: marked Capture.sh exit ${rm.code}: ${rm.err.slice(-300)}`);
+  const size = await imageSize(png);
+  const scale = dims?.w ? size.width / dims.w : SOURCE_SCALE;
+  const reg = await markedRegion(markedPng, png, scale);
+  invariant(reg, `source ${spec.id}: the marked element left no difference on the capture`);
+  rmSync(markedPng, { force: true });
+  return { id: spec.id, url: spec.url, file: png, sha256: sha256(readFileSync(png)), width: size.width, height: size.height, region: { x: reg.x, y: reg.y, w: reg.w, h: reg.h }, textCapPx: +((found.fontPx ?? 16) * scale * CAP_RATIO).toFixed(1) };
+}
+
 if (import.meta.main) {
   const argv = process.argv.slice(2);
+  const srcUrl = argValue(argv, "--source-url");
+  if (srcUrl) {
+    const out = await captureSource({ id: argValue(argv, "--id") ?? "source", url: srcUrl, text: argValue(argv, "--text"), selector: argValue(argv, "--selector") }, resolve(argValue(argv, "--out") ?? "."));
+    console.log(JSON.stringify(out));
+    process.exit(0);
+  }
   const runArg = argValue(argv, "--run");
   if (!runArg) { console.error("usage: Capture.ts --run <slug|dir> [--force] [--verify] [--only <beatId>]"); process.exit(2); }
   const dir = resolveRunDir(runArg);

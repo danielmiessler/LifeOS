@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0.16
+ * @version 1.0.0.17
  * TRIGGER: PostToolUse (catchall, matcher "*") — fires on EVERY tool call.
  * PostToolObserver.hook.ts — the ONE sync catchall PostToolUse hook.
  *
@@ -14,6 +14,7 @@
  *   Members: ISASync, CheckpointPerISC, AtlasEventCapture, KnowledgeWriteGuard
  *   (ISAStaleWriteGuard retired 2026-10-24: Claude Code refuses a write to a file changed since it was read)
  *   (SkillInvocationLog retired 2026-09-30: EventLogger writes the one run line)
+ *   MindsRecord (2026-12-11, Router ISA F46): a Skill call of a thinking skill or an Agent call of Fable notes it for the statusline's chips; returns nothing
  *   WorkflowPulseNudge (2026-10-11): after a Workflow launch, hands the DA the Monitor call for its one-line-a-minute pulse (maintainer-side; not in the public release)
  *   OutputRecord (2026-09-30, assay-everywhere S4): writes the output line for a file handed to the principal (maintainer-side; not in the public release)
  *   (Write/Edit/MultiEdit/Bash/Artifact/ArtifactData/ArtifactComments), after the tool succeeded, from the bytes that landed.
@@ -52,6 +53,8 @@ export const MEMBERS_BY_TOOL = {
   ArtifactComments: ["OutputRecord"], // maintainer-side; not in the public release
   NotebookEdit: ["OutputRecord"], // maintainer-side; not in the public release
   Workflow: ["WorkflowPulseNudge"], // maintainer-side; not in the public release
+  Skill: ["MindsRecord"],
+  Agent: ["MindsRecord"],
 } as const;
 
 export type MemberName = (typeof MEMBERS_BY_TOOL)[keyof typeof MEMBERS_BY_TOOL][number];
@@ -67,6 +70,7 @@ export const MEMBER_RELEVANCE: Record<MemberName, Relevance> = {
   KnowledgeWriteGuard: touchesKnowledgeNote,
   OutputRecord: everyCall, // maintainer-side; not in the public release
   WorkflowPulseNudge: everyCall, // maintainer-side; not in the public release
+  MindsRecord: everyCall,
 };
 
 /** The members that handle this call, in registration order: listed for its tool, and relevant to it. */

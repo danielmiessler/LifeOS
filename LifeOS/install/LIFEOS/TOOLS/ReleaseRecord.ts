@@ -30,7 +30,7 @@ import { existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { invariant } from "./Invariant";
-import { changedCriteria, CRITERION_ID, governingIsa, isCodeFile } from "./IsaGoverning";
+import { changedCriteria, changedCriteriaBetween, CRITERION_ID, governingIsa, isCodeFile } from "./IsaGoverning";
 import { changeRecord, commonRecord, recordGaps } from "./lib/IsaChangeRecord";
 import { commitOwn } from "./CommitOwn";
 import { appNameFor, recordAppRow, releaseRow } from "./ReplayAppRows";
@@ -144,6 +144,11 @@ export function isaProblem(root: string, from: string | null, iscs: string[] = [
     const d = git(repo, ["diff", `${from}..HEAD`, "--", relative(repo, isa)]);
     if (!d.ok) throw new Error(`could not diff ${relative(repo, isa)} over ${from.slice(0, 7)}..HEAD (git exited ${d.code ?? "on a signal"}); the ISA cannot be called in sync`);
     const changed = changedCriteria(d.out);
+    // A note added on a criterion's wrapped lines changes that criterion too; the diff alone only sees its first line.
+    const rel = relative(repo, isa);
+    const was = git(repo, ["show", `${from}:${rel}`]);
+    const now = git(repo, ["show", `HEAD:${rel}`]);
+    if (was.ok && now.ok) for (const id of changedCriteriaBetween(was.out, now.out)) changed.add(id);
     if (iscs.some((id) => changed.has(id))) continue;
     // Naming stays required (an unrelated tick must not pass), but the refusal lists what did change so the
     // fix is one rerun, never a hunt through the ISA diff.

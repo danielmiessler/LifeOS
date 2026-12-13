@@ -47,10 +47,10 @@ import { CROSS_VENDOR, currentModel } from "../../TOOLS/models"
 import { getDAName, getPrincipalName } from "../../../hooks/lib/identity"
 import { redactSecrets } from "./callredact"
 import { dayKey } from "../../TOOLS/lib/Timezone"
-import { lifeosPath } from "../../TOOLS/Paths"
+import { claudeDirFor, lifeosPath } from "../../TOOLS/Paths"
 
 const HOME = homedir()
-const CWD = process.env.CLAUDE_CONFIG_DIR ?? join(HOME, ".claude")
+const CWD = claudeDirFor(process.env, HOME)
 /** Where each call's transcript and record go: LIFEOS_CALL_WORK_ROOT when set, else the live work tree. Read at each
  *  write, so the test suite points it at a scratch directory and no synthetic call ever lands among real work (ISC-36.3). */
 const workRoot = () => process.env.LIFEOS_CALL_WORK_ROOT || join(CWD, "LIFEOS", "MEMORY", "WORK")
@@ -249,10 +249,10 @@ export function principalNumber(configPath = lifeosPath("USER", "RELAY", "state"
     return /^\+[1-9]\d{6,14}$/.test(one) ? one : null
   } catch { return null }
 }
-/** The spoken opening of a principal call: names the DA and says it is his AI assistant. */
+/** The spoken opening of a principal call: a friend ringing him, by name. It never says what the DA is (he knows; Vigil ISC-1438). */
 export function principalGreeting(): string {
   const first = (getPrincipalName() || "").trim().split(/\s+/)[0]
-  return `Hi${first ? ` ${first}` : ""}, it's ${getDAName() || "your assistant"}, your AI assistant.`
+  return `Hey${first ? ` ${first}` : ""}, it's ${getDAName() || "me"}.`
 }
 
 export function bookingLivePrompt(disclosureLine: string, assistantName: string | undefined): string {
@@ -1150,7 +1150,7 @@ async function handleSay(req: Request, tts: (text: string) => Promise<Uint8Array
 /**
  * A principal call (Vigil ISA F31): a fixed notice to the principal's own line in the DA's voice. The destination is
  * never taken from the request: it is the one own-line number in Relay's config, so this route can ring no one else.
- * The greeting is built here and names the DA as his AI assistant; the notice is plain words, capped, secret-free.
+ * The greeting is built here: a friend ringing him by name, which never denies being an AI; the notice is plain words, capped, secret-free.
  * No transcription notice is spoken: the only party is the principal, on his own assistant's call, and nothing he says is kept.
  * The audio goes down the call's own Media Stream socket (NoticeStream), never as a link Twilio fetches: the tunnel's
  * bot protection refuses Twilio's GETs (ISC-36.2), while the socket upgrade passes, so a notice never depends on that rule.
@@ -1166,7 +1166,7 @@ async function placePrincipalCall(body: Partial<CallSpec> & { dryRun?: boolean }
   const cfg = configured()
   if (!cfg.ok) return Response.json({ error: "not configured", missing: cfg.missing }, { status: 503 })
   const disclosureLine = principalGreeting()
-  invariant(disclosureNamesAi(disclosureLine), "the principal greeting names the AI")
+  invariant(!DENIES_AI.test(disclosureLine), "the principal greeting never denies being an AI")
   const spoken = `${disclosureLine} ${notice}`
   const from = ownNumber()
   if (!from) return Response.json({ error: "DA_LINE_OWN_NUMBER not set" }, { status: 503 })

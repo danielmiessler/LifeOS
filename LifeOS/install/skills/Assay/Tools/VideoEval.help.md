@@ -16,10 +16,20 @@ bun skills/Assay/Tools/VideoEval.ts list                            # every chec
 
 - `--judges auto` (the default) runs the judged checks only when every code check passed; after a code failure they are `not-run`, with no finding. `always` runs them anyway, for a report. `never` records every judged check as unavailable (a finding at tier judge plus a `judges-off` opt-out), so the verdict reads unavailable and the exit is 2, never 0.
 - `--intent <file>` names the intent the video was made for. Inside a VideoEssay run the intent is the run's own (`Essay.md` `kind:` explainer → `skills/VideoEssay/Intents/Explainer.md`, a voice run → `Voice.md`, else `Full.md`), and `--intent` naming another is refused with exit 2. The intent's `## Evals` switch-offs (`  - disabled: <id>, <id> — <reason>`) are applied, and each one is written to the receipt's `opt_outs` as `intent-switch-off` with `<intent path>: <reason>`. `check_set.version` is always the sha over the full set.
+- `--type <ID>` names the video type the render is, a row of the closed list (`LIFEOS/USER/BUSINESS/YouTubeVideoTypes.md`, parsed by `LIFEOS/TOOLS/Conveyor/Catalog.ts`). See § Video types.
 - `--narration <file>` gives a bare video's narration text to `script-intent`; without it, the check reads the video's whisper (`base.en`) transcript.
 - `--destination handoff|send|publish|deploy|isa-close|none` is the receipt's destination class (default `handoff`).
 - `--composition <dir>` names the HyperFrames project the film was rendered from; `type-rendered` opens its `index.html` the same way it opens a VideoEssay stage. The seam's `render --eval` passes it, so HyperFrames intents no longer switch `type-rendered` off. It is accepted only when the newest render row for these bytes names that project and the project still hashes to the digest the row recorded; otherwise the run is refused (`ProvenanceRefused`, exit 2) before anything is measured. A project file newer than the video means the project is not the one the film came from, and the check is unavailable.
 - `--no-memo` skips the memo but still takes Verify's results when `Out/verify.json` binds these bytes. `--fresh` (`runVideoEval({ fresh: true })`) reads no memo, writes none, and uses no stored result of any kind (`Out/verify.json`, Verify's `Out/pii.json`): every check re-measures the bytes, and the receipt's profile says `mode:fresh`. `--json` prints the report.
+
+## Video types: each type's own suite
+
+Every video is one type from the closed list, and the type is known before anything is measured: `--type <ID>`, or, with none given, the one catalog row whose Route is the intent (VideoEssay Voice, Explainer and Full, the HyperFrames intents and StoryFilm each make one type; the camera routes all evaluate under `ExportReliably.md`, so they pass `--type`). An intent several rows share, or none names, runs untyped, and the line says so.
+
+- The type's suite is every `[check: <id>]` its must-haves bind in the catalog. Those checks always run: an intent whose switch-offs, declared or implied, cover one is refused (`TypeRefused`, exit 2, no receipt), and so is a type that is unknown, retired, or made by another pipeline than the intent's.
+- Six checks are type-only (`typeOnly`, dimension `type`, `skills/Assay/Tools/VideoTypeChecks.ts`) and run only when the type binds them or `--check` names them: `name-tags` (the host's name from `NameTags.json` and one steady second name in the lower band, tesseract), `two-up` (a face centred in each half, Apple Vision), `vertical-short`, `captions-burned` (white caption ink in the caption band, words changing through the clip), `face-centered` and `halo-card` ("written by me" in the bottom-right corner). Each was bound only after it passed a real past video of its type and failed a fixture missing its must-have (ISA `20261211-video-system-unify`, evidence/type-proofs.md).
+- The receipt's profile carries `video-type:<ID>`. `ProofReceipt.releaseAdmission`, the one rule `Deliver.ts` and `YouTubeUpload.ts` share, recomputes the suite from the catalog as it reads now and refuses a video receipt that names no type (UNCLASSIFIED), names an unknown or retired type, misses a bound check that ran and passed (an unearned judged flag is admitted), or carries a review-only type past a hand-off. Under `NODE_ENV=test` the gates read the catalog only from `LIFEOS_VIDEO_TYPES`; outside tests that variable is a gate env override and refuses. An install with no catalog has no type rule.
+- `bun LIFEOS/TOOLS/Conveyor/Catalog.ts coverage` prints every must-have of every type against the check, tested gate, human gate or named gap that covers it.
 
 ## Provenance: which pipeline made these bytes
 
@@ -82,6 +92,12 @@ Output: one line per check with its time and whether the memo served it, then th
 | `visual-judge-polish` | judge | the same panel on four full frames of capture beats (bare: four evenly spaced frames) |
 | `visual-judge-typography` | judge | the same panel on four full frames of text beats (bare: four evenly spaced frames): hierarchy, size, legibility, casing, line breaks |
 | `pii` | judge | VideoPiiGate finds nothing; findings are flags for review (Verify's `Out/pii.json` when Verify measured these bytes, so the upload runs once) |
+| `name-tags` | code (type-only) | the host's name and one other name read in the lower band on ≥ 80% of 10 frames through the content |
+| `two-up` | code (type-only) | one face centred in each half on ≥ 75% of 8 frames |
+| `vertical-short` | code (type-only) | portrait, no longer than 180 s |
+| `captions-burned` | code (type-only) | words in the caption band on ≥ 4 of 6 frames, ≥ 3 different lines |
+| `face-centered` | code (type-only) | on frames with a speaker, the face within 10% of the width from the middle on ≥ 80% of them |
+| `halo-card` | code (type-only) | "written by me" read bottom-right on ≥ 85% of 8 frames |
 
 ### `lip-sync`: every filmed mouth moves with the sound
 

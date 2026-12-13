@@ -278,6 +278,28 @@ Answer with JSON only: {"edits": [...]}`;
 
 export function isProtected(rel: string): boolean { return PROTECTED_NAMES.test(rel) || PROTECTED_DIRS.test(rel); }
 
+/**
+ * The install's allow list (public issue #3284): with `[micro_integrity] writable_prefixes` set, a doc is writable only
+ * when its config-root path (a USER doc reads `LIFEOS/USER/<rel>`) starts with one of the prefixes, exact and
+ * case-sensitive, and has no empty, `.` or `..` segment. Every other doc is treated as protected: the model still
+ * sees it and its proposed edit becomes a flag, never a write. null (unset) leaves every unprotected doc writable.
+ */
+export function writableUnder(label: string, prefixes: readonly string[] | null | undefined): boolean {
+  if (prefixes == null) return true;
+  if (label.split("/").some((s) => s === "" || s === "." || s === "..")) return false;
+  return prefixes.some((p) => p !== "" && label.startsWith(p));
+}
+
+/**
+ * The allow list the hook passes in. A config that loads gives its list (null when unset). A config that fails to load
+ * gives null, as before, unless its text names writable_prefixes: then the list was meant and could not be read, so
+ * nothing is writable rather than everything.
+ */
+export function writablePrefixesFromConfig(load: () => { microIntegrity?: { writablePrefixes?: string[] | null } }, configText: () => string | null): string[] | null {
+  try { return load().microIntegrity?.writablePrefixes ?? null; }
+  catch { return /writable_?prefixes/i.test(configText() ?? "") ? [] : null; }
+}
+
 /** The model call this hook makes: medium level (Sonnet), JSON, bounded, no transcript. */
 export function makeInfer(call: (o: { systemPrompt: string; userPrompt: string; level: "medium"; expectJson: true; timeout: number; persistSession: false; maxAttempts: 1 }) => Promise<{ success: boolean; parsed?: unknown; error?: string }>): Infer {
   return (systemPrompt, userPrompt) => call({ systemPrompt, userPrompt, level: "medium", expectJson: true, timeout: MODEL_TIMEOUT_MS, persistSession: false, maxAttempts: 1 });
@@ -286,6 +308,8 @@ export function makeInfer(call: (o: { systemPrompt: string; userPrompt: string; 
 export interface RunDeps {
   roots: Roots;
   stateDir: string;
+  /** The install's writable path prefixes (#3284); null or absent leaves every unprotected doc writable. */
+  writablePrefixes?: readonly string[] | null;
   infer: Infer;
   commit: Commit;
   now?: () => number;
@@ -374,11 +398,9 @@ export async function microIntegrity(session: string, calls: ToolCall[], deps: R
   let failure: string | null = null;
   const docInfo = (abs: string) => {
     const loc = locate(abs, deps.roots);
-    return loc ? {
-      ...loc,
-      label: loc.repo === deps.roots.user ? `LIFEOS/USER/${loc.rel}` : loc.rel,
-      protected: isProtected(loc.rel) || INSTRUCTION_DIRS.test(loc.rel),
-    } : null;
+    if (!loc) return null;
+    const label = loc.repo === deps.roots.user ? `LIFEOS/USER/${loc.rel}` : loc.rel;
+    return { ...loc, label, protected: isProtected(loc.rel) || INSTRUCTION_DIRS.test(loc.rel) || !writableUnder(label, deps.writablePrefixes) };
   };
   /** Write a doc only when it is unprotected Markdown, unchanged since read, and (on this run's first write) clean against HEAD. */
   const write = (abs: string, info: NonNullable<ReturnType<typeof docInfo>>, before: string, next: string): boolean => {

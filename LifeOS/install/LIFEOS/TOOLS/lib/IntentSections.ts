@@ -53,12 +53,14 @@ export interface ParsedIntent {
 /**
  * One `## Evals` bullet: the eval set an intent's output must pass besides the checks Assay compiles from its Ideal State
  * and Anti-criteria. `compiled` says the compiled checks are the whole set; `library: <name>` inherits a shared check
- * library (skills/Assay/Libraries/<name>.yaml, e.g. `library: video`); `suite: <name>` a suite under skills/Assay/Suites.
+ * library (skills/Assay/Libraries/<name>.yaml, e.g. `library: video`); `suite: <name>` a suite under skills/Assay/Suites;
+ * `climb: required` makes Proof require recorded Tournament rounds that end on the artifact (Assay ISA ISC-1481).
  * Anything else is `unknown`. Backticks around the entry and a trailing reason (` — why`) are allowed.
  */
 export type EvalRef =
   | { kind: 'compiled'; text: string }
   | { kind: 'library' | 'suite'; name: string; text: string }
+  | { kind: 'climb'; text: string }
   | { kind: 'unknown'; text: string };
 
 /** The entries of an `## Evals` section body, one per top-level bullet. Pure. */
@@ -68,6 +70,8 @@ export function parseEvals(body: string): EvalRef[] {
     const named = bare.match(/^(library|suite)\s*:\s*([A-Za-z0-9][\w./-]*?)(?=[\s,;:(—–]|$)/i);
     if (named) return { kind: named[1].toLowerCase() as 'library' | 'suite', name: named[2], text };
     if (/^compiled\b/i.test(bare)) return { kind: 'compiled', text };
+    // `climb: required`: the output ships only on a recorded cross-lab tournament climb (Assay ISA ISC-1481).
+    if (/^climb\s*:\s*required\s*(?:$|[—–(-])/i.test(bare)) return { kind: 'climb', text };
     return { kind: 'unknown', text };
   });
 }

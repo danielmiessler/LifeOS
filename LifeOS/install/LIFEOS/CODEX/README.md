@@ -33,7 +33,7 @@ bun LIFEOS/CODEX/SessionTitle.ts <thread-id> [name | --uppercase]
 
 ## How it behaves
 
-- The bridge fails open on its own faults and closed on decisions: a hook that crashes or times out is skipped, an explicit deny or block is passed on, and it never says "allow" by itself.
+- The bridge fails open on its own faults (except on PreToolUse and PermissionRequest, where it refuses the call if it cannot read `settings.json` or the payload, or if it crashes) and closed on decisions: a hook that crashes or times out is skipped, an explicit deny or block is passed on, and it never says "allow" by itself.
 - Codex's `apply_patch` edits are split into one write or edit per file so the install's file guards see them.
 - On every SessionStart the bridge starts a quiet, detached `Mount.ts --sync`, so `AGENTS.md` and the links are at most one session stale.
 - Mount never deletes. An older copy-based port is moved aside, never removed.

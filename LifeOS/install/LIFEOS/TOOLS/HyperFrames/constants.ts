@@ -9,14 +9,14 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 /** The HyperFrames CLI version every invocation runs (`bun x hyperframes@<this>`). */
-export const HYPERFRAMES_VERSION = "0.10.15";
+export const HYPERFRAMES_VERSION = "0.10.38";
 
 /**
  * GSAP, served to compositions from a local file so the compiler never inlines it from a CDN.
  * The hash pins the exact bytes of `gsap/dist/gsap.min.js` from the npm tarball.
  */
-export const GSAP_VERSION = "3.14.2";
-export const GSAP_SHA256 = "c174bfce53a729418d57a8ad8625e7247c793a22fef8e2851e3cfa3de9cd8280";
+export const GSAP_VERSION = "3.15.1";
+export const GSAP_SHA256 = "3d1bea374ab1b703cc5c4105358eec63c4465efdc573931dc116e34a0a190c1b";
 
 /** Where the seam keeps what it provisions (GSAP). Outside the repo: GSAP ships under its own licence. */
 export function seamCacheDir(): string {

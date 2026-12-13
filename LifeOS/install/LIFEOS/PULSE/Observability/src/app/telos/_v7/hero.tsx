@@ -37,7 +37,9 @@ interface HeroProps {
   isPersonalized?: boolean;
 }
 
-type MoodDimension = Telos["dimensions"][number];
+type TelosDimension = Telos["dimensions"][number];
+/** A dimension whose velocity is known; one with no history yet takes no part in the mood line. */
+type MoodDimension = TelosDimension & { velo: number };
 
 interface MoodDimensions {
   positive: MoodDimension;
@@ -53,7 +55,8 @@ function TraceText({ id, children, cls, showIds, onTrace }: TraceTextProps) {
   );
 }
 
-function pickMoodDimensions(dimensions: readonly MoodDimension[]): MoodDimensions | null {
+function pickMoodDimensions(all: readonly TelosDimension[]): MoodDimensions | null {
+  const dimensions = all.filter((d): d is MoodDimension => d.velo !== null);
   if (dimensions.length < 3) {
     // Fewer than three dimensions cannot support a climbing/steady/drifting trio.
     return null;
@@ -79,7 +82,7 @@ function pickMoodDimensions(dimensions: readonly MoodDimension[]): MoodDimension
   return { positive, flat, negative };
 }
 
-function buildMoodLine(dimensions: readonly MoodDimension[]): string | null {
+function buildMoodLine(dimensions: readonly TelosDimension[]): string | null {
   const moodDimensions = pickMoodDimensions(dimensions);
   return moodDimensions
     ? `${moodDimensions.positive.label.toLowerCase()} climbing. ${moodDimensions.flat.label.toLowerCase()} steady. ${moodDimensions.negative.label.toLowerCase()} drifting.`

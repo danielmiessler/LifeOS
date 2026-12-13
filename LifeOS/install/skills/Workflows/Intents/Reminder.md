@@ -1,6 +1,8 @@
 # Reminder
 
-Turn "remind me to X on <date>", "follow up on", "check back on" into a one-shot workflow that texts the principal at that time.
+Turn "remind me to X on <date>", "put X on my to-do list", "add X to my list", "follow up on", "check back on" into a one-shot workflow that texts the principal at that time.
+
+The follow-up workflow is the to-do list: Pulse Today's To do card and the Today column of Line of sight read only `followup-*` definitions, so a to-do kept anywhere else (a Matter, a work issue, a note) never reaches the list he looks at. A to-do with a day also goes on his calendar (the Calendar skill), in addition to the workflow, never instead of it.
 
 ## Ideal State
 
@@ -15,6 +17,7 @@ Turn "remind me to X on <date>", "follow up on", "check back on" into a one-shot
 ## Anti-criteria
 
 - A reminder, a follow-up or any scheduled or recurring work is never only a work-repo issue or task-list row: either may link to the workflow but never replaces it.
+- A to-do is never only a Matter or only a calendar event: Pulse's to-do list reads neither.
 - Never a live `workflow run` of a reminder: it texts now; the run is `--dry-run` only.
 - A reminder never uses `--class ops`: an ops text can be held (and a held text is never sent later) or reworded.
 - The principal is never reported reminded on assumption: a `Vigil notification held` or `failed` row for its key, or a step outcome of `not-sent-shadow`, means the principal was not reminded, and that is said.

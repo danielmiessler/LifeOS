@@ -16,6 +16,7 @@
 // No LLM call, no API change, no hardcoded user content. Same input ⇒
 // same output. Returns null on fixture installs and structurally-empty TELOS.
 
+import { goalState } from "./glow";
 import {
   measuredDims,
   type Telos, type Dimension, type Goal, type Challenge, type Problem,
@@ -83,14 +84,15 @@ function weakChains(telos: Telos): Problem[] {
 
 function stalledGoals(telos: Telos): Goal[] {
   return telos.goals
+    .filter((g) => goalState(g.title) === "active")
     .filter((g) => g.pct >= 20 && (g.delta === 0 || g.delta === null))
     .sort((a, b) => b.pct - a.pct);
 }
 
 function driftRiskGoals(telos: Telos): Goal[] {
-  // Goals with no implementing strategy.
+  // Active goals with no implementing strategy: a dropped or achieved goal needs no path forward (public issue #3191).
   const implementedGoalIds = new Set(telos.strategies.flatMap((s) => s.implements));
-  return telos.goals.filter((g) => !implementedGoalIds.has(g.id));
+  return telos.goals.filter((g) => goalState(g.title) === "active" && !implementedGoalIds.has(g.id));
 }
 
 function topMovingGoals(telos: Telos, n = 2): Goal[] {
@@ -101,10 +103,11 @@ function topMovingGoals(telos: Telos, n = 2): Goal[] {
 }
 
 function climbingDimensions(telos: Telos): Dimension[] {
-  return telos.dimensions.filter((d) => d.velo > 0.15).sort((a, b) => b.velo - a.velo);
+  // An unknown velocity (no history yet) is neither climbing nor drifting.
+  return telos.dimensions.filter((d): d is Dimension & { velo: number } => d.velo !== null && d.velo > 0.15).sort((a, b) => b.velo - a.velo);
 }
 function driftingDimensions(telos: Telos): Dimension[] {
-  return telos.dimensions.filter((d) => d.velo < -0.15).sort((a, b) => a.velo - b.velo);
+  return telos.dimensions.filter((d): d is Dimension & { velo: number } => d.velo !== null && d.velo < -0.15).sort((a, b) => a.velo - b.velo);
 }
 
 // ── Paragraph builders ────────────────────────────────────────────

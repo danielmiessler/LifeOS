@@ -4,7 +4,10 @@
  * the DA avatar bleeding off the right, dark authored ground. Rendered as a HyperFrames snapshot through the
  * shared seam (Compose.ts renderThumbnail).
  *
- *   bun Thumbnail.ts --run <slug|dir> [--bg <image>] [--verify]
+ *   bun Thumbnail.ts --run <slug|dir> [--bg <image>] [--avatar <image> --label <NAME>] [--verify]
+ *
+ * --avatar and --label put the narrator on the thumbnail when it is not the DA: a Voice run read by the author (his
+ * recording or his clone) shows the author's own portrait and name, cut out the same way.
  *
  * Title lines come from Script.json `thumbnail: { white: [...], accent: [...] }`. A background plate (an explainer's post
  * header image) comes from --bg or Script.json `thumbnail.background` (absolute, or relative to the run dir)
@@ -82,9 +85,11 @@ if (import.meta.main) {
   const script = loadScript(dir) as ReturnType<typeof loadScript> & { thumbnail?: { white?: string[]; accent?: string[]; background?: string } };
   // Its own project dir: the essay project owns runs/<slug>/index.html.
   const stage = ensureDir(join(publicDir(), "runs", script.slug, "thumbnail"));
-  const avatar = avatarPath();
+  const avatarArg = argValue(argv, "--avatar"), labelArg = argValue(argv, "--label");
+  invariant(!avatarArg === !labelArg, "--avatar and --label go together: the narrator's portrait and name");
+  const avatar = avatarArg ?? avatarPath();
   invariant(existsSync(avatar), `avatar missing at ${avatar}`);
-  copyFileSync(await ensureAvatarCut(), join(stage, "avatar-cut.png"));
+  copyFileSync(await ensureAvatarCut(avatar, avatarArg ? "narrator-cut-" + Bun.hash(avatar).toString(16) + ".png" : "avatar-cut.png"), join(stage, "avatar-cut.png"));
   const bg = backgroundPath(dir, script, argValue(argv, "--bg"));
   invariant(!bg || existsSync(bg), `background image missing at ${bg}`);
   // The seam renders only what is local to the project: the plate is converted to a JPEG beside the avatar.
@@ -92,7 +97,7 @@ if (import.meta.main) {
   if (bg) await sh(["magick", bg, "-resize", "1920x1080^", "-blur", "0x18", "-quality", "90", join(stage, "background.jpg")]);
   const da = loadLifeosConfig().da;
   const palette = loadPalette();
-  const props: ThumbnailProps = { ...titleLines(script), accentColor: palette.accent, ground: palette.darkInk.ground, ink: palette.darkInk.ink, daLabel: (da.displayName ?? da.name).toUpperCase(), ...(bg ? { background: "background.jpg" } : {}) };
+  const props: ThumbnailProps = { ...titleLines(script), accentColor: palette.accent, ground: palette.darkInk.ground, ink: palette.darkInk.ink, daLabel: (labelArg ?? da.displayName ?? da.name).toUpperCase(), ...(bg ? { background: "background.jpg" } : {}) };
   ensureDir(paths.out);
   await renderThumbnail(stage, props, paths.thumbnail);
   const proof = paths.thumbnail.replace(/\.png$/, "-320.png");

@@ -2,7 +2,7 @@
 name: f
 description: Two meanings by position. A message that is only "f", "f on" or "f off" (or "/f") is fast mode for this session, through the built-in /fast. "f" as one of a request's shortcut words ("uc ut p3 f") sends the work to the fleet. "ff" and "fff" stay parallel levels 2 and 3.
 argument-hint: "[on|off]"
-version: 4.1.0.2
+version: 4.1.2.1
 ---
 
 # f — Fast mode, or send to the fleet
@@ -21,11 +21,12 @@ When `f` is one of several shortcut or request words (`uc ut p3 f`, `f fix the f
 
 **What goes where** (mechanics: `LIFEOS/DOCUMENTATION/Fleet/FleetSystem.md`):
 
-- **Codex and Claude Code worker runs** (sol, astra, opus, sonnet builds and audits): `bun LIFEOS/TOOLS/Worker.ts <lane> --host auto --cwd <task folder>`, one task folder per part, so the lease spreads them across machines. The Google lanes (neon, carbon, argon) refuse `--host` because their key never leaves this Mac, so they run here.
+- **Codex and Claude Code worker runs** (astra, opus, sonnet builds and audits; sol only when {{PRINCIPAL_NAME}} names it): `bun LIFEOS/TOOLS/Worker.ts <lane> --host auto --cwd <task folder>`, one task folder per part, so the lease spreads them across machines. The Google lanes (neon, carbon) refuse `--host` because their key never leaves this Mac, so they run here. Gemini 4 Argon is retired.
 - **Batch jobs** (many independent units of one command): the Fleet job loop (`bun LIFEOS/FLEET/Fleet.ts`), one unit per item.
+- **A heavy command in a project checkout** (a test suite, a build, a scan): `bun LIFEOS/TOOLS/MachineLoad.ts heavy --fleet -- <command>`, which copies the checkout minus everything git ignores and every credential-named file, runs it in the box sandbox and streams the output and exit code back (Fleet ISA F30). Since 2026-12-13 `heavy` does this by default, whatever the load (Fleet ISA ISC-1545); `--fleet` is still accepted.
 - **One isolated command**: `fleet skiff run`, a throwaway VM struck afterwards.
 - **Page checks in a browser**: `Viewport.ts <verb> --host fleet`, headless on a free machine's own Chrome for Testing, so the test window here stays free.
-- **Stays here**: anything that needs the private trees, secrets, this Mac's signed-in sessions, the Interceptor test window's compositor (`--pixel` captures), or a local-only server the fleet can't reach.
+- **Stays here**: anything that needs the USER tree or the private trees beyond a system-tree `bun test` (which `heavy` may send, Fleet ISA ISC-1506), secrets, this Mac's signed-in sessions, the Interceptor test window's compositor (`--pixel` captures), or a local-only server the fleet can't reach.
 
 When `fleet check` shows no machine that qualifies, the work runs here and the answer says so with the refusal's reason; it never waits on the fleet.
 

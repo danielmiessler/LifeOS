@@ -1,5 +1,5 @@
 ---
-version: 1.0.25.8
+version: 1.0.25.9
 last_updated: 2026-11-10T12:00:00.000Z
 last_updated_by: da
 convention: lifeos-freshness-v1
@@ -140,7 +140,7 @@ principal_stated_goal_locked: 2026-05-12T17:23:56Z            # ISO-8601 timesta
 
 | # | Signal | Pattern |
 |---|--------|---------|
-| 1 | Named metric + threshold | quantitative target ("p95 < 200ms", "70k subscribers") |
+| 1 | Named metric + threshold | quantitative target ("p95 < 200ms", "10,000 signups") |
 | 2 | Explicit outcome assertion | "I want X" / "achieve X" / "do this" |
 | 3 | Completion condition | "until X" / "such that X" |
 | 4 | Structural/design directive | explicit verb-object on the system ("absorb", "replace", "unify") |
@@ -507,7 +507,7 @@ The score is the weighted mean times `0.5 + 0.5 × min(coverage, precision)`, so
 
 **Cheapest first.** The score above is code and costs nothing. `score --judge` adds the Assay judgment-layer pass (caller `isa-thoroughness`): whether the criteria test what the ladder promises, whether any part contradicts another, and whether a stranger could build the right thing from the ISA alone. It runs only when the code checks found a ladder and criteria, and it stays in shadow, reported beside the score and never changing it, until `Assay.ts report --caller isa-thoroughness` shows agreement.
 
-**What a low score sets off.** Discuss `deepen` takes the gap list as its frontier and answers what the record can before asking: the code and repo, `Skill("Cortex")` recall of prior sessions, a search of the principal's published writing for their own positions where the install has one, Errata complaints about the project, and the deploy state. Only what lives in the principal's head reaches them, in one round, direction and taste questions asked open and fact-shaped ones led by my recommendation. Development's Build runs `IsaThorough.ts gate <isa>` before its first edit: a project or system ISA below the bar stops Build until the round runs or a `discuss skipped` Decisions row dated that day is logged. The weekly `isa-thoroughness-weekly` workflow scores every active project ISA and writes one Replay event naming the thin ones, which Vigil routes. `score --write` stamps the frontmatter `thoroughness:` key (`"7.8/10 (bar 7.0, 2026-10-29)"`) and nothing else.
+**What a low score sets off.** Discuss `deepen` takes the gap list as its frontier and answers what the record can before asking: the code and repo, `Skill("Cortex")` recall of prior sessions, a search of the principal's published writing for their own positions where the install has one, Errata complaints about the project, and the deploy state. Only what lives in the principal's head reaches them, in one round, direction and taste questions asked open and fact-shaped ones led by my recommendation. Development's Build runs `IsaThorough.ts gate <isa>` before its first edit: a project or system ISA below the bar stops Build until the round runs or a `discuss skipped` Decisions row dated that day is logged. `score --write` stamps the frontmatter `thoroughness:` key (`"7.8/10 (bar 7.0, 2026-10-29)"`) and nothing else.
 
 ### Feature blocks (v2.16.0) — the exact shape
 
@@ -602,7 +602,7 @@ teardown: bun scripts/stop-dev.ts
 
 **Required-when.** Project ISAs for software a person drives: a site, an app, a CLI or TUI, an API, a desktop or mobile app. Task ISAs omit it. A project ISA with no surface a person drives (a library, or non-software work such as a course, an event or a content plan) still carries the section as the single line `None — <reason>`, which is what `IsaCheck.ts conform` requires on every project ISA (public issue #2758, @jeroensangers). New project ISAs carry it from scaffold; existing ones gain it the next time Build or Checkup touches them, and none is gated retroactively.
 
-**What reads it today.** Agents do: a Development builder or verifier, or any agent asked to test the app as a user, starts from this block and the `Reach:` lines. No parser reads it yet, so nothing about it changes how Test Strategy rows run. Bunker's reader, rows that run against a chosen target, and an `unreachable` row status (a moved entry point reported apart from a failed assertion) are follow-ups.
+**What reads it today.** Agents do: a Development builder or verifier, or any agent asked to test the app as a user, starts from this block and the `Reach:` lines. `parseHarness()` in `LIFEOS/TOOLS/lib/IsaTemplate.ts` returns the parsed fields and a map of each `F<n>` to its `Reach:` entries, and `IsaCheck.ts conform` warns (never fails) when the yaml does not parse, naming the line, or lacks one of `surface`, `targets`, `doctor`, `drive`, `isolation`, `evidence` (public issue #3258). Nothing about it changes how Test Strategy rows run yet. Bunker's reader, rows that run against a chosen target, and an `unreachable` row status (a moved entry point reported apart from a failed assertion) are follow-ups.
 
 ### `## Extraction` + the extraction manifest (NEW v2.22.0 — the extraction redesign, 2026-08-17)
 

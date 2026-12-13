@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.4.3
+ * @version 1.0.4.4
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -47,6 +47,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 
 import { existsSync, readFileSync, writeFileSync, readdirSync, statSync, mkdirSync, appendFileSync } from "fs";
 import { getDAName } from "../../hooks/lib/identity"
+import { focusLine, readGraph } from "./TelosLinks";
 
 import { isAbsolute, join } from "path";
 import { loadWorkConfig } from "../../hooks/lib/work-config";
@@ -605,9 +606,9 @@ export function parseActiveGoalsFrom(content: string): TelosGoal[] {
 
 
 /**
- * ble-last-audit.json tracks the carrier (ISA 20261110-al-changes ISC-10).
- * The manual date is one input to passEvidence, which also reads records from
- * /a, /al and /ctx so passes that skip the manual stamp still count.
+ * ble-last-audit.json tracks the carrier. Its manual date is one input to passEvidence, which also reads the
+ * records an agent-text audit leaves (the weekly ble-sweep report, the /ctx and /di report), so a pass that skips the
+ * manual stamp still counts. Run ISA 20261210-ble-sweep ISC-5.
  */
 export interface BleAuditState {
   /** A pass that left no record, stamped by hand with `--stamp-ble` (YYYY-MM-DD). */
@@ -653,25 +654,21 @@ export function recordDay(text: string, mtimeMs: number): string {
 }
 
 /**
- * Every record under a MEMORY dir that a subtraction pass ran: Simplify's stage records (`WORK/<slug>/simplify/*.md`,
- * which /a, /al and /ctx write through Simplify Survey), the ContextLoad report (`STATE/context-load/REPORT.md`, /ctx
- * and /di), and a `--stamp-ble` date for a pass that left neither. Read-only; an unreadable record is skipped.
+ * Every record under a MEMORY dir that an agent-text subtraction pass ran: the ble-sweep reports
+ * (`STATE/ble-sweep/<date>.md`, one per sweep run), the ContextLoad report (`STATE/context-load/REPORT.md`, /ctx
+ * and /di), and a `--stamp-ble` date for a pass that left neither. A Simplify record is not one: a survey of any
+ * subject reset this clock while no agent text had been audited for a month (ISA 20261210-ble-sweep ISC-5).
+ * Read-only; an unreadable record is skipped.
  */
 export function passEvidence(memoryDir: string, state: BleAuditState | null): PassEvidence[] {
   const out: PassEvidence[] = [];
   const add = (path: string, source: string) => {
     try { out.push({ date: recordDay(readFileSync(path, "utf8"), statSync(path).mtimeMs), source }); } catch { /* unreadable: not evidence */ }
   };
-  const work = join(memoryDir, "WORK");
-  let slugs: string[] = [];
-  try { slugs = readdirSync(work); } catch { /* no WORK dir */ }
-  for (const slug of slugs) {
-    const dir = join(work, slug, "simplify");
-    if (!existsSync(dir)) continue;
-    let names: string[] = [];
-    try { names = readdirSync(dir).filter((n) => n.endsWith(".md")); } catch { continue; }
-    for (const n of names) add(join(dir, n), `simplify: WORK/${slug}/simplify/${n}`);
-  }
+  const sweeps = join(memoryDir, "STATE", "ble-sweep");
+  let names: string[] = [];
+  try { names = readdirSync(sweeps).filter((n) => /^20\d{2}-\d{2}-\d{2}\.md$/.test(n)); } catch { /* no sweep yet */ }
+  for (const n of names) add(join(sweeps, n), `ble-sweep: STATE/ble-sweep/${n}`);
   const report = join(memoryDir, "STATE", "context-load", "REPORT.md");
   if (existsSync(report)) add(report, "context-load: STATE/context-load/REPORT.md");
   if (state?.date && ISO_DAY.test(state.date)) out.push({ date: state.date.match(ISO_DAY)![1]!, source: `stamp: ble-last-audit.json (${state.stamped_by ?? "--stamp-ble"})` });
@@ -739,7 +736,7 @@ function bleStatus(): BleStatus {
   return bleStatusFrom(latestPass(passEvidence(join(LIFEOS_DIR, "MEMORY"), s)), { current: carrier, previous: s?.previous_carrier ?? null, since: s?.carrier_since ?? null });
 }
 
-// Records a pass that left no Simplify or ContextLoad record (a chat-only BLE audit). One source among several now,
+// Records a pass that left no ble-sweep or ContextLoad record (a chat-only BLE audit). One source among several now,
 // so it no longer needs the carrier to resolve.
 function stampBleAudit(): void {
   const date = localDay(Date.now());
@@ -776,6 +773,14 @@ export function openLoopsSection(now = Date.now(), path = OPEN_LOOPS): string[] 
   }
 }
 
+/** Goal ids no open issue is tagged `goal:<id>` for. Whole-id match: `goal:G10` is not work on G1 (public issue #3219). Pure. */
+export function goalsWithoutWork(goals: Array<{ id: string }>, haystack: string): string[] {
+  const text = haystack.toLowerCase();
+  return goals
+    .filter((g) => !new RegExp(`goal:${g.id.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![0-9])`).test(text))
+    .map((g) => g.id);
+}
+
 async function writeWorkDigest(
   repo: string,
   openIssues: Array<{ number: number; title: string; labels: string[]; updatedAt: string }>,
@@ -802,12 +807,14 @@ async function writeWorkDigest(
 
   const goals = parseActiveGoals();
   const haystack = openIssues.map((i) => `${i.title} ${i.labels.join(" ")}`).join("\n").toLowerCase();
-  const goalsNoWork = goals.filter((g) => !haystack.includes(`goal:${g.id.toLowerCase()}`)).map((g) => g.id);
+  const goalsNoWork = goalsWithoutWork(goals, haystack);
   const staleProjects: string[] = [];
   for (const row of parseProjectsMd()) {
     const age = await lastCommitAgeDays(row.pathLocal);
     if (age !== null && age >= 14) staleProjects.push(`${row.name} (${age}d)`);
   }
+  // The TELOS links focus check (LIFEOS/DOCUMENTATION/Telos/TelosLinks.md): what serves nothing, and what nothing serves.
+  const telosFocus = (() => { try { return focusLine(readGraph()); } catch (e) { return `unreadable (${(e as Error).message})`; } })();
   const ble = bleStatus();
   const bleLine = ble.overdue ? `BLE subtraction pass DUE — ${ble.reason}` : `BLE subtraction pass: ${ble.reason}`;
 
@@ -824,6 +831,7 @@ async function writeWorkDigest(
     "",
     "## Attention (state, not tasks)",
     `- Goals with no open work: ${goalsNoWork.length ? goalsNoWork.join(", ") : "none"}`,
+    ...(telosFocus ? [`- TELOS focus: ${telosFocus}`] : []),
     `- Projects with no commits in 14d+: ${staleProjects.length ? staleProjects.slice(0, 8).join(", ") + (staleProjects.length > 8 ? ` +${staleProjects.length - 8} more` : "") : "none"}`,
     `- ${bleLine}`,
     "",
@@ -840,6 +848,7 @@ async function writeWorkDigest(
     overdue: overdue.slice(0, 10).map((i) => ({ number: i.number, title: i.title })),
     stale_p1: staleP1.slice(0, 20),
     goals_without_work: goalsNoWork,
+    telos_focus: telosFocus,
     stale_projects: staleProjects,
     ble,
   }, null, 2));

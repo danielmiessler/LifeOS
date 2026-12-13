@@ -15,6 +15,7 @@ import { getClaudeDir } from "../TOOLS/Paths";
 import { invariant } from "../TOOLS/Invariant";
 import { CROSS_VENDOR, CURRENT, resolveCarrierId, type ClaudeTier } from "../TOOLS/models";
 import { roster, type AgentRoute } from "../ROUTER/Router";
+import { modelOn } from "../TOOLS/lib/AgentModelMoves";
 import { readOutputLines, type OutputLine } from "../TOOLS/lib/OutputLedger";
 import { addLabel, readLabels, type Label, type LabelInput } from "../TOOLS/lib/LabelStore";
 import { draftFalsePassForErratum } from "../TOOLS/FalsePassDraft";
@@ -139,13 +140,14 @@ function clip80(text: unknown): string | null {
 
 /**
  * Model an Agent dispatch ran on. Observe-only: reads the call and the roster, never alters either.
- * A codex-lane agent works in its codex child, so its lane wins over any wrapper override; a fork
+ * A codex-lane agent works in its codex child, so its lane wins over any wrapper override, and it reads the model its slot
+ * held when the call was made (the call carries no model of the codex child, so the date decides; Router R468); a fork
  * always runs on the parent model (Agent tool contract). Anything unresolvable is null, never the carrier.
  */
-function agentModel(input: any, route: AgentRoute | undefined, carrier: string | null): string | null {
+function agentModel(input: any, route: AgentRoute | undefined, carrier: string | null, atMs: number): string | null {
   const agent = typeof input?.subagent_type === "string" && input.subagent_type ? input.subagent_type : "general-purpose";
   if (agent === "fork") return carrier;
-  if (route?.runtime === "codex") return route.model;
+  if (route?.runtime === "codex") return modelOn(route.agent, route.model, atMs);
   if (typeof input?.model === "string" && input.model) {
     const explicit = resolveCarrierId(input.model);
     if (explicit) return explicit;
@@ -177,7 +179,7 @@ function collectDispatches(lines: string[], from: number, end: number, agentsDir
       // "Task" is the Agent tool's name in older transcripts.
       if (b.name === "Agent" || b.name === "Task") {
         const agent = typeof input.subagent_type === "string" && input.subagent_type ? input.subagent_type : "general-purpose";
-        const model = agentModel(input, agent === "fork" ? undefined : routeFor(agent), carrier);
+        const model = agentModel(input, agent === "fork" ? undefined : routeFor(agent), carrier, typeof e.timestamp === "string" ? Date.parse(e.timestamp) : NaN);
         out.push({ agent, model, vendor: vendorOf(model), description: clip80(input.description) ?? clip80(input.prompt) });
       } else if (b.name === "Bash" && typeof input.command === "string") {
         const task = clip80(input.command.match(HEREDOC_RE)?.[2]);

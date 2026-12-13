@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { MIND_VENDOR, readMinds, type Minds } from "../../ROUTER/Minds";
 import { readSessionShape } from "../../ROUTER/Shape";
 import { invariant } from "../../TOOLS/Invariant";
 import { obfuscation } from "../../TOOLS/Obfuscate";
@@ -11,6 +12,10 @@ import { GLYPHS } from "../Glyphs";
 import { mtime, readText } from "../Cache";
 import { docsStatePath, type State } from "../State";
 import { doctrineDir, doctrinePath, doctrineView, readDoctrine, type DoctrineView } from "../../TOOLS/DoctrineMark";
+import { isMuted, isOn, speechStanding, type SpeechStanding } from "../../TOOLS/VoiceMode";
+import { phoneCallActive } from "../../RELAY/bridge/call-active";
+import { getNotificationChannel } from "../../../hooks/lib/notification-channel";
+import { readSync, syncDir, syncPath, syncView, type SyncView } from "../../TOOLS/lib/IsaSync";
 
 /**
  * Every mode chip is its own tag: a solid background in a hue no other chip and no SESSION text uses
@@ -31,7 +36,12 @@ const PARALLEL: Record<1 | 2 | 3, Tone> = {
   3: { bg: [16, 185, 129], fg: [2, 44, 34] },
 };
 const FAST: Tone = { bg: [180, 83, 9], fg: [254, 243, 199] };
-const VOICE: Tone = { bg: [190, 18, 60], fg: [255, 228, 230] };
+/** The speech chip (Router ISA R477), drawn only while voice mode is on or the voice is silenced; a session that answers in text draws none. */
+const SPEECH: Partial<Record<SpeechStanding, Tone & { icon: string; text: string }>> = {
+  always: { bg: [190, 18, 60], fg: [255, 228, 230], icon: "🎤", text: "VOICE" },
+  muted: { bg: [127, 29, 29], fg: [254, 226, 226], icon: "🔇", text: "MUTED" },
+  call: { bg: [120, 53, 15], fg: [254, 243, 199], icon: "📞", text: "SILENT ON CALL" },
+};
 const GHOST: Tone = { bg: [71, 85, 105], fg: [226, 232, 240] };
 /** Fleet ISA ISC-1124: the FLEET chip, a deep blue no other chip uses; the Fleet area marks this session's machines in it (ISC-1126). */
 export const FLEET_TONE: Tone = { bg: [30, 64, 175], fg: [219, 234, 254] };
@@ -42,6 +52,31 @@ const FLEET_MARK = String.fromCodePoint(0x1f5a5, 0xfe0f);
  * routing card is never missed and no hue fights the chip's own glyph. A mode's chip text carries a plain glyph, never an emoji, for the same reason.
  */
 const MODE: Tone = { bg: [226, 232, 240], fg: [15, 23, 42] };
+/** Router ISA F46 (R435): the thinking-skills chip, a magenta no other chip uses. */
+const THINKING: Tone = { bg: [134, 25, 143], fg: [250, 232, 255] };
+type RGB = [number, number, number];
+/**
+ * Router ISA R452: each second mind wears its maker's brand. Anthropic is Claude's clay with Anthropic's near-black ink; OpenAI is its own black on white; Google is the
+ * Gemini sparkle's blue-to-violet-to-rose gradient, laid across the tag one cell at a time; xAI is its own white on black (R505).
+ */
+export const MIND_BRAND: Record<"anthropic" | "openai" | "google" | "xai", { stops: RGB[]; fg: RGB }> = {
+  anthropic: { stops: [[217, 119, 87]], fg: [20, 20, 19] },
+  openai: { stops: [[255, 255, 255]], fg: [0, 0, 0] },
+  google: { stops: [[71, 150, 227], [145, 119, 199], [202, 102, 115]], fg: [255, 255, 255] },
+  xai: { stops: [[0, 0, 0]], fg: [255, 255, 255] },
+};
+/** The colour at t (0..1) along a run of stops. */
+function stopAt(stops: RGB[], t: number): RGB {
+  if (stops.length === 1) return stops[0];
+  const x = Math.max(0, Math.min(1, t)) * (stops.length - 1), i = Math.min(stops.length - 2, Math.floor(x)), f = x - i;
+  return stops[i].map((c, k) => Math.round(c + (stops[i + 1][k] - c) * f)) as RGB;
+}
+/** A tag whose background runs through the stops cell by cell; one stop draws exactly as `tag` does. */
+const brandTag = (stops: RGB[], fg: RGB, text: string, short = false): string => {
+  if (stops.length === 1) return tag(stops[0], fg, text, short);
+  const cells = [...(short ? text : ` ${text} `)];
+  return ` ${cells.map((ch, i) => `\x1b[48;2;${stopAt(stops, cells.length === 1 ? 0 : i / (cells.length - 1)).join(";")}m\x1b[1;38;2;${fg.join(";")}m${ch}`).join("")}${RESET}`;
+};
 const DOCS_STATES = new Set(["running", "synced", "clean", "flag", "error"]);
 /** How long a finished docs result stays on the line. */
 const DOCS_TTL_MS = 15 * 60_000;
@@ -103,12 +138,38 @@ export function fleetChipText(f: FleetChip, short: boolean): string {
 }
 
 /**
+ * The thinking chip (Router ISA F46, R435): `✦ FirstPrinciples·Council +1` long, two names at most and then the rest counted; `✦3`, the count, short.
+ * Nothing recorded draws nothing.
+ */
+export function thinkingChip(skills: string[], short: boolean): string {
+  if (!skills.length) return "";
+  if (short) return tag(THINKING.bg, THINKING.fg, `✦${skills.length}`, true);
+  return tag(THINKING.bg, THINKING.fg, `✦ ${skills.slice(0, 2).join("·")}${skills.length > 2 ? ` +${skills.length - 2}` : ""}`);
+}
+
+/**
+ * The minds chips (R435, R452): one tag per model in its maker's brand colours, the first carrying `◈`. Long, each model in
+ * upper case (`◈ NEON`  `FABLE`), a running one followed by `…` and a failed one by `!`; short, each model's initial in its
+ * own colours, flush (`◈NF`). Nothing recorded draws nothing.
+ */
+export function mindsChip(minds: Minds["minds"], short: boolean): string {
+  if (!minds.length) return "";
+  const mark = { running: "…", ok: "", failed: "!" };
+  return minds.map((m, i) => {
+    const brand = MIND_BRAND[MIND_VENDOR[m.name]];
+    const name = short ? m.name[0] : `${m.name.toUpperCase()}${mark[m.state]}`;
+    const t = brandTag(brand.stops, brand.fg, i === 0 ? (short ? `◈${name}` : `◈ ${name}`) : name, short);
+    return short && i > 0 ? t.slice(1) : t;
+  }).join("");
+}
+
+/**
  * The tightest chip form, the last resort on a very narrow pane (ISC-1125): the short chips with no space between them,
  * since each is its own coloured tag, and FLEET as its mark alone.
  */
 export function tinyChips(m: ChipModes): string {
-  // The docs and doctrine marks are passing notes, so the tightest form leaves them out.
-  return modeChips({ ...m, docs: null, doctrine: null, ...(m.fleet ? { fleet: { machines: [], runs: 0, bare: true } } : {}) }, true).replace(/ (?=\x1b\[48;2;)/g, "");
+  // The docs and doctrine marks and the thinking and minds chips are passing notes, so the tightest form leaves them out.
+  return modeChips({ ...m, docs: null, doctrine: null, sync: null, thinking: [], minds: [], ...(m.fleet ? { fleet: { machines: [], runs: 0, bare: true } } : {}) }, true).replace(/ (?=\x1b\[48;2;)/g, "");
 }
 
 /** This session's FLEET chip: shown while the session asked for the fleet (Router R425) or has a live use row; null otherwise. */
@@ -117,9 +178,6 @@ export function fleetSessionChip(state: State, asked: boolean, obfuscate: boolea
   if (!rows.length && !asked) return null;
   return { machines: fleetMachines(rows, state.nowMs, obfuscate), runs: rows.length };
 }
-
-/** VoiceMode.ts names a session state file only for this id shape; anything else is off, as there. */
-const VOICE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
 /** The engine's own `/effort ultracode` rows say ultracode is on. The legacy session cache is shared; misses use the helper's pure transcript parser. */
 export function engineUltracode(state: State): boolean {
@@ -157,17 +215,23 @@ export function sessionModes(state: State): SessionModes {
 }
 
 /**
- * Voice mode is on for this session (VoiceMode.ts `isOn`): its per-session state file exists. One stat per render, no
- * read. The dir follows the statusline's own env and root, so a fixture never sees the live install.
+ * How this session speaks, from the facts the voice hook and the voice server act on, each through its own reader: the
+ * channel, the phone-call hold, the mute and voice mode. The paths follow the statusline's own env and root, so a
+ * fixture never sees the live install. A session with no id has no voice of its own, so it draws no chip.
  */
-export function voiceOn(state: State): boolean {
-  if (!state.sessionId || !VOICE_ID.test(state.sessionId)) return false;
-  const dir = state.env.LIFEOS_VOICE_MODE_DIR || join(state.root, "MEMORY", "STATE", "voice-mode");
-  return existsSync(join(dir, `${state.sessionId}.json`));
+export function speechState(state: State): SpeechStanding | null {
+  if (!state.sessionId) return null;
+  const at = (name: string): string => join(state.root, "MEMORY", "STATE", name);
+  return speechStanding({
+    desktop: getNotificationChannel(state.env) === "desktop",
+    onCall: phoneCallActive(at("phone-call-active.json"), state.nowMs) !== null,
+    muted: isMuted(at("voice-mute.json")),
+    voiceMode: isOn(state.sessionId, state.env.LIFEOS_VOICE_MODE_DIR || at("voice-mode")),
+  });
 }
 
 export type DocsChip = { state: "running" | "synced" | "clean" | "flag" | "error"; n: number };
-export type ChipModes = { mode?: { chip: string; short: string } | null; ultracode: boolean; ultrathink?: boolean; parallel: number | null; fast?: boolean; voice?: boolean; ghost?: boolean; docs?: DocsChip | null; doctrine?: DoctrineView | null; fleet?: FleetChip | null };
+export type ChipModes = { mode?: { chip: string; short: string } | null; ultracode: boolean; ultrathink?: boolean; parallel: number | null; fast?: boolean; /** How the session speaks; a text session and null draw no chip. */ speech?: SpeechStanding | null; ghost?: boolean; docs?: DocsChip | null; doctrine?: DoctrineView | null; sync?: SyncView | null; fleet?: FleetChip | null; /** F46: the thinking skills this turn ran, in order. */ thinking?: string[]; /** F46: the second minds this turn used, with their state. */ minds?: Minds["minds"] };
 
 /**
  * This session's doctrine mark (LIFEOS/TOOLS/DoctrineMark.ts, ISA 20261025-doctrine-mark): one small JSON read per
@@ -188,6 +252,34 @@ export function doctrineChip(d: DoctrineView): string {
   // The startup characters the change added or cut, so growth is seen when it happens (2026-12-05).
   const size = n === 0 ? "" : ` ${n > 0 ? "+" : "-"}${abs < 1000 ? abs : (abs / 1000).toFixed(1).replace(/\.0$/, "") + "k"}`;
   return ` ${mark.color}${GLYPHS.doctrine.glyph} ${mark.glyph}${size}${RESET} `;
+}
+
+/**
+ * This session's ISA and repo sync (LIFEOS/TOOLS/lib/IsaSync.ts, written by IsaCodeSyncGate at every Stop): one small
+ * JSON read per render, folded by the module's own view.
+ */
+export function syncState(state: State): SyncView | null {
+  const path = syncPath(syncDir(state.root, state.env), state.sessionId);
+  return path ? syncView(readSync(path), state.nowMs) : null;
+}
+
+/**
+ * The sync marks, in the docs marks' style: the word ISA with a green check when the ISA tells the
+ * truth about this session's work, a red cross when it is owed, nothing when no ISA governs it (the word, since a glyph
+ * read as the docs page beside it); then a git branch with a
+ * green check when every commit is pushed and every file committed, or amber counts: `●N` files not committed, `↑N`
+ * commits not pushed. When git could not say (no upstream, an error) the branch is not drawn: unknown is never green.
+ */
+export function syncChip(v: SyncView): string {
+  const isaMark = v.isa === "owed" ? GLYPHS.cross : GLYPHS.check;
+  const isa = v.isa ? ` ${isaMark.color}ISA ${isaMark.glyph}${RESET}` : "";
+  let repo = "";
+  if (v.ahead !== null && v.dirty !== null) {
+    const clean = v.ahead === 0 && v.dirty === 0;
+    const counts = [v.dirty ? `●${v.dirty}` : "", v.ahead ? `↑${v.ahead}` : ""].filter(Boolean).join(" ");
+    repo = ` ${clean ? GLYPHS.check.color : GLYPHS.pen.color}${GLYPHS.repo.glyph} ${clean ? GLYPHS.check.glyph : counts}${RESET}`;
+  }
+  return isa || repo ? `${isa}${repo} ` : "";
 }
 
 /**
@@ -219,9 +311,9 @@ export function docsChip(d: DocsChip, _short: boolean): string {
 }
 
 /**
- * The mode chips, each with its leading space, in a fixed order: `⚡ULTRACODE 🧠 ULTRATHINK ⇶ P3 🖥 FLEET … ↯ FAST 🎤 VOICE 👻 OBFUSCATED`,
- * or `⚡UC 🧠 ⇶P3 ↯ 🎤 👻` in the short form (ULTRATHINK lasts one prompt, Router ISA F20, R211), then the docs chip (document and mark) when this session has a recent result. FAST is Claude Code's per-session fast mode (Router ISA F10, R142); VOICE is
- * this session's voice mode; the ghost shows while obfuscation (Obfuscate.ts: OBS running, or `ob`) hides the account emails.
+ * The mode chips, each with its leading space, in a fixed order: `⚡ULTRACODE 🧠 ULTRATHINK ⇶ P3 🖥 FLEET … ✦ SKILLS ◈ MINDS ↯ FAST 🎤 VOICE 👻 OBFUSCATED`,
+ * or `⚡UC 🧠 ⇶P3 ↯ 🎤 👻` in the short form (ULTRATHINK lasts one prompt, Router ISA F20, R211), then the docs chip (document and mark) when this session has a recent result. FAST is Claude Code's per-session fast mode (Router ISA F10, R142); the VOICE place
+ * is the speech chip (R477): VOICE, MUTED or SILENT ON CALL, and nothing for a session that answers in text; the ghost shows while obfuscation (Obfuscate.ts: OBS running, or `ob`) hides the account emails.
  */
 export function modeChips(m: ChipModes, short: boolean): string {
   // R394: the router mode leads, because it changes who does the work for every chip after it.
@@ -235,13 +327,22 @@ export function modeChips(m: ChipModes, short: boolean): string {
   const flTag = m.fleet ? fleetChipText(m.fleet, short) : "";
   // Short, it sits flush against the chip before it (as the brain does after ⚡UC), so every mode on still fits 22 columns (ISC-1125).
   const fl = short && flTag && (rm || uc || ut || p) ? flTag.slice(1) : flTag;
+  // F46: this turn's thinking skills and second minds, right after the fleet and before FAST. Short, each sits flush against the chip before it, as the fleet chip does.
+  const thTag = thinkingChip(m.thinking ?? [], short), miTag = mindsChip(m.minds ?? [], short);
+  const lead = rm || uc || ut || p || fl;
+  const th = short && thTag && lead ? thTag.slice(1) : thTag;
+  const mi = short && miTag && (lead || thTag) ? miTag.slice(1) : miTag;
   const fast = m.fast ? tag(FAST.bg, FAST.fg, `↯${short ? "" : " FAST"}`, short) : "";
-  const voice = m.voice ? tag(VOICE.bg, VOICE.fg, `🎤${short ? "" : " VOICE"}`, short) : "";
+  const sp = m.speech ? SPEECH[m.speech] : null;
+  const voice = sp ? tag(sp.bg, sp.fg, short ? sp.icon : `${sp.icon} ${sp.text}`, short) : "";
   const g = m.ghost ? tag(GHOST.bg, GHOST.fg, `👻${short ? "" : " OBFUSCATED"}`, short) : "";
   const docs = m.docs ? docsChip(m.docs, short) : "";
   // Each mark already ends on a space; the doctrine mark drops its lead space when it follows the docs mark.
   const doctrine = m.doctrine ? (docs ? doctrineChip(m.doctrine).slice(1) : doctrineChip(m.doctrine)) : "";
-  return rm + uc + ut + p + fl + fast + voice + g + docs + doctrine;
+  // The sync marks follow the other marks, and drop their lead space after one, as the doctrine mark does.
+  const syncText = m.sync ? syncChip(m.sync) : "";
+  const sync = syncText && (docs || doctrine) ? syncText.slice(1) : syncText;
+  return rm + uc + ut + p + fl + th + mi + fast + voice + g + docs + doctrine + sync;
 }
 
 /**
@@ -257,6 +358,17 @@ export function routerModeChip(state: State): { chip: string; short: string } | 
   } catch { return null; }
 }
 
+/**
+ * This session's thinking skills and second minds (Router ISA F46): one small JSON read per render through Minds.readMinds, the
+ * writer's own reader. The folder follows the statusline's env and root, so a fixture never sees the live install. Nothing
+ * recorded, a missing or torn file and an unsafe id all read as no chip.
+ */
+export function thinkingAndMinds(state: State): { thinking: string[]; minds: Minds["minds"] } {
+  if (!state.sessionId) return { thinking: [], minds: [] };
+  const { skills, minds } = readMinds(state.sessionId, state.env.LIFEOS_SESSION_MINDS_DIR || join(state.root, "MEMORY", "STATE", "session-minds"));
+  return { thinking: skills, minds };
+}
+
 /** Fills the chip text the header and SESSION rows draw: ultracode from the engine rows or the session-shape file, the rest from their own sources. */
 export function prepareUltracode(state: State): string {
   invariant(typeof state.ultracode === "string" && typeof state.ultracodeShort === "string", "ultracode chips must be text");
@@ -265,12 +377,14 @@ export function prepareUltracode(state: State): string {
   const on = modes.ultracode || engineUltracode(state);
   const ghost = obfuscation({ env: state.env, now: state.nowMs }).on;
   const chips: ChipModes = {
-    ultracode: on, ultrathink: modes.ultrathink === true, parallel: modes.parallel, fast: state.fastMode === true, voice: voiceOn(state),
+    ultracode: on, ultrathink: modes.ultrathink === true, parallel: modes.parallel, fast: state.fastMode === true, speech: speechState(state),
     ghost,
     fleet: fleetSessionChip(state, modes.fleet === true, ghost),
     mode: routerModeChip(state),
+    ...thinkingAndMinds(state),
     docs: docsState(state),
     doctrine: doctrineState(state),
+    sync: syncState(state),
   };
   state.ultracode = modeChips(chips, false);
   state.ultracodeShort = modeChips(chips, true);

@@ -3,6 +3,7 @@
  * It also counts bridge processes to detect orphan instances.
  */
 import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { FAILURE_TEXT } from "./session.ts";
 import { countBridges } from "../../TOOLS/RelayStatus.ts";
 
@@ -47,16 +48,59 @@ export function transition(wasFailing: boolean, found: string[]): HealthEvent | 
   return null;
 }
 
+/**
+ * The ref and dedup_key of one health event. transition() already sends one event per change of state, so each event
+ * gets its own key (the timestamp). The key follows the `<source>:<ref>:<state>` convention Pulse Today reads
+ * (isRecovery, PULSE ISC-1365): "recovered" marks the end of a break, so Today drops "Texting is broken" once the
+ * recovery after it lands. public PR #3159 (item 7), @photomohsen
+ */
+export function healthEventInput(e: HealthEvent, ts: string): { ref: "texting"; dedup_key: string } {
+  return { ref: "texting", dedup_key: `relay-health:texting:${e.severity === "high" ? "broken" : "recovered"}:${ts}` };
+}
+
 export async function writeHealthEvent(e: HealthEvent): Promise<void> {
   const { writeEvent } = await import("../../REPLAY/index.ts");
   const ts = new Date().toISOString();
-  // transition() already sends one event per change of state, so each event gets its own key.
   const r = writeEvent({
     id: randomUUID(), source: "relay-health", ts, kind: "infra", severity: e.severity,
-    title: e.title, summary: e.summary, ref: null, url: null, privacy_class: "personal",
-    dedup_key: `relay-health:${e.severity}:${ts}`,
+    title: e.title, summary: e.summary, url: null, privacy_class: "personal",
+    ...healthEventInput(e, ts),
   }) as { ok: boolean; refused?: string };
   if (!r.ok) throw new Error(`relay-health event refused: ${r.refused}`);
+}
+
+/** True when the newest relay-health event is a break. Events from any other source are ignored. */
+export function lastWasFailing(events: ReadonlyArray<{ source?: string; severity?: string; ts?: string }>): boolean {
+  let last: { severity?: string; ts: string } | null = null;
+  for (const e of events) if (e.source === "relay-health" && typeof e.ts === "string" && (!last || e.ts > last.ts)) last = { severity: e.severity, ts: e.ts };
+  return last?.severity === "high";
+}
+
+/**
+ * Whether the last bridge process left a break open, read from the newest relay-health event in the Vigil outbox and the
+ * Replay record (writeHealthEvent reaches the outbox always and the record under dual-write). A fix for a break usually
+ * lands with a bridge restart; without this the new process started as "not failing", its first good check sent
+ * nothing, and "Texting is broken" stayed the newest relay-health event. A store that cannot be read counts as not
+ * failing, the behaviour before. public PR #3159 (item 7), @photomohsen
+ */
+export async function readWasFailing(days = 30): Promise<boolean> {
+  const events: Array<{ source?: string; severity?: string; ts?: string }> = [];
+  try {
+    const { outboxPath } = await import("../../REPLAY/lib/legacyOutbox.ts");
+    const path = outboxPath();
+    if (existsSync(path)) for (const line of readFileSync(path, "utf8").split("\n")) {
+      if (!line.includes('"relay-health"')) continue;
+      try { events.push(JSON.parse(line)); } catch { /* a torn line is skipped */ }
+    }
+  } catch { /* outbox unreadable */ }
+  // The outbox gets every event the record gets, so the record is read only when the outbox holds no relay-health row
+  // (a quiet stretch longer than the outbox keeps).
+  if (events.length === 0) try {
+    const { scanEach } = await import("../../REPLAY/index.ts");
+    const fromDate = new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
+    scanEach({ streams: ["event"], fromDate }, (row) => { if (row.writer === "relay-health") events.push({ source: row.writer, severity: row.severity, ts: row.ts }); });
+  } catch { /* record unreadable */ }
+  return lastWasFailing(events);
 }
 
 export interface HealthDeps {
@@ -66,12 +110,17 @@ export interface HealthDeps {
   bridges: () => number;
   emit: (e: HealthEvent) => Promise<void>;
   log: (event: string, data?: Record<string, unknown>) => void;
+  /** The state the last process left; readWasFailing when omitted. A seed that throws starts as not failing. */
+  wasFailing?: () => Promise<boolean>;
 }
 
 /** Runs checks forever: the first `firstMs` after start (a restart is when things break), then every `everyMs`. */
 export function startHealthCheck(d: HealthDeps, firstMs = 2 * 60_000, everyMs = 60 * 60_000): { runOnce: () => Promise<string[]>; fail: (problem: string) => Promise<void> } {
   let failing = false, running = false;
+  // Every check waits for the seed, so the first one after a restart compares against the break the last process left.
+  const seeded = (d.wasFailing ?? readWasFailing)().then((v) => { failing = v === true; }, () => {});
   const settle = async (found: string[]): Promise<void> => {
+    await seeded;
     d.log(found.length ? "health_failed" : "health_ok", found.length ? { problems: found } : {});
     const event = transition(failing, found);
     failing = found.length > 0;

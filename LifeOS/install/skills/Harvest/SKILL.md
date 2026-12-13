@@ -2,7 +2,7 @@
 metadata:
   short-description: "Mine content for what it means for you and LifeOS, and/or save it to Cortex. Use Cortex for existing notes."
 name: Harvest
-version: 1.0.3.12
+version: 1.0.3.13
 evals:
   manual:
     reason: "Harvest quality depends on the supplied source and its correct routing into Cortex; a generic fixture cannot establish relevance."

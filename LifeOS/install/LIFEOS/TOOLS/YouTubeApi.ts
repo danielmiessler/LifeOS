@@ -28,13 +28,15 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  *   YOUTUBE_CHANNEL_ID   Channel ID (required for channel/videos/search)
  *
  * @author LifeOS System
- * @version 1.0.0.4
+ * @version 1.0.0.5
  */
 
+import "./LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { readFileSync } from 'fs'
 import { join } from 'path'
 import { getClaudeDir } from './Paths'; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { parseEnv } from './Env';
+import { ledgeredFetch } from './lib/YouTubeQuota';
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
 for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -75,6 +77,8 @@ const env = loadEnv()
 const API_KEY = process.env.YOUTUBE_API_KEY || env.YOUTUBE_API_KEY
 const CHANNEL_ID = process.env.YOUTUBE_CHANNEL_ID || env.YOUTUBE_CHANNEL_ID || ''
 const BASE_URL = 'https://www.googleapis.com/youtube/v3'
+// Every call is recorded in the YouTube quota ledger (lib/YouTubeQuota.ts).
+const ytFetch = ledgeredFetch('YouTubeApi', 'apikey')
 
 if (!API_KEY) {
   console.error(`${colors.red}Error: YOUTUBE_API_KEY not set${colors.reset}`)
@@ -87,7 +91,7 @@ async function apiGet<T>(endpoint: string, params: Record<string, string>): Prom
   for (const [k, v] of Object.entries(params)) {
     url.searchParams.set(k, v)
   }
-  const res = await fetch(url.toString(), { headers: { 'X-Goog-Api-Key': API_KEY }, signal: AbortSignal.timeout(30000) })
+  const res = await ytFetch(url.toString(), { headers: { 'X-Goog-Api-Key': API_KEY }, signal: AbortSignal.timeout(30000) })
   if (!res.ok) {
     const err = await res.json()
     throw new Error(err.error?.message || `API error: ${res.status}`)

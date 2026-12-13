@@ -35,10 +35,10 @@ import { ErrataStore } from "../../ERRATA/Store"
 import { MACHINE_SOURCES, isPatch, type LedgerLine } from "../../ERRATA/Schema"
 import { readFileSync } from "node:fs"
 import { gunzipSync } from "node:zlib"
-import { homedir } from "node:os"
 import { obfuscation } from "../../TOOLS/Obfuscate"
 import { CREDIT_UNREAD, antigravityChip, chipData, codexChip, creditChips, poolRows, teamChips, type ChipData } from "../../TOOLS/StatusLinePool"
 import { readPoolSources } from "../../TOOLS/StatusLinePrivate"
+import { getClaudeDir } from "../../TOOLS/Paths"
 
 // ── The shared contract of LIFEOS/ROUTER/RouteLedger.ts (Router ISA F39), mirrored so this module type-checks
 // whether or not the ledger is installed. ──
@@ -812,7 +812,7 @@ export function readPrincipalErrata(fromDay: string, toDay: string, tz: string, 
   return [...counts.values()].sort((a, b) => a.day.localeCompare(b.day))
 }
 
-const USAGE_DAILY = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "LIFEOS", "MEMORY", "OBSERVABILITY", "usage-daily.jsonl")
+const USAGE_DAILY = join(getClaudeDir(), "LIFEOS", "MEMORY", "OBSERVABILITY", "usage-daily.jsonl")
 
 export interface RouterRequest { window: "days" | "card" | "all"; days: number; unit?: BucketUnit }
 

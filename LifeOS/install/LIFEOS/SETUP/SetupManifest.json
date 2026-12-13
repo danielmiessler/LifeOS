@@ -196,7 +196,6 @@
       "setup": "optional",
       "guide": "LIFEOS/DOCUMENTATION/Setup/Work.md",
       "requires": [
-        "WORK/config.yaml",
         "WORK/work_repo.json"
       ]
     },
@@ -303,7 +302,7 @@
     },
     "helm": {
       "name": "Helm",
-      "summary": "The reference terminal: kitty with the LifeOS config, the herdr config template, the shell layer and Hammerspoon hotkeys.",
+      "summary": "Optional terminal configuration for Rex, Ghostty or kitty. Only Ghostty and kitty use herdr workspaces.",
       "setup": "optional",
       "guide": "LIFEOS/DOCUMENTATION/Setup/Helm.md",
       "requires": [],
@@ -1418,6 +1417,12 @@
       "path": "CUSTOMIZATIONS/SKILLS/StoryFilm",
       "system": "skills",
       "disposition": "runtime-created"
+    },
+    {
+      "path": "CUSTOMIZATIONS/SKILLS/Fal/Docs",
+      "system": "skills",
+      "disposition": "runtime-created",
+      "note": "fal's docs mirror; skills/Fal/Tools/Fal.ts docs sync writes it and docs search reads it"
     },
     {
       "path": "CUSTOMIZATIONS/SKILLS/ComputerUse",

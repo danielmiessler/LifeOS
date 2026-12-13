@@ -2,7 +2,7 @@
 name: Development
 metadata:
   short-description: "Builds, tests, modifies, and checks up on software against its ISA, keeping the code and its ISA criteria in agreement."
-version: 1.0.6.1
+version: 1.0.7.0
 description: "Builds, tests, modifies and checks up on software against its ISA, from a one-file change to a giant system. Build turns intent into ISA criteria and makes them pass; Test proves the ISA is well formed, matches the code, and every criterion's Assay eval passes; Modify changes criteria first, then code; Checkup joins the ISA with production, Vigil, Errata and Achilles, says why each red criterion is red, and repairs the ISA. Each run is sized to the ask: small work inline, wide work a workflow. USE WHEN build an app, site, game, tool, CLI or pipeline, start a new project, implement or change a feature, fix a bug in an app, test the app, is the code in sync with the ISA, run the app evals, catch up an old repo into an ISA, health check, checkup, why are these ISCs red, audit the ISA, sync the ISA with production. NOT FOR editing an ISA's articulation alone (ISA), eval or judge design (Assay), new skills (CreateSkill), workflow definitions (Workflows), slides, images, Visualize, deploying (the project deploy command)."
 evals:
   manual:
@@ -52,7 +52,7 @@ User customizations at `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS/USER/CUSTOMIZ
 
 - **How deep acceptance goes follows what the principal will meet**. A rendered page, app UI or user-facing flow, anything deployed, and anything on a `high-risk-path` get the fresh agent below. A CLI, hook, internal tool or doctrine change is accepted by the builder's recorded run of the real command the principal would run, its output captured and compared with their words; that run is the verdict recorded under `## Status`.
 
-For the first kind: a fresh, non-forked agent of a lineage other than the builder's when one is available (Sol in audit mode for Claude-built work). Its brief carries exactly four things and nothing else, no criteria, diff, test results or builder notes:
+For the first kind: a fresh, non-forked agent of a lineage other than the builder's when one is available (Astra in audit mode for Claude-built work). Its brief carries exactly four things and nothing else, no criteria, diff, test results or builder notes:
 
 1. The principal's words, verbatim.
 2. The reference: a path, URL or screenshot.
@@ -81,7 +81,7 @@ A separate checker agent is not part of any tier from 1 to 4. The run's own eval
 - the work is in no deployable repo, so `Review.ts` never runs on it, such as `~/.claude` hooks, doctrine, tools and other code committed without a deploy (`no-review`);
 - a lane needed a fix round, or edited the test or eval files its own criteria point at (`fix-round`).
 
-A checker the principal asks for outside these triggers is `manual`. The checker runs on Sonnet at high, or Sol in audit mode for an exhaustive or security check; its brief is the diff, the criteria and their test rows, and one question: do these tests prove these criteria. When no checker ran, the report names the reason ("evals rerun by the script, Review.ts at run end").
+A checker the principal asks for outside these triggers is `manual`. The checker runs on Sonnet at high, or Astra in audit mode for an exhaustive or security check; its brief is the diff, the criteria and their test rows, and one question: do these tests prove these criteria. When no checker ran, the report names the reason ("evals rerun by the script, Review.ts at run end").
 
 At every tier:
 
@@ -97,7 +97,7 @@ All of the above is the Native track, the default. When the principal asks for t
 
 ### Show work (`-sw`)
 
-When the request carries `-sw` or asks in words to watch the agents, every agent this run delegates, Agent spawns and Workflow lanes alike, is visible live in herdr the way herdr's own demo shows agents: each agent is listed in herdr's sidebar with its state, model and current tool, and gets a pane drawn like Claude Code's transcript (`● Tool(arg)`, `⎿` results) under a live footer of elapsed time, tool count and context size. Before the first dispatch, run `bun LIFEOS/TOOLS/AgentPanes.ts open`; it opens a `Show work·<session>` workspace without moving focus, with an Overview tab, and gives agents tabs of two side-by-side panes named for them. It needs `HERDR_ENV=1`; outside herdr it exits 2, and the run goes on without panes and says so in the tier line. `-sw` never changes the tier: it shows the agents the run would have used anyway, and an inline tier 1 run has none. The panes keep their final screens after the run; `AgentPanes.ts close` removes the workspace when the principal asks.
+When the request carries `-sw` or asks to watch agents, run `bun LIFEOS/TOOLS/AgentPanes.ts open` before the first dispatch. Inside Rex this creates a dedicated Show work session with an overview and a new tab for each agent transcript. The tabs expire after their idle periods. Close the dedicated session in Rex to stop watching sooner. Inside an optional herdr workspace, the overview and paired panes also report sidebar metadata and `AgentPanes.ts close` removes the workspace on request. If no supported terminal is available, name each agent and report its progress in chat. `-sw` never changes the tier or adds agents.
 
 ### Launch contract
 

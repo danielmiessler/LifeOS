@@ -48,6 +48,21 @@ require_template() {
   fi
 }
 
+# ISC-2.2: Pulse counts as started only when /healthz answers 200, which it does only when the dashboard can
+# actually be served (ISC-2.1). A read-only GET: the old probe POSTed an empty /notify, which spoke a line.
+PULSE_HEALTH_URL="http://127.0.0.1:${PULSE_PORT:-31337}/healthz"
+wait_healthy() {
+  local body
+  for _ in $(seq 1 "${PULSE_HEALTH_TRIES:-60}"); do
+    sleep 0.5
+    if curl -sf --max-time 2 -o /dev/null "$PULSE_HEALTH_URL" 2>/dev/null; then return 0; fi
+  done
+  body=$(curl -s --max-time 2 "$PULSE_HEALTH_URL" 2>/dev/null | head -c 600)
+  if [ -n "$body" ]; then printf '  /healthz answered: %s\n' "$body" >&2; else printf '  nothing answered at %s\n' "$PULSE_HEALTH_URL" >&2; fi
+  printf '  Check: tail -50 %s/logs/pulse-stderr.log\n' "$PULSE_DIR" >&2
+  return 1
+}
+
 sed_replacement() {
   local value
   value=$(printf '%s_' "$1" | sed 's/[\\&|]/\\&/g')
@@ -97,22 +112,24 @@ render_service() {
   bun=$(unit_literal "$BUN_PATH")
   bun=$(sed_replacement "$(unit_word "${bun//\$/\$\$}")")
   home_env=$(sed_replacement "$(unit_word "HOME=$(unit_literal "$HOME")")")
-  path_env=$(sed_replacement "$(unit_word "PATH=$(unit_literal "$HOME")/.bun/bin:/usr/local/bin:/usr/bin:/bin")")
+  path_env=$(sed_replacement "$(unit_word "PATH=$(unit_literal "$HOME")/.bun/bin:/usr/local/bin:/usr/bin:/bin:/run/current-system/sw/bin")")
   if [ "$CONFIG_ROOT" != "$HOME/.claude" ]; then
     root_env=$(sed_replacement "$(unit_word "CLAUDE_CONFIG_DIR=$(unit_literal "$CONFIG_ROOT")")")
     env_sed=(-e "/^Environment=\"\\{0,1\\}HOME=/s|^|Environment=$root_env\\
 |")
   fi
   sed -e "s|^Environment=HOME=__HOME__\$|Environment=$home_env|" \
-      -e "s|^Environment=PATH=__HOME__/\.bun/bin:/usr/local/bin:/usr/bin:/bin\$|Environment=$path_env|" \
+      -e "s|^Environment=PATH=__HOME__/\.bun/bin:/usr/local/bin:/usr/bin:/bin:/run/current-system/sw/bin\$|Environment=$path_env|" \
       ${env_sed[@]+"${env_sed[@]}"} -e "s|__HOME__/\.claude|$root|g" -e "s|__HOME__|$home|g" -e "s|__BUN_PATH__|$bun|g"
 }
 
 case "$1" in
   start)
     if [ "$OS" = "Linux" ]; then
-      systemctl --user start "$PLIST_NAME"
-      echo "LifeOS Pulse started"
+      if ! systemctl --user start "$PLIST_NAME"; then
+        echo "ERROR: systemctl --user start $PLIST_NAME failed — Pulse was not started." >&2
+        exit 1
+      fi
     else
       if [ ! -f "$PLIST_DST" ]; then
         require_template "$PLIST_SRC"
@@ -128,8 +145,12 @@ case "$1" in
       if ! launchctl print "gui/$(id -u)/$PLIST_NAME" 2>/dev/null | grep -q "state = running"; then
         launchctl kickstart -k "gui/$(id -u)/$PLIST_NAME" 2>/dev/null
       fi
-      echo "LifeOS Pulse started"
     fi
+    if ! wait_healthy; then
+      echo "ERROR: LifeOS Pulse did not come up healthy within 30s." >&2
+      exit 1
+    fi
+    echo "LifeOS Pulse started"
     ;;
 
   stop)
@@ -236,20 +257,12 @@ case "$1" in
       fi
     fi
 
-    # Verify pulse actually binds :31337 within 10s. Fail loud if not — prior
-    # behavior was silent success even when the daemon never came up.
-    for _ in $(seq 1 20); do
-      sleep 0.5
-      if curl -sS --max-time 1 -o /dev/null -X POST http://localhost:31337/notify \
-           -H "Content-Type: application/json" \
-           -d '{"message":"","voice_enabled":false}' 2>/dev/null; then
-        echo "LifeOS Pulse installed and verified on port 31337 (bun: $BUN_PATH)"
-        exit 0
-      fi
-    done
-
-    echo "ERROR: LifeOS Pulse installed but port 31337 did not bind within 10s." >&2
-    echo "  Check: tail -50 $PULSE_DIR/logs/pulse-stderr.log" >&2
+    # Verify Pulse is up AND its dashboard can be served (ISC-2.2). Fail loud if not.
+    if wait_healthy; then
+      echo "LifeOS Pulse installed and verified healthy at $PULSE_HEALTH_URL (bun: $BUN_PATH)"
+      exit 0
+    fi
+    echo "ERROR: LifeOS Pulse installed but did not come up healthy within 30s." >&2
     exit 1
     ;;
 

@@ -78,6 +78,7 @@ import {
 } from "../../../LIFEOS/TOOLS/lib/PairwiseGap.ts";
 import { unresolvedScripts } from "../../../LIFEOS/TOOLS/lib/ProbeCommand.ts";
 import { listSuites } from "./SuiteManager.ts";
+import { directMediaOf } from "./VisualSubject.ts";
 import { AUTHOR_FALLBACK_TIMEOUT_MS, AUTHOR_LEVEL, AUTHOR_TIMEOUT_MS, AUTHOR_VENDOR, authorLevel, authorship, builtBy, secondLookVendor, type Authorship } from "../../../LIFEOS/ASSAY/Author.ts";
 
 export type InferenceFn = (o: InferenceOptions) => Promise<InferenceResult>;
@@ -402,10 +403,11 @@ Extract check (an "extract" stage item):
 - "expect" has one entry per field, compared in code: a number takes "eq" (with an optional "tolerance"), "min", "max"; a date, time or datetime takes "eq", "min", "max" (dates YYYY-MM-DD, times 24-hour HH:mm); text takes "eq" (case and spacing ignored) or "matches" (a regular expression); a list takes "includes" (members it must hold), "count_min", "count_max". Any field takes "present": true (the state must hold a value) or "present": false (it must not; no other key then). Every expected value comes from the criterion or the ISA, never invented: a criterion that names nothing to compare a value with is not "value".
 
 Inline rubric (an "eval" item that is a map instead of "suite:<name>"):
-- Keys: "id" (letters, digits, . _ -; unique in the block), "dimension", "rubric" (the judge's question), "anchors", "subject", optional "scale" (2..10) and "threshold" (0..1]. No other keys.
+- Keys: "id" (letters, digits, . _ -; unique in the block), "dimension", "rubric" (the judge's question), "anchors", "subject", optional "scale" (2..10), "threshold" (0..1] and "media" ("visual"). No other keys.
 - One dimension per rubric. "dimension" names a single quality on one line, never two joined by "and". When the quality has several dimensions (calm and premium), write one rubric per dimension, each with its own id, in one eval stage's list.
 - "anchors" is a map keyed "1".."scale", every level present and described concretely: what an output at that level looks like.
 - "subject" prints the output to grade: one read-only command under the glance producer rules, run from the ISA's folder (cat ./out/hero.txt).
+- Visual subjects: when the criterion is about how something looks or moves (an image, an animation, a clip, a video, a rendered scene), the judges must see it, never read a description, a JSON file or a list of paths as text. An earlier code stage renders it and writes a manifest, {"clips":[{"id":"walk","video":"./walk.mp4","sheets":["./walk.sheet-01.png"]}]} (paths relative to the manifest's folder, or to a "root" field; a clip gives its video, its frame sheets, or both), and the subject is "cat ./<manifest>.json"; or the subject names the images or the video itself ("cat ./out/hero.png"). Set "media": "visual" and anchor at most five levels ("scale": 5 is best): OpenAI and Anthropic then watch the clip as dense timestamped frames, Gemini watches the video, each seat three times, per clip, and the weakest clip decides. Write the rubric about the clips themselves; a manifest that names no video and no sheets for a clip is refused at run time.
 - "compound": it states two or more independent things. Do not write an eval; return form "split" with the separate criteria it should become.
 
 Rules:
@@ -799,7 +801,7 @@ export function validateEval(mIn: ModelEval, c: Criterion, opts: ValidateOptions
       });
       return { extract: items };
     }
-    if (k === "eval") return { eval: Array.isArray(v) ? v.map(anchorsAsMap) : anchorsAsMap(v) };
+    if (k === "eval") return { eval: Array.isArray(v) ? v.map((x) => visualMarked(anchorsAsMap(x))) : visualMarked(anchorsAsMap(v)) };
     return s;
   });
   const tiers = stages.map((s) => STAGE_TIER[Object.keys(s ?? {})[0] ?? ""]).filter((t): t is ProbeTier => !!t);
@@ -861,6 +863,17 @@ function anchorsAsMap(item: unknown): unknown {
   const rec = item as Record<string, unknown>;
   if (!Array.isArray(rec.anchors)) return item;
   return { ...rec, anchors: Object.fromEntries(rec.anchors.map((a, i) => [String(i + 1), a])) };
+}
+
+/**
+ * A rubric whose subject names images or a video itself is visual whether or not the model said so: it gets
+ * `media: visual`, so the written eval states what Bunker will do with it (VisualSubject.directMediaOf). Pure.
+ */
+export function visualMarked(item: unknown): unknown {
+  if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+  const rec = item as Record<string, unknown>;
+  if (rec.media !== undefined || typeof rec.subject !== "string" || !directMediaOf(rec.subject)) return item;
+  return { ...rec, media: "visual" };
 }
 
 /** The suites and inline rubrics a parsed staged eval judges with, read from the parser's own checks. */

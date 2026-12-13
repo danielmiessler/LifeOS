@@ -6,7 +6,8 @@
  * which words the cut plan takes out, read against the video the principal actually published. A case is
  * one raw recording and its published master. Truth is recovered by aligning the published words to the
  * raw words; the candidate is today's cut plan for the raw file, at two points: automatic (approved spans)
- * and recommended (approved plus needs-review). Everything is graded by code. No model is called.
+ * and recommended (approved plus needs-review). Everything is graded by code. No model is called, except by `listen`, which asks the AudioListen
+ * listener (Astra on the codex subscription) and scores its rulings; it never changes the plan.
  *
  *   bun CutEval.ts case add <name> --raw <file> --published <file>
  *   bun CutEval.ts case list
@@ -21,6 +22,9 @@
  *   bun CutEval.ts ledger check [--record] [--json]   # every known moment and every case, against the last recorded run
  *   bun CutEval.ts sheet <name> [--n 12]           # a blind listening page: flagged joins mixed with unflagged controls
  *   bun CutEval.ts sheet read <labels.json>        # how often each flag family was a real mistake to his ears
+ *   bun CutEval.ts listen <name> [--oracle] [--n 24] [--json] # Astra hears the whole raw recording the way the cut step does and names
+ *                                                  # stumbles; each raised spot is scored against the master (hit or false alarm), with how many of
+ *                                                  # the runs he cut it reached. --oracle asks cut or keep on moments picked from the master instead. Plan untouched.
  *
  * Case data (paths, known moments, the scoreboard, listening results) holds the principal's own words and lives in
  * the private USER tree; ledgers, plans and audio live in a cache. Every writer refuses a path inside a skills folder.
@@ -37,6 +41,10 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { getClaudeDir } from "../../../LIFEOS/TOOLS/Paths";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { CUT_CONTEXT, ListenError, STUMBLE_CONTEXT, cutAsk, listen, parseStumbles, stumbleAsk, sweepWindows, type CanaryMaker, type ListenRunner, type Stumble } from "./AudioListen";
+import { randomBytes } from "node:crypto";
 
 export class CutEvalError extends Error {}
 const HERE = import.meta.dir;
@@ -45,7 +53,9 @@ const HERE = import.meta.dir;
 export interface W { word: string; start: number; end: number }
 export interface Span { start: number; end: number; status: string; cls: string; anchors: number[] }
 /** The three functions the eval borrows from the cut engine, so the eval and the cutter read words the same way. */
-export interface CutLib { norm(w: string): string; isFiller(w: string): boolean; alignTokens(a: string[], b: string[]): number[]; findMarkers(words: W[]): number[] }
+export interface CutLib { norm(w: string): string; isFiller(w: string): boolean; alignTokens(a: string[], b: string[]): number[]; findMarkers(words: W[]): number[];
+  /** The cut engine's stumble application (TightCut applyStumbles): what the cut step's listen does with a sweep. */
+  applyStumbles?(heard: Array<{ offset: number; length: number; stumbles: Stumble[] }>, words: W[], spans: Span[], protect?: Array<{ start: number; end: number; label: string }>): { spans: Array<Span & { id: number }>; outcomes: Array<{ kind: string; from?: number; to?: number; quote: string }>; raised: number[]; noted: number[] } }
 export type Point = "automatic" | "recommended";
 export const FAMILIES = {
   shortPiece: "a kept piece under 1 s between two cuts (plays as a stutter)",
@@ -78,7 +88,7 @@ export function videoToolsDir(): string {
 export async function loadLib(): Promise<CutLib> {
   const dir = videoToolsDir();
   const tc = await import(join(dir, "TightCut.ts")), fc = await import(join(dir, "FillerCut.ts"));
-  return { norm: fc.norm, isFiller: fc.isFiller, alignTokens: tc.alignTokens, findMarkers: tc.findMarkers };
+  return { norm: fc.norm, isFiller: fc.isFiller, alignTokens: tc.alignTokens, findMarkers: tc.findMarkers, applyStumbles: tc.applyStumbles };
 }
 
 // ---------------------------------------------------------------- truth: which raw words the published video plays
@@ -399,7 +409,7 @@ function workDir(name: string, side: "raw" | "published"): string | null {
   const w = readdirSync(d).find(f => f.startsWith(".tightcut-") && existsSync(join(d, f, "words.json")));
   return w ? join(d, w) : null;
 }
-export interface Prepared { raw: W[]; pub: W[]; spans: Span[]; finishedSeconds: number; rawFile: string; planHash: string }
+export interface Prepared { raw: W[]; pub: W[]; spans: Span[]; finishedSeconds: number; rawFile: string; planHash: string; protect?: Array<{ start: number; end: number; label: string }> }
 export async function loadPrepared(name: string): Promise<Prepared> {
   const c = readCases()[name]; if (!c) throw new CutEvalError("no case named " + name + " (see: CutEval.ts case list)");
   const rw = workDir(name, "raw"), pw = workDir(name, "published");
@@ -409,7 +419,7 @@ export async function loadPrepared(name: string): Promise<Prepared> {
   // across the pause). The eval reads the same times, or a tightened pause would look like a clipped word.
   const dir = videoToolsDir(), tc = await import(join(dir, "TightCut.ts")), fc = await import(join(dir, "FillerCut.ts"));
   const snapped = (work: string, words: W[]): W[] => { const wav = join(work, "in", "audio16k.wav"); return existsSync(wav) ? tc.snapLedger(words, new fc.Pcm(wav)) : words; };
-  return { raw: snapped(rw, JSON.parse(readFileSync(join(rw, "words.json"), "utf8")).words as W[]), pub: snapped(pw, pubLedger.words as W[]), spans: plan.spans as Span[], finishedSeconds: pubLedger.duration, rawFile: c.raw, planHash: plan.hash };
+  return { raw: snapped(rw, JSON.parse(readFileSync(join(rw, "words.json"), "utf8")).words as W[]), pub: snapped(pw, pubLedger.words as W[]), spans: plan.spans as Span[], finishedSeconds: pubLedger.duration, rawFile: c.raw, planHash: plan.hash, protect: plan.protect ?? [] };
 }
 function prepare(name: string): void {
   const c = readCases()[name]; if (!c) throw new CutEvalError("no case named " + name);
@@ -511,6 +521,118 @@ export function sheetHtml(id: string, clips: Array<{ clip: string; b64: string }
     + '<button id="save">Download labels</button><script>const L={};document.querySelectorAll("section").forEach(s=>s.querySelectorAll("button").forEach(b=>b.onclick=()=>{L[s.dataset.clip]=b.dataset.v;s.querySelectorAll("button").forEach(x=>x.classList.toggle("on",x===b));}));document.getElementById("save").onclick=()=>{const a=document.createElement("a");a.href=URL.createObjectURL(new Blob([JSON.stringify({sheet:"' + id + '",labels:L},null,1)],{type:"application/json"}));a.download="' + id + '.labels.json";a.click();};</script>';
 }
 
+// ---------------------------------------------------------------- listen: an independent pair of ears (Assay ISA F-listen)
+export interface ListenItem { id: string; source: "left-in" | "review" | "control"; from: number; to: number; start: number; end: number; words: string; truth: "cut" | "keep" }
+/** What the cut step's listen did on a case, scored against the master: the stumbles it named, the review spots it
+ *  raised, how many sit on words he cut (hits) or only on words he kept (false alarms), and how many of the runs he cut
+ *  that the plan plays it raised a spot on. */
+export interface SweepScore { named: number; raised: number; hits: number; falseAlarms: number; noted: number; cutAlready: number; unplaced: number; leftInRuns: number; leftInHit: number;
+  spots: Array<{ from: number; to: number; start: number; words: string; quote: string; hit: boolean }> }
+export interface ListenTally { cutItems: number; caught: number; keepItems: number; falseAlarms: number; catchRate: number | null; falseAlarmRate: number | null }
+
+/** Blind items for a listener, labelled from the published master: runs he cut that the automatic plan plays (cut),
+ *  needs-review word spans (cut when he cut at least half the words the clip plays between its first and last anchor),
+ *  and short runs both keep (keep). n is the total: half marked items at most, the rest controls. */
+export function listenItems(raw: W[], truth: Truth, spans: Span[], lib: CutLib, n = 24, seed = "listen"): ListenItem[] {
+  const cuts = planCuts(raw, spans, "automatic"), norm = raw.map(w => lib.norm(w.word));
+  const mk = (source: ListenItem["source"], from: number, to: number, t: ListenItem["truth"]): ListenItem =>
+    ({ id: "", source, from, to, start: raw[from].start, end: raw[to].end, words: raw.slice(from, to + 1).map(w => w.word.trim()).join(" "), truth: t });
+  const review = spans.filter(s => s.status === "needs-review" && s.anchors.length && s.anchors.every(a => a >= 0 && a < raw.length)).map(s => {
+    const a = Math.min(...s.anchors), b = Math.max(...s.anchors), said = Array.from({ length: b - a + 1 }, (_, k) => a + k).filter(i => norm[i]);
+    const cutN = said.filter(i => !truth.keep[i]).length;
+    return mk("review", a, b, said.length && cutN * 2 >= said.length ? "cut" : "keep");
+  });
+  const left = runsBy(raw, i => !truth.keep[i] && cuts[i] === null && norm[i] ? "left" : null, () => "left")
+    .filter(r => !review.some(v => v.from <= r.from && r.to <= v.to)).map(r => mk("left-in", r.from, r.to, "cut"));
+  const shuffle = <T,>(xs: T[], tag: string) => { const r = seeded(seed + "|" + tag), a = [...xs]; for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(r() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+  const marked = shuffle([...review, ...left], "marked").slice(0, Math.ceil(n / 2)), want = Math.min(marked.length, n - marked.length);
+  const near = new Set([...review, ...left].flatMap(x => Array.from({ length: x.to - x.from + 5 }, (_, k) => x.from - 2 + k)));
+  const ok = (i: number) => i >= 0 && i < raw.length && truth.keep[i] && cuts[i] === null && !!norm[i] && !near.has(i);
+  const controls: ListenItem[] = [], used = new Set<number>(), r = seeded(seed + "|controls");
+  for (let tries = 0; controls.length < want && tries < 50 * Math.max(1, want); tries++) {
+    const a = Math.floor(r() * raw.length), len = 1 + Math.floor(r() * 4), b = a + len - 1;
+    let fine = true; for (let i = a - 1; i <= b + 1 && fine; i++) if (i >= a && i <= b ? !ok(i) : used.has(i)) fine = false;
+    if (!fine) continue;
+    for (let i = a; i <= b; i++) used.add(i);
+    controls.push(mk("control", a, b, "keep"));
+  }
+  return shuffle([...marked, ...controls], "order").map((x, k) => ({ ...x, id: "i" + String(k + 1).padStart(2, "0") }));
+}
+
+/** Scores a sweep the way the cut step runs it (TightCut plan --listen): the cut engine's own applyStumbles, in order,
+ *  against the plan, and each span it raises labelled from the master. Pure. */
+export function scoreSweep(raw: W[], truth: Truth, spans: Span[], lib: CutLib, heard: Array<{ offset: number; length: number; stumbles: Stumble[] }>, protect: Array<{ start: number; end: number; label: string }> = []): SweepScore {
+  if (!lib.applyStumbles) throw new CutEvalError("the installed cut engine has no stumble application (TightCut applyStumbles), so the cut step's listen cannot be measured");
+  const norm = raw.map(w => lib.norm(w.word)), cuts = planCuts(raw, spans, "automatic");
+  const withIds = spans.map((s, i) => ({ id: i + 1, ...s, words: [], prev: "", next: "", reason: "" })) as never;
+  const r = lib.applyStumbles(heard, raw, withIds, protect);
+  const s: SweepScore = { named: r.outcomes.length, raised: 0, hits: 0, falseAlarms: 0, noted: r.outcomes.filter(o => o.kind === "note").length, cutAlready: r.outcomes.filter(o => o.kind === "cut-already").length, unplaced: r.outcomes.filter(o => o.kind === "unplaced" || o.kind === "protected").length, leftInRuns: 0, leftInHit: 0, spots: [] };
+  for (const o of r.outcomes) {
+    if (o.kind !== "raise" || o.from === undefined || o.to === undefined) continue;
+    const hit = Array.from({ length: o.to - o.from + 1 }, (_, k) => o.from! + k).some(i => norm[i] && !truth.keep[i]);
+    s.raised++; if (hit) s.hits++; else s.falseAlarms++;
+    s.spots.push({ from: o.from, to: o.to, start: raw[o.from].start, words: raw.slice(o.from, o.to + 1).map(w => w.word.trim()).join(" "), quote: o.quote, hit });
+  }
+  const left = runsBy(raw, i => !truth.keep[i] && cuts[i] === null && norm[i] ? "left" : null, () => "left");
+  s.leftInRuns = left.length; s.leftInHit = left.filter(x => s.spots.some(y => y.from <= x.to && x.from <= y.to)).length;
+  return s;
+}
+
+export function listenScore(items: ListenItem[], verdicts: Array<{ id: string; verdict: string }>): { all: ListenTally; bySource: Record<string, ListenTally> } {
+  const said = new Map(verdicts.map(v => [v.id, v.verdict]));
+  const tally = (xs: ListenItem[]): ListenTally => {
+    const cut = xs.filter(x => x.truth === "cut"), keep = xs.filter(x => x.truth === "keep");
+    const caught = cut.filter(x => said.get(x.id) === "cut").length, falseAlarms = keep.filter(x => said.get(x.id) === "cut").length;
+    return { cutItems: cut.length, caught, keepItems: keep.length, falseAlarms, catchRate: cut.length ? round(caught / cut.length, 3) : null, falseAlarmRate: keep.length ? round(falseAlarms / keep.length, 3) : null };
+  };
+  const bySource: Record<string, ListenTally> = {};
+  for (const s of ["left-in", "review", "control"]) { const xs = items.filter(x => x.source === s); if (xs.length) bySource[s] = tally(xs); }
+  return { all: tally(items), bySource };
+}
+
+/** Cuts a few seconds of raw audio around an item into its own file. */
+function listenClip(rawFile: string, start: number, end: number, out: string, pad = 3): number {
+  const t0 = Math.max(0, start - pad);
+  execFileSync("ffmpeg", ["-v", "error", "-y", "-ss", String(t0), "-to", String(end + pad), "-i", rawFile, "-ac", "1", "-c:a", "libmp3lame", "-b:a", "64k", out]);
+  return t0;
+}
+
+/** The cut step's listen, measured: the listener hears the raw recording the way TightCut plan --listen does (whole, in
+ *  stretches of at most 10 minutes) and its stumbles are scored (scoreSweep). Reads the plan, never changes it. */
+export async function runSweep(p: Prepared, lib: CutLib, o: { seconds?: number; runner?: ListenRunner; canary?: CanaryMaker; clip?: (rawFile: string, start: number, end: number, out: string) => void } = {}) {
+  // the cut step sweeps the input's own duration (TightCut plan.duration), so the measurement does too
+  const seconds = o.seconds ?? Number(execFileSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", p.rawFile]).toString().trim());
+  const truth = truthFromPublished(p.raw, p.pub, lib), windows = sweepWindows(seconds);
+  if (!windows.length) throw new CutEvalError("nothing to listen to: the raw recording has no words");
+  const tmp = mkdtempSync(join(tmpdir(), "cuteval-listen-"));
+  try {
+    const clips = windows.map(([a, b], k) => {
+      const out = join(tmp, "w" + (k + 1) + ".mp3");
+      (o.clip ?? ((f: string, s: number, e: number, t: string) => { execFileSync("ffmpeg", ["-v", "error", "-y", "-ss", String(s), "-to", String(e), "-i", f, "-ac", "1", "-c:a", "libmp3lame", "-b:a", "64k", t]); }))(p.rawFile, a, b, out);
+      return { id: "w" + (k + 1), file: out, ask: stumbleAsk(a, b - a) };
+    });
+    const heard = await listen(clips, ["clean", "stumble"], { runner: o.runner, canary: o.canary, slug: "cuteval-listen", context: STUMBLE_CONTEXT });
+    const named = windows.map(([a, b], k) => { const v = heard.verdicts.find(x => x.id === "w" + (k + 1))!; return { offset: a, length: b - a, stumbles: v.verdict === "stumble" ? parseStumbles(v.note) : [] }; });
+    return { source: "production" as const, canary: heard.canary, notes: heard.verdicts, sweep: scoreSweep(p.raw, truth, p.spans, lib, named, p.protect ?? []) };
+  } finally { rmSync(tmp, { recursive: true, force: true }); }
+}
+
+/** The ear alone (--oracle): moments picked from the published master, each asked cut or keep, and scored. Reads the
+ *  plan, never changes it. */
+export async function runListen(p: Prepared, lib: CutLib, o: { n?: number; runner?: ListenRunner; canary?: CanaryMaker; clip?: (rawFile: string, start: number, end: number, out: string) => number } = {}) {
+  const truth = truthFromPublished(p.raw, p.pub, lib), items = listenItems(p.raw, truth, p.spans, lib, o.n ?? 24, p.planHash);
+  if (!items.length) throw new CutEvalError("nothing to listen to: the plan plays nothing he cut and has no review spans");
+  const tmp = mkdtempSync(join(tmpdir(), "cuteval-listen-"));
+  try {
+    const clips = items.map(x => {
+      const out = join(tmp, x.id + ".mp3"), t0 = (o.clip ?? listenClip)(p.rawFile, x.start, x.end, out);
+      return { id: x.id, file: out, ask: cutAsk(x.words, x.start - t0, x.end - t0) };
+    });
+    const heard = await listen(clips, ["cut", "keep"], { runner: o.runner, canary: o.canary, slug: "cuteval-listen", context: CUT_CONTEXT });
+    return { source: "oracle" as const, items, verdicts: heard.verdicts, canary: heard.canary, score: listenScore(items, heard.verdicts) };
+  } finally { rmSync(tmp, { recursive: true, force: true }); }
+}
+
 // ---------------------------------------------------------------- report text
 export function renderScore(name: string, s: Score): string {
   const kinds = (m: Record<string, number>) => Object.entries(m).sort((a, b) => b[1] - a[1]).map(([k, v]) => k + " " + v).join(", ") || "none";
@@ -610,6 +732,28 @@ async function main(): Promise<number> {
     if (has("--record")) { writePrivate(boardPath(), JSON.stringify(row) + "\n", true); if (!has("--json")) console.log("recorded"); }
     return rose.length ? 1 : 0;
   }
+  if (cmd === "listen" && sub && !sub.startsWith("--")) {
+    const p = await loadPrepared(sub), oracle = has("--oracle");
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-") + "-" + randomBytes(2).toString("hex");
+    const out = join(dataDir(), "listening", "listen-" + sub + "-" + stamp + ".json");
+    if (!oracle) {
+      const r = await runSweep(p, lib);
+      writePrivate(out, JSON.stringify({ case: sub, at: new Date().toISOString(), planHash: p.planHash, source: r.source, listener: "astra (codex subscription)", canary: r.canary, sweep: r.sweep, notes: r.notes }, null, 1) + "\n");
+      if (has("--json")) { console.log(JSON.stringify(r.sweep, null, 1)); return 0; }
+      const s = r.sweep;
+      console.log("Astra heard all of " + sub + " the way the cut step does (the plan is unchanged; canary " + r.canary + ")");
+      console.log("  named " + s.named + " stumble(s) · raised " + s.raised + " review spot(s): " + s.hits + " on words he cut, " + s.falseAlarms + " on words he kept");
+      console.log("  of the " + s.leftInRuns + " runs he cut that the plan plays, it raised a spot on " + s.leftInHit + " · " + s.noted + " fell on review spans · " + s.cutAlready + " already cut · " + s.unplaced + " not placed");
+      console.log("recorded " + out); return 0;
+    }
+    const r = await runListen(p, lib, { n: Number(arg("--n") ?? 24) });
+    writePrivate(out, JSON.stringify({ case: sub, at: new Date().toISOString(), planHash: p.planHash, source: r.source, listener: "astra (codex subscription)", canary: r.canary, score: r.score, items: r.items.map(x => ({ ...x, verdict: r.verdicts.find(v => v.id === x.id)?.verdict, note: r.verdicts.find(v => v.id === x.id)?.note })) }, null, 1) + "\n");
+    if (has("--json")) { console.log(JSON.stringify(r.score, null, 1)); return 0; }
+    const line = (k: string, t: ListenTally) => "  " + k + ": caught " + t.caught + " of " + t.cutItems + " he cut · flagged " + t.falseAlarms + " of " + t.keepItems + " he kept";
+    console.log("Listened to " + r.items.length + " oracle moments in " + sub + " (picked from the published master; the plan is unchanged; canary " + r.canary + ")"); console.log(line("all", r.score.all));
+    for (const [k, t] of Object.entries(r.score.bySource)) console.log(line(k, t));
+    console.log("recorded " + out); return 0;
+  }
   if (cmd === "sheet" && sub === "read") {
     const file = argv[2]; if (!file || !existsSync(file)) throw new CutEvalError("usage: CutEval.ts sheet read <labels.json>");
     const got = JSON.parse(readFileSync(file, "utf8")) as { sheet: string; labels: Record<string, string> };
@@ -635,5 +779,5 @@ async function main(): Promise<number> {
 
 if (import.meta.main) {
   try { process.exit(await main()); }
-  catch (e) { if (e instanceof CutEvalError || (e as Error)?.name === "InvariantViolation") { console.error((e as Error).message); process.exit(2); } throw e; }
+  catch (e) { if ((e as Error)?.name === "ListenError" || e instanceof ListenError) { console.error((e as Error).message); process.exit(3); } if (e instanceof CutEvalError || (e as Error)?.name === "InvariantViolation") { console.error((e as Error).message); process.exit(2); } throw e; }
 }

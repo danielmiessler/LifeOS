@@ -122,16 +122,26 @@ export function gmailUnconfigured(
 export const SOURCE_ORDER: readonly SourceName[] = ["apple", "gmail", "calendar", "messages", "stripe", "beehiiv", "merge"];
 
 /**
+ * The Apple source reads macOS Contacts through a Swift helper that imports Apple's Contacts framework, so it can
+ * only run on macOS. Elsewhere it is an unsupported source, recorded as skipped rather than failing every hour
+ * (public issue #3171).
+ */
+export function appleContactsSupported(platform: NodeJS.Platform = process.platform): boolean {
+  return platform === "darwin";
+}
+
+/**
  * The real source table. Built per call rather than as a module constant so the
  * customer lookups it closes over belong to one run and never leak into the next.
  */
-export function defaultJobs(): TickJob[] {
+export function defaultJobs(platform: NodeJS.Platform = process.platform): TickJob[] {
   const customer: { stripe?: CustomerLookup; newsletter?: CustomerLookup } = {};
 
   return [
     {
       name: "apple",
       run: async (ctx) => {
+        if (!appleContactsSupported(platform)) return { status: "skipped" as const, note: "Apple Contacts requires macOS" };
         const { cards } = await cacheAppleAudit(undefined, ctx.expired);
         return { note: `${cards} cards cached` };
       },

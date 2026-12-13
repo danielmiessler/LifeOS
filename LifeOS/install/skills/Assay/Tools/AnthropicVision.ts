@@ -28,14 +28,17 @@ function isRecord(x: unknown): x is Record<string, unknown> { return typeof x ==
  * OpenAI seat gets, so the two answers are comparable. Never falls back to another vendor: an answer from anyone else is
  * refused, never recorded as Anthropic's.
  */
-export async function anthropicVision(file: string, prompt: string, allowIdentity = false, deps: AnthropicVisionDeps = {}): Promise<VisionResponse> {
+export async function anthropicVision(file: string | string[], prompt: string, allowIdentity = false, deps: AnthropicVisionDeps = {}): Promise<VisionResponse> {
   assertEvaluatorVendor('anthropic', 'Assay.anthropicVision');
-  guardVisionRequest(file, allowIdentity);
+  // Several images go in one call, in order: the frames of one clip are read together.
+  const files = typeof file === 'string' ? [file] : file;
+  if (!files.length) throw new Error('Anthropic vision needs at least one image');
+  for (const f of files) guardVisionRequest(f, allowIdentity);
   // Inference.ts attaches the image as an inline image block on every call (the old @file mention depended on
   // the model choosing to call Read, and at low effort it sometimes did not: 2026-10-10, ISC-12). A blind reply
   // still gets fresh spawns before it counts as a failure, as a backstop for the Read-path fallback formats.
   for (let attempt = 1; ; attempt++) {
-    const result = await (deps.infer ?? inference)({ systemPrompt: ANTHROPIC_VISION_SYSTEM, userPrompt: prompt, level: ANTHROPIC_JUDGE_LEVEL, effort: 'low', vendor: 'anthropic', allowVendorFallback: false, imagePaths: [file], timeout: deps.timeoutMs ?? ANTHROPIC_CALL_MS });
+    const result = await (deps.infer ?? inference)({ systemPrompt: ANTHROPIC_VISION_SYSTEM, userPrompt: prompt, level: ANTHROPIC_JUDGE_LEVEL, effort: 'low', vendor: 'anthropic', allowVendorFallback: false, imagePaths: files, timeout: deps.timeoutMs ?? ANTHROPIC_CALL_MS });
     if (!isRecord(result) || typeof result.success !== 'boolean') throw new Error('Anthropic vision: malformed inference result');
     // Never echo result.output on failure: it may carry private request content.
     if (!result.success) throw new Error(`Anthropic vision: ${result.error ?? 'call failed'}`);

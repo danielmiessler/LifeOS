@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.6.9
+ * @version 1.0.6.10
  * ============================================================================
  * UpdateModels — drift check + safe registry bump for model IDs
  * ============================================================================
@@ -730,6 +730,10 @@ export async function probeModel(vendor: Vendor, id: string, env: Record<string,
  * one of these lanes is written only after probeCodex passes too. */
 export const CODEX_LANES: ReadonlySet<string> = new Set(["astra", "sol", "luna", "terra", "codexResearcher", "codexResearcherFast", "pentest"]);
 
+/** Lanes out of routing that only a bench or {{PRINCIPAL_NAME}} by name runs (Router F48, R520). The daily sync never probes or moves
+ * them, since a probe is itself a run of that model nobody asked for; a bench pins its releases by id (OPENAI_RELEASES). */
+export const BENCH_ONLY_LANES: ReadonlySet<string> = new Set(["sol", "luna", "terra"]);
+
 export type CodexRunner = (argv: string[], timeoutMs: number) => { exitCode: number | null; stdout: string; stderr: string };
 const defaultCodexRunner: CodexRunner = (argv, timeoutMs) => {
   const r = Bun.spawnSync(argv, { stdout: "pipe", stderr: "pipe", stdin: "ignore", timeout: timeoutMs });
@@ -818,6 +822,10 @@ async function crossVendorCheck(syncMode = false, reportPath?: string): Promise<
   const codexOnce = onceEach((id) => probeCodex(id));
   console.log(`Cross-vendor lane freshness (live rosters, ${syncMode ? "same-class auto-sync" : "report only"}):`);
   for (const [lane, pin] of Object.entries(CROSS_VENDOR)) {
+    if (BENCH_ONLY_LANES.has(lane)) {
+      console.log(`  🧪 ${lane}: '${pin}' (bench-only, out of routing: never probed or moved here)`);
+      continue;
+    }
     const vendor = vendorOf(pin);
     if (isRosterless(pin) || vendor === null) {
       console.log(`  🔎 ${lane}: '${pin}' (no public roster — the Upgrade Models procedure researches the latest)`);

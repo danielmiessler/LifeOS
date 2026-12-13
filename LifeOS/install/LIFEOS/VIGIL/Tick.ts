@@ -119,13 +119,13 @@ export function clearDeadRotations(path: string): string[] {
 }
 /** A row that only records that a workflow ran as it should; nothing routes or texts it. */
 export const routineRow = (e: VigilEvent): boolean => e.source === "workflows" && e.severity === "info";
-/** How often the tick rotates: rotation reads and rewrites the whole outbox, so once a day is enough for a 14-day window. */
+/** How often the tick rotates: rotation reads and rewrites the whole outbox (and digest.jsonl and editor.jsonl, ISC-617), so once a day is enough for a 14-day window. */
 export const ROTATE_EVERY_MS = 24 * 60 * 60_000;
 /** Rotate when the last rotation is a day old or was never recorded. Returns null when it is not due. */
 export function rotateDaily(now: Date): { archived: number; kept: number } | null {
   const mark = statePath("rotated.json"), last = Date.parse(readJson<{ ts?: string }>(mark, {}).ts ?? "");
   if (Number.isFinite(last) && now.getTime() - last < ROTATE_EVERY_MS && last <= now.getTime()) return null;
-  const r = rotateOutbox(now); writeJson(mark, { ts: now.toISOString(), ...r }); return r;
+  const r = rotateOutbox(now), ledgers = Object.fromEntries(ROTATED_LEDGERS.map((name) => [name, rotateLedger(name, now)])); writeJson(mark, { ts: now.toISOString(), ...r, ledgers }); return r;
 }
 export function rotateOutbox(tickNow: Date): { archived: number; kept: number } {
   // A tick run on a clock ahead of the real one (replays, tests) must not age out entries stamped by the real clock.
@@ -139,15 +139,53 @@ export function rotateOutbox(tickNow: Date): { archived: number; kept: number } 
   for (const [i, line] of lines.entries()) { const e = parsed[i]; const unread = cursor.last_id ? (readTo < 0 || i > readTo) : afterCursor(e ?? ({ ts: "" } as VigilEvent), cursor); const due = !!e && typeof e.ts === "string" && (e.ts < cutoff || routineRow(e)); if (due && !unread && !(cursor.last_id && e!.id === cursor.last_id)) old.push(line); else keep.push(line); }
   if (!old.length) return { archived: 0, kept: keep.length };
   invariant(old.length + keep.length === lines.length, "every outbox line is archived or kept");
+  const moved = moveToArchive(path, raw, old.join("\n") + "\n", keep.length ? keep.join("\n") + "\n" : "", `outbox-${now.toISOString().slice(0, 10)}.jsonl`);
+  return moved ? { archived: old.length, kept: keep.length } : { archived: 0, kept: lines.length };
+}
+/** Write `kept` beside `path`, append `archived` to `archive/<name>`, and rename `kept` over `path`, only if `path` still holds `raw`. False when it changed and nothing moved. */
+function moveToArchive(path: string, raw: string, archived: string, kept: string, name: string): boolean {
+  invariant(archived.length > 0 && archived.endsWith("\n"), "a rotation archives whole rows, at least one");
   clearDeadRotations(path);
-  const tmp = `${path}.rotate.${process.pid}`, archive = statePath("archive", `outbox-${now.toISOString().slice(0, 10)}.jsonl`);
+  const tmp = `${path}.rotate.${process.pid}`, archive = statePath("archive", name);
   mkdirSync(dirname(archive), { recursive: true });
   try {
-    writeFileSync(tmp, keep.length ? keep.join("\n") + "\n" : "");
-    if (readFileSync(path, "utf8") !== raw) { rmSync(tmp, { force: true }); return { archived: 0, kept: lines.length }; }
-    appendFileSync(archive, old.join("\n") + "\n"); renameSync(tmp, path);
+    writeFileSync(tmp, kept);
+    if (readFileSync(path, "utf8") !== raw) { rmSync(tmp, { force: true }); return false; }
+    appendFileSync(archive, archived); renameSync(tmp, path);
   } catch (error) { rmSync(tmp, { force: true }); throw error; }
-  return { archived: old.length, kept: keep.length };
+  return true;
+}
+/**
+ * ISC-617: rows of digest.jsonl and editor.jsonl stamped more than this many days ago move to `archive/<digest|editor>-<YYYY-MM-DD>.jsonl`.
+ * Every reader reads well inside the window: the brief (REPLAY/views/vigil-ledger.ts legacy_digest) and Pulse (modules/vigil.ts digest_pending)
+ * take the digest rows after the last brief, a day back; `Vigil.ts queue` reads 24 hours unless asked for more; `Vigil.ts feedback` labels a recent
+ * editor verdict; Replay's redaction scrub rewrites the live and archived outbox, digest and editor rows alike (Replay ISC-559). The archive keeps every row for anything that needs older history.
+ */
+export const LEDGER_RETENTION_DAYS = 14;
+/** The ledgers the tick appends to and nothing drains. Only the tick writes either, and it rotates them itself, so no append lands mid-rotation. */
+export const ROTATED_LEDGERS = ["digest.jsonl", "editor.jsonl"] as const;
+export type RotatedLedger = typeof ROTATED_LEDGERS[number];
+/**
+ * Move the oldest rows of one ledger to its dated archive. Rows are appended in time order, so only the leading run of rows stamped before the cutoff
+ * moves, and the scan stops at the first row that is newer, has no readable stamp or does not parse: those and everything after them stay as they are,
+ * so a rotation parses only what it archives and never reorders or drops a row.
+ */
+export function rotateLedger(name: RotatedLedger, tickNow: Date): { archived: number; kept: number } {
+  invariant((ROTATED_LEDGERS as readonly string[]).includes(name), "only a registered ledger rotates");
+  const now = new Date(Math.min(tickNow.getTime(), Date.now())), path = statePath(name);
+  if (!existsSync(path)) return { archived: 0, kept: 0 };
+  const cutoff = now.getTime() - LEDGER_RETENTION_DAYS * 86_400_000, raw = readFileSync(path, "utf8");
+  let at = 0, archived = 0;
+  while (at < raw.length) {
+    const nl = raw.indexOf("\n", at);
+    if (nl < 0) break; // an unfinished last line is still being written: it stays
+    const line = raw.slice(at, nl);
+    if (line) { let ts = Number.NaN; try { ts = Date.parse(String((JSON.parse(line) as { ts?: unknown }).ts)); } catch { /* not a row: stop here */ } if (!(ts < cutoff)) break; archived++; }
+    at = nl + 1;
+  }
+  const kept = raw.slice(at).split("\n").filter(Boolean).length;
+  if (!archived) return { archived: 0, kept };
+  return moveToArchive(path, raw, raw.slice(0, at), raw.slice(at), `${name.replace(/\.jsonl$/, "")}-${now.toISOString().slice(0, 10)}.jsonl`) ? { archived, kept } : { archived: 0, kept: archived + kept };
 }
 const RELAY_CONFIG = lifeosPath("USER", "RELAY", "state", "bridge-config.json"); // the same file isOwnLine reads by default (honours CLAUDE_CONFIG_DIR)
 /** The principal's own number from the bridge config's `ownChannels.numbers` (the way the send gate reads it), only when `isOwnLine` accepts it. `allowFrom` is who may text in, never the principal. */
@@ -645,29 +683,20 @@ async function tickBody(now: Date, opts: { dryRun?: boolean; collect?: boolean; 
  * verdicts and self-tests are refused by Aegis's own predicate (Aegis ISC-54). Best-effort: a failed hand-off is one failed
  * ping, never a failed tick, because the alarm's own text already went out above.
  */
-export async function handToAegis(decisions: Decision[], pings: Ping[], hand?: (alarm: VigilEvent, id: string) => void, note?: (row: VigilEvent) => void): Promise<number> {
+export async function handToAegis(decisions: Decision[], pings: Ping[], hand?: (alarm: VigilEvent, id: string) => void): Promise<number> {
   let handed = 0;
   // Aegis is loaded only when a tick holds a candidate, so a Vigil install without Aegis ticks clean until a security alarm arrives.
   if (!decisions.some((d) => d.event.kind === "security" && (d.event.severity === "high" || d.event.severity === "critical"))) return 0;
   try {
-    const { isTriageable, isTestAlarm } = await import("../AEGIS/Triage");
+    const { isTriageable } = await import("../AEGIS/Triage");
     let send: (alarm: VigilEvent, id: string) => void;
     if (hand) send = hand;
     else { const { emitEvent } = await import("../WORKFLOWS/engine/dispatcher"); send = (alarm, id) => { emitEvent("vigil.security", { alarm }, id); }; }
-    // Aegis ISC-56: every alarm refused only because it is marked a test leaves one low Vigil row naming it, so a real alarm
-    // misread as a test can be found. A stubbed hand (a test tick, ISC-497) records nowhere unless its caller passes `note`.
-    const record = note ?? (hand ? () => {} : (row: VigilEvent) => { emit(row); });
     const seen = new Set<string>();
     for (const d of decisions) {
       if (seen.has(d.event.id)) continue;
-      if (!isTriageable(d.event)) {
-        if (isTestAlarm(d.event) && isTriageable({ ...d.event, meta: { ...d.event.meta, test: undefined } })) {
-          seen.add(d.event.id);
-          try { record({ id: randomUUID(), source: "vigil", ts: new Date().toISOString(), kind: "notification", severity: "low", title: "Aegis triage skipped: test alarm", summary: `Alarm ${d.event.id} from ${d.event.source} is marked a test (meta.test), so Aegis did not triage it and opened no incident.`.slice(0, 1000), ref: d.event.id, url: null, privacy_class: "personal", dedup_key: `vigil:aegis-skip-test:${d.event.id}`, meta: { skipped: "test", alarm: d.event.id, source: d.event.source } }); }
-          catch (error) { pings.push({ name: "aegis-triage", ok: false, error: `skip row not written: ${message(error)}`.slice(0, PING_ERROR_MAX), events: handed, ms: 0 }); }
-        }
-        continue;
-      }
+      // Aegis ISC-501: an alarm that names no resource triage can check is not taken; its own routing above already ran.
+      if (!isTriageable(d.event)) continue;
       seen.add(d.event.id);
       const id = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(d.event.id) ? d.event.id : `alarm-${createHash("sha256").update(d.event.id).digest("hex").slice(0, 32)}`;
       send(d.event, id); handed += 1;
@@ -679,7 +708,10 @@ export async function handToAegis(decisions: Decision[], pings: Ping[], hand?: (
 export function exitIfAbandoned(): void { if (abandoned.size) process.exit(0); }
 /** The watcher's own watcher (running-work watch M5): a finished tick reports to the cloud dead-man switch, which pages when no tick has finished for TICK_HEARTBEAT_MAX_S. Without it a dead tick, and every alarm it routes, reads as a quiet day. */
 export const TICK_HEARTBEAT_JOB = "com.lifeos.vigil-tick";
-export const TICK_HEARTBEAT_MAX_S = 15 * 60;
+// 45 minutes since 2026-12-10 (Bunker ISC-296). At 15, six stalls of 14 to 48 minutes in one week (2026-12-04..10)
+// each risked a "stopped checking in" page and a "back" one for a tick that resumed by itself; a tick silent for
+// 45 minutes plus the worker's two confirming cycles still pages, inside the hour.
+export const TICK_HEARTBEAT_MAX_S = 45 * 60;
 async function reportTickAlive(): Promise<void> {
   const { sendHeartbeat } = await import("../TOOLS/Heartbeat");
   const r = await sendHeartbeat(TICK_HEARTBEAT_JOB, TICK_HEARTBEAT_MAX_S);

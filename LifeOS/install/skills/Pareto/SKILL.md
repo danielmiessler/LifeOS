@@ -2,7 +2,7 @@
 name: Pareto
 metadata:
   short-description: "Sweeps YouTube, GitHub and the web on a topic, ranks it down to the vital few, and reports the past meta, current meta, and frontier."
-version: 1.0.0.8
+version: 1.0.1.0
 description: Maps any topic's zeitgeist and frontier — sweeps YouTube, GitHub, the web and the Research skill, ranks everything down to the vital few by relevance, reach, recency and outlier-ness, then reports the past meta, the current mainstream meta, and where the forward thinkers are heading, every frontier claim linked. USE WHEN pareto, pareto this, run pareto on, zeitgeist, what's the zeitgeist on, what's the meta on, what is the current meta, where is thinking on X heading, who are the forward thinkers on, who is ahead of the curve on, what are the big thinkers saying about, top content on a topic, vital few. NOT FOR answering a specific factual question (Research), which post formats are rising or dying on X (a social-post skill's X meta read), analyzing one piece of content (ExtractWisdom), or AI industry news digests (Upgrade NewsDigest; security news SecurityUpdates).
 evals:
   manual:

@@ -583,7 +583,10 @@ export class Store {
       // surface with no control of any kind between it and agent context.
       // `advisory_only` is the second tier: something is watching, nothing stops it.
       injection,
-      stale: assets.length - active.length,
+      // Unseen for two days or more and still worth a look. Expired assets (fourteen days) are kept as history, nothing
+      // purges them, so they are counted on their own: folded into one number it only ever grows and reads as work to do.
+      stale: assets.filter(([, a]) => a.status === "stale").length,
+      expired: assets.filter(([, a]) => a.status === "expired").length,
       totals: this.status().totals,
     };
   }

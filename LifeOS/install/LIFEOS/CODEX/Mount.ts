@@ -41,6 +41,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { invariant } from "../TOOLS/Invariant.ts";
+import { hasPosixModes } from "../../hooks/lib/portable-path"; // public issue #3247, @chris-wickes
 import { renderAgentsMd, sameRender } from "./Render.ts";
 import { renderSkillView } from "./SkillCatalog.ts";
 import { CODEX_EVENTS, EVENT_BUDGET_S, daName, type CodexEvent } from "./Bridge.ts";
@@ -72,14 +73,39 @@ function isRealDir(p: string): boolean { try { const s = lstatSync(p); return s.
 function linkTarget(p: string): string | null { try { return readlinkSync(p); } catch { return null; } }
 function exists(p: string): boolean { try { lstatSync(p); return true; } catch { return false; } }
 
+// Windows refuses a symlink without Developer Mode or elevation, but any user may make a directory junction, and every
+// top-level mount link points at a directory. A junction reads back in the kernel's spelling (a \\?\ prefix, a trailing
+// separator, any case), so its target is compared in that form. public issue #3247, @chris-wickes
+
+/** The link type symlinkSync is given: a junction on Windows, the default symlink elsewhere. */
+export function linkTypeFor(platform: string = process.platform): "junction" | undefined {
+  return platform === "win32" ? "junction" : undefined;
+}
+
+/** Whether a link read back as `actual` points at `want`. Exact everywhere but Windows, which spells junction targets its own way. */
+export function sameLinkTarget(actual: string | null, want: string, platform: string = process.platform): boolean {
+  if (actual === null) return false;
+  if (platform !== "win32") return actual === want;
+  const norm = (p: string) => p.replace(/^\\\\\?\\/, "").replace(/[\\/]+$/, "").replaceAll("/", "\\").toLowerCase();
+  return norm(actual) === norm(want);
+}
+
+function removeLink(path: string): void {
+  try { unlinkSync(path); } catch (e) {
+    // Windows removes a junction as a directory entry, never its target's contents.
+    if (process.platform !== "win32") throw e;
+    rmdirSync(path);
+  }
+}
+
 function ensureLink(ctx: Ctx, changes: Change[], step: Step, path: string, target: string): void {
-  if (isSymlink(path) && linkTarget(path) === target) return;
+  if (isSymlink(path) && sameLinkTarget(linkTarget(path), target)) return;
   if (isRealDir(path)) { changes.push({ step, what: "blocked", detail: `${path} is a real directory; the retire step must move it first` }); return; }
   changes.push({ step, what: exists(path) ? "relink" : "link", detail: `${path} → ${target}` });
   if (ctx.check) return;
-  if (exists(path)) unlinkSync(path);
-  symlinkSync(target, path);
-  invariant(linkTarget(path) === target, `symlink ${path} did not land on ${target}`);
+  if (exists(path)) removeLink(path);
+  symlinkSync(target, path, linkTypeFor());
+  invariant(sameLinkTarget(linkTarget(path), target), `symlink ${path} did not land on ${target}`);
 }
 
 function moveInto(ctx: Ctx, changes: Change[], src: string, destDir: string, label: string): void {
@@ -526,8 +552,15 @@ export function shellWord(s: string): string {
   return /^[A-Za-z0-9_\/.,:+@%=-]+$/.test(s) ? s : `'${s.replaceAll("'", `'\\''`)}'`;
 }
 
-export function renderHooksJson(installRoot: string, bun = bunPath()): string {
-  const bridge = join(installRoot, "LIFEOS", "CODEX", "Bridge.ts");
+/**
+ * On Windows both paths are written with forward slashes: a backslash path would be single-quoted, and only sh reads
+ * single quotes, while a bare forward-slash path runs under cmd, PowerShell, sh and a plain argv split alike.
+ * public issue #3247, @chris-wickes
+ */
+export function renderHooksJson(installRoot: string, bun = bunPath(), platform: string = process.platform): string {
+  const slash = (p: string) => (platform === "win32" ? p.replaceAll("\\", "/") : p);
+  const bridge = slash(join(installRoot, "LIFEOS", "CODEX", "Bridge.ts"));
+  bun = slash(bun);
   const hooks: Record<string, unknown[]> = {};
   for (const ev of CODEX_EVENTS as readonly CodexEvent[]) {
     hooks[ev] = [{ hooks: [{ type: "command", command: `${shellWord(bun)} ${shellWord(bridge)} ${ev}`, timeout: EVENT_BUDGET_S[ev], statusMessage: `LifeOS ${ev}` }] }];
@@ -544,10 +577,13 @@ export function stepHooks(ctx: Ctx, changes: Change[]): void {
   if (!ctx.check) writeFileSync(path, text);
 }
 
-export function stepState(ctx: Ctx, changes: Change[]): void {
+export function stepState(ctx: Ctx, changes: Change[], platform: string = process.platform): void {
   const dir = ctx.stateDir;
   if (!existsSync(dir)) { changes.push({ step: "state", what: "mkdir", detail: `${dir} (0700)` }); if (!ctx.check) mkdirSync(dir, { recursive: true, mode: 0o700 }); }
   if (!existsSync(dir)) return;
+  // Windows has no POSIX mode bits (stat reports 666 whatever chmod did), so the 0700/0600 checks could never pass there.
+  // public issue #3247, @chris-wickes
+  if (!hasPosixModes(platform)) return;
   const mode = statSync(dir).mode & 0o777;
   if (mode !== 0o700) { changes.push({ step: "state", what: "chmod", detail: `${dir} ${mode.toString(8)} → 700` }); if (!ctx.check) chmodSync(dir, 0o700); }
   for (const f of readdirSync(dir)) {

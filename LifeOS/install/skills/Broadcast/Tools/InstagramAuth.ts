@@ -41,9 +41,8 @@ const SCOPES = 'instagram_business_basic,instagram_business_content_publish';
 const CREDS_PATH = join(homedir(), '.broadcast', 'credentials.json');
 
 function loadEnv(): Record<string, string> {
-  const envPath = process.env.LIFEOS_CONFIG_DIR
-    ? join(process.env.LIFEOS_CONFIG_DIR, '.env')
-    : getEnvPath();
+  // Canonical .env is the install's (Secrets.ts set writes it), never $LIFEOS_CONFIG_DIR/.env.
+  const envPath = getEnvPath();
   const out: Record<string, string> = {};
   if (!existsSync(envPath)) return out;
   for (const line of readFileSync(envPath, 'utf-8').split('\n')) {

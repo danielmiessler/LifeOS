@@ -21,6 +21,7 @@ import { dossierId, frontOf, plainDir, plainPath, principalWords, sectionOf, sib
 import { keyOf, keysOf, type TextCounts } from "./TextsLedger.ts";
 import { readContacts } from "./store.ts";
 import type { PersonRecord } from "./types.ts";
+import { getClaudeDir } from "../TOOLS/Paths";
 
 export const PROMPT_VERSION = 1;
 export const BRIEF_MAX_WORDS = 120;
@@ -46,7 +47,7 @@ export function handleKeysFor(personIds: Set<string>, records: PersonRecord[], c
 export function outsideRepos(dir: string): void {
   const real = (p: string) => { let q = p; while (q && !existsSync(q)) q = dirname(q); try { return realpathSync(q) + p.slice(q.length); } catch { return p; } };
   const d = real(resolve(dir));
-  for (const repo of [join(homedir(), ".claude"), join(homedir(), ".config", "LIFEOS")]) {
+  for (const repo of [getClaudeDir(), join(homedir(), ".config", "LIFEOS")]) {
     const r = real(repo);
     invariant(d !== r && !d.startsWith(r + "/"), `refused: ${dir} is inside a git repo; dossier material lives outside every repo`);
   }

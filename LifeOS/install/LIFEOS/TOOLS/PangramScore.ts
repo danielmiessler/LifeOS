@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.2.10
+ * @version 1.0.2.11
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -28,6 +28,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  * URL on an approved Pangram host (resolvePangramUrl), because that URL receives the key and the text.
  */
 
+import "./LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { readFileSync, appendFileSync, mkdirSync } from "node:fs";
 import { parseEnv } from "./Env";
 import { createHash } from "node:crypto";

@@ -48,6 +48,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { dirname, join, relative } from "node:path";
 import { tmpdir } from "node:os";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
+import { uniKey, wordTokens } from "../../../LIFEOS/TOOLS/lib/UnicodeKey.ts"; // public discussion #3107
 import { KINDS, MIN_KINDS, configRoot, ledgerDir, loadClimb, loadExperiments, loadReads, normHyp, normOrigin } from "./HillClimb.ts";
 
 // ── seeded randomness ────────────────────────────────────────────────────────
@@ -307,7 +308,7 @@ export function allot(ids: readonly string[], budget: number, seed: string, judg
 // ── diversity of a generation ────────────────────────────────────────────────
 
 const STOP = new Set("the and for with that this from into when then than are was were has have its not but all any each per use add make more less only also".split(" "));
-export const tokens = (s: string): Set<string> => new Set(s.toLowerCase().replace(/[^a-z0-9 ]+/g, " ").split(/\s+/).filter((w) => w.length >= 3 && !STOP.has(w)));
+export const tokens = (s: string): Set<string> => new Set(wordTokens(s).filter((w) => w.length >= 3 && !STOP.has(w)));
 export function jaccard(a: Set<string>, b: Set<string>): number {
   if (a.size === 0 && b.size === 0) return 1;
   let inter = 0;
@@ -638,7 +639,7 @@ export function voidGeneration(id: string, g: number, reason: string): { voided:
   if (exps.length || reads.length) {
     throw new Error(`generation ${g} cannot be voided: ${[exps.length ? `experiment(s) ${exps.map((e) => e.n).join(", ")} measured it` : "", reads.length ? `${reads.length} ${[...new Set(reads.map((r) => r.split))].join("/")} read(s) were taken from it` : ""].filter(Boolean).join("; ")}; a generation something was read from stays in the record`);
   }
-  const slug = why.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40).replace(/^-+|-+$/g, "") || "void";
+  const slug = uniKey(why, { max: 40, fallback: "void" });
   let dest = join(dir, `gen-${String(g).padStart(3, "0")}.void-${slug}.json`);
   for (let k = 2; existsSync(dest); k++) dest = join(dir, `gen-${String(g).padStart(3, "0")}.void-${slug}-${k}.json`);
   invariant(realpathSync(dirname(dest)) === realpathSync(dir), "a voided generation stays in the climb's ideate directory");

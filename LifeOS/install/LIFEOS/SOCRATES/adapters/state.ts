@@ -8,15 +8,15 @@
  */
 
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Adapter } from "./types";
 import type { AnswerInput } from "../Store";
 import type { Question } from "../Registry";
 import { DIMENSIONS, nudgedDims } from "../../TOOLS/State";
+import { getClaudeDir } from "../../TOOLS/Paths";
 
 const VERSION = "state/1.0.0";
-const CLAUDE = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+const CLAUDE = getClaudeDir();
 export const STATE_DIR = process.env.SOCRATES_STATE_DIR ?? join(CLAUDE, "LIFEOS/USER/STATE");
 
 // Freshness dims come from the roster, and a slope dim the roster no longer has is skipped, so changing a letter

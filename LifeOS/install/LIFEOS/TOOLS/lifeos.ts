@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.7.46
+ * @version 1.0.7.47
  * lifeos — the LifeOS launcher CLI
  * (Canonical name `lifeos`; alias it to whatever you like — public PR #1631, @elhoim.)
  *
@@ -25,8 +25,6 @@
 
 import { spawn, spawnSync } from "bun";
 import { randomUUID } from "node:crypto";
-import { connect, type Socket } from "node:net";
-import { connect as connectTls } from "node:tls";
 import { closeSync, constants, existsSync, openSync, readFileSync, writeFileSync, readdirSync, symlinkSync, unlinkSync, lstatSync, renameSync, statSync, mkdirSync } from "fs";
 import { homedir } from "os";
 import { join, basename, dirname, resolve } from "path";
@@ -202,53 +200,11 @@ async function getIdentity(): Promise<Identity> {
   }
 }
 
-async function getStartupCatchphrase(): Promise<string> {
-  const mod = await loadIdentityModule();
-  if (!mod) return `${FALLBACK_IDENTITY.name} here, ready to go.`;
-  try {
-    return mod.getStartupCatchphrase();
-  } catch {
-    return `${FALLBACK_IDENTITY.name} here, ready to go.`;
-  }
-}
-
-// Resolves once a POST is written to the server, never waiting for the answer: the voice server speaks before it
-// answers, and the launcher is about to become Claude Code (becomeClaude), which would cut off a request still on its
-// way out. A raw socket write is used because it is done when the bytes are in the kernel, which survives the process
-// being replaced; fetch is not. http and https, IPv6 literals and query strings all go through. A server that is down
-// or slow never holds the launch past capMs, and the socket is closed when the cap ends the wait.
-export function postAndLeave(url: string, body: string, capMs: number = 300): Promise<void> {
-  return new Promise((resolve) => {
-    let socket: Socket | undefined;
-    let settled = false;
-    const done = () => { if (!settled) { settled = true; clearTimeout(cap); resolve(); } };
-    const cap = setTimeout(() => { socket?.destroy(); done(); }, capMs);
-    try {
-      const u = new URL(url);
-      const secure = u.protocol === "https:";
-      if (!secure && u.protocol !== "http:") return done();
-      const host = u.hostname.replace(/^\[|\]$/g, "");
-      const port = Number(u.port) || (secure ? 443 : 80);
-      const request = `POST ${u.pathname}${u.search} HTTP/1.1\r\nHost: ${u.host}\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`;
-      const send = () => socket!.write(request, done);
-      socket = secure ? connectTls({ host, port, servername: /^[\d.]+$|:/.test(host) ? undefined : host }, send) : connect(port, host, send);
-      socket.unref();
-      socket.setTimeout(5000, () => socket?.destroy());
-      socket.on("error", done);
-      socket.on("data", () => {});
-      socket.on("end", () => socket?.destroy());
-    } catch { done(); }
-  });
-}
-
-// leave: the caller is about to replace this process (cmdLaunch), so the request must be on the wire before it
-// returns. Other callers keep an ordinary fetch.
-async function notifyVoice(message: string, leave: boolean = false): Promise<void> {
+async function notifyVoice(message: string): Promise<void> {
   const identity = await getIdentity();
   const personality = identity.personality;
-  const send = (url: string, body: string): Promise<void> => leave
-    ? postAndLeave(url, body)
-    : (fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body, signal: AbortSignal.timeout(5000) }).catch(() => {}), Promise.resolve());
+  const send = (url: string, body: string): Promise<void> =>
+    (fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body, signal: AbortSignal.timeout(5000) }).catch(() => {}), Promise.resolve());
 
   if (!personality?.baseVoice) {
     // Fall back to simple notify if no personality configured
@@ -742,7 +698,7 @@ export function becomeClaude(args: string[], env: Record<string, string | undefi
   try { execve(file, args, clean); } catch { /* not replaced: the caller starts Claude as a child */ }
 }
 
-async function cmdLaunch(options: { mcp?: string; resume?: boolean; resumeId?: string; local?: boolean; systemPrompt?: string; passthrough?: string[]; quiet?: boolean; firstPromptFile?: string }) {
+async function cmdLaunch(options: { mcp?: string; resume?: boolean; resumeId?: string; local?: boolean; systemPrompt?: string; passthrough?: string[]; firstPromptFile?: string }) {
   // No global CLAUDE.md since 2026-11-06 — startup context is assembled in systemPromptArgs(); no build step needed.
   // Algorithm spec is loaded on-demand when Algorithm mode triggers.
   // (InstantiatePAI.ts is retired — kept for reference only)
@@ -757,7 +713,6 @@ async function cmdLaunch(options: { mcp?: string; resume?: boolean; resumeId?: s
   // LifeOS System Prompt — constitutional rules appended to Claude Code's system prompt
   // These rules get highest instruction authority (system prompt layer > CLAUDE.md layer)
   args.push(...systemPromptArgs(options.systemPrompt));
-  const catchphrase = getStartupCatchphrase().catch(() => `${FALLBACK_IDENTITY.name} here, ready to go.`);
   await banner; // nothing below writes to the terminal before the banner has finished drawing
 
   // Handle MCP configuration
@@ -808,13 +763,6 @@ async function cmdLaunch(options: { mcp?: string; resume?: boolean; resumeId?: s
     // After a bare "--" so a prompt that starts with a dash is passed as text.
     try { args.push(...firstPromptArgs(options.firstPromptFile)); } catch (e) { error(e instanceof Error ? e.message : String(e)); }
   }
-
-  // Send the greeting as plain text so it uses the same delivery as the spoken closer.
-  // The v4 voice engine performs emotion markers as audio directions.
-  // Reads daidentity.startupCatchphrase from settings.json so the user's
-  // install-time catchphrase is actually honored. Falls back to the
-  // historical "<name> here, ready to go." default when unset.
-  if (!options.quiet) await notifyVoice(await catchphrase, true);
 
   const launchEnv = claudeLaunchEnv(settings.subscriptionOnly);
   slotIntent(launchEnv);
@@ -1099,7 +1047,6 @@ ${lines(
   "  lifeos -r, --resume [id]  Resume a session (interactive picker, or a specific session ID)",
   "  lifeos -s, --system-prompt <file>  System prompt file to append (default: CONSTITUTION.md)",
   "  lifeos -l, --local       Stay in the launch directory even if start_in_config_root is enabled",
-  "  lifeos --quiet           Launch without the spoken greeting",
   "  lifeos --first-prompt-file <file>  Open the session with the text in <file> as the first prompt (the file is read once and deleted)",
   "  lifeos -- <flags...>     Forward everything after -- straight to \`claude\`",
 )}
@@ -1205,7 +1152,6 @@ async function main() {
   let addArgs: string[] = [];
   let uninstallArgs: string[] = [];
   let passthrough: string[] = [];
-  let quiet = false;
   let firstPromptFile: string | undefined;
 
   for (let i = 0; i < args.length; i++) {
@@ -1240,8 +1186,7 @@ async function main() {
       case "--local":
         local = true;
         break;
-      case "--quiet":
-        quiet = true;
+      case "--quiet": // accepted and ignored: it silenced a spoken greeting the launcher no longer has
         break;
       case "--first-prompt-file":
         firstPromptFile = args[++i];
@@ -1355,7 +1300,7 @@ async function main() {
       break;
     default:
       // Launch with options
-      await cmdLaunch({ mcp, resume, resumeId, local, systemPrompt, passthrough, quiet, firstPromptFile });
+      await cmdLaunch({ mcp, resume, resumeId, local, systemPrompt, passthrough, firstPromptFile });
   }
 }
 

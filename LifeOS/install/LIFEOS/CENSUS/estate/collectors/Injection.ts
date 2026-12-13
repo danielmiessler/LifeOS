@@ -29,7 +29,6 @@
 
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { homedir } from "node:os";
 import { invariant } from "../../../TOOLS/Invariant";
 import type { AssetObs, CollectResult, Collector, EdgeObs } from "../Store";
 import {
@@ -40,9 +39,10 @@ import {
   type Control,
   type Surface,
 } from "./injection-surfaces";
+import { getClaudeDir } from "../../../TOOLS/Paths";
 
 /** Optional private overlay — instance specifics that must never ship publicly. */
-const OVERLAY = join(homedir(), ".claude/LIFEOS/USER/SECURITY/injection-surfaces.ts");
+const OVERLAY = join(getClaudeDir(), "LIFEOS/USER/SECURITY/injection-surfaces.ts");
 
 /** The one node every ingestion surface converges on and every capability hangs off. */
 export const CONTEXT_KEY = "system:agent-context";

@@ -7,10 +7,11 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { homedir } from "node:os";
 import type { AssetObs, CollectResult, Collector } from "../Store";
+import { uniKey } from "../../../TOOLS/lib/UnicodeKey"; // public discussion #3107
+import { getClaudeDir } from "../../../TOOLS/Paths";
 
-const GEAR_PATH = join(homedir(), ".claude/LIFEOS/USER/GEAR.md");
+const GEAR_PATH = join(getClaudeDir(), "LIFEOS/USER/GEAR.md");
 
 export const gear: Collector = {
   name: "gear",
@@ -60,7 +61,7 @@ export function parseGear(md: string): AssetObs[] {
       if (!item || !model || /^-+$/.test(model)) continue;
       assets.push({
         kind: "device",
-        key: `gear:${`${item} ${model}`.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 80)}`,
+        key: `gear:${uniKey(`${item} ${model}`, { max: 80, fallback: "-" })}`,
         name: model,
         // Owned but not yet in service (still boxed, off the network): kept as a RES, marked so the Achilles stack
         // manifest leaves it out until it is set up.

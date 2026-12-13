@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.3.9
+ * @version 1.0.3.10
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -19,7 +19,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  */
 
 import { createHash } from "crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, writeFileSync } from "fs";
 import { basename, dirname, join, relative } from "path";
 import { homedir } from "node:os";
 import {
@@ -29,6 +29,7 @@ import {
   type ContextFile,
 } from "./TelosFreshness";
 import { getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { readTextLf } from "./lib/Eol"; // public issue #3246, @chris-wickes
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
 for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -166,7 +167,7 @@ function migrateFile(entry: ContextFile, dryRun: boolean): MigrationResult {
     };
   }
 
-  const original = readFileSync(entry.path, "utf-8");
+  const original = readTextLf(entry.path);
   const preHash = strippedHash(original);
 
   let next: string;
@@ -257,7 +258,7 @@ function printSummary(results: MigrationResult[]): void {
 
 function stampStateFile(entry: ContextFile, dryRun: boolean): MigrationResult {
   const file = basename(entry.path);
-  const original = readFileSync(entry.path, "utf-8");
+  const original = readTextLf(entry.path);
   const preHash = strippedHash(original);
 
   const end = original.indexOf("\n---\n", 4);

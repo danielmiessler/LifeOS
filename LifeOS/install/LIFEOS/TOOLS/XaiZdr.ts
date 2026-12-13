@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0.5
+ * @version 1.0.0.6
  * XaiZdr.ts — does xAI still keep what we send it? One live test, one state file.
  *
  * The Grok route's data-class ceiling is PUBLIC unless this file says, recently, that
@@ -21,6 +21,7 @@
  * which Vigil texts to the principal.
  */
 
+import "./LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { CROSS_VENDOR } from "./models";

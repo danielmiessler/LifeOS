@@ -36,7 +36,7 @@
  * from this file's location; CODEX_HOME wins when set.
  */
 
-import { existsSync, mkdirSync, appendFileSync, chmodSync, readFileSync, writeFileSync, openSync, readSync, closeSync } from "node:fs";
+import { existsSync, mkdirSync, appendFileSync, chmodSync, readFileSync, writeFileSync, openSync, readSync, closeSync, lstatSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { basename, join, resolve, dirname } from "node:path";
 import { execFile, spawn } from "node:child_process";
@@ -111,7 +111,8 @@ export interface Settings { env: Record<string, string>; hooks: Record<string, R
 export function loadSettings(path = SETTINGS_PATH): Settings {
   try {
     const text = readFileSync(path, "utf8");
-    const raw = (text.trim() ? JSON.parse(text) : {}) as Record<string, unknown>;
+    // An empty or truncated file is a read fault, never "no rules" (ISC-243): JSON.parse("") throws.
+    const raw = JSON.parse(text) as Record<string, unknown>;
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("settings must be an object");
     if (raw.permissions !== undefined) {
       const permissions = raw.permissions as Record<string, unknown>;
@@ -121,6 +122,8 @@ export function loadSettings(path = SETTINGS_PATH): Settings {
         if (value !== undefined && (!Array.isArray(value) || value.some((r) => typeof r !== "string"))) throw new Error(`invalid permissions.${key}`);
       }
     }
+    const shapeFault = settingsShapeFault(raw);
+    if (shapeFault) throw new Error(shapeFault);
     return {
       env: (raw.env as Record<string, string>) ?? {},
       hooks: (raw.hooks as Record<string, Registration[]>) ?? {},
@@ -133,8 +136,37 @@ export function loadSettings(path = SETTINGS_PATH): Settings {
   } catch (e) {
     // Codex keeps its adapter-fault contract.
     return { env: {}, hooks: {}, allowedHttpHookUrls: [], permissions: { deny: [], ask: [] },
-      ...((e as NodeJS.ErrnoException).code === "ENOENT" ? {} : { loadError: "settings.json unreadable or invalid" }) };
+      ...((e as NodeJS.ErrnoException).code === "ENOENT" && !pathEntryExists(path) ? {} : { loadError: "settings.json unreadable or invalid" }) };
   }
+}
+
+/** True when something sits at `path`, a dangling symlink included: an absent file is "no settings", a broken link is a read fault. */
+function pathEntryExists(path: string): boolean {
+  try { lstatSync(path); return true; } catch { return false; }
+}
+
+/** Why a settings object cannot be trusted, or null. Shared by loadSettings and bridge(), so settings handed in through
+ * deps get the same check (ISC-243; Neon audit 2026-12-12). A shape the bridge would crash on is a fault, never a pass. */
+export function settingsShapeFault(raw: Record<string, unknown>, requirePermissions = false): string | null {
+  const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+  const strArray = (v: unknown) => Array.isArray(v) && v.every((x) => typeof x === "string");
+  if (raw.env !== undefined && (!isObj(raw.env) || Object.values(raw.env).some((v) => typeof v !== "string"))) return "invalid env";
+  if (raw.allowedHttpHookUrls !== undefined && !strArray(raw.allowedHttpHookUrls)) return "invalid allowedHttpHookUrls";
+  if (raw.hooks !== undefined) {
+    if (!isObj(raw.hooks)) return "invalid hooks";
+    for (const regs of Object.values(raw.hooks)) {
+      if (!Array.isArray(regs)) return "invalid hooks";
+      for (const reg of regs) {
+        if (!isObj(reg) || (reg.matcher !== undefined && typeof reg.matcher !== "string")) return "invalid hooks";
+        if (reg.hooks !== undefined && (!Array.isArray(reg.hooks) || reg.hooks.some((h) => !isObj(h) || typeof h.type !== "string"))) return "invalid hooks";
+      }
+    }
+  }
+  if (raw.permissions !== undefined || requirePermissions) {
+    const p = raw.permissions;
+    if (!isObj(p) || !strArray(p.deny ?? []) || !strArray(p.ask ?? []) || (requirePermissions && (!Array.isArray(p.deny) || !Array.isArray(p.ask)))) return "invalid permissions";
+  }
+  return null;
 }
 
 /** The field a Claude matcher is tested against, per event. */
@@ -444,16 +476,34 @@ export function applyOnFailure(h: HookEntry, r: HookResult): HookResult {
   return { ...r, exitCode: 2, error: undefined, timedOut: false, stderr: `${r.name} ${why}; blocking because onFailure is "block"\n${r.stderr}`.trim() };
 }
 
+/** Where a command hook's shell lives when nothing on Windows answers to /bin/sh. */
+export const NO_HOOK_SHELL = "no POSIX shell for command hooks: install Git for Windows, or set CLAUDE_CODE_GIT_BASH_PATH to its bash.exe";
+
+/**
+ * The shell command hooks run under: /bin/sh on POSIX. Native Windows has no /bin/sh, so every command hook faulted
+ * there and, since adapter faults fail open, was skipped without a sign; Git Bash takes its place, found where Claude
+ * Code itself looks (CLAUDE_CODE_GIT_BASH_PATH, then the usual Git for Windows installs). null when there is none.
+ * public issue #3247, @chris-wickes
+ */
+export function hookShell(platform: string = process.platform, env: Record<string, string | undefined> = process.env, exists: (p: string) => boolean = existsSync): string | null {
+  if (platform !== "win32") return "/bin/sh";
+  const roots = [env.ProgramFiles, env["ProgramFiles(x86)"], env.LOCALAPPDATA ? `${env.LOCALAPPDATA}\\Programs` : undefined];
+  const candidates = [env.CLAUDE_CODE_GIT_BASH_PATH, ...roots.map((r) => (r ? `${r}\\Git\\bin\\bash.exe` : undefined))];
+  return candidates.find((p): p is string => !!p && exists(p)) ?? null;
+}
+
 export function runCommandHook(h: HookEntry, input: Input, env: Record<string, string>, timeoutMs: number): Promise<HookResult> {
   const name = hookName(h);
   return new Promise((done) => {
     let stdout = "", stderr = "", timedOut = false, settled = false;
     const finish = (r: HookResult) => { if (!settled) { settled = true; done(applyOnFailure(h, r)); } };
     let child: ReturnType<typeof spawn>;
+    const shell = hookShell();
+    if (!shell) return finish({ name, exitCode: null, stdout: "", stderr: "", timedOut: false, error: NO_HOOK_SHELL });
     try {
       // public issue #2830, @donatellobruno: on POSIX the hook gets its own process group so a timeout can kill
       // every process the shell forked, not just the shell.
-      child = spawn("/bin/sh", ["-c", h.command ?? "true"], { cwd: String(input.cwd ?? process.cwd()), env, stdio: ["pipe", "pipe", "pipe"], detached: process.platform !== "win32" });
+      child = spawn(shell, ["-c", h.command ?? "true"], { cwd: String(input.cwd ?? process.cwd()), env, stdio: ["pipe", "pipe", "pipe"], detached: process.platform !== "win32" });
     } catch (e) {
       return finish({ name, exitCode: null, stdout: "", stderr: "", timedOut: false, error: String(e) });
     }
@@ -479,7 +529,9 @@ export function runCommandHook(h: HookEntry, input: Input, env: Record<string, s
 
 export function spawnDetached(h: HookEntry, input: Input, env: Record<string, string>): void {
   try {
-    const child = spawn("/bin/sh", ["-c", h.command ?? "true"], { cwd: String(input.cwd ?? process.cwd()), env, stdio: ["pipe", "ignore", "ignore"], detached: true });
+    const shell = hookShell();
+    if (!shell) return;
+    const child = spawn(shell, ["-c", h.command ?? "true"], { cwd: String(input.cwd ?? process.cwd()), env, stdio: ["pipe", "ignore", "ignore"], detached: true });
     child.stdin?.on("error", () => {}); // public issue #2668, @Hoyass: EPIPE when the hook closes stdin early
     child.stdin?.end(JSON.stringify(input));
     child.unref();
@@ -542,7 +594,8 @@ export function allowedHookUrl(url: string, allowed: readonly string[]): string 
  */
 export async function runHttpHook(h: HookEntry, input: Input, allowed: string[], timeoutMs: number): Promise<HookResult> {
   const name = hookName(h);
-  const url = allowedHookUrl(h.url ?? "", allowed);
+  let url: string | null;
+  try { url = allowedHookUrl(h.url ?? "", allowed); } catch { url = null; } // a malformed allowlist refuses the URL; onFailure still applies
   if (url === null) return applyOnFailure(h, { name, exitCode: null, stdout: "", stderr: "", timedOut: false, error: "url not in allowedHttpHookUrls" });
   try {
     const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input), redirect: "manual", signal: AbortSignal.timeout(timeoutMs) });
@@ -631,6 +684,8 @@ export function daName(lifeosDir = LIFEOS_DIR): string {
 /**
  * The harness-independent frame check: closer last, CHANGE paired
  * with VERIFY. The banner is not required since system prompt v3.16.0 (2026-10-01).
+ * Flag-only since 2026-12-12 (public #3129), matching FormatGate (flag-only since
+ * 2026-09-21): a miss is reported, and the answer already on screen is never sent back.
  */
 export function builtinStopCheck(input: Input, name: string): string | null {
   if (input.stop_hook_active) return null;
@@ -639,7 +694,7 @@ export function builtinStopCheck(input: Input, name: string): string | null {
   const problems: string[] = [];
   if (!new RegExp(`(?:^|\\n)🗣️ ${name}: [^\\n]+$`).test(msg)) problems.push(`end with a one-line 🗣️ ${name}: closer`);
   if (msg.includes("🔧 CHANGE:") && !msg.includes("✅ VERIFY:")) problems.push("pair CHANGE with concrete VERIFY evidence");
-  return problems.length ? `Re-emit the response in the LifeOS output format: ${problems.join("; ")}. Keep the substance, fix the frame.` : null;
+  return problems.length ? `LifeOS format flag (not blocking): ${problems.join("; ")}.` : null;
 }
 
 // ── the built-in prompt check ────────────────────────────────────────────────
@@ -1013,6 +1068,23 @@ export async function bridge(event: CodexEvent, codexInput: Input, deps: BridgeD
   const cwd = String(codexInput.cwd ?? process.cwd());
   const faults: string[] = [];
 
+  // Rules that cannot be read are unknown rules: the deny mirror fails closed (ISC-243, public issue #3276).
+  // Hooks keep failing open; only the tool-call decision refuses, with the reason named, until settings.json parses.
+  const settingsFault = settings.loadError !== undefined
+    ? (settings.loadError || "settings.json unreadable or invalid")
+    : settingsShapeFault(settings as unknown as Record<string, unknown>, true);
+  if (settingsFault !== null) {
+    faults.push(`settings: ${settingsFault}`);
+    if (event === "PreToolUse" || event === "PermissionRequest") {
+      const deny = "The LifeOS bridge cannot read settings.json, so this install's permission rules are unknown. It refuses tool calls until settings.json parses again.";
+      recordEvent({
+        at: new Date().toISOString(), event, session_id: str(codexInput.session_id), turn_id: str(codexInput.turn_id),
+        tool_name: str(codexInput.tool_name), hooks: ["Bridge.settingsUnreadable"], decision: "deny", ms: (deps.now ?? Date.now)() - t0, faults, fanout: 0,
+      }, stateDir);
+      return toCodexOutput(event, { contexts: [], systemMessages: [], deny });
+    }
+  }
+
   if (event === "PostCompact") {
     try {
       const { resetMemoryDelivery } = await import("../../hooks/lib/memory-reset");
@@ -1056,11 +1128,14 @@ export async function bridge(event: CodexEvent, codexInput: Input, deps: BridgeD
   const env = childEnv(settings, cwd, codexInput);
   const budgetMs = EVENT_BUDGET_S[event] * 1000;
 
+  // Every fanned-out input is judged by the permission mirror before any hook is selected or run, so a fault in
+  // hook selection on one input can never skip the deny check on another (Neon audit 2026-12-12, ISC-243).
+  const perms = event === "PreToolUse" ? inputs.map((input) => builtinPermissionCheck(input, settings.permissions)) : [];
   const results: HookResult[] = [];
   const names = new Set<string>();
-  for (const input of inputs) {
+  for (const [idx, input] of inputs.entries()) {
     if (event === "PreToolUse") {
-      const perm = builtinPermissionCheck(input, settings.permissions ?? { deny: [], ask: [] });
+      const perm = perms[idx];
       // The metadata record names the mirror whenever it judged an input, matched or not, so telemetry proves a fan-out was evaluated.
       names.add("Bridge.permissionMirror");
       if (perm) { results.push({ name: "Bridge.permissionMirror", exitCode: 2, stdout: "", stderr: perm.deny, timedOut: false }); continue; }
@@ -1090,9 +1165,10 @@ export async function bridge(event: CodexEvent, codexInput: Input, deps: BridgeD
   }
 
   const decision = mergeResults(event, results);
-  if (event === "Stop" && !decision.block) {
+  if (event === "Stop") {
+    // Flag-only (#3129): every miss is reported as a system message and named in telemetry; it never blocks Stop.
     const problem = builtinStopCheck(codexInput, daName());
-    if (problem) { decision.block = problem; names.add("Bridge.builtinStopCheck"); }
+    if (problem) { decision.systemMessages.push(problem); names.add("Bridge.builtinStopCheck"); }
   }
   if (event === "SessionStart") (deps.resync ?? defaultResync)();
 
@@ -1134,13 +1210,19 @@ if (import.meta.main) {
     process.exit(0); // never block Codex on a misregistration
   }
   let input: Input = {};
-  try { const raw = await readStdin(); if (raw.trim()) input = JSON.parse(raw) as Input; } catch { input = {}; }
+  let inputFault: string | null = null;
+  try { const raw = await readStdin(); if (raw.trim()) input = JSON.parse(raw) as Input; } catch (e) { input = {}; inputFault = `stdin: ${String(e)}`; }
+  // A tool-call decision fails closed: the bridge refuses when it could not read the call or crashed before the
+  // permission mirror finished; every other event keeps the fail-open adapter contract (ISC-243).
+  const decides = event === "PreToolUse" || event === "PermissionRequest";
+  const refuse = (why: string) => toCodexOutput(event, { contexts: [], systemMessages: [], deny: `The LifeOS bridge ${why}, so it refuses this tool call rather than skip the permission rules of this install.` });
   try {
+    if (inputFault && decides) throw new Error(inputFault);
     const out = await bridge(event, input);
     process.stdout.write(JSON.stringify(out) + "\n");
   } catch (e) {
-    recordEvent({ at: new Date().toISOString(), event, session_id: str(input.session_id), turn_id: str(input.turn_id), tool_name: str(input.tool_name), hooks: [], decision: "none", ms: 0, faults: [`bridge: ${String(e)}`], fanout: 0 });
-    process.stdout.write("{}\n");
+    recordEvent({ at: new Date().toISOString(), event, session_id: str(input.session_id), turn_id: str(input.turn_id), tool_name: str(input.tool_name), hooks: [], decision: decides ? "deny" : "none", ms: 0, faults: [`bridge: ${String(e)}`], fanout: 0 });
+    process.stdout.write(JSON.stringify(decides ? refuse(inputFault ? "could not read the tool call" : "failed before its permission check finished") : {}) + "\n");
   }
   process.exit(0);
 }

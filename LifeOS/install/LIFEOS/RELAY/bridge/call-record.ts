@@ -8,7 +8,7 @@
  */
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { invariant } from "../../TOOLS/Invariant.ts";
@@ -55,19 +55,28 @@ export function localizeTranscript(transcript: string, endedAt: Date, tz: string
 /** The record already written for this call, if any: a replayed `call.ended` must not make a second conversation. */
 export function existingRecord(callId: string, dir: string = callsDir()): string | undefined {
   if (!existsSync(dir)) return undefined;
-  const tail = `-${shortId(callId)}.md`;
-  const hit = readdirSync(dir).find(f => f.endsWith(tail));
-  return hit ? join(dir, hit) : undefined;
+  const tail = `${shortId(callId)}.md`;
+  // The file name carries only the end of the id, so the file itself is asked whose record it is.
+  const hit = readdirSync(dir).filter(f => f.endsWith(tail)).map(f => join(dir, f)).find(p => {
+    try { return readFileSync(p, "utf8").slice(0, 600).split("\n").includes(`call_id: ${callId}`); } catch { return false; }
+  });
+  return hit;
 }
 
-function shortId(callId: string): string {
-  return callId.replace(/[^A-Za-z0-9]/g, "").slice(-8) || "call";
+function shortId(callId: string, chars = 8): string {
+  return callId.replace(/[^A-Za-z0-9]/g, "").slice(-chars) || "call";
 }
 
 export function newRecord(callId: string, transcript: string, endedAt: Date, tz: string, dir: string = callsDir()): CallRecord {
   invariant(transcript.trim().length > 0, "a call record has a transcript");
   const { date, time } = parts(endedAt, tz);
-  return { callId, endedAt, tz, transcript: localizeTranscript(transcript.trim(), endedAt, tz), when: `${date} ${time}`, path: join(dir, `${date}-${time.replace(":", "")}-${shortId(callId)}.md`) };
+  // The name ends in the last eight characters of the id. If another call's record already has that name (same
+  // minute, same ending), more of the id is used, so one call's record never takes another's place.
+  const named = (chars: number) => join(dir, `${date}-${time.replace(":", "")}-${shortId(callId, chars)}.md`);
+  let chars = 8;
+  while (existsSync(named(chars)) && chars < 64) chars += 8;
+  invariant(!existsSync(named(chars)), "a call record never takes the place of another file");
+  return { callId, endedAt, tz, transcript: localizeTranscript(transcript.trim(), endedAt, tz), when: `${date} ${time}`, path: named(chars) };
 }
 
 export function recordMarkdown(r: CallRecord): string {
@@ -86,7 +95,9 @@ export function recordMarkdown(r: CallRecord): string {
 
 export function writeRecord(r: CallRecord): void {
   mkdirSync(join(r.path, ".."), { recursive: true, mode: 0o700 });
-  const tmp = `${r.path}.tmp`;
+  // A record is rewritten only by its own call (when its title and summary arrive), never by another's.
+  if (existsSync(r.path)) invariant(readFileSync(r.path, "utf8").slice(0, 600).split("\n").includes(`call_id: ${r.callId}`), "a call record never takes the place of another call's file");
+  const tmp = `${r.path}.${randomUUID()}.tmp`;
   writeFileSync(tmp, recordMarkdown(r), { mode: 0o600 });
   renameSync(tmp, r.path);
 }

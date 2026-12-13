@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.3.32
+ * @version 1.0.3.33
  * MemorySystem — single public API for the LifeOS memory subsystem.
  *
  * LifeOS autonomic memory subsystem, F12.
@@ -79,6 +79,7 @@ import {
   ALL_PROPOSAL_KINDS,
   TIER_B_AUDIT_PATH,
   PRINCIPAL_MEMORY_PATH,
+  notePath,
   type TypedItem,
   type MemoryTypeName,
   type Tier,
@@ -97,6 +98,7 @@ import { stripPrivateContent } from "./CaptureEnvelope";
 import { assertInsideUserData, userDataRoot } from "./lib/ForeignDataCheck";
 import { atomicWrite, LockBusyError, observeLock, withLock, type LockObservation } from "./lib/Boundary";
 import { withProposalQueueLock } from "./lib/ProposalLock";
+import { declaredPerson, liveIndex, type Index } from "../PEOPLE/Identity";
 
 // ── Constants ──
 
@@ -884,6 +886,20 @@ export function sanitizeTypedItemForPersistence(item: TypedItem): SanitizedItemR
   return { ok: true, item: cleaned as TypedItem };
 }
 
+/**
+ * The note of the one human the principal declared by this name in People, or null when no one or more than one
+ * person carries it (public discussion #3174). Never throws: an unreadable People store reads as no match.
+ * Exported for MemorySystem.person-note.test.ts.
+ */
+export function personNoteHome(dir: string, name: string, ix?: Index): string | null {
+  try {
+    const found = declaredPerson(name, ix ?? liveIndex());
+    return found.ok ? notePath(dir, found.name) : null;
+  } catch {
+    return null;
+  }
+}
+
 // ── Public API ──
 
 /**
@@ -927,6 +943,18 @@ export function add(item: TypedItem, opts: { expectedFingerprint?: string; sessi
     const home = typeof topic === "string" ? findNoteHome(dirname(path), topic) : null;
     if (home) {
       invariant(dirname(home) === dirname(path), `note home ${home} is outside the item's folder ${dirname(path)}`);
+      redirectedFrom = slugFromPath(path);
+      path = home;
+    }
+  }
+
+  // Person notes (public discussion #3174, @MatiasBarboza): a new person note under a name the principal declared in
+  // People for exactly one human appends to that human's note, named as their record names them. No match, or a name
+  // two humans share, writes a new note as before; nothing is guessed from word order or similarity.
+  if (entry.write_mode === "append" && !existsSync(path) && item.type === "knowledge" && item.entity_type === "person") {
+    const home = personNoteHome(dirname(path), item.name);
+    if (home && home !== path) {
+      invariant(dirname(home) === dirname(path), `person note ${home} is outside the item's folder ${dirname(path)}`);
       redirectedFrom = slugFromPath(path);
       path = home;
     }

@@ -15,6 +15,7 @@ import { closeSync, existsSync, fstatSync, linkSync, mkdirSync, openSync, readFi
 import { dirname, join, resolve } from "node:path";
 import { lifeosUserDir } from "../../../LIFEOS/TOOLS/LifeosConfig.ts";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
+import { claudeDirFor } from "../../../LIFEOS/TOOLS/Paths";
 
 export const FPS = 30;
 export const WIDTH = 1920;
@@ -50,7 +51,7 @@ export function readJson<T>(path: string): T { return JSON.parse(readFileSync(pa
 export function writeJson(path: string, value: unknown): void { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, JSON.stringify(value, null, 2) + "\n"); }
 export function ensureDir(path: string): string { mkdirSync(path, { recursive: true }); return path; }
 
-export function configRoot(): string { return process.env.CLAUDE_CONFIG_DIR ?? join(process.env.HOME ?? "~", ".claude"); }
+export function configRoot(): string { return claudeDirFor(process.env, process.env.HOME ?? "~"); }
 export function skillDir(): string { return resolve(import.meta.dir, ".."); }
 /** The skill's USER store: Config.json (runs root, fonts). Runs never live here. */
 export function userStoreDir(): string { return join(lifeosUserDir(), "CUSTOMIZATIONS", "SKILLS", "StoryFilm"); }

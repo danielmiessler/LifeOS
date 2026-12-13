@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.3.22
+ * @version 1.0.3.23
  * LifeosConfig.ts — typed user-config loader.
  *
  * The INTERFACE between SYSTEM code (this file ships in every LifeOS release) and
@@ -123,12 +123,27 @@ export interface LifeosLauncher {
   updateWithGit: boolean;
 }
 
+/** `[prompt_processing]`: `followup_model = false` stops PromptProcessing's model request on follow-up prompts (public issue #3283). */
+export interface LifeosPromptProcessing {
+  followupModel: boolean;
+}
+
+/**
+ * `[micro_integrity]`: `writable_prefixes`, the config-root paths MicroIntegrity may rewrite (an allow list on top of
+ * its protected names, public issue #3284). null when unset: every unprotected doc is writable, as before.
+ */
+export interface LifeosMicroIntegrity {
+  writablePrefixes: string[] | null;
+}
+
 export interface LifeosConfig {
   principal: LifeosPrincipal;
   da: LifeosDa;
   integrations: LifeosIntegrations;
   paths: LifeosPaths;
   launcher: LifeosLauncher;
+  promptProcessing: LifeosPromptProcessing;
+  microIntegrity: LifeosMicroIntegrity;
 }
 
 // ─────────── Resolution ───────────
@@ -139,10 +154,23 @@ const DEFAULT_HOME = process.env.HOME || homedir();
 const defaultUserDir = (): string => join(getLifeosDir(), "USER");
 const defaultConfigPath = (): string => join(defaultUserDir(), "CONFIG", "LIFEOS_CONFIG.toml");
 
+/** The config path loadLifeosConfig() reads when no path is passed. */
+export function lifeosConfigPath(): string {
+  return process.env.LIFEOS_CONFIG_PATH ?? defaultConfigPath();
+}
+
+/** A writable prefix: relative, forward slashes, no control or line-separator character, and no empty, `.` or `..` segment (a trailing slash is allowed). */
+export function isValidWritablePrefix(p: unknown): p is string {
+  if (typeof p !== "string" || p === "" || p.startsWith("/") || p.includes("\\")) return false;
+  if ([...p].some((ch) => { const c = ch.codePointAt(0)!; return c < 0x20 || c === 0x7f || c === 0x2028 || c === 0x2029; })) return false;
+  const segs = (p.endsWith("/") ? p.slice(0, -1) : p).split("/");
+  return segs.every((s) => s !== "" && s !== "." && s !== "..");
+}
+
 let cache: { config: LifeosConfig; mtime: number; path: string } | null = null;
 
 export function loadLifeosConfig(opts: { path?: string; force?: boolean } = {}): LifeosConfig {
-  const path = opts.path ?? process.env.LIFEOS_CONFIG_PATH ?? defaultConfigPath();
+  const path = opts.path ?? lifeosConfigPath();
   // require() below parses a .toml path as data and runs any other path as code. The path can come from the
   // environment, which a .env in a hostile working directory sets, so only a .toml path is ever loaded.
   if (!path.endsWith(".toml")) throw new Error(`LifeosConfig: the config path must end in .toml, got ${path}`);
@@ -208,6 +236,24 @@ function validateAndNormalize(raw: unknown, path: string): LifeosConfig {
     if (launcher[key] !== undefined && typeof launcher[key] !== "boolean") {
       throw new Error(`LifeosConfig: [launcher] ${key} must be true or false — see ${path}`);
     }
+  }
+
+  const promptProcessing: unknown = root.prompt_processing ?? root.promptProcessing ?? {};
+  if (!isTable(promptProcessing)) {
+    throw new Error(`LifeosConfig: [prompt_processing] must be a table — see ${path}`);
+  }
+  const followupModel: unknown = promptProcessing.followup_model ?? promptProcessing.followupModel;
+  if (followupModel !== undefined && typeof followupModel !== "boolean") {
+    throw new Error(`LifeosConfig: [prompt_processing] followup_model must be true or false — see ${path}`);
+  }
+
+  const microIntegrity: unknown = root.micro_integrity ?? root.microIntegrity ?? {};
+  if (!isTable(microIntegrity)) {
+    throw new Error(`LifeosConfig: [micro_integrity] must be a table — see ${path}`);
+  }
+  const writablePrefixes: unknown = microIntegrity.writable_prefixes ?? microIntegrity.writablePrefixes;
+  if (writablePrefixes !== undefined && (!Array.isArray(writablePrefixes) || !writablePrefixes.every(isValidWritablePrefix))) {
+    throw new Error(`LifeosConfig: [micro_integrity] writable_prefixes must be a list of relative paths with no empty, "." or ".." part — see ${path}`);
   }
 
   const principal = root.principal ?? {};
@@ -286,6 +332,8 @@ function validateAndNormalize(raw: unknown, path: string): LifeosConfig {
         : undefined,
       cloudflare: root.integrations?.cloudflare,
     },
+    promptProcessing: { followupModel: followupModel ?? true },
+    microIntegrity: { writablePrefixes: writablePrefixes === undefined ? null : [...(writablePrefixes as string[])] },
     launcher: {
       startInConfigRoot: launcher.start_in_config_root ?? false,
       subscriptionOnly: launcher.subscription_only ?? false,

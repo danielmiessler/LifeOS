@@ -144,6 +144,15 @@
       "priority": "HIGH",
       "type": "feed",
       "note": "The Claude Code team on harness design, verification and agent teams."
+    },
+    {
+      "name": "Claude Changelog",
+      "url": "https://claude.com/changelog/rss.xml",
+      "site": "https://claude.com/changelog",
+      "priority": "HIGH",
+      "type": "feed",
+      "max_links": 50,
+      "note": "One changelog across the Claude apps, Claude Code and the Claude Platform. A busy day posts nine or more entries, hence the cap above the default 10."
     }
   ],
   "blogs": [

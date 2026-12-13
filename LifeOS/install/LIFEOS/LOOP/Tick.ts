@@ -96,12 +96,18 @@ export function toEvents(items: GoogleEvent[], kinds: LoopConfig["kinds"], not: 
   });
 }
 
-/** Run the configured calendar command for the window. argv only, never a shell. */
-export function readCalendar(cmd: string[], now: Date, horizonMin: number): GoogleEvent[] {
+/**
+ * Run the configured calendar command for the window. argv only, never a shell. `degraded` carries the calendars the
+ * command reports it could not read (gcal.ts prints them under `degraded` when some, but not all, reads failed), so a
+ * partial read is never reported as a whole one (public issue #3297).
+ */
+export function readCalendar(cmd: string[], now: Date, horizonMin: number): { items: GoogleEvent[]; degraded: string[] } {
   const vars: Record<string, string> = { from: now.toISOString(), to: new Date(now.getTime() + horizonMin * 60_000).toISOString(), claude: join(ROOT, "..") };
   const [bin, ...args] = cmd.map((a) => a.replace(/\{(from|to|claude)\}/g, (_, k: string) => vars[k]!));
   const out = execFileSync(bin!, args, { encoding: "utf8", timeout: 60_000 });
-  return (JSON.parse(out) as { items?: GoogleEvent[] }).items ?? [];
+  const parsed = JSON.parse(out) as { items?: GoogleEvent[]; degraded?: unknown };
+  const degraded = Array.isArray(parsed.degraded) ? parsed.degraded.map((d) => String(d)) : [];
+  return { items: parsed.items ?? [], degraded };
 }
 
 /** A short, stable stand-in for a calendar id: long ids read as credentials to the record's refusal check. */
@@ -142,7 +148,7 @@ export function guarded(make: () => Writer): Writer {
   return { once: (e) => call((x) => x.once(e)), always: (e) => call((x) => x.always(e)) };
 }
 
-export type TickResult = { now: string; mode: Mode; calendar: "none" | "ok" | "error" | "injected"; conditions: number; events: number; moves: number; written: number; skipped: number; texts: number; problems: string[] };
+export type TickResult = { now: string; mode: Mode; calendar: "none" | "ok" | "degraded" | "error" | "injected"; conditions: number; events: number; moves: number; written: number; skipped: number; texts: number; problems: string[] };
 
 type TickOptions = { now?: Date; config?: LoopConfig; configFile?: string; conditions?: Condition[]; idealDir?: string; items?: GoogleEvent[]; tz?: string; sensors?: Situation["sensors"]; writer?: Writer };
 
@@ -158,7 +164,12 @@ export function tick(opts: TickOptions = {}): TickResult {
   let calendar: TickResult["calendar"] = opts.items ? "injected" : "none";
   if (!opts.items && conditions.length) {
     if (config.calendar) {
-      try { items = readCalendar(config.calendar, now, horizon); calendar = "ok"; } catch (e) { calendar = "error"; problems.push(`calendar unreadable: ${msg(e)}`); }
+      try {
+        const read = readCalendar(config.calendar, now, horizon);
+        items = read.items;
+        calendar = read.degraded.length ? "degraded" : "ok";
+        if (read.degraded.length) problems.push(`calendar degraded: ${read.degraded.length} calendar(s) unread`);
+      } catch (e) { calendar = "error"; problems.push(`calendar unreadable: ${msg(e)}`); }
     }
   }
   let tz = opts.tz;
@@ -183,6 +194,11 @@ export function tick(opts: TickOptions = {}): TickResult {
     writer.always({ source: "loop", ts: iso, kind: "infra", severity: "medium", title: "Loop hours tick", summary: "heartbeat refused in full form", privacy_class: "personal", dedup_key: `loop:tick:${iso}:min`, meta: { speed: "hours", mode: config.mode } });
   }
   return { now: iso, mode: config.mode, calendar, ...counts, problems };
+}
+
+/** The plain one-tick report `Loop.ts hours` prints. Pure. It names the calendar state, as Setup/Loop.md promises. */
+export function hoursLine(r: TickResult): string {
+  return `hours tick ${r.now} (${r.mode}): calendar ${r.calendar}, ${r.conditions} condition(s), ${r.events} event(s), ${r.moves} gap(s), ${r.written} written, ${r.skipped} already moved, ${r.texts} text(s)${r.problems.length ? `\nproblems: ${r.problems.join("; ")}` : ""}`;
 }
 
 /** The Replay writer: `once` skips a dedup key already written inside `windowDays`. */

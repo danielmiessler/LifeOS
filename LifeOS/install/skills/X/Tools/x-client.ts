@@ -4,7 +4,7 @@
  * X API Client — centralized credential loading and auth for all X tools.
  *
  * Credentials come from the LifeOS env file (`~/.claude/.env`, or
- * `$LIFEOS_CONFIG_DIR/.env`). Where the OAuth 2.0 user grant lives is chosen in
+ * never `$LIFEOS_CONFIG_DIR/.env`, which holds no secrets). Where the OAuth 2.0 user grant lives is chosen in
  * the skill config, `<LIFEOS>/USER/CUSTOMIZATIONS/SKILLS/X/Config.md`:
  *
  *   token_store: local          tokens in a 0600 file on this machine; this
@@ -37,9 +37,8 @@ import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
 import { getClaudeDir, getEnvPath, lifeosPath } from "../../../LIFEOS/TOOLS/Paths.ts";
 
 const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();  // USERPROFILE covers Windows, where HOME is unset
-const ENV_PATH = process.env.LIFEOS_CONFIG_DIR
-  ? resolve(process.env.LIFEOS_CONFIG_DIR, ".env")
-  : getEnvPath();
+// Canonical .env is the install's (Secrets.ts set writes it), never $LIFEOS_CONFIG_DIR/.env.
+const ENV_PATH = getEnvPath();
 /** Relative paths inside Config.md resolve against the install root (~/.claude by default). */
 export const CONFIG_ROOT = getClaudeDir();
 export const SKILL_CONFIG_PATH = lifeosPath("USER", "CUSTOMIZATIONS", "SKILLS", "X", "Config.md");

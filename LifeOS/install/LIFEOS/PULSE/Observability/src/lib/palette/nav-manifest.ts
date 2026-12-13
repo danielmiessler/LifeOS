@@ -30,7 +30,6 @@ import {
   Crosshair,
   Fingerprint,
   FlaskConical,
-  TestTubes,
   FolderKanban,
   Gauge,
   HeartPulse,
@@ -221,7 +220,6 @@ export const navGroups: NavGroup[] = [
       // Errata beside Review (Pulse ISA F64): every complaint, correction and requested change, and where it stands. Its
       // data is Review's (`/api/review/complaints`), so it shares Review's module switch.
       { href: "/errata", label: "Errata", icon: MessageSquareWarning, description: "Where every complaint stands", keywords: ["errata", "complaints", "complaint", "anger", "angry", "frustration", "fixes", "fixed", "not fixed", "corrections", "what happened to my complaint", "continuous improvement"], module: "review" },
-      { href: "/assay", label: "Assay", icon: TestTubes, description: "The eval system and what it measures", keywords: ["assay", "evals", "eval", "suites", "judges", "receipts", "proof", "callers", "waivers", "intent suites", "cases", "labels", "flags", "judged rows"], module: "assay" },
       { href: "/hillclimb", label: "Hill Climb", icon: Mountain, description: "Experiments that improve the system", keywords: ["hill climb", "hillclimb", "hc", "climbs", "experiments", "hills", "ideas", "proposals", "improve by experiment", "dream", "sleep mode", "baseline"], module: "hillclimb" },
       { href: "/algorithm", label: "Algorithm", icon: Route, description: "The thinking rules and their files", keywords: ["thinking", "doctrine", "rules", "loop"], module: "algorithm" },
       { href: "/gauntlet", label: "Gauntlet", icon: FlaskConical, description: "Benchmark questions that test models", keywords: ["questions", "models", "answers", "science", "benchmark"], module: "gauntlet" },
@@ -262,17 +260,26 @@ export function isActiveHref(pathname: string, href: string): boolean {
   return pathname === href || pathname.startsWith(href + "/");
 }
 
-/** Routes that keep answering without a nav row of their own, and the module that backs each. */
-const moduleOnlyRoutes: ReadonlyArray<{ href: string; label: string; module: string }> = [
-  { href: "/home-security", label: "Home security", module: "homesecurity" },
+/**
+ * Old addresses that hand over to a nav page and keep answering without a row of their own: a name only, never a module.
+ * /home-security redirects into House (Pulse ISA ISC-699), so it is gated by House's module once it lands there and by no
+ * module of its own; gating it by homesecurity drew "Switched off" before the redirect could run (public issue #3304).
+ */
+const aliasRoutes: ReadonlyArray<{ href: string; label: string }> = [
+  { href: "/home-security", label: "Home security" },
 ];
 
+/** The name of the old address at this path, for "You followed a link to …"; undefined for any other path. */
+export function aliasLabel(pathname: string): string | undefined {
+  return aliasRoutes.find((r) => isActiveHref(pathname, r.href))?.label;
+}
+
 /**
- * The module behind the page at this path: the nav manifest's own `module` field, plus the routes with no nav row.
+ * The module behind the page at this path: the nav manifest's own `module` field. An alias route has none.
  * Undefined for a page no module backs. The shell uses it to say a page is not part of this install.
  */
 export function moduleForPath(pathname: string): { module: string; label: string } | undefined {
-  const rows = [...navItems, ...moduleOnlyRoutes].filter((i): i is typeof i & { module: string } => !!i.module);
+  const rows = navItems.filter((i): i is NavItem & { module: string } => !!i.module);
   const hit = rows.filter((i) => isActiveHref(pathname, i.href)).sort((a, b) => b.href.length - a.href.length)[0];
   return hit ? { module: hit.module, label: navLabel(hit.label) } : undefined;
 }

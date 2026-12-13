@@ -81,13 +81,16 @@ export type SceneVisual =
   | { type: "fanout"; banner: string; center: string; targets: { label: string; cue?: string }[]; line?: string }
   | { type: "grow"; file: string; lines: string[]; adds: { text: string; cue?: string }[]; models: { label: string; cue?: string }[]; captions?: { text: string; cue?: string }[] };
 
-export type Visual = MotionVisual | CaptureVisual | CodeVisual | ReadVisual | SceneVisual;
+/** A bespoke scene: the beat's own module (Tools/SceneContract.ts). Mirror of CompositionTypes.ts SceneModuleVisual. */
+export type SceneModuleVisual = { type: "scene"; module: string; concept: string; moments: { cue: string; show: string }[]; onScreenText: string[] };
+
+export type Visual = MotionVisual | CaptureVisual | CodeVisual | ReadVisual | SceneVisual | SceneModuleVisual;
 
 export type VisualClass = "motion" | "screenshot" | "scroll" | "zoom" | "code" | "read";
 
 /** Scene types (Scenes.ts SCENE_TYPES): animated inserts, class "motion". */
 export const SCENE_TYPES = new Set(["tree", "editor", "terminal", "stack", "sort", "fanout", "grow"]);
-export const MOTION_TYPES = new Set(["title", "points", "compare", "stat", "quote", "diagram", "race", ...SCENE_TYPES]);
+export const MOTION_TYPES = new Set(["title", "points", "compare", "stat", "quote", "diagram", "race", ...SCENE_TYPES, "scene"]);
 export const VISUAL_TYPES = new Set([...MOTION_TYPES, "screenshot", "scroll", "zoom", "code", "read"]);
 
 export function visualClass(v: Visual): VisualClass {
@@ -112,6 +115,8 @@ export interface Script {
   source: { url: string; title: string; author: string };
   links?: { label: string; url: string }[];
   beats: Beat[];
+  /** Voice runs: every narrated sentence that is not the post's (Lib.CopyItem pointers), with its reason. ScriptLint refuses any other. */
+  added?: AddedNarration[];
 }
 
 export interface Word { w: string; s: number; e: number; p?: string; i?: number }
@@ -161,7 +166,22 @@ export const isSynthesizedNarrator = (v: unknown): v is SynthesizedNarrator => v
  * default for every other run), and `captureUrl` is where Capture loads the post page when the post is not live yet
  * (a local draft server); the post's own URL stays what the video shows and the description links.
  */
-export interface RunMeta { slug: string; title: string; mode?: "essay" | "voice"; narrator?: Narrator; source?: { url: string; title?: string; author?: string }; label?: string; captureUrl?: string; createdAt: string }
+export interface RunMeta { slug: string; title: string; mode?: "essay" | "voice"; narrator?: Narrator; source?: { url: string; title?: string; author?: string }; label?: string; captureUrl?: string; picture?: RunPicture; createdAt: string }
+
+/**
+ * What a voice run's picture is (run.json `picture`, Ingest --picture): "concept" draws a bespoke scene per beat on flat
+ * paper (the default), "page" animates over the real post page. Essay runs are never concept.
+ */
+export type RunPicture = "concept" | "page";
+export function runPicture(runDir: string): RunPicture {
+  const path = join(runDir, "run.json");
+  const meta = existsSync(path) ? readJson<{ mode?: unknown; picture?: unknown }>(path) : {};
+  const voice = meta.mode === "voice";
+  if (meta.picture === undefined) return voice ? "concept" : "page";
+  if (meta.picture !== "concept" && meta.picture !== "page") throw new Error(`run.json picture must be "concept" or "page", got ${JSON.stringify(meta.picture)}`);
+  if (!voice && meta.picture === "concept") throw new Error(`run.json picture "concept" needs mode "voice": essay runs are never concept`);
+  return meta.picture;
+}
 
 /** A per-run badge label: one to three words of letters, digits, spaces, dots, apostrophes or hyphens, upper-cased. */
 export function normalizeLabel(label: string): string {
@@ -180,7 +200,62 @@ export function validCaptureUrl(url: string): string {
 }
 
 export { isSelfRead } from "./Theme.ts";
-export interface Post { title: string; url: string; slug: string; links: { label: string; url: string; p: string }[]; paragraphs: { id: string; text: string; heading?: string; kind?: "blockquote" }[] }
+export interface Post { title: string; url: string; slug: string; links: { label: string; url: string; p: string }[]; paragraphs: PostParagraph[]; copyItems?: CopyItem[] }
+
+/**
+ * One narrated paragraph. `kind: "blockquote"` came from a narrated set-off block; `kind: "added"` is the one kind of
+ * narration that is not the post's words: a pointer sentence Ingest adds because the viewer is watching, not reading
+ * (CopyItem), with the `reason` it was added.
+ */
+export interface PostParagraph { id: string; text: string; heading?: string; kind?: "blockquote" | "added"; reason?: string }
+
+/** What a post hands the reader to copy. */
+export type CopyKind = "prompt" | "command" | "code" | "config";
+/**
+ * Something the post hands the reader to copy (a prompt, a command, code, a config block), set off after a lead-in
+ * ("Here's a prompt:"). A reader copies it from the page; a viewer cannot copy it from a video, so the narration gains
+ * one added sentence right after the lead-in pointing to the description (`added`, a paragraph of kind "added"), the
+ * picture shows the item's card while that sentence is spoken, and the description carries `text` in full, verbatim.
+ * `paragraphs` are the item's narrated paragraphs (a prompt in a block quote is still read as written); a code block,
+ * which is never read aloud, has none.
+ */
+export interface CopyItem { kind: CopyKind; leadIn: string; added: string; paragraphs: string[]; text: string; /** Its place among the post's items of its kind (1-based), set only when the post hands the reader more than one; the sentence, card and heading then name it ("the second prompt"). */ n?: number }
+/** What names one item to the viewer: its kind, and its ordinal when the post has several of that kind. */
+export type CopyRef = Pick<CopyItem, "kind" | "n">;
+
+/** Script.json `added`: a narrated sentence that is not the post's, the paragraph it is, and why it was added. */
+export interface AddedNarration { p: string; text: string; reason: string }
+
+const COPY_NOUN: Readonly<Record<CopyKind, string>> = { prompt: "prompt", command: "command", code: "code", config: "config" };
+const ORDINALS = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth"];
+/** "prompt", or "second prompt" when the post has several prompts. */
+function copyName(ref: CopyRef): string {
+  if (!ref.n) return COPY_NOUN[ref.kind];
+  return `${ORDINALS[ref.n - 1] ?? `number ${ref.n}`} ${COPY_NOUN[ref.kind]}`;
+}
+const title = (s: string): string => s.replace(/\b[a-z]/g, (c) => c.toUpperCase());
+/** The one sentence added after a copy item's lead-in, in the author's voice: where the full item is. */
+export function copyPointerSentence(ref: CopyRef): string { return `The full ${copyName(ref)} is in the video description.`; }
+/** Any sentence copyPointerSentence writes: the only words a narration may add (ScriptLint checks an explainer's added entries against it). */
+export const COPY_POINTER_SENTENCE = /^The full (?:(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|number \d+) )?(prompt|command|code|config) is in the video description\.$/;
+/** Why the pointer sentence is in the narration, as Script.json `added` records it. */
+const COPY_THING: Readonly<Record<CopyKind, string>> = { prompt: "a prompt", command: "a command", code: "code", config: "a config block" };
+export function copyPointerReason(kind: CopyKind): string { return `the post hands the reader ${COPY_THING[kind]} to copy; a viewer cannot copy it from the video, so the narration points to the description, which carries it in full`; }
+/** The card the picture shows while the pointer sentence is spoken: the item and where it is. */
+export function copyCard(ref: CopyRef): { label: string; sub: string } { return { label: `Full ${title(copyName(ref))}`, sub: "In the Description" }; }
+/** Where the reader pastes each kind, as the description heading says it. */
+const COPY_DEST: Readonly<Record<CopyKind, string>> = { prompt: "your own AI system", command: "your terminal", code: "your editor", config: "your config file" };
+/**
+ * The description heading the item sits under, in the shape the HyperFrames harness description uses:
+ * "📋 The full prompt (copy everything between the lines into your own AI system):", worded for the item.
+ */
+export function copyHeading(ref: CopyRef): string { return `📋 The full ${copyName(ref)} (copy everything between the lines into ${COPY_DEST[ref.kind]}):`; }
+/** The line above and below an item in the description. */
+export const COPY_RULE = "----------";
+/** Script.json `added` for a post: every paragraph of kind "added", with its reason. */
+export function addedNarration(post: Post): AddedNarration[] {
+  return post.paragraphs.filter((p) => p.kind === "added").map((p) => ({ p: p.id, text: p.text, reason: p.reason ?? "" }));
+}
 
 /** Inclusive whitespace word indices, shared by capture and composition. */
 export function sentencesOf(text: string): { i0: number; i1: number; text: string }[] {
@@ -233,11 +308,11 @@ export interface SkillConfig {
   possessive?: string;
   /** Colour overrides (Theme resolvePalette); unset keys take Theme DEFAULT_PALETTE. */
   colors?: unknown;
-  /** Voice-badge copy overrides (Theme resolveBadgeCopy); unset keys take Theme DEFAULT_BADGE_COPY. */
+  /** Voice-badge copy (Theme resolveBadgeCopy): the byline `lines` (a list, or per narrator), `recordedLines`, `daLines`, a card's `header`/`wordsLine`, an optional struck claim; unset keys take Theme DEFAULT_BADGE_COPY. */
   badge?: unknown;
   /** Regular expressions (strings) for post paragraphs that are page metadata and never read aloud. */
   skipParagraphs?: string[];
-  /** The disclaimer card's text per narrator (Setup resolveDisclaimers); `clone` is required for clone runs, the others optional. */
+  /** The disclaimer lower-third's text per narrator (Setup resolveDisclaimers); `clone` is required for clone runs, the others optional. */
   disclaimer?: unknown;
 }
 
@@ -251,9 +326,9 @@ export function loadPalette(cfg: SkillConfig = loadSkillConfig()): Palette {
   return resolvePalette(cfg.colors);
 }
 
-/** The voice badge's words: Config.json `badge` over the neutral defaults. Throws on a malformed line. */
-export function loadBadgeCopy(cfg: SkillConfig = loadSkillConfig()): BadgeCopy {
-  return resolveBadgeCopy(cfg.badge);
+/** The voice badge's words for one narrator's run: Config.json `badge` over the neutral defaults. Throws on a malformed line. */
+export function loadBadgeCopy(cfg: SkillConfig = loadSkillConfig(), narrator?: Narrator): BadgeCopy {
+  return resolveBadgeCopy(cfg.badge, narrator);
 }
 
 /** Config.json `skipParagraphs` compiled as JavaScript regular expressions (case-sensitive), each tested against a paragraph's visible text. Throws naming an entry that is not a valid expression. */
@@ -475,6 +550,8 @@ export function publicDir(): string {
 
 /** Sample rate pitch is tracked at: speech f0 lives under 400 Hz, so 16 kHz keeps every harmonic YIN needs. */
 export const PITCH_SAMPLE_RATE = 16_000;
+/** Minimum within-paragraph pitch spread in semitones, measured alongside the other acoustic parameters. */
+export const MONOTONE_FLOOR_ST = 1.0;
 const YIN_FRAME = 640, YIN_HOP = 160, YIN_THRESHOLD = 0.15, YIN_MIN_RMS = 0.01;
 const YIN_TAU_MIN = Math.floor(PITCH_SAMPLE_RATE / 400), YIN_TAU_MAX = Math.ceil(PITCH_SAMPLE_RATE / 60);
 /** A paragraph's median pitch is trusted only over at least this many seconds of span and voiced 10 ms frames. */

@@ -78,7 +78,7 @@ export function joinLink(e: CalEvent): string | null {
 }
 const place = (e: CalEvent): string | null => { const l = (e.location ?? "").trim(); return l && !/^https?:/i.test(l) && l.length <= 40 ? l : null; };
 export function clock(start: Date, timeZone?: string): string {
-  return new Intl.DateTimeFormat("en-US", { hour: "numeric", minute: "2-digit", timeZone }).format(start);
+  return new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone }).format(start);
 }
 
 /** The text: one emoji, the title in bold, when and where on the next line, the join link last. */
@@ -90,7 +90,7 @@ export function reminderText(d: Due, lead: number): string {
 /** The words {{DA_NAME}} says on the call, after "Hi {{PRINCIPAL_NAME}}, it's {{DA_NAME}}, your AI assistant." */
 export function callNotice(d: Due, lead: number): string {
   const link = joinLink(d.event), where = link ? null : place(d.event);
-  return `The ${d.name} starts in ${lead === 5 ? "five" : lead} minutes, at ${clock(d.start, d.event.start?.timeZone)}${where ? `, on ${where}` : ""}. Head over now so you're there when it opens.${link ? " I've texted you the link." : ""}`;
+  return `Heads up, the ${d.name} starts in ${lead === 5 ? "five" : lead} minutes, at ${clock(d.start, d.event.start?.timeZone)}${where ? `, on ${where}` : ""}. Time to head over.${link ? " I texted you the link." : ""}`;
 }
 
 async function gcal(args: string[]): Promise<any> {
@@ -139,8 +139,9 @@ export async function run(o: { now?: Date; dryRun?: boolean; cfg?: ReminderConfi
     const fresh = readJson<Record<string, Claim>>(path, {});
     if (off) { fresh[d.key] = { ...fresh[d.key]!, dropped: off }; writeJson(path, fresh); results.push({ name: d.name, dropped: off }); return; }
     const covered = textCoveredBy(d.key, cfg);
-    const [text, call] = await Promise.all([covered ? Promise.resolve(`covered by ${covered}`) : sendText(d, reminderText(d, cfg.lead_minutes)), callPrincipal(callNotice(d, cfg.lead_minutes))]);
-    try { recordCall(call, { key: d.key, what: d.name }); } catch (err) { console.error(`call record refused: ${String(err).slice(0, 160)}`); }
+    const notice = callNotice(d, cfg.lead_minutes);
+    const [text, call] = await Promise.all([covered ? Promise.resolve(`covered by ${covered}`) : sendText(d, reminderText(d, cfg.lead_minutes)), callPrincipal(notice)]);
+    try { recordCall(call, { key: d.key, what: d.name, notice }); } catch (err) { console.error(`call record refused: ${String(err).slice(0, 160)}`); }
     const after = readJson<Record<string, Claim>>(path, {});
     after[d.key] = { ...after[d.key]!, firedAt: new Date().toISOString(), text, call };
     writeJson(path, after);

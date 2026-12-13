@@ -203,27 +203,30 @@ export const FILL = {
  *
  * Text must read crisp and enough of the post must be on screen, so the page is captured at 3 image px per CSS px (Capture.ts POST_CAPTURE_SCALE)
  * and `maxScale` 1 means the camera only ever shrinks page pixels, never enlarges them (Verify `readscale` fails a
- * run above it). The column is at most 1200 px wide, centred, so its right edge (1560, 1568 with the highlight pad)
- * stays clear of the badge (x 1607) and the page can run down beside it to `footFade` 990–1060: about 14 lines on
- * screen, body text near 40 px. The spoken sentence rides the band 240–780, entering at 300.
+ * run above it). The column is at most 1200 px wide, centred (right edge 1560, 1568 with the highlight pad). The byline
+ * plate starts at x 1396, so the page fades to paper by `footFade` 844–878, solid from the plate's top edge: about 12
+ * lines on screen, body text near 40 px. The spoken sentence rides the band 240–780, entering at 300.
  */
-export const READ = { bodyPx: 40, column: 1200, margin: 64, band: [240, 780] as const, anchor: 300, topFade: [16, 110] as const, footFade: [990, 1060] as const, endRamp: 24, maxScale: 1 } as const;
+export const READ = { bodyPx: 40, column: 1200, margin: 64, band: [240, 780] as const, anchor: 300, topFade: [16, 110] as const, footFade: [844, 878] as const, endRamp: 24, maxScale: 1 } as const;
 
 /**
- * The badge designs voice mode can wear (Config.json presenter.badge); each is a Presence variant. "d-dark" is the
- * Strike tile (D) on a near-black tile: same geometry as D, so it shares D's signal and credit rects.
+ * The badge designs voice mode can wear (Config.json presenter.badge); each is a Presence variant. "byline" is the
+ * default: a one-row plate bottom-right (portrait, the label as a kicker, the configured lines, the voice trace, the
+ * credit band), drawn at frame scale in its own box. The card designs (a–e and "d-dark", the Strike tile on a
+ * near-black tile, sharing D's rects) draw in a 360x400 design space scaled into the card box; they keep rendering for
+ * runs that name them.
  */
-export const BADGE_VARIANTS = ["a", "b", "c", "d", "e", "d-dark"] as const;
+export const BADGE_VARIANTS = ["byline", "a", "b", "c", "d", "e", "d-dark"] as const;
 export type BadgeVariant = (typeof BADGE_VARIANTS)[number];
-export const DEFAULT_BADGE: BadgeVariant = "a";
+export const DEFAULT_BADGE: BadgeVariant = "byline";
+/** The card designs: drawn in the 360x400 design space and scaled into VOICE_LAYOUT.badge.card. */
+export const CARD_BADGES = ["a", "b", "c", "d", "e", "d-dark"] as const satisfies readonly BadgeVariant[];
+export const isCardBadge = (v: BadgeVariant): boolean => v !== "byline";
 
 export function isBadgeVariant(v: unknown): v is BadgeVariant {
   return typeof v === "string" && (BADGE_VARIANTS as readonly string[]).includes(v);
 }
 
-/**
- * The ground each design's credit sits on. B's credit band sits on its dark glass; dark D's on its near-black tile.
- */
 /**
  * The possessive the badge's read-by line uses for the author ("READ BY <READER> · <POSSESSIVE> AI"). Config.json
  * `possessive` sets it ("his", "her", "their"); unset means this neutral default. Lives here, with no node imports,
@@ -241,32 +244,85 @@ export function normalizePossessive(raw: unknown): string {
 }
 
 /**
- * The words a voice badge prints, from Config.json `badge` (each key optional). `wordsLine` is whose words these are,
- * with `{LABEL}` replaced by the badge label; `header` is the strike tile's header band; `andNot` and `struck` are the
- * claim every design makes, the `struck` text drawn crossed out ("<NAME>'S OWN WORDS · AND NOT · ~~A SUMMARY~~").
- * Lives here, with no node imports, because the page (PagePresence) and the tools (Setup) both use it.
+ * The words a voice badge prints for one narrator, from Config.json `badge` (each key optional). `lines` are the
+ * byline's one or two lines, set as written (no case transform) with `{LABEL}` replaced by the label in title case;
+ * the voice trace sits after the last one. `header` is the strike tile's header band and `wordsLine` the card
+ * designs' headline ({LABEL} filled, uppercased). `andNot` and `struck` are an optional claim the card designs draw
+ * crossed out: unset (the default) means no strike is drawn anywhere. Lives here, with no node imports, because the page
+ * (PagePresence) and the tools (Setup) both use it.
  */
-export interface BadgeCopy { header: string; andNot: string; struck: string; wordsLine: string }
-export const DEFAULT_BADGE_COPY: BadgeCopy = { header: "VIDEO ESSAY", andNot: "AND NOT", struck: "A SUMMARY", wordsLine: "{LABEL}'S OWN WORDS" };
+export interface BadgeCopy { header: string; lines: string[]; andNot?: string; struck?: string; wordsLine: string }
+/** The narrators a badge speaks for (Lib NARRATORS; repeated here because this file has no node imports). */
+export type BadgeNarrator = "clone" | "recorded" | "da";
+/** The generic lines per narrator when Config.json sets none: no name, no claim struck. */
+export const DEFAULT_BADGE_LINES: Readonly<Record<BadgeNarrator, readonly string[]>> = {
+  clone: ["Written by me.", "Read in my cloned voice."],
+  recorded: ["Written by me.", "Read in my own voice."],
+  da: ["Written by {LABEL}.", "Read by an AI voice."],
+};
+export const DEFAULT_BADGE_COPY: BadgeCopy = { header: "VIDEO ESSAY", lines: [...DEFAULT_BADGE_LINES.clone], wordsLine: "{LABEL}'S OWN WORDS" };
 /** The longest badge copy line that still fits the narrowest design at its smallest fitted size. */
 export const BADGE_COPY_MAX_CHARS = 24;
+/** The byline holds this many lines (two rows beside the portrait). */
+export const BADGE_MAX_LINES = 2;
+const BADGE_KEYS = ["header", "lines", "recordedLines", "daLines", "andNot", "struck", "wordsLine"] as const;
 
-/** Config.json `badge` merged over DEFAULT_BADGE_COPY, uppercased. An empty, over-long or unknown entry is a config error. */
-export function resolveBadgeCopy(raw: unknown): BadgeCopy {
-  if (raw === undefined || raw === null) return DEFAULT_BADGE_COPY;
+/**
+ * Config.json `badge` for one narrator's runs, over the defaults. `lines` is a list (a clone run's lines) or an object
+ * keyed by narrator; `recordedLines` and `daLines` set the other narrators' lines. Every line is 1 to
+ * BADGE_COPY_MAX_CHARS characters, at most BADGE_MAX_LINES of them; an empty, over-long or unknown entry is a config
+ * error, so a typo never renders. An unset narrator (a run from before the narrator field) reads as recorded.
+ */
+export function resolveBadgeCopy(raw: unknown, narrator?: BadgeNarrator): BadgeCopy {
+  const who: BadgeNarrator = narrator ?? "recorded";
+  const lines: Record<BadgeNarrator, string[]> = { clone: [...DEFAULT_BADGE_LINES.clone], recorded: [...DEFAULT_BADGE_LINES.recorded], da: [...DEFAULT_BADGE_LINES.da] };
+  const base: BadgeCopy = { header: DEFAULT_BADGE_COPY.header, lines: lines[who], wordsLine: DEFAULT_BADGE_COPY.wordsLine };
+  if (raw === undefined || raw === null) return base;
   if (typeof raw !== "object" || Array.isArray(raw)) throw new Error(`Config.json badge must be an object, got ${JSON.stringify(raw)}`);
-  const out: BadgeCopy = { ...DEFAULT_BADGE_COPY };
   const problems: string[] = [];
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (!(k in DEFAULT_BADGE_COPY)) { problems.push(`badge.${k} is not a badge line (lines: ${Object.keys(DEFAULT_BADGE_COPY).join(", ")})`); continue; }
+  const line = (v: unknown, where: string): string | undefined => {
     const text = typeof v === "string" ? v.trim().replace(/\s+/g, " ") : "";
-    if (!text || text.length > BADGE_COPY_MAX_CHARS) { problems.push(`badge.${k} must be 1 to ${BADGE_COPY_MAX_CHARS} characters, got ${JSON.stringify(v)}`); continue; }
+    if (!text || text.length > BADGE_COPY_MAX_CHARS) { problems.push(`${where} must be 1 to ${BADGE_COPY_MAX_CHARS} characters, got ${JSON.stringify(v)}`); return undefined; }
+    return text;
+  };
+  const list = (v: unknown, where: string): string[] | undefined => {
+    if (!Array.isArray(v) || v.length < 1 || v.length > BADGE_MAX_LINES) { problems.push(`${where} must be a list of 1 to ${BADGE_MAX_LINES} lines, got ${JSON.stringify(v)}`); return undefined; }
+    const out = v.map((x, i) => line(x, `${where}[${i}]`));
+    return out.every((x): x is string => x !== undefined) ? out : undefined;
+  };
+  const out: BadgeCopy = { ...base };
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!(BADGE_KEYS as readonly string[]).includes(k)) { problems.push(`badge.${k} is not a badge key (keys: ${BADGE_KEYS.join(", ")})`); continue; }
+    if (k === "lines") {
+      if (Array.isArray(v)) { const l = list(v, "badge.lines"); if (l) lines.clone = l; continue; }
+      if (!v || typeof v !== "object") { problems.push(`badge.lines must be a list of lines or an object keyed by narrator (clone, recorded, da), got ${JSON.stringify(v)}`); continue; }
+      for (const [n, nv] of Object.entries(v as Record<string, unknown>)) {
+        if (n !== "clone" && n !== "recorded" && n !== "da") { problems.push(`badge.lines.${n} is not a narrator (clone, recorded, da)`); continue; }
+        const l = list(nv, `badge.lines.${n}`);
+        if (l) lines[n] = l;
+      }
+      continue;
+    }
+    if (k === "recordedLines" || k === "daLines") { const l = list(v, `badge.${k}`); if (l) lines[k === "recordedLines" ? "recorded" : "da"] = l; continue; }
+    const text = line(v, `badge.${k}`);
+    if (text === undefined) continue;
     if (k === "wordsLine" && !text.includes("{LABEL}")) { problems.push(`badge.wordsLine must contain {LABEL}, got ${JSON.stringify(v)}`); continue; }
-    out[k as keyof BadgeCopy] = k === "wordsLine" ? text.replace(/\{LABEL\}/g, "\u0000").toUpperCase().replace(/\u0000/g, "{LABEL}") : text.toUpperCase();
+    if (k === "wordsLine") out.wordsLine = text.split("{LABEL}").map((s) => s.toUpperCase()).join("{LABEL}");
+    else out[k as "header" | "andNot" | "struck"] = text.toUpperCase();
   }
   if (problems.length) throw new Error(`Config.json badge:\n- ${problems.join("\n- ")}`);
+  out.lines = lines[who];
   return out;
 }
+
+/** Every narrator's copy, resolved: what the setup check runs, so a bad line for any narrator fails before a render. */
+export const resolveAllBadgeCopy = (raw: unknown): Record<BadgeNarrator, BadgeCopy> =>
+  ({ clone: resolveBadgeCopy(raw, "clone"), recorded: resolveBadgeCopy(raw, "recorded"), da: resolveBadgeCopy(raw, "da") });
+
+/** A label as the byline's lines name it: title case ("ALEX" → "Alex"). */
+export const labelWord = (label: string): string => label.trim().toLowerCase().replace(/(^|[\s'-])([a-z])/g, (_m: string, a: string, b: string) => a + b.toUpperCase());
+/** The byline lines with {LABEL} filled. */
+export const bylineLines = (copy: BadgeCopy, label: string): string[] => copy.lines.map((l) => l.split("{LABEL}").join(labelWord(label)));
 
 /**
  * The author reads their own words: the DA reads a post the DA wrote (badge label and reader name the same). Lives here,
@@ -275,28 +331,64 @@ export function resolveBadgeCopy(raw: unknown): BadgeCopy {
 export const isSelfRead = (label: string | undefined, reader: string | undefined): boolean =>
   !!label?.trim() && !!reader?.trim() && label.trim().toUpperCase() === reader.trim().toUpperCase();
 
-export const BADGE_GROUND: Record<BadgeVariant, "light" | "dark"> = { a: "light", b: "dark", c: "light", d: "light", e: "light", "d-dark": "dark" };
+/**
+ * The ground each design's credit sits on. B's credit band sits on its dark glass; dark D's on its near-black tile. The
+ * byline follows the frame's ground (BYLINE skins); on the paper voice runs read on, light.
+ */
+export const BADGE_GROUND: Record<BadgeVariant, "light" | "dark"> = { byline: "light", a: "light", b: "dark", c: "light", d: "light", e: "light", "d-dark": "dark" };
+
+/** The plate fill both lower plates (the byline and the disclaimer) take on a paper ground. */
+export const PLATE_PAPER = "#F1EBDD";
+/** The foot line both plates stand on: their bottom edge, the graphics-safe bottom. */
+export const PLATE_FOOT = 1026;
+
+/**
+ * The byline (Style.md § Badge), frame px at 1080p. Its plate is VOICE_LAYOUT.badge.box with signals.byline and
+ * credits.byline; the rects here are plate-local. `trace`: 13 bars 2 px wide on a 5 px pitch, height floor + rise ×
+ * level, release smoothing with time constant `release` s. `fade` is the skin cross-fade at a ground change.
+ * `creditRule` is the credit band's top rule per skin. A wide line steps down 1 px at a time to `line.min`.
+ */
+export const BYLINE = {
+  radius: 6,
+  portrait: { x: 12, y: 12, w: 124, h: 124, radius: 4 },
+  kicker: { x: 156, y: 19, w: 259, h: 20, size: 17, leading: 20, tracking: 0.16 },
+  lines: [{ x: 156, y: 45, w: 259, h: 31 }, { x: 156, y: 76, w: 259, h: 31 }] as readonly Rect[],
+  line: { size: 27, leading: 31, min: 22, traceGap: 12 },
+  trace: { bars: 13, barW: 2, pitch: 5, rx: 1, floor: 3, rise: 19, gain: 9, release: 0.12 },
+  credit: { size: 15, leading: 18, tracking: 0.12, padTop: 7 },
+  creditRule: { paper: "#CFC8B8", dark: "#2C2A34" },
+  fade: 0.3,
+} as const;
+
+/** The channel mark (Compose.ts index.html): bottom-left, 32 px in, 72 px tall and at most 160 px wide. */
+export const CORNER_LOGO_RECT: Rect = { x: 32, y: FRAME.h - 32 - 72, w: 160, h: 72 };
+export const CORNER_LOGO_OPACITY = 0.6;
 
 /**
  * Voice-mode frame geometry (1920x1080). The post page fills the frame with no browser chrome. The presenter's badge floats over it in `box`, bottom-right; every variant
  * draws inside that box. Each variant's audio signal lives in `signals[variant]` (badge-local pixels, clear of
  * the portrait and of any text colour the measure would count), painted in `color`: PagePresence.ts places the
  * signal from these numbers and Verify.ts crops exactly this rect, so the render and the check cannot drift.
- * `credits[variant]` is the band (badge-local, clear of the signal) that carries the voice-clone credit on clone
- * runs (VOICE_CREDIT), the DA's read-by line on DA-read runs, and the design's own footer line on recorded runs.
+ * `credits[variant]` is the band (badge-local, clear of the signal) that carries the DA's read-by line on DA-read runs
+ * and the design's own footer line on recorded runs; on clone runs it stays empty (no vendor credit, PagePresence creditContent).
  * `clearance` is the air kept between the highlighted sentence and the badge's top edge.
  */
 export const VOICE_LAYOUT = {
   badge: {
     /**
-     * Every design is drawn in a 360x400 design space and scaled by `scale` into `box`, anchored at the frame's
-     * bottom-right (right edge 1888, bottom 1048). `signals` and `credits` are design-space pixels; frame pixels are
-     * box + rect × scale (badgeSignalRect). 0.78: small enough that the card does not dominate the page.
+     * The default design's plate (the byline), at frame scale: right edge 1824, bottom PLATE_FOOT. KEEP_OUT derives from
+     * this box. `signals.byline` and `credits.byline` are plate-local pixels at scale 1.
      */
-    scale: 0.78,
-    box: { x: 1888 - Math.round(360 * 0.78), y: 1048 - Math.round(400 * 0.78), w: Math.round(360 * 0.78), h: Math.round(400 * 0.78) } as Rect,
+    scale: 1,
+    box: { x: 1396, y: 878, w: 428, h: 148 } as Rect,
+    /**
+     * The card designs (a–e, d-dark) draw in a 360x400 design space scaled by `card.scale` into `card.box`, anchored at
+     * the frame's bottom-right (right edge 1888, bottom 1048); their `signals` and `credits` are design-space pixels.
+     */
+    card: { scale: 0.78, box: { x: 1888 - Math.round(360 * 0.78), y: 1048 - Math.round(400 * 0.78), w: Math.round(360 * 0.78), h: Math.round(400 * 0.78) } as Rect },
     clearance: 28,
     signals: {
+      byline: { x: 353, y: 82, w: 62, h: 22 },
       a: { x: 30, y: 280, w: 300, h: 40 },
       b: { x: 312, y: 70, w: 36, h: 164 },
       c: { x: 46, y: 226, w: 268, h: 34 },
@@ -305,6 +397,7 @@ export const VOICE_LAYOUT = {
       "d-dark": { x: 30, y: 296, w: 300, h: 30 },
     } as Record<BadgeVariant, Rect>,
     credits: {
+      byline: { x: 156, y: 116, w: 259, h: 26 },
       a: { x: 30, y: 326, w: 300, h: 48 },
       b: { x: 12, y: 244, w: 336, h: 48 },
       c: { x: 30, y: 322, w: 300, h: 48 },
@@ -315,48 +408,89 @@ export const VOICE_LAYOUT = {
   },
 } as const;
 
-/**
- * The voice-clone credit a clone run's badge carries: a plain text label that says the voice is an AI clone and names
- * the vendor that made it. Narration is synthesized on ElevenLabs (Narrate.ts), so the credit names ElevenLabs and
- * needs no logo file. The label fits the credit band like a read-by line (PagePresence READ_BY_MAX_CHARS, 24).
- * `logoH` is the credit band's unit: a band is 3 × logoH tall.
- */
-export const VOICE_CREDIT = {
-  label: "AI CLONE · ELEVENLABS",
-  logoH: 16,
-} as const;
+/** A card design's credit band unit: every card's band (VOICE_LAYOUT.badge.credits) is 3 × this tall. */
+export const CREDIT_BAND_UNIT = 16;
 
 /**
- * The disclaimer card a voice run opens on (Style.md § Disclaimer card): the run's configured text (Config.json
- * `disclaimer.<narrator>`, required for a clone run, optional for the others) under a green check mark, on the run's own
- * paper, whole from frame 0 and held `hold` seconds, then out on the exit curve while the page returns by the ink swap.
- * It is an overlay: the narration, word timings, highlight and inserts keep their times underneath it.
+ * The disclaimer a voice run opens on (Style.md § Disclaimer lower-third): one line on an opaque plate, bottom-centre,
+ * standing on PLATE_FOOT. The run's configured text (Config.json `disclaimer.<narrator>`, required for a clone run,
+ * optional for the others) is set exactly as written, in the house serif role (sentence case, regular weight only): the
+ * run-in head up to and including the first ": " in `headFace` (the serif italic), the tail in `tailFace` (the serif
+ * regular; no colon, the whole text is tail), at `size` px, measured in the face each run draws in; the plate is `padL` + mark + `gap` + text + `padR` wide, centred on `centreX`, at most
+ * `maxW`. Too wide, the type steps down `step` px to `minSize`, then sets two balanced lines (`two`).
  *
- * The mark is drawn, never a glyph: a `ground` disc `mark` px across with a `tick` stroke through `check` (points in a
- * `box`-unit square, stroke `stroke` units, round caps). White on the disc is 5:1 and the disc is 4.4:1 on the default
- * paper, so the mark clears the 3:1 floor for a non-text graphic. The text is the bold sans at `size` px on `leading`, centred and
- * balanced inside `measure` px, `gap` px under the mark; the block centres on the optical centre. `maxChars` bounds the
- * configured text so it sets in at most three lines that stay clear of the badge keep-out.
+ * Whole on frame 0 with no entrance, held to `hold` s; then the ink lifts (`inkLift` s, rising `rise` px) and the
+ * paper goes (`paperDelay` after the hold, over `paperOut` s) on `curve`, hidden from `hold + exit`. It is an overlay:
+ * the narration, word timings, page, highlight and every beat keep their times underneath it.
+ *
+ * The mark is drawn, never a glyph: a `disc` circle in a `box`-unit square with a `tick` stroke through `check`
+ * (stroke `stroke` units, round caps and joins), `mark` px across. The same green on both skins clears 3:1 on each
+ * plate and on both raw grounds. `maxChars` bounds the configured text.
  */
 export const DISCLAIMER = {
-  hold: 4,
-  mark: 168,
+  hold: 4.5,
+  inkLift: 0.3,
+  rise: 6,
+  paperDelay: 4 / 30,
+  paperOut: 14 / 30,
+  exit: 18 / 30,
+  curve: [0.4, 0, 0.2, 1] as const,
+  size: 32,
+  minSize: 26,
+  step: 2,
+  two: { size: 30, leading: 34, h: 104 },
+  h: 80,
+  padL: 18,
+  padR: 30,
+  gap: 16,
+  padTop: 2,
+  radius: 6,
+  centreX: 960,
+  maxW: 776,
+  mark: 44,
   box: 100,
-  check: [[27, 52], [44, 69], [74, 35]] as readonly (readonly [number, number])[],
-  stroke: 10,
-  gap: 44,
-  size: 80,
-  leading: 1.15,
-  measure: 1240,
+  check: [[29, 52], [44, 67], [72, 36]] as readonly (readonly [number, number])[],
+  stroke: 9,
+  disc: "#178A43",
+  tick: "#FFFDF7",
   maxChars: 80,
-  ground: "#15803D",
-  tick: "#FFFFFF",
-} as const;
+  headFace: "serifItalic",
+  tailFace: "serif",
+} as const satisfies { headFace: FaceId; tailFace: FaceId } & Record<string, unknown>;
+
+/** The widest, tallest plate the disclaimer can draw: the fit rule's limit, centred on x 960 and standing on PLATE_FOOT. */
+export const DISCLAIMER_PLATE_MAX: Rect = { x: DISCLAIMER.centreX - DISCLAIMER.maxW / 2, y: PLATE_FOOT - DISCLAIMER.two.h, w: DISCLAIMER.maxW, h: DISCLAIMER.two.h };
+
+/**
+ * The disclaimer keep-out D for scenes and inserts: the largest plate grown by COLLISION.pad, clipped to SAFE (ink may
+ * not leave SAFE anyway). It is reserved over disclaimerWindow only; backgrounds may run under it. It never meets
+ * KEEP_OUT or CORNER_LOGO_RECT (Disclaimer.test.ts).
+ */
+export const DISCLAIMER_ZONE: Rect = (() => {
+  const p = DISCLAIMER_PLATE_MAX, pad = COLLISION.pad;
+  const y = p.y - pad;
+  return { x: p.x - pad, y, w: p.w + 2 * pad, h: SAFE.y + SAFE.h - y };
+})();
+
+/**
+ * When the disclaimer is on screen, in composition seconds: from frame 0 to the hold plus its exit. The hold is cut
+ * short only when the whole composition is shorter, so the plate is still gone before the last frame.
+ */
+export function disclaimerWindow(totalSeconds: number): { from: 0; to: number } {
+  const hold = Math.max(0, Math.min(DISCLAIMER.hold, totalSeconds - DISCLAIMER.exit));
+  return { from: 0, to: hold + DISCLAIMER.exit };
+}
+
+/** Where a variant draws: the byline's plate at scale 1, or the card box with its design-space scale. */
+export function badgeGeometry(variant: BadgeVariant): { box: Rect; scale: number } {
+  const b = VOICE_LAYOUT.badge;
+  return isCardBadge(variant) ? { box: b.card.box, scale: b.card.scale } : { box: b.box, scale: b.scale };
+}
 
 /** A variant's signal rect in frame pixels. */
 export function badgeSignalRect(variant: BadgeVariant): Rect {
-  const { box, signals, scale } = VOICE_LAYOUT.badge;
-  const s = signals[variant];
+  const { box, scale } = badgeGeometry(variant);
+  const s = VOICE_LAYOUT.badge.signals[variant];
   return { x: Math.round(box.x + s.x * scale), y: Math.round(box.y + s.y * scale), w: Math.round(s.w * scale), h: Math.round(s.h * scale) };
 }
 

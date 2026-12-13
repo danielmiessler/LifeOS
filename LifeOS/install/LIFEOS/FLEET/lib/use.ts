@@ -13,7 +13,7 @@
  * cbcadfd900). Import-light on purpose: the status line reads it on every refresh.
  */
 import { randomUUID } from "node:crypto";
-import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, utimesSync, writeSync } from "node:fs";
+import { closeSync, constants, fstatSync, futimesSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 export type UseKind = "worker" | "skiff" | "job" | "browser";
@@ -33,6 +33,10 @@ export const USE_LONGEST_MS = 6 * 3_600_000;
 const ROW_MAX_BYTES = 4096;
 
 export const useRoot = (root: string): string => join(root, "MEMORY", "STATE", "fleet", "use");
+/** The session name a run is recorded under when no Claude session started it (a scheduled job, a bare CLI call), so every surface still shows it (ISC-1550). */
+export const UNATTENDED = "unattended";
+/** The wake name every write and removal touches, whatever its session: each session's status line watches it (ISC-1553). */
+export const ALL_WAKE = "all";
 /** The file the status line's replay gate watches for this session (`wake:MEMORY/STATE/fleet/use/<session>.wake`). */
 export const wakePath = (root: string, session: string): string => join(useRoot(root), `${session}.wake`);
 
@@ -123,12 +127,36 @@ export function sessionUse(session: string | null | undefined, o: { root: string
     .sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || a.id.localeCompare(b.id));
 }
 
+/**
+ * Every live run out on the fleet from this Mac, whoever started it (ISC-1550), oldest first: each session's folder read
+ * by the same rule as sessionUse. Read only and lock-free, so the status line and Pulse may call it on every draw.
+ */
+export function allUse(o: { root: string; nowMs?: number; alive?: Alive }): UseRow[] {
+  const nowMs = o.nowMs ?? Date.now(), alive = o.alive ?? pidAlive, base = useRoot(o.root);
+  if (!isDir(base)) return [];
+  let names: string[];
+  try { names = readdirSync(base); } catch { return []; }
+  const out: UseRow[] = [];
+  for (const s of names) {
+    if (!SESSION_ID.test(s)) continue;
+    for (const x of rowsIn(join(base, s))) if (x.row !== null && x.row.session === s && isLive(x.row, nowMs, alive)) out.push(x.row);
+  }
+  return out.sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || a.id.localeCompare(b.id));
+}
+
 /** Touch the session's wake file, creating it, so the status line redraws now. */
 function touchWake(root: string, session: string): void {
-  const p = wakePath(root, session);
   if (!isDir(useRoot(root))) return;
-  try { if (!lstatSync(p).isFile()) return; } catch { /* not there yet */ }
-  try { const fd = openSync(p, "a", 0o600); closeSync(fd); const t = new Date(); utimesSync(p, t, t); } catch { /* display only */ }
+  touchOne(wakePath(root, session));
+  // Whatever became of the session's own file, every session's status line is told (ISC-1553).
+  if (session !== ALL_WAKE) touchOne(wakePath(root, ALL_WAKE));
+}
+/** Create or touch one wake file. Never through a link: the open refuses one, and the time is set on the open file, not the path. */
+function touchOne(p: string): void {
+  try {
+    const fd = openSync(p, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+    try { if (fstatSync(fd).isFile()) { const t = new Date(); futimesSync(fd, t, t); } } finally { closeSync(fd); }
+  } catch { /* display only */ }
 }
 
 /** Clear dead rows, stale temp files and the empty folder of one session (a writer's own sweep, ISC-1123). */
@@ -155,22 +183,25 @@ const dropHeld = (): void => {
 
 /**
  * Record that this process is using `host` for the session it runs in (ISC-1121), and return the function that ends it.
- * Display only: nothing here ever throws into a launcher, and any failure records nothing. Outside a Claude session it
- * does nothing.
+ * Display only: nothing here ever throws into a launcher, and any failure records nothing. Outside a Claude session the
+ * run is recorded as unattended (ISC-1550); a test run that names no session records nothing.
  */
 export function beginUse(o: { root: string; host: string; kind: UseKind; label: string; env?: NodeJS.ProcessEnv; pid?: number; nowMs?: number; alive?: Alive }): () => void {
   try {
-    const session = sessionOf(o.env ?? process.env);
+    const env = o.env ?? process.env;
+    // No Claude session started it: recorded all the same (ISC-1550), except in a test run, which records only what it names.
+    const session = sessionOf(env) ?? (env.NODE_ENV === "test" ? null : UNATTENDED);
     if (!session || typeof o.host !== "string" || !HOST.test(o.host) || !KINDS.has(o.kind) || typeof o.root !== "string" || !o.root) return () => {};
     const pid = o.pid ?? process.pid;
     if (!Number.isInteger(pid) || pid <= 0) return () => {};
     const nowMs = o.nowMs ?? Date.now(), alive = o.alive ?? pidAlive;
     const row: UseRow = { id: randomUUID(), session, host: o.host, kind: o.kind, label: safeLabel(o.label), pid, at: new Date(nowMs).toISOString() };
     const base = useRoot(o.root), dir = join(base, session), file = join(dir, `${row.id}.json`);
-    // A sibling run of this session may remove the empty folder between our mkdir and our write, so try twice. The temp
+    // A sibling run of this session may remove the empty folder between our mkdir and our write, so try a few times (the
+    // unattended folder is shared by every run no session started). The temp
     // file is created exclusively, so nothing planted at its name is ever written through.
     let written = false;
-    for (let i = 0; i < 2 && !written; i++) {
+    for (let i = 0; i < 4 && !written; i++) {
       const tmp = join(dir, `.${row.id}.json.${process.pid}.tmp`);
       try {
         mkdirSync(base, { recursive: true, mode: 0o700 });
@@ -195,7 +226,7 @@ export function beginUse(o: { root: string; host: string; kind: UseKind; label: 
       // A finished session's wake file, once its folder is gone and it is six hours untouched.
       for (const w of readdirSync(base)) {
         const m = /^(.+)\.wake$/.exec(w);
-        if (!m || m[1] === session || !SESSION_ID.test(m[1]!)) continue;
+        if (!m || m[1] === session || m[1] === ALL_WAKE || !SESSION_ID.test(m[1]!)) continue;
         try { const st = lstatSync(join(base, w)); if (st.isFile() && nowMs - st.mtimeMs > USE_LONGEST_MS && !isDir(join(base, m[1]!))) rmSync(join(base, w), { force: true }); } catch { /* gone */ }
       }
     } catch { /* nothing to sweep */ }

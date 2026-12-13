@@ -1,6 +1,6 @@
 ---
 name: Superior
-version: 1.0.0.6
+version: 1.0.0.7
 evals:
   manual:
     reason: "whether the superior approach beats the one already planned is a judgment about the specific task"

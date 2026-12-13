@@ -8,22 +8,22 @@
  * HyperFrames CLI and its headless browser through the shared seam (LIFEOS/TOOLS/HyperFrames). Fonts and the avatar
  * come from the user zone via CUSTOMIZATIONS/SKILLS/VideoEssay/Config.json:
  *   { "fonts": { "<face id>": "<path.otf>", … one per Theme FACES id }, "avatar": "<path.png>",
- *     "presenter": { "avatar": "<path.png>", "label": "<NAME>", "badge": "a".."e" | "d-dark" }, "possessive": "his" | "her" | "their",
+ *     "presenter": { "avatar": "<path.png|.jpg>", "label": "<NAME>", "badge": "byline" | "a".."e" | "d-dark" }, "possessive": "his" | "her" | "their",
  *     "narrators": { "da": { "avatar": "<path.png>", "label": "<NAME>", "reader": "<DA NAME>", "badge": "...", "seed": 1, "takes": 3 } },
- *     "colors": { "accent": "#rrggbb", … Theme Palette keys }, "badge": { "header": "…", "andNot": "…", "struck": "…", "wordsLine": "{LABEL}'S …" },
+ *     "colors": { "accent": "#rrggbb", … Theme Palette keys }, "badge": { "lines": ["…", "…"], "recordedLines": ["…"], "daLines": ["…"] },
  *     "disclaimer": { "clone": "…", "da": "…", "recorded": "…" } }
  * Font files are never copied: Compose embeds each one straight from its configured path as a data URI, so no font file
  * lands in either git repo. A missing face is an error, never a fallback. `presenter` is voice mode's
  * corner: the author's portrait and label in place of the DA's. `narrators.da` is the corner and the take
  * settings of a run the DA reads aloud (run.json narrator "da"); every field is optional.
  */
-import { copyFileSync, existsSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { loadLifeosConfig, lifeosUserDir, PRINCIPAL_VOICE_DEFAULT_TAKES, PRINCIPAL_VOICE_MAX_TAKES } from "../../../LIFEOS/TOOLS/LifeosConfig.ts";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
 import { ensureInstalled } from "../../../LIFEOS/TOOLS/HyperFrames/HyperFrames.ts";
-import { compositionDir, configuredFaces, hasFlag, isNarrator, loadBadgeCopy, loadPalette, loadSkillConfig, NARRATORS, publicDir, resolveConfigPath, skipParagraphPatterns, type Narrator, type SkillConfig } from "./Lib.ts";
-import { BADGE_VARIANTS, DEFAULT_BADGE, DISCLAIMER, isBadgeVariant, normalizePossessive, type BadgeVariant } from "./Theme.ts";
+import { compositionDir, configuredFaces, hasFlag, isNarrator, loadPalette, loadSkillConfig, NARRATORS, publicDir, resolveConfigPath, skipParagraphPatterns, type Narrator, type SkillConfig } from "./Lib.ts";
+import { BADGE_VARIANTS, DEFAULT_BADGE, DISCLAIMER, isBadgeVariant, normalizePossessive, resolveAllBadgeCopy, type BadgeVariant } from "./Theme.ts";
 
 export const loadConfig = loadSkillConfig;
 
@@ -53,14 +53,18 @@ const firstNameLabel = (name: string): string => name.trim().split(/\s+/)[0].toU
 export interface Presenter { avatar: string; label: string; badge: BadgeVariant }
 type PresenterConfig = SkillConfig & { presenter?: { avatar?: string; label?: string; badge?: unknown } };
 
+/** A portrait file the page can draw: a PNG or a JPEG (Chrome reads either, whatever the staged name). */
+export const PORTRAIT_FILE = /\.(png|jpe?g)$/i;
+
 /**
- * The author's portrait and label, from Config.json `presenter`. The avatar path may be relative to the
+ * The author's portrait and label, from Config.json `presenter`. The avatar (a .png or .jpg) may be relative to the
  * config dir. The label falls back to the first name of LIFEOS_CONFIG `principal.name`, uppercased; the skill
  * tree never carries a name. Undefined when no portrait is configured.
  */
 export function presenterConfig(cfg: PresenterConfig = loadConfig(), principalName: () => string = () => loadLifeosConfig().principal.name): Presenter | undefined {
   const avatar = cfg.presenter?.avatar;
   if (!avatar) return undefined;
+  if (!PORTRAIT_FILE.test(avatar)) throw new Error(`Config.json presenter.avatar must be a .png or .jpg portrait, got ${JSON.stringify(avatar)}`);
   const label = cfg.presenter?.label?.trim() || firstNameLabel(principalName());
   if (!label) throw new Error("presenter label resolved empty: set Config.json presenter.label or LIFEOS_CONFIG principal.name");
   const badge = cfg.presenter?.badge ?? DEFAULT_BADGE;
@@ -161,14 +165,48 @@ function portraitStat(path: string) {
   return stat?.isFile() ? stat : undefined;
 }
 
+/** A PNG's or JPEG's pixel size, read from its header (PNG IHDR, JPEG start-of-frame); undefined for any other bytes. */
+export function imageSize(bytes: Uint8Array): { w: number; h: number } | undefined {
+  const be16 = (i: number) => (bytes[i] << 8) | bytes[i + 1];
+  const be32 = (i: number) => ((bytes[i] << 24) >>> 0) + (bytes[i + 1] << 16) + (bytes[i + 2] << 8) + bytes[i + 3];
+  if (bytes.length >= 24 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return { w: be32(16), h: be32(20) };
+  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return undefined;
+  let i = 2;
+  while (i + 9 < bytes.length) {
+    if (bytes[i] !== 0xff) return undefined;
+    const marker = bytes[i + 1];
+    if (marker === 0xff) { i++; continue; }
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { i += 2; continue; }
+    // SOF0–SOF15, except DHT (C4), JPG (C8) and DAC (CC), carry the frame size.
+    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) return { w: be16(i + 7), h: be16(i + 5) };
+    i += 2 + be16(i + 2);
+  }
+  return undefined;
+}
+
+/** The smallest side a portrait may have, and the aspect range it must sit in (the badge draws it square, object-fit cover). */
+export const PORTRAIT_MIN_PX = 256;
+export const PORTRAIT_ASPECT = [0.8, 1.25] as const;
+
+/** Why a portrait file cannot be drawn on the badge, or undefined when it can: missing, unreadable, too small or too far from square. */
+export function portraitProblem(path: string, label: string): string | undefined {
+  if (!portraitStat(path)) return `${label} file not found: ${path}`;
+  if (!PORTRAIT_FILE.test(path)) return `${label} must be a .png or .jpg: ${path}`;
+  const size = imageSize(new Uint8Array(readFileSync(path)));
+  if (!size) return `${label} is not a readable PNG or JPEG: ${path}`;
+  if (size.w < PORTRAIT_MIN_PX || size.h < PORTRAIT_MIN_PX) return `${label} is ${size.w}x${size.h}, under the ${PORTRAIT_MIN_PX} px a side the badge needs: ${path}`;
+  const aspect = size.w / size.h;
+  if (aspect < PORTRAIT_ASPECT[0] || aspect > PORTRAIT_ASPECT[1]) return `${label} is ${size.w}x${size.h} (aspect ${aspect.toFixed(2)}), outside ${PORTRAIT_ASPECT[0]}–${PORTRAIT_ASPECT[1]}: crop it nearer square: ${path}`;
+  return undefined;
+}
+
 const MISSING_MAGICK = "ImageMagick (magick) is required. Install it as described in skills/VideoEssay/Setup.md.";
 
 /** A cut-out of the avatar for the thumbnail (cached in the gitignored public/). Opaque avatars go through rembg once. */
-export async function ensureAvatarCut(): Promise<string> {
-  const src = avatarPath();
+export async function ensureAvatarCut(src: string = avatarPath(), outName = "avatar-cut.png"): Promise<string> {
   const portrait = portraitStat(src);
   if (!portrait) throw new Error(`DA avatar file not found: ${src}. Set Config.json avatar or provide the default portrait.`);
-  const out = join(publicDir(), "avatar-cut.png");
+  const out = join(publicDir(), outName);
   const cut = portraitStat(out);
   if (cut && cut.mtimeMs >= portrait.mtimeMs) return out;
   const magick = Bun.which("magick");
@@ -206,9 +244,9 @@ export async function setup(opts: { check?: boolean } = {}): Promise<{ fonts: st
   // Throws naming every missing face or file: there is no system fallback to degrade to.
   const cfg = loadConfig();
   const faces = configuredFaces(cfg);
-  // Throw on a malformed colour, badge line or skip pattern before anything installs or renders.
+  // Throw on a malformed colour, badge line (any narrator's) or skip pattern before anything installs or renders.
   loadPalette(cfg);
-  loadBadgeCopy(cfg);
+  resolveAllBadgeCopy(cfg.badge);
   const disclaimers = loadDisclaimers(cfg);
   skipParagraphPatterns(cfg);
   const avatar = avatarPath(cfg);
@@ -217,8 +255,7 @@ export async function setup(opts: { check?: boolean } = {}): Promise<{ fonts: st
   const portraits = [{ path: avatar, label: "DA avatar" }];
   if (presenter) portraits.push({ path: presenter.avatar, label: "Presenter avatar" });
   if (daNarrator.avatar !== avatar) portraits.push({ path: daNarrator.avatar, label: "DA narrator avatar" });
-  const problems = portraits.filter(({ path }) => !portraitStat(path))
-    .map(({ path, label }) => `${label} file not found: ${path}`);
+  const problems = portraits.map(({ path, label }) => portraitProblem(path, label)).filter((p): p is string => p !== undefined);
   const dependenciesInstalled = existsSync(join(comp, "node_modules", "shiki"));
   if (opts.check && !dependenciesInstalled) problems.push("Tools dependencies not installed. Run Setup.ts without --check to install them.");
   if (!Bun.which("magick")) problems.push(MISSING_MAGICK);

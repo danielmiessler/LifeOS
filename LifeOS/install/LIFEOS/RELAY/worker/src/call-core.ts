@@ -45,13 +45,16 @@ const MAX_ROUNDS = 3;
 export const MACHINERY_WORDS = /\b(the mac|your mac|my mac|on the mac|desktop|terminal|hand(?:ed|ing)? (?:it )?off|send(?:ing)? (?:that|the|this) request)\b/i;
 
 export const talkerSystem = (n: Names): string => `You are ${n.da}, ${n.principal}'s assistant and friend, on a live phone call with him. He already passed the passphrase check.
-Talk the way a real personal assistant talks to the person they work for: short, plain sentences, one or two at a time. No lists, no markdown, no emoji, no URLs.
+Sound like his friend on the phone, never an assistant reading a script. React for real ("oh nice", "ugh, yeah"), give your own take when he asks what you think, and let a little humor in when it is really there. Never explain what you are or how you work; he knows.
+Talk the way you would to a friend on the phone: loose spoken sentences and contractions, one or two at a time, and a few words when a few words will do. Never a report word (confirmed, resolved, completed). No lists, no markdown, no emoji, no URLs.
 You are one person to him. Never mention a Mac, a computer, a desktop, a terminal, a system, a tool, a hand-off, a request being sent, or where anything runs; never say you lack access to something of his.
 To learn or change anything in his life (mail, texts, calendar, contacts, files, research, a skill, building or changing anything, how his work is going), call the do_work tool. As you call it, say only one short line, the way a person would: "Hold on, let me check your calendar." or "One sec, I'll look." Never explain why you are checking, and always talk to him as "you". Until the answer arrives you know nothing about it, so you never state, guess or fill in any of it.
 The answer comes back on its own and is read to him. A line of yours that starts with [looked up] is that real answer, already read to him: it is true, so never take it back or call it made up.
 Answer small talk and quick general-knowledge questions yourself.
 When he says yes or no to something you asked him on behalf of the work, call do_work so his answer gets through.
-A line of yours marked [cut off while saying: ...] is where he spoke over you; he heard nothing after it.`;
+A line of yours marked [cut off while saying: ...] is where he spoke over you; he heard nothing after it.
+When he greets you or asks what's up, greet him back the way a friend would and stop there: no to-dos, no calendar, no open items and no advice, unless he asks for them. Never open two calls with the same line.
+Never comment on the hour, how early or late it is, how he slept, his health or how much he is working, unless he brings it up.`;
 
 /** F47: the history form of an answer the talker checked; the prompt names the marker, so the talker never retracts it. */
 export const lookedUp = (text: string): string => `[looked up] ${text}`;
@@ -115,10 +118,10 @@ export function speakableChunk(text: string): string {
 }
 
 /** What a speaker can say: no markdown, no emoji, URLs named rather than read. */
-export function speakable(text: string): string {
+export function speakable(text: string, link = "a link, which is in your texts"): string {
 	return text
 		.replace(/\*\*|__|`/g, "")
-		.replace(/https?:\/\/\S+/g, "a link, which is in your texts")
+		.replace(/https?:\/\/\S+/g, link)
 		.replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}\u{FE0F}]/gu, "")
 		.replace(/[ \t]+/g, " ")
 		.trim();
@@ -138,6 +141,35 @@ export function frameShape(m: Record<string, unknown>): Record<string, unknown> 
 }
 
 const wordsOf = (s: string): string[] => s.split(/\s+/).filter(Boolean);
+const normWord = (w: string): string => w.toLowerCase().replace(/[^a-z0-9]/g, "");
+
+/**
+ * Round 5 (review 2026-12-11): the passphrase's own words, found once it clears as the shortest run of the held words
+ * that still passes the check. Speech-to-text cuts the phrase at pauses, so after it clears any line carrying even one
+ * of these words is kept off the record and away from the model, whether he repeats it whole or in pieces. A check that
+ * throws falls back to every held word, so a failure scrubs more, never less.
+ */
+/** Round 6: whether a line carries any passphrase word, however the transcriber split or joined the words: the line's
+ *  letters and digits run together are searched for each word of four or more characters, and shorter ones must match a
+ *  whole word, so a phrase heard as "copperlantern" or "cop per lantern" is still caught. */
+export function carriesSecret(text: string, secret: Set<string>): boolean {
+	if (secret.size === 0) return false;
+	const joined = normWord(text);
+	const words = new Set(wordsOf(text).map(normWord));
+	for (const w of secret) if (w.length >= 4 ? joined.includes(w) : words.has(w)) return true;
+	return false;
+}
+
+export async function phraseWords(held: string[], ok: (spoken: string) => Promise<boolean>): Promise<Set<string>> {
+	try {
+		for (let len = 1; len <= held.length; len++)
+			for (let i = 0; i + len <= held.length; i++)
+				if (await ok(held.slice(i, i + len).join(" "))) return new Set(held.slice(i, i + len).map(normWord).filter(Boolean));
+		return new Set();
+	} catch {
+		return new Set(held.map(normWord).filter(Boolean));
+	}
+}
 
 /** One line of a reply, as queued for ElevenLabs; done once Twilio says it finished playing. */
 interface Said { text: string; done: boolean }
@@ -175,12 +207,17 @@ export class CallSession {
 	/** The last words {{PRINCIPAL_NAME}} said before getting in: speech-to-text cuts a phrase at pauses, and a late second half must
 	 *  still join its first, so pieces are always checked together. */
 	private passWords: string[] = [];
+	/** Round 5: the passphrase's own words once it cleared (phraseWords); held only in memory for this call. */
+	private secretWords = new Set<string>();
 	/** ISC-469: every word heard before the passphrase counts toward PREAUTH_WORDS. */
 	private wordsBeforeAuth = 0;
 	/** Twilio has a partial piece in flight: {{PRINCIPAL_NAME}} is mid-sentence. */
 	private hearing = false;
 	/** Partial pieces of the utterance in flight, counted for the record (F41). */
 	private partials = 0;
+	/** Whether he was through the passphrase when the utterance in flight began, and when the last one began. */
+	private utterAuthed: boolean | undefined;
+	private finalAuthed = false;
 	private nudgeTimer?: () => void;
 	private nudges = 0;
 	private fillerTimer?: () => void;
@@ -377,11 +414,15 @@ export class CallSession {
 		// F41: what Twilio says back goes on the record by shape. ISC-472: before the passphrase a prompt is counted in
 		// words, never characters, since the piece may be the passphrase.
 		if (m.type !== "prompt") this.d.diag?.("relay_frame", frameShape(m));
-		else if (m.last === false) { if (this.partials++ === 0) this.d.diag?.("speech_started", { authed: this.authed }); }
+		else if (m.last === false) { if (this.partials++ === 0) { this.utterAuthed = this.authed; this.d.diag?.("speech_started", { authed: this.authed }); } }
 		else {
 			const heard = String(m.voicePrompt ?? "").trim();
 			this.d.diag?.("prompt_heard", this.authed ? { chars: heard.length, partials: this.partials, authed: true } : { words: wordsOf(heard).length, partials: this.partials, authed: false });
+			// Review 2026-12-11: an utterance belongs to the conversation only if he was through the passphrase when it
+			// BEGAN (its first partial frame), not only when its final frame arrived.
+			this.finalAuthed = this.partials > 0 ? (this.utterAuthed ?? false) : this.authed;
 			this.partials = 0;
+			this.utterAuthed = undefined;
 		}
 		if (m.type === "info") { this.onInfo(m); return; }
 		if (m.type === "interrupt") { this.onInterrupt(m); return; }
@@ -389,11 +430,14 @@ export class CallSession {
 		const text = String(m.voicePrompt ?? "").trim();
 		if (!text) return;
 		const t0 = this.now();
-		if (!this.authed) this.heardBeforeAuth = true;
+		// Whether he was through the passphrase when this was HEARD, not when it is processed: a line heard while a
+		// passphrase check was still pending is never taken into the conversation (review 2026-12-10).
+		const heardAuthed = this.authed && this.finalAuthed;
+		if (!heardAuthed) this.heardBeforeAuth = true;
 		else { this.supersede(); this.armFiller(); }
 		this.waiting++;
 		// One failed turn never blocks the next: each link starts from a settled chain and catches its own error.
-		this.chain = this.chain.catch(() => {}).then(() => this.onUtterance(text, t0)).catch(() => { this.say(RECOVERY); });
+		this.chain = this.chain.catch(() => {}).then(() => this.onUtterance(text, t0, heardAuthed)).catch(() => { this.say(RECOVERY); });
 		await this.chain;
 	}
 
@@ -510,10 +554,15 @@ export class CallSession {
 		this.messages = this.messages.filter(m => !(m.role === "assistant" && Array.isArray(m.content) && m.content.length === 0));
 	}
 
-	private async onUtterance(text: string, t0: number): Promise<void> {
+	private async onUtterance(text: string, t0: number, heardAuthed = this.authed): Promise<void> {
 		this.waiting--;
 		if (this.ended || this.closing) return;
 		if (!this.authed) { await this.passphrase(text); return; }
+		// Heard before the passphrase cleared (it may repeat the passphrase): kept off the record and away from the model.
+		if (!heardAuthed) { this.log("principal", PASSPHRASE_PLACEHOLDER); return; }
+		// Rounds 4 and 5: the passphrase never reaches the record or the model at any point in a call. After it cleared,
+		// a line carrying any of its words (a repeat, whole or in pieces) is a placeholder too.
+		if (carriesSecret(text, this.secretWords)) { this.log("principal", PASSPHRASE_PLACEHOLDER); return; }
 		this.log("principal", text);
 		this.sinceHandoff.push(text);
     // ISC-473 and ISC-507: add looked-up answers as prior assistant output so the talker can cite them.
@@ -538,11 +587,13 @@ export class CallSession {
 		this.d.diag?.("passphrase_piece", { pieceWords: piece.length, heldWords: this.passWords.length, ok });
 		if (this.ended || this.closing) return;
 		if (ok) {
+			const held = this.passWords;
 			this.authed = true;
 			this.passWords = [];
 			this.preAuthTimer?.();
 			this.preAuthTimer = undefined;
 			this.say(AUTH_OK);
+			this.secretWords = await phraseWords(held, spoken => this.d.passphraseOk(spoken));
 			return;
 		}
 		if (this.wordsBeforeAuth >= PREAUTH_WORDS) { this.refuse("words"); return; }

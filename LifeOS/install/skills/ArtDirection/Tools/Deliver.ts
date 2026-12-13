@@ -30,15 +30,26 @@ export function contentDigest(path: string): string {
 
 export interface DeliveryOptions { artifact: string; critique?: string; to: string }
 export interface CopiedFile { source: string; dest: string; bytes: number }
+/** The critique as the hand-off read it: its raw verdict, and whether that verdict was advisory (a video whose judge is not earned). */
+export interface CritiqueReading { verdict: string; advisory: boolean }
 /** What was copied, the open unearned flags the Proof receipt carries (never blocking), and the one line naming them. */
-export interface DeliveryResult { files: CopiedFile[]; flags: ProofFinding[]; flagLine: string | null; /** For a video: what the hand-off re-measured on its bytes. */ recheckLine?: string | null; /** For a video: the output line the hand-off wrote (OutputLedger), so an Errata complaint about it can join. */ output?: RecordResult | null }
-/** The video re-measure Deliver runs (VideoRecheck.recheckCodeTier); a test hands in a stub for byte strings that are not video. */
-export interface DeliveryDeps { recheck?: typeof recheckCodeTier }
+export interface DeliveryResult { files: CopiedFile[]; flags: ProofFinding[]; flagLine: string | null; /** For a video: what the hand-off re-measured on its bytes. */ recheckLine?: string | null; /** For a video: the output line the hand-off wrote (OutputLedger), so an Errata complaint about it can join. */ output?: RecordResult | null; /** The critique's raw verdict and whether it was advisory. */ critique: CritiqueReading; /** For an advisory critique: the one line the hand-off must say. */ critiqueLine: string | null }
+/**
+ * The video re-measure Deliver runs (VideoRecheck.recheckCodeTier), and the critique judge's earned read
+ * (Critique.critiqueEarned); a test hands in stubs for byte strings that are not video and for the label store.
+ */
+export interface DeliveryDeps { recheck?: typeof recheckCodeTier; earned?: () => Promise<boolean> }
+/** The files Deliver treats as video: the critique runs with --video on them, and their critique verdict is advisory until the judge is earned. */
+const VIDEO = /\.(mp4|mov|m4v|webm|mkv)$/i;
+/** The line an advisory hand-off says. */
+export function advisoryLine(verdict: string): string {
+  return `Critique: did not pass (verdict ${verdict}); for video it is advisory until the art-critique judge reads earned on the principal's labels, so the film was delivered. Say so when presenting.`;
+}
 /** A shell word: as is when it needs no quoting, else single-quoted. */
 const shq = (s: string) => (/^[\w@%+=:,./~-]+$/.test(s) ? s : `'${s.split("'").join(`'\\''`)}'`);
 /** The critique command that writes the Critique.json delivery reads, beside the artifact (ISC-7: refusals name it exactly). */
 export function critiqueCommand(artifact: string): string {
-  return `bun ~/.claude/skills/ArtDirection/Tools/Critique.ts ${/\.(mp4|mov|m4v|webm|mkv)$/i.test(artifact) ? '--video' : '--image'} ${shq(resolve(artifact))} --brief <its Brief.json>`;
+  return `bun ~/.claude/skills/ArtDirection/Tools/Critique.ts ${VIDEO.test(artifact) ? '--video' : '--image'} ${shq(resolve(artifact))} --brief <its Brief.json>`;
 }
 /** This hand-off as the exact command to run again once its refusal is cleared. */
 export function deliverCommand(o: DeliveryOptions): string {
@@ -96,7 +107,7 @@ function deckFrame(deck: string, critique: Record<string, unknown>): { frame: st
   return { frame, deckSha256: now };
 }
 /**
- * Refuses without: a passing critique (fresh to the artifact bytes) AND an admitted receipt (releaseAdmission), and for a
+ * Refuses without: a passing critique (fresh to the artifact bytes; for a video, a fail is advisory while the art-critique judge is not earned on the principal's labels) AND an admitted receipt (releaseAdmission), and for a
  * video a clean re-measure of its bytes (VideoRecheck). Returns the
  * receipt's open unearned flags with the files, in the line the Proof hand-off gate prints, so the hand-off can say them.
  * A .key deck (package directory or single file) is delivered on a critique of its exported slides (deckFrame).
@@ -118,7 +129,20 @@ export async function deliverChecked(options: DeliveryOptions, deps: DeliveryDep
     throw error;
   }
   if (typeof critique !== 'object' || critique === null || Array.isArray(critique) || !('verdict' in critique) || typeof critique.verdict !== 'string' || !('artifactMtime' in critique) || typeof critique.artifactMtime !== 'string') throw refusal(options, 'Invalid critique shape: verdict and artifactMtime must be strings', recritique);
-  if (critique.verdict !== 'pass') throw refusal(options, `Critique verdict is ${critique.verdict}; delivery requires pass`, `fix what ${critiqueFile} names, then ${recritique}`);
+  // A video's taste verdict is advisory until the art-critique judge reads earned on the principal's labels (principal
+  // ruling 2026-12-11: on 41 labels it agreed on all 35 rejections and missed all 6 keepers). Only a fail from a critique
+  // Critique.ts wrote (bound by artifactSha256) qualifies, and the mtime and sha binding below still holds it to these bytes;
+  // an unavailable verdict means no judgment was made, so it still refuses. The raw verdict is never rewritten.
+  let advisory = false;
+  if (critique.verdict !== 'pass') {
+    const shaBound = 'artifactSha256' in critique && typeof critique.artifactSha256 === 'string' && /^[0-9a-f]{64}$/.test(critique.artifactSha256);
+    const eligible = !deck && VIDEO.test(artifact) && critique.verdict === 'fail' && shaBound;
+    const earned = eligible ? await (deps.earned ?? (async () => (await import('./Critique.ts')).critiqueEarned()))() : false;
+    if (!eligible) throw refusal(options, `Critique verdict is ${critique.verdict}; delivery requires pass`, `fix what ${critiqueFile} names, then ${recritique}`);
+    if (earned) throw refusal(options, `Critique verdict is ${critique.verdict}; delivery requires pass (the art-critique judge reads earned on the principal's labels, so a video's verdict blocks)`, `fix what ${critiqueFile} names, then ${recritique}`);
+    advisory = true;
+  }
+  const reading: CritiqueReading = { verdict: critique.verdict, advisory };
   // The file the critique scored and the Proof receipt must describe: the artifact itself, or a deck's exported slide frame.
   let bound: { frame: string; deckSha256: string } | null = null;
   if (deck) {
@@ -180,7 +204,7 @@ export async function deliverChecked(options: DeliveryOptions, deps: DeliveryDep
     rechecked = recheckLine(c);
   }
   function assertPassing(): void {
-    invariant(critique !== null && typeof critique === 'object' && 'verdict' in critique && critique.verdict === 'pass', 'Delivery requires literal pass');
+    invariant(critique !== null && typeof critique === 'object' && 'verdict' in critique && (critique.verdict === 'pass' || (advisory && critique.verdict === 'fail')), 'Delivery requires literal pass, or a fail that is advisory for a video');
     invariant('artifactMtime' in critique && critique.artifactMtime === statSync(scored).mtime.toISOString(), 'Delivery requires exact artifact mtime');
   }
   for (const directory of directories) { assertPassing(); mkdirSync(directory, { recursive: true }); }
@@ -194,19 +218,23 @@ export async function deliverChecked(options: DeliveryOptions, deps: DeliveryDep
   }
   // A video hand-off is an output that crossed a boundary: one output line (OutputLedger, the existing writer) for the
   // bytes that landed, so a complaint about it joins to its receipt. A ledger that cannot be written never undoes the copy.
-  const output = proof.video && !deck ? recordHandoff(join(to, basename(artifact)), proof.receipt?.artifact ?? scored, proof.line !== null) : null;
+  const output = proof.video && !deck ? recordHandoff(join(to, basename(artifact)), proof.receipt?.artifact ?? scored, proof.line !== null, reading) : null;
   // ISC-24: an unmeasured receipt is handed over as before, with the line the hand-off must say.
-  return { files, flags: proof.flags, flagLine: proof.line, recheckLine: rechecked, output };
+  return { files, flags: proof.flags, flagLine: proof.line, recheckLine: rechecked, output, critique: reading, critiqueLine: advisory ? advisoryLine(reading.verdict) : null };
 }
 
-/** The hand-off's output line: boundary handoff, channel handoff, kind video, the landed bytes, the receipt's store key. Never throws. */
-export function recordHandoff(landed: string, receiptArtifact: string, labelled: boolean): RecordResult {
+/**
+ * The hand-off's output line: boundary handoff, channel handoff, kind video, the landed bytes, the receipt's store key.
+ * An advisory critique is labelled, and its reason carries the raw verdict and `advisory: true`. Never throws.
+ */
+export function recordHandoff(landed: string, receiptArtifact: string, labelled: boolean, critique: CritiqueReading = { verdict: 'pass', advisory: false }): RecordResult {
   try {
+    const base = labelled ? 'handed off with open flags or an unmeasured receipt, named at the gate' : 'admitted by its Assay receipt and the code-tier re-measure';
     return recordOutput({
       session_id: process.env.CLAUDE_CODE_SESSION_ID || process.env.CLAUDE_SESSION_ID || 'no-session',
       boundary: 'handoff', channel: 'handoff', kind: 'video', target: redactTarget(landed), artifact: landed,
-      receipt_id: receiptId(receiptArtifact), decision: labelled ? 'allowed-labelled' : 'allowed',
-      reason: labelled ? 'handed off with open flags or an unmeasured receipt, named at the gate' : 'admitted by its Assay receipt and the code-tier re-measure',
+      receipt_id: receiptId(receiptArtifact), decision: labelled || critique.advisory ? 'allowed-labelled' : 'allowed',
+      reason: critique.advisory ? `critique verdict ${critique.verdict}, advisory: true (art-critique judge not earned); ${base}` : base,
     });
   } catch (e) {
     const error = e instanceof Error ? e.message : String(e);
@@ -224,6 +252,7 @@ if (import.meta.main) {
     for (const file of result.files) console.log(`${file.source} → ${file.dest} (${file.bytes} bytes)`);
     if (result.flagLine) console.log(`Proof: ${result.flagLine}. Say so when presenting.`);
     if (result.recheckLine) console.log(`Assay: ${result.recheckLine}`);
+    if (result.critiqueLine) console.log(result.critiqueLine);
     process.exit(0);
   } catch (error) { console.error(error instanceof Error ? error.message : String(error)); process.exit(1); }
 }

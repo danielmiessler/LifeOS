@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 2.0.3.6
+ * @version 2.0.3.7
  * CommitOwn.ts — commit only the paths you name, in a working tree other sessions share.
  *
  *   bun LIFEOS/TOOLS/CommitOwn.ts -m "subject" [-m "body or trailer" ...] [--force|--staged] -- <path> [<path> ...]
@@ -164,6 +164,15 @@ export function commitOwn(paths: string[], messages: string[], cwd = process.cwd
     if (!r.ok) broken ??= `git ${args[0]} failed: ${r.err || r.out}`;
     return list(r.out);
   };
+
+  // A path staged as removed (`git rm --cached`, kept on disk) would be committed as it is on disk: re-added, the opposite
+  // of what was staged. `--staged` commits the removal; the default mode refuses rather than guess (public issue #3184).
+  // This runs before any intent-to-add mark, because undoing a mark would also reset the staged removal.
+  if (!opts.staged) {
+    const kept = local.flatMap(({ dir, name }) => listed(dir, ["diff", "--cached", "--diff-filter=D", "--no-renames", "--name-only", "-z", "--", name]).map((f) => resolve(repo, f)).filter((f) => existsSync(f)));
+    if (broken) return fail(1, broken, { repo });
+    if (kept.length) return fail(2, `${[...new Set(kept.map((f) => relative(repo, f)))].join(", ")} is staged as removed but still exists on disk, so a default commit would re-add it. Commit the removal with --staged, or unstage it first.`, { repo });
+  }
 
   // Mark new files intent-to-add. It records no content, so a peer's plain commit cannot take them.
   const added: string[] = [];

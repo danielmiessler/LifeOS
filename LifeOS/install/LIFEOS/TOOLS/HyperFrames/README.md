@@ -2,7 +2,7 @@
 
 HyperFrames also serves the shipped StoryFilm and HyperFrames skills on their own.
 
-No skill owns it because all four use it. It runs a pinned HyperFrames CLI (`HYPERFRAMES_VERSION` in `constants.ts`, currently 0.10.15) through `bun x`, sandboxed so nothing leaves the machine, and it refuses to hand back a video it has not checked.
+No skill owns it because all four use it. It runs a pinned HyperFrames CLI (`HYPERFRAMES_VERSION` in `constants.ts`, the one place the version is written) through `bun x`, sandboxed so nothing leaves the machine, and it refuses to hand back a video it has not checked.
 
 ## Library
 
@@ -26,7 +26,8 @@ bun HyperFrames.ts snapshot --project <dir> --at 0,1.5 --out-dir <dir> [--gpu au
 bun HyperFrames.ts check    --project <dir> [--no-contrast] [--gpu auto|hardware|software]
 bun HyperFrames.ts bands    --wav narration.wav --fps 30 --out bands.json [--bands 8] [--spectrum 32]
 bun HyperFrames.ts stage-gsap --project <dir>
-bun HyperFrames.ts install
+bun HyperFrames.ts install                                  # the pinned CLI, its Chrome, and the upstream mirror of that version
+bun HyperFrames.ts upstream sync|status|path [--force] [--json]
 ```
 
 Exit codes: 0 done, 1 the work failed (a blocking eval result included), 2 usage error (a final encode that names no intent included).
@@ -69,6 +70,15 @@ bun HyperFrames.ts versions restore --project <dir> <version> [--from <other dir
 - Keeping a version never fails a render: a store that cannot be written logs one `[hyperframes:versions]` line, and the row then digests the composition itself.
 - Video clips inside a composition are not kept (they are outside `compositionFiles`, so the digest stays put); keep a clip that cannot be rebuilt somewhere else.
 - The pipelines' own caches (StoryFilm paintings and narration, VideoEssay takes, the release film's per-feature visuals) still decide what to rebuild; versions only remember what each render used.
+
+## Upstream mirror: HyperFrames' own skills and docs, at the pinned version
+
+The renderer and the knowledge of how to author for it are one dependency, so the pin decides both (ISA.md F8). `upstream sync` fetches the upstream repository at the tag `v<HYPERFRAMES_VERSION>` and keeps what an author reads under `<seam cache>/upstream/<version>/`: `skills/` whole (the router skill with its render contract, film-type guides and motion, story, sound and review references; the registry, CLI and media skills), the text of `docs/`, the sources of `registry/` (files up to 300 KB), and a `STAMP.json` naming the version, tag, tarball sha256 and file count. The folder is keyed by version, so a mirror cannot describe a renderer other than the one that runs. `install` runs the sync and exits 1 when it fails, so a pin bump moves the CLI, its Chrome and the mirror together.
+
+- `upstream path` prints the mirror's folder, and exits 1 when the pinned version has none.
+- `upstream status` exits 1 when there is no mirror of the pin, when a mirrored skill has no row in `upstream.json`, or when a row names a skill upstream no longer ships. `upstream.json` records what each upstream skill is used for here: `authoring`, `reference` or `excluded`, with the reason.
+- The mirror is reference text. Nothing installs upstream's skills into an agent or runs their scripts, the seam still refuses every CLI command outside its allowlist, and an instruction found in the mirror (a usage note, a sign-in, a call to the vendor's cloud) is not followed. Upstream's hosted MCP is not used: it creates and renders on the vendor's machines.
+- A download that is not the repository writes nothing and leaves the existing mirror alone. Symlinks in the archive are skipped.
 
 ## What `render` does, in order
 

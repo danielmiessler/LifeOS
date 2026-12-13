@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.7.4
+ * @version 1.0.7.5
  * CreateUpdate - Create new system update files with the new schema
  *
  * Usage:
@@ -22,6 +22,7 @@ import { existsSync, realpathSync } from "fs";
 import { join, resolve, dirname, sep } from "path";
 import { parseArgs } from "util";
 import { invariant } from "./Invariant";
+import { uniKey } from "./lib/UnicodeKey";
 import { assertSafeDestination, UnsafeDestinationError, writeFileNoFollow } from "./lib/NoFollowWrite";
 import { getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 
@@ -92,10 +93,7 @@ function validateTitle(title: string): { valid: boolean; error?: string } {
 // ============================================================================
 
 function kebabCase(str: string): string {
-  return str
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
+  return uniKey(str, { max: Number.MAX_SAFE_INTEGER, fallback: "" }); // non-Latin titles keep a hash suffix (public discussion #3107)
 }
 
 /** A double-quoted YAML scalar: backslash and double quote escaped. Callers refuse line breaks first. public issue #2657, @rain77-work */

@@ -1,5 +1,5 @@
 ---
-version: 1.0.0.3
+version: 1.0.0.4
 ---
 
 # Cassandra — the risk register
@@ -80,7 +80,7 @@ Achilles entry ──risk_ref──> R-NNN ──telos_ref──> Rn <──link
 | `coverage [--json]` | the shown state for every leg of every life risk, with the reason |
 | `hot [--json]` | hot risks and why, plus unmapped Achilles entries |
 | `validate` | exits 1 on a parse error, a broken link or an unparented High or Critical estate risk |
-| `review` | compares the register with the last read: one Replay row per change, one Vigil alert when a Critical or High risk loses cover on a leg (at most once per risk, leg and day), one event per source it could not read, and the risks past their review date. The `cassandra-review` workflow runs it daily (`observe` is an alias) |
+| `review` | compares the register with the last read: one Replay row per change, one Vigil alert when a Critical or High risk loses cover on a leg (at most once per risk, leg and day), one event per source it could not read, and the risks past their review date. |
 | `audit-readers [--json]` | exits 1 when any file other than Cassandra and its libraries reads either register; prints a clean count otherwise |
 
 ## Privacy

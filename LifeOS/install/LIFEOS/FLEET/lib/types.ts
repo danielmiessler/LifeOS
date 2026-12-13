@@ -75,6 +75,8 @@ export interface Facts {
   /** Whether work is stalling here (ISC-248): macOS's memory-pressure level (1 normal, 2 warn, 4 critical), or Linux's
    *  pressure-stall shares over the last minute, each the percent of time some task waited. Absent when unreadable. */
   pressure?: { memLevel?: number; memSome60?: number; cpuSome60?: number; ioSome60?: number };
+  /** The desk machine only: the shared machine reading's state (Vigil ISA F33; Fleet ISC-1133). Its presence means the load average decides no trouble. */
+  selfPressure?: { state: "room" | "busy" | "over" | "unknown"; why: "cpu" | "memory" | null; cpuAvg60?: number };
   /** Free space on the filesystem holding the login's home, where Fleet keeps its job root (ISC-248). */
   diskFreeGb?: number;
   /** Seconds since the last keyboard or mouse input on a Mac; null when it could not be read (ISC-53). */

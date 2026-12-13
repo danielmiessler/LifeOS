@@ -6,7 +6,7 @@ evals:
     falsifier: "the reviewer hears an unintended deletion, audible edit artifact, or unacceptable intelligibility loss in the rendered audio"
 metadata:
   short-description: "Clean audio fillers, stutters, dead air, breaths, mouth sounds, and noise-gate clicks; preview or polish recordings. Excludes video composition."
-version: 1.0.1.9
+version: 1.0.1.10
 description: Cleans spoken audio via Whisper transcription, Claude segment classification, and ffmpeg cuts, plus breath taming and noise-gate artifact repair. USE WHEN clean audio, edit audio, remove filler words, clean podcast, remove ums, cut dead air, polish audio, trim recording, cut stutters, ticking audio, clicking audio, audio clicks, gate artifacts, popping audio, loud breaths, breathing sounds, mouth sounds, mouth clicks, lip smacks, tame the breaths. NOT FOR video composition (HyperFrames) or tight-cutting a podcast or spoken recording for publishing.
 ---
 

@@ -11,15 +11,15 @@
  * Voice runs (run.json mode "voice") also stage the post page for `read` beats: Assets/post.png with its
  * meta and the validated sentence map (post.sentences.json, scaled to image pixels), and the corner shows
  * the presenter from Config.json (the author's portrait and label) instead of the DA. A clone-narrated voice
- * run (run.json narrator "clone") carries the "AI CLONE · ELEVENLABS" credit on the badge
- * (Theme VOICE_CREDIT); it is plain text that names the voice vendor and needs no logo files. A DA-read voice run
+ * run (run.json narrator "clone") carries no credit line on the badge: the byline's own lines say it is a cloned
+ * voice, and the badge names no voice vendor (PagePresence creditContent). A DA-read voice run
  * (narrator "da") wears Config.json narrators.da instead: the DA's portrait, the author's label (the words are
- * the author's), and a read-by line naming the DA; it never carries the clone credit. A run.json `label` replaces the author
+ * the author's), and a read-by line naming the DA. A run.json `label` replaces the author
  * label for that run alone; when it names the DA itself (the DA reads a post it wrote), the badge says so.
  *
- * A voice run whose narrator has Config.json `disclaimer.<narrator>` text opens on the disclaimer card (Page.ts
- * disclaimerCard, Theme DISCLAIMER): props.disclaimer carries the text with {LABEL} filled in. A clone run must have one
- * (Setup runDisclaimer refuses it before anything is staged); recorded and DA runs carry a card only when configured.
+ * A voice run whose narrator has Config.json `disclaimer.<narrator>` text opens under the disclaimer lower-third (Page.ts
+ * disclaimerOverlay, Theme DISCLAIMER): props.disclaimer carries the text with {LABEL} filled in. A clone run must have one
+ * (Setup runDisclaimer refuses it before anything is staged); recorded and DA runs carry the lower-third only when configured.
  */
 import { copyFileSync, existsSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -28,6 +28,9 @@ import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
 import { composeEssay, renderEssay } from "./Compose.ts";
 import { FPS, HEIGHT, NARRATORS, TARGET_LUFS, VOICE_TARGET_LUFS, VOICE_TRUE_PEAK, WIDTH, argValue, configuredFaces, ensureDir, hasFlag, isNarrator, loadBadgeCopy, loadPalette, loadScript, loadTimeline, normalizeLabel, publicDir, readJson, resolveRunDir, runPaths, writeJson, type Narrator, type Script, type Timeline } from "./Lib.ts";
 import type { Region } from "./Capture.ts";
+import { readFileSync, writeFileSync } from "node:fs";
+import { runPicture, sha256, type RunPicture, type SceneModuleVisual } from "./Lib.ts";
+import { readSceneManifest } from "./SceneCheck.ts";
 import type { CaptureMeta, ReadPost } from "./CompositionTypes.ts";
 import { parsePostSentences, scaleRect, scaleSentences } from "./ReadSync.ts";
 import { avatarPath, cornerLogoPath, daNarratorConfig, loadDisclaimers, presenterConfig, runDisclaimer, type DaNarrator, type Disclaimers, type Presenter } from "./Setup.ts";
@@ -55,9 +58,9 @@ export interface EssayProps {
   /** The faces the page embeds and its font gate checks (no file paths: Compose embeds from Config.json). */
   fonts: StagedFace[];
   post?: ReadPost;
-  /** Voice mode: the presenter's badge design (Config.json presenter.badge; Theme BADGE_VARIANTS, e.g. "d-dark"). */
+  /** Voice mode: the presenter's badge design (Config.json presenter.badge; Theme BADGE_VARIANTS, default Theme DEFAULT_BADGE "byline"). */
   badge?: BadgeVariant;
-  /** Voice mode: who voiced the narration (run.json narrator); "clone" puts the voice-clone credit on the badge, "da" the read-by line. */
+  /** Voice mode: who voiced the narration (run.json narrator); "da" puts the read-by line on the badge, "clone" no credit line. */
   narrator?: Narrator;
   /** Voice mode, DA-read runs: the DA's name for the badge's read-by line (Config.json narrators.da.reader or the DA identity). */
   reader?: string;
@@ -65,8 +68,14 @@ export interface EssayProps {
   possessive?: string;
   /** Voice mode: the words the badge prints (Config.json badge over Theme DEFAULT_BADGE_COPY). */
   badgeCopy?: BadgeCopy;
-  /** Voice mode: the disclaimer card's text (Config.json disclaimer.<narrator>, {LABEL} filled in); absent means no card. */
+  /** Voice mode: the disclaimer lower-third's text (Config.json disclaimer.<narrator>, {LABEL} filled in); absent means no lower-third. */
   disclaimer?: string;
+  /** Scene bench only: the disclaimer's window in this composition's seconds (CompositionTypes EssayProps.disclaimerWindow). */
+  disclaimerWindow?: { from: 0; to: number };
+  /** run.json picture: "concept" (bespoke scenes on flat paper, the voice default) or "page" (the post page); essay runs are "page". */
+  picture: RunPicture;
+  /** Every staged scene module, beat id → sha256 of `<stage>/scenes/<id>.scene.ts` (stageScenes). */
+  scenes?: Record<string, string>;
 }
 
 /** The capture id Capture.ts writes the post page under (Assets/post.png, post.meta.json, post.sentences.json). */
@@ -187,13 +196,45 @@ export function fontProps(): StagedFace[] {
   return configuredFaces().map(({ id, family, weight, style }) => ({ id, family, weight, style }));
 }
 
+/**
+ * Copy every scene beat's module into `<stage>/scenes/<id>.scene.ts` and return each one's sha256 (props.scenes).
+ * A module must sit at `Scenes/<beatId>.scene.ts` and be the bytes SceneCheck last linted clean (Scenes/manifest.json):
+ * an unlinted, failed or edited-since scene is refused before anything renders. `override` (SceneCheck's bench) stages a
+ * candidate file for a beat in place of its module and is not held to the manifest.
+ */
+export function stageScenes(runDir: string, script: Script, stage: string, override: Record<string, string> = {}): Record<string, string> {
+  const beats = script.beats.filter((b) => b.visual.type === "scene");
+  if (beats.length === 0) return {};
+  const manifest = beats.some((b) => !override[b.id]) ? readSceneManifest(runDir) : undefined;
+  const dir = ensureDir(join(stage, "scenes"));
+  const shas: Record<string, string> = {};
+  for (const b of beats) {
+    const v = b.visual as SceneModuleVisual;
+    invariant(v.module === `Scenes/${b.id}.scene.ts`, `${b.id}: a scene module lives at Scenes/${b.id}.scene.ts, not ${v.module}`);
+    const src = override[b.id] ?? join(runDir, v.module);
+    invariant(existsSync(src), `${b.id}: ${src} missing — author the scene first`);
+    const bytes = readFileSync(src), sha = sha256(bytes);
+    if (!override[b.id]) {
+      const rec = manifest?.scenes[b.id];
+      invariant(rec && rec.lint.ok && rec.sha256 === sha, `${b.id}: ${v.module} is not the scene SceneCheck linted clean (${!rec ? "no Scenes/manifest.json entry" : !rec.lint.ok ? "its lint failed" : "its sha256 differs from the manifest"}) — run SceneCheck.ts lint`);
+    }
+    const dest = join(dir, `${b.id}.scene.ts`);
+    writeFileSync(dest, bytes);
+    invariant(sha256(readFileSync(dest)) === sha, `${dest}: staged bytes differ from ${src}`);
+    shas[b.id] = sha;
+  }
+  return shas;
+}
+
 /** `disclaimers` replaces Config.json `disclaimer` (tests); unset reads the config. */
-export function stageRun(runDir: string, opts: { captions?: boolean; disclaimers?: Disclaimers } = {}): { props: EssayProps; propsPath: string } {
+export function stageRun(runDir: string, opts: { captions?: boolean; disclaimers?: Disclaimers; stageDir?: string; sceneFiles?: Record<string, string> } = {}): { props: EssayProps; propsPath: string } {
   const paths = runPaths(runDir);
   const script = loadScript(runDir);
   const timeline = loadTimeline(runDir);
   invariant(existsSync(paths.narrationWav), "narration.wav missing — run narrate first");
   const mode = runMode(runDir);
+  // A concept run (the voice default) draws bespoke scenes: it stages no post capture.
+  const picture = runPicture(runDir);
   const narrator = mode === "voice" ? runNarrator(runDir) : undefined;
   invariant(mode !== "voice" || narrator, "voice run needs a run.json narrator (recorded, clone or da): a run with no narrator would render with no voice credit");
   const corner = mode === "voice" ? voiceCorner(narrator) : undefined;
@@ -201,7 +242,7 @@ export function stageRun(runDir: string, opts: { captions?: boolean; disclaimers
   const presenter = corner && label ? { ...corner, label } : corner;
   invariant(mode === "essay" || presenter, "voice run needs Config.json presenter.avatar (the author's portrait)");
   const disclaimer = mode === "voice" && presenter ? runDisclaimer(narrator, presenter.label, opts.disclaimers ?? loadDisclaimers()) : undefined;
-  const stage = join(publicDir(), "runs", script.slug);
+  const stage = opts.stageDir ?? join(publicDir(), "runs", script.slug);
   rmSync(stage, { recursive: true, force: true });
   ensureDir(stage);
   copyFileSync(paths.narrationWav, join(stage, "narration.wav"));
@@ -218,6 +259,7 @@ export function stageRun(runDir: string, opts: { captions?: boolean; disclaimers
   const captures: Record<string, CaptureMeta> = {};
   if (existsSync(paths.assets)) {
     for (const f of readdirSync(paths.assets)) {
+      if (picture === "concept" && f.startsWith(`${POST_CAPTURE_ID}.`)) continue;
       if (f.endsWith(".png")) copyFileSync(join(paths.assets, f), join(stage, f));
       else if (f.endsWith(".region.json")) regions[f.replace(".region.json", "")] = readJson<Region>(join(paths.assets, f));
       else if (f.endsWith(".meta.json")) {
@@ -242,8 +284,10 @@ export function stageRun(runDir: string, opts: { captions?: boolean; disclaimers
     if (t === "screenshot" || t === "scroll" || t === "zoom") invariant(captures[b.id], `${b.id}: capture missing — run capture first`);
     if (t === "zoom") invariant(regions[b.id], `${b.id}: zoom region missing`);
   }
-  const post = stagePost(runDir, script, captures);
+  const post = picture === "page" ? stagePost(runDir, script, captures) : undefined;
+  const scenes = stageScenes(runDir, script, stage, opts.sceneFiles);
   if (script.beats.some((b) => b.visual.type === "read")) {
+    invariant(picture === "page", `concept run: read beats show the post page; set run.json picture "page" or plan the run's scenes (PlanBeats from Meaning/Storyboard.json)`);
     invariant(post, `read beats need Assets/${POST_CAPTURE_ID}.png, .meta.json and .sentences.json — run capture first`);
     const known = new Set(post.sentences.map((s) => s.p));
     for (const b of script.beats) if (b.visual.type === "read") for (const p of b.visual.paragraphs) invariant(known.has(p), `${b.id}: paragraph ${p} has no sentences on the captured page`);
@@ -264,8 +308,10 @@ export function stageRun(runDir: string, opts: { captions?: boolean; disclaimers
     regions,
     captures,
     fonts: fontProps(),
+    picture,
+    ...(Object.keys(scenes).length ? { scenes } : {}),
     ...(post ? { post } : {}),
-    ...(presenter ? { badge: presenter.badge, badgeCopy: loadBadgeCopy() } : {}),
+    ...(presenter ? { badge: presenter.badge, badgeCopy: loadBadgeCopy(undefined, narrator) } : {}),
     ...(narrator ? { narrator } : {}),
     ...(presenter && isDaNarrator(presenter) ? { reader: presenter.reader, possessive: presenter.possessive } : {}),
     ...(disclaimer ? { disclaimer } : {}),
@@ -322,28 +368,65 @@ export async function deliverAudio(video: string, mode: RunMode, narration: stri
   return result;
 }
 
+/** Where a render's time went, read from the HyperFrames CLI's log: its summary lines and its @hf-result record. */
+export interface RenderBreakdown { renderedSeconds: number | null; workers: number | null; capture: string | null; gpu: string | null; stages: Record<string, number>; hfResult: unknown }
+
+/** "1m 4.6s", "22.9s", "1h 2m 3s" → seconds; null for anything else. */
+export function cliSeconds(s: string): number | null {
+  const m = s.trim().match(/^(?:(\d+)h\s*)?(?:(\d+)m\s*)?(?:([\d.]+)s)?$/);
+  if (!m || (!m[1] && !m[2] && !m[3])) return null;
+  return Math.round(((Number(m[1] ?? 0) * 3600) + (Number(m[2] ?? 0) * 60) + Number(m[3] ?? 0)) * 10) / 10;
+}
+
+/**
+ * The CLI ends a render with "… · rendered in 4m 20.5s", a line of stages ("screenshot capture · hardware gpu ·
+ * compile 0.7s · … · capture 4m 17.9s · encode (during capture) 4m 17.9s · assemble 1.1s") and an @hf-result JSON
+ * line. Anything missing reads null or empty, never a guess.
+ */
+export function renderBreakdown(log: string): RenderBreakdown {
+  const text = log.replace(/\x1b\[[0-9;]*m/g, "");
+  const rendered = text.match(/rendered in ([\dhms. ]+?)\s*$/m)?.[1];
+  const workers = text.match(/·\s*(\d+) workers?\s*$/m)?.[1];
+  const line = text.split("\n").map((l) => l.trim()).find((l) => / capture · /.test(l) && /\bassemble\b/.test(l));
+  const parts = line?.split(" · ") ?? [];
+  const stages: Record<string, number> = {};
+  for (const p of parts) {
+    const m = p.match(/^([a-z][a-z ()]*?)\s+((?:\d+h\s*)?(?:\d+m\s*)?[\d.]+s)$/);
+    const sec = m ? cliSeconds(m[2]) : null;
+    if (m && sec !== null) stages[m[1]] = sec;
+  }
+  let hfResult: unknown = null;
+  const result = text.split("\n").reverse().find((l) => l.startsWith("@hf-result "));
+  if (result) { try { hfResult = JSON.parse(result.slice("@hf-result ".length)); } catch { hfResult = null; } }
+  return { renderedSeconds: rendered ? cliSeconds(rendered) : null, workers: workers ? Number(workers) : null, capture: parts.find((p) => /capture$/.test(p)) ?? null, gpu: parts.find((p) => /gpu$/.test(p)) ?? null, stages, hfResult };
+}
+
 /** Compose the staged run as a HyperFrames project and render it through the seam (Compose.ts). */
-export async function render(props: EssayProps, out: string, opts: { workers?: number; logPath?: string } = {}): Promise<{ ms: number }> {
+export async function render(props: EssayProps, out: string, opts: { workers?: number; logPath?: string } = {}): Promise<{ ms: number; workers: number; breakdown: RenderBreakdown }> {
   const dir = join(publicDir(), "runs", props.script.slug);
-  await composeEssay(dir, props);
-  const r = await renderEssay(dir, out, opts);
-  return { ms: r.ms };
+  const { durationSec } = await composeEssay(dir, props);
+  const r = await renderEssay(dir, out, { ...opts, durationSec });
+  return { ms: r.ms, workers: r.workers, breakdown: renderBreakdown(r.log) };
 }
 
 if (import.meta.main) {
   const argv = process.argv.slice(2);
   const runArg = argValue(argv, "--run");
   if (!runArg) { console.error("usage: Build.ts --run <slug|dir> [--captions] [--stage-only] [--workers N]"); process.exit(2); }
+  const workersRaw = argValue(argv, "--workers");
+  const workersArg = workersRaw === undefined ? undefined : Number(workersRaw);
+  if (workersArg !== undefined && !(Number.isInteger(workersArg) && workersArg >= 1 && workersArg <= 24)) { console.error(`Build.ts: --workers must be an integer 1..24, got "${workersRaw}"`); process.exit(2); }
   const dir = resolveRunDir(runArg);
   const paths = runPaths(dir);
   const { props, propsPath } = stageRun(dir, { captions: hasFlag(argv, "--captions") });
-  console.log(`✓ staged ${props.script.beats.length} beats · ${props.timeline.total.toFixed(1)}s · ${WIDTH}x${HEIGHT}@${FPS}${props.bed ? " · music bed" : ""}${props.mode === "voice" ? ` · voice (${props.daLabel}, ${props.post?.sentences.length ?? 0} sentences)` : ""}`);
+  console.log(`✓ staged ${props.script.beats.length} beats · ${props.timeline.total.toFixed(1)}s · ${WIDTH}x${HEIGHT}@${FPS}${props.bed ? " · music bed" : ""}${props.mode === "voice" ? ` · voice (${props.daLabel}, ${props.post?.sentences.length ?? 0} sentences${props.post?.sentences.some((s) => s.unplaced) ? `, ${props.post.sentences.filter((s) => s.unplaced).length} unplaced: read with no highlight` : ""})` : ""}`);
   if (hasFlag(argv, "--stage-only")) process.exit(0);
   ensureDir(paths.out);
   const t0 = Date.now();
-  await render(props, paths.video, { workers: Number(argValue(argv, "--workers")) || undefined, logPath: join(paths.out, "render.log") });
+  const r = await render(props, paths.video, { workers: workersArg, logPath: join(paths.out, "render.log") });
   const loudness = await deliverAudio(paths.video, props.mode, paths.narrationWav, props.bed ? paths.bedWav : undefined);
-  writeJson(join(paths.out, "render.json"), { renderedAt: new Date().toISOString(), seconds: Math.round((Date.now() - t0) / 1000), props: propsPath, loudness });
+  writeJson(join(paths.out, "render.json"), { renderedAt: new Date().toISOString(), seconds: Math.round((Date.now() - t0) / 1000), renderSeconds: Math.round(r.ms / 1000), workers: r.workers, breakdown: r.breakdown, props: propsPath, loudness });
+  console.log(`✓ rendered on ${r.workers} worker${r.workers === 1 ? "" : "s"} in ${Math.round(r.ms / 1000)}s (${Object.entries(r.breakdown.stages).map(([k, v]) => `${k} ${v}s`).join(" · ") || "no stage breakdown in the log"})`);
   console.log(`✓ audio of record re-muxed: ${loudness.detail}`);
   console.log(`✓ ${paths.video} (${Math.round((Date.now() - t0) / 1000)}s)`);
 }

@@ -28,7 +28,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { invariant } from "../Invariant.ts";
-import { DA_ESSAY_INTENTS, intentRelPath, isAssayReceipt, receiptIntent, rerenderCommand, videoEvalCommand, type ProofReceipt } from "./ProofReceipt.ts";
+import { DA_ESSAY_INTENTS, intentRelPath, isAssayReceipt, profileStatuses, receiptIntent, receiptVideoType, rerenderCommand, videoEvalCommand, type ProofReceipt } from "./ProofReceipt.ts";
 import { GATE_ENV_OVERRIDES, compositionDigest, fileSha256, gateEnvProblem, provenanceProblem, type RenderHit, type RenderLookup } from "./RenderProvenance.ts";
 
 const VIDEO_EVAL = "../../../skills/Assay/Tools/VideoEval.ts";
@@ -51,7 +51,7 @@ export function speakersFlagRefusal(argv: readonly string[]): string | null {
 
 export type VideoEvalRunner = (o: { video: string; run?: string; intent?: string; composition?: string; only: string[]; memo: false; fresh: true; judges: "never" }) => Promise<{ receipt: string | null; checks: CheckLine[] }>;
 export type BadgeOrigin = (video: string) => Promise<{ ncc: number; present: boolean }>;
-type CheckDefLike = { id: string; tier: string; inputs: readonly string[] };
+type CheckDefLike = { id: string; tier: string; inputs: readonly string[]; typeOnly?: boolean };
 export interface RecheckDeps {
   runner?: VideoEvalRunner;
   badge?: BadgeOrigin;
@@ -109,7 +109,8 @@ export async function recheckCodeTier(source: string, bytes: string, receipt: Pr
   const done = (problem: string | null): CodeTierRecheck => ({ ...result, problem, ms: Math.round(performance.now() - t0) });
   // Every problem names what clears it, as exact commands (ISA 20261110-conversation-video-fixes ISC-7). The commands
   // name `source`, the file the principal named: `bytes` may be a snapshot that is gone by the time anyone reads this.
-  const evalAgain = videoEvalCommand(source, intent);
+  // The receipt's type rides along, so the command that clears a refusal measures the same type's suite.
+  const evalAgain = videoEvalCommand(source, intent, receiptVideoType(receipt) ?? undefined);
   const remake = `fix what failed and re-render with ${rerenderCommand(intent)}, then evaluate the new render: ${evalAgain}`;
 
   const env = deps.env ?? process.env;
@@ -145,7 +146,10 @@ export async function recheckCodeTier(source: string, bytes: string, receipt: Pr
     if (typeof implied === "function") for (const d of implied(intent, seconds)) if (!result.skipped.includes(d.id)) result.skipped.push(d.id);
   }
   const skip = new Set(result.skipped);
-  const ids = checks.filter((c) => c.tier === "code" && !skip.has(c.id)).map((c) => c.id);
+  // A type-only check (one a video type binds in the catalog) is re-measured when the receipt measured it: what the
+  // type required at eval time is required again here; the type rule itself is ProofReceipt's (videoTypeProblem).
+  const measuredOnReceipt = (id: string) => profileStatuses(receipt.profile ?? [], id).length > 0;
+  const ids = checks.filter((c) => c.tier === "code" && !skip.has(c.id) && (!c.typeOnly || measuredOnReceipt(c.id))).map((c) => c.id);
   invariant(ids.length > 0, "the VideoEval code tier has no check left to re-run");
 
   // 2. Origin, by content: the DA essay badge on the bytes admits only the DA essay intents. Runs beside the fast pass.

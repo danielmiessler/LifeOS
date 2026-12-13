@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.4.7
+ * @version 1.0.4.8
  * ISARender.ts — Render an ISA.md to a branded sibling ISA.html.
  *
  * Usage:
@@ -24,6 +24,8 @@ import { isaH2Sections, parseLadder } from "./IsaLadder";
 import { lifeosPath } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { atomicWriteText } from "../PULSE/lib/atomic-write";
 import { invariant } from "./Invariant";
+import { uniKey } from "./lib/UnicodeKey";
+import { toLf } from "./lib/Eol"; // public issue #3246, @chris-wickes
 import { readLiveRegistry } from "../../hooks/lib/work-events";
 
 const HOME = process.env.HOME || homedir();
@@ -132,6 +134,7 @@ interface Frontmatter {
 }
 
 function parseFrontmatter(src: string): { fm: Frontmatter; body: string; warnings: string[] } {
+  src = toLf(src);
   const warnings: string[] = [];
   if (!src.startsWith("---\n")) {
     warnings.push("missing-frontmatter");
@@ -173,7 +176,7 @@ interface Section { name: string; slug: string; lines: string[]; }
 function splitSections(body: string): Section[] {
   return isaH2Sections(body).map(({ title, contentStart, end }) => ({
     name: title,
-    slug: title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, ""),
+    slug: uniKey(title, { max: Number.MAX_SAFE_INTEGER, fallback: "" }), // non-Latin headings keep distinct anchors (public discussion #3107)
     lines: body.slice(contentStart, end).split("\n"),
   }));
 }

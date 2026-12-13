@@ -14,6 +14,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import { installVerb } from "../../TOOLS/lib/InstallVerb";
+import { getClaudeDir } from "../../TOOLS/Paths";
 import { build, EXECUTABLE as HOST_EXECUTABLE } from "../host/BuildHost";
 
 const HOME = process.env.HOME ?? homedir();
@@ -44,7 +45,8 @@ async function install() {
     .replace(/\{\{BUN\}\}/g, bun)
     .replace(/\{\{BUN_DIR\}\}/g, dirname(bun));
   mkdirSync(LAUNCH_AGENTS, { recursive: true });
-  mkdirSync(join(HOME, ".claude", "LIFEOS", "MEMORY", "STATE"), { recursive: true });
+  // The install root's state dir, ~/.claude/LIFEOS/MEMORY/STATE on a default install (public PR #3156, @photomohsen).
+  mkdirSync(join(getClaudeDir(), "LIFEOS", "MEMORY", "STATE"), { recursive: true });
   const u = await uid();
   if (existsSync(TARGET)) await run(["launchctl", "bootout", `gui/${u}`, TARGET]);
   writeFileSync(TARGET, plist);

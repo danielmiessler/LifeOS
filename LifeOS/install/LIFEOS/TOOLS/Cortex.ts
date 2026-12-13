@@ -1,11 +1,12 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0.8
+ * @version 1.0.0.9
  */
 import { existsSync, lstatSync, opendirSync, readFileSync, realpathSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { createCaptureEnvelope, isEnvelopeValidAt } from "./CaptureEnvelope";
+import { wordTokens } from "./lib/UnicodeKey"; // public discussion #3107
 import { lifeosPath } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 
 export const SCHEMA = "lifeos-cortex/v1" as const;
@@ -248,7 +249,7 @@ function opt(parsed: Parsed, name: string): string | undefined { const value = p
 function positiveInt(value: string | undefined, fallback: number, max = Number.MAX_SAFE_INTEGER): number | null { if (value === undefined) return fallback; const n = Number(value); return Number.isInteger(n) && n > 0 && n <= max ? n : null; }
 function nonNegativeInt(value: string | undefined, fallback: number): number | null { if (value === undefined) return fallback; const n = Number(value); return Number.isInteger(n) && n >= 0 && n <= LIMITS.PAGE_SIZE ? n : null; }
 export function toCortexCard(record: CortexRecord, score: number): CortexCard { return { id: record.id, type: record.type, created: record.created, updated: record.updated, provenance: record.provenance, score: Number(score.toFixed(6)), est_tokens: Math.ceil(record.content.length / 4) }; }
-function terms(text: string): string[] { return text.toLowerCase().match(/[a-z0-9]+/g) ?? []; }
+function terms(text: string): string[] { return wordTokens(text); }
 export function rankBM25(records: CortexRecord[], query: string): Array<{ record: CortexRecord; score: number }> {
   const queryTerms = [...new Set(terms(query))], df = new Map(queryTerms.map((term) => [term, 0]));
   let totalLength = 0;

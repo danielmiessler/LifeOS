@@ -175,7 +175,7 @@ function writeFinal(dir: string, text: string): void {
 
 function main(): void {
   const [dir, specJson] = process.argv.slice(2);
-  const spec = JSON.parse(specJson ?? "{}") as { model?: string; effort?: string; sandbox?: string; title?: string };
+  const spec = JSON.parse(specJson ?? "{}") as { model?: string; effort?: string; sandbox?: string; title?: string; group?: string };
   if (!dir || !spec.model || !spec.effort || !spec.sandbox) { console.error("claude-play: needs a run dir and a model, effort and sandbox"); process.exit(2); }
   if (!["read-only", "workspace-write"].includes(spec.sandbox)) { console.error("claude-play: sandbox " + spec.sandbox + " is not allowed"); process.exit(2); }
   // Resolved paths, because Seatbelt matches the real path and a symlinked component would make every allow miss.
@@ -197,7 +197,7 @@ function main(): void {
   let viewFd = -1;
   try { viewFd = openSync(join(dir, "events.jsonl"), NOFOLLOW_APPEND, 0o600); } catch { /* no view, same run */ }
   if (existsSync(join(dir, "view.ts"))) {
-    try { spawn(process.execPath, [join(dir, "view.ts"), "open", dir, spec.title ?? ""], { stdio: "ignore", detached: true }).unref(); } catch { /* no view */ }
+    try { spawn(process.execPath, [join(dir, "view.ts"), "open", dir, spec.title ?? "", spec.group ?? "", "claude-code"], { stdio: "ignore", detached: true }).unref(); } catch { /* no view */ }
   }
   const markEnded = (code: number) => {
     try { const fd = openSync(join(dir, "ended"), NOFOLLOW_APPEND, 0o600); writeSync(fd, String(code)); closeSync(fd); } catch { /* no view */ }

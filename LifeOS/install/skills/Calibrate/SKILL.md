@@ -1,6 +1,6 @@
 ---
 name: Calibrate
-version: 1.0.1.7
+version: 1.0.1.8
 metadata:
   short-description: "Shows the principal real outputs from an eval, collects 0–10 scores and notes, and tunes the judge to match their taste."
 evals:

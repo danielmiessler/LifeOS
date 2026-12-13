@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.6.10
+ * @version 1.0.6.12
  * GenerateTelosSummary.ts — Reads TELOS source files and generates a compressed
  * ~60-line summary for boot context loading.
  *
@@ -19,6 +19,7 @@ import { lifeosUserDir, loadLifeosConfig } from './LifeosConfig';
 import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { loadSources, summaryLines as riskSummaryLines, SUMMARY_HEADER as RISK_HEADER } from '../CASSANDRA/Cassandra'; // states from Cassandra, so the summary agrees with /risk (Cassandra ISA ISC-32)
 import { exciseRegions } from './TelosRegions';
+import { annotationOf, assignIds } from './TelosLinks';
 
 const TELOS_DIR = join(lifeosUserDir(), 'TELOS');
 const OUTPUT_PATH = join(TELOS_DIR, 'PRINCIPAL_TELOS.md');
@@ -189,8 +190,9 @@ function withSamples<T>(fn: () => T): T {
 // `[Bracketed instruction text]` is the other shape shipped templates use for
 // "fill this in" — same defect as `(sample …)`, and it reached the summary
 // untouched (public issue #1883, @catchingknives).
+// One bracket group, never "[PARKED] Learn the cello [2031]", which is a goal, not a placeholder (TelosLinks.md).
 const isPlaceholder = (text: string) =>
-  !INCLUDE_SAMPLES && (/\(sample\b/i.test(text) || /^\[.*\]$/.test(text.trim()));
+  !INCLUDE_SAMPLES && (/\(sample\b/i.test(text) || /^\[[^\]]*\]$/.test(text.trim()));
 const isTombstone = (text: string) => /^\[DROPPED\b/i.test(text);
 const isHiddenEntry = (text: string) => isPlaceholder(text) || (!INCLUDE_SAMPLES && isTombstone(text));
 
@@ -309,26 +311,43 @@ function parseItems(content: string, fallbackPrefix?: string): ParsedItem[] {
  * positionally (prefix + index). Positional IDs shift if paragraphs reorder —
  * acceptable; the source format carries no stable IDs to preserve.
  */
-function paragraphItems(content: string, prefix: string): ParsedItem[] {
+function paragraphItems(content: string, prefix: string, idPrefix: string = prefix): ParsedItem[] {
+  // An item's annotation line ("<!-- G4 -> solves: P1 -->", TelosLinks.md) writes its id. It is a comment, so the
+  // strip below would drop it; note the id first, on a marker line no markdown can contain.
+  const MARK = '\x00';
   // Strip HTML comments before paragraphing (issue #1472). The unified TELOS
   // format requires an `<!-- updated: … -->` freshness marker after every H2;
   // without this strip the marker survives as its own paragraph and, because
   // downstream truncates to the first N items, EVICTS a real entry.
-  return content
+  const paragraphs = content
+    .split('\n').map(l => { const a = annotationOf(l); return a ? MARK + a.id : l; }).join('\n')
     .replace(/<!--[\s\S]*?-->/g, '')
     .split(/\n\s*\n/)
-    .map(p => p.trim())
-    .filter(p => p.length > 0 && !/^-{3,}$/.test(p) && !p.startsWith('#'))
+    .map(block => {
+      const lines = block.split('\n');
+      // An id belongs to the item it sits directly under: the block's last line, never one above the text.
+      const lastLine = [...lines].reverse().find(l => l.trim() !== '');
+      const mark = lastLine?.startsWith(MARK) ? lastLine : undefined;
+      return { written: mark ? mark.slice(MARK.length) : null, p: lines.filter(l => !l.startsWith(MARK)).join('\n').trim() };
+    })
+    .filter(({ p }) => p.length > 0 && !/^-{3,}$/.test(p) && !p.startsWith('#'))
     // A paragraph made entirely of scaffolding is layout, not an entry. Added
     // alongside the two tests above rather than replacing them, so this can only
     // ever drop more, never admit something they used to reject.
     // public issue #1815, @tzioup (adjacent: sample text leaked through the
     // plain-bullet and wisdom paths)
-    .filter(p => !p.split('\n').every(isScaffolding))
+    .filter(({ p }) => !p.split('\n').every(isScaffolding))
     // Skip shipped-template placeholder paragraphs (public issue #1528, @vichong;
     // \b for "(sample — …)" variants, public issue #1671, @catchingknives)
-    .filter(p => !isPlaceholder(p))
-    .map((p, i) => ({ id: `${prefix}${i}`, text: p.replace(/\s*\n\s*/g, ' ').replace(/^-\s+/, '').trim() }));
+    .filter(({ p }) => !isPlaceholder(p))
+    .map(({ written, p }) => ({ written, text: p.replace(/\s*\n\s*/g, ' ').replace(/^-\s+/, '').trim() }));
+  // A written id holds still when items move; with none written the numbering is positional
+  // exactly as before. An empty `prefix` means the caller numbers the unwritten ones itself.
+  const ids = idPrefix ? assignIds(paragraphs.map(x => x.written), idPrefix) : null;
+  return paragraphs.map(({ text }, i) => {
+    if (!ids) return { id: `${prefix}${i}`, text };
+    return { id: ids[i].explicit || prefix ? ids[i].id : '', text };
+  });
 }
 
 /**
@@ -490,7 +509,7 @@ function parseGoals(): { active: string[]; deferred: string[]; completed: string
       return [...withIds, ...positional].map(withSection);
     }
     if (withIds.length > 0) return withIds.map(withSection);
-    return paragraphItems(text, '').map(i => withSection({ id: '', text: i.text }));
+    return paragraphItems(text, '', 'G').map(i => withSection({ id: i.id, text: i.text }));
   };
 
   // Parse all sections and rebucket based on item bodies

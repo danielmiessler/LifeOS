@@ -5,10 +5,11 @@ import {join,isAbsolute,sep} from 'node:path';
 import {readFileSync,existsSync,realpathSync} from 'node:fs';
 import {feeds,isFeed,userPane,maxUserPanes,type Feed,type UserPane} from './model';
 import {parseModules,type ModuleMap} from '../Desktop/commands';
+import { getClaudeDir } from '../../TOOLS/Paths';
 const run=promisify(execFile);
 const pending=new Map<string,Promise<unknown>>();
 const origin='http://localhost:31337';
-const configRoot=()=>process.env.CLAUDE_CONFIG_DIR||join(homedir(),'.claude');
+const configRoot=()=>getClaudeDir();
 // ── USER-defined panes ──
 // An install may add panes in USER/CONFIG/pulse-private-tools.json, under `panes`. Each entry names a
 // tool inside the config root and the arguments to run it with; the shipped code names no tool, product

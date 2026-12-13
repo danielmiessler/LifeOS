@@ -71,7 +71,7 @@ import { detectDevTree, findDevWriteViolation, hookKey, loadRenderManifest, matc
 import { atomicWriteText, privateDirectory, unlinkedPath } from "./lib/atomic-write";
 import { isLifeosClaudeTemplate } from "./OverlaySystem";
 import { expandEnvValue, expandLeadingHome, rebaseSettingsRoot } from "./lib/env-expand";
-import { invariant, InvariantViolation } from "./lib/claude-dir";
+import { claudeDirFor, invariant, InvariantViolation } from "./lib/claude-dir";
 
 type HookEntry = { type?: string; command?: string; url?: string; [k: string]: unknown };
 type HookGroup = { matcher?: string; hooks?: HookEntry[] };
@@ -296,7 +296,7 @@ function ownedPushHooks(configRoot: string, home: string): string[] {
   const tool = join(tools, "PrePush.ts");
   const assignment = 'tool="${LIFEOS_PREPUSH_TOOL:-' + defaultTool + '}"';
   const quoted = "'" + tool.replaceAll("'", "'\\''") + "'";
-  const expected = resolve(configRoot) === resolve(home, ".claude") ? [body] : [
+  const expected = resolve(configRoot) === resolve(claudeDirFor({}, home)) ? [body] : [
     body.replaceAll(defaultTool, tool),
     body.replace(assignment, () => `tool=${quoted}\ntool="${'${LIFEOS_PREPUSH_TOOL:-$tool}'}"`),
   ];
@@ -1071,7 +1071,7 @@ function parseArgs(): UninstallOptions & { apply: boolean } {
   const a = process.argv.slice(2);
   const get = (flag: string): string | undefined => { const i = a.indexOf(flag); return i >= 0 && a[i + 1] && !a[i + 1].startsWith("--") ? a[i + 1] : undefined; };
   const home = resolve(get("--home") || process.env.HOME || homedir());
-  const configRoot = resolve(get("--config-root") || process.env.CLAUDE_CONFIG_DIR || join(home, ".claude"));
+  const configRoot = resolve(get("--config-root") || claudeDirFor(process.env, home));
   return {
     home, configRoot,
     configDir: resolve(get("--config-dir") || process.env.LIFEOS_CONFIG_DIR || join(home, ".config", "LIFEOS")),

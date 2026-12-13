@@ -2,8 +2,9 @@
  * Workflows V2 — the pure logic behind the Cue-style page's two new endpoints.
  *
  *   Run Now guard   which records may be started from the page, and the exact
- *                   `launchctl kickstart` argv for one (ISC-10, A-2).
- *   Live state      which com.lifeos.* labels launchd has running right now.
+ *                   `launchctl kickstart` (macOS) or `systemctl --user start`
+ *                   (Linux) argv for one (ISC-10, A-2).
+ *   Live state      which com.lifeos.* labels launchd or systemd has running now.
  *   Activity        one row per real run, read from the per-run logs the
  *                   sources already keep, falling back to each record's last
  *                   evidence; nothing is ever invented (ISC-9, A-4).
@@ -27,14 +28,33 @@ export type RunEligibility =
   | { allowed: true; label: string }
   | { allowed: false; reason: string };
 
-const REFUSED_BY_RUNTIME: Record<Exclude<WorkflowRecord["runtime"], "launchd" | "agent-job">, string> = {
+const REFUSED_BY_RUNTIME: Record<Exclude<WorkflowRecord["runtime"], "launchd" | "agent-job" | "systemd">, string> = {
   skill: "Skill intents run inside a session, not from this page.",
   "pulse-cron": "This runs inside the Pulse daemon's own scheduler, so there is no launchd label to start.",
   cloud: "This runs on Cloudflare. There is no safe local trigger for it.",
   "project-cron": "This is a cron in a project's Cloudflare deploy. There is no safe local trigger for it.",
   workflow: "Typed workflows run from their CLI: bun LIFEOS/WORKFLOWS/workflow.ts run <name>.",
-  systemd: "Run Now starts launchd jobs. On Linux, start this unit from a terminal with systemctl --user start.",
 };
+
+const DAEMON_REFUSAL = "A daemon is already meant to be running. Starting it again would mean killing it first, and this page never kills a run.";
+
+/** The only systemd unit Run Now may start on Linux: a LifeOS user service (a timer's service), never a template. */
+export const SYSTEMD_SERVICE_RE = /^com\.lifeos\.[A-Za-z0-9][A-Za-z0-9._-]*\.service$/;
+
+/**
+ * Run Now for a systemd record (Linux), the mirror of the launchd rule: only a scheduled timer whose unit is
+ * active, enabled, and named com.lifeos.*. Its service is what the timer starts, so starting the service by hand
+ * is one early run. A daemon (Restart=always service) and a path or on-demand unit are refused.
+ * public issue #3259, @MatiasBarboza (reference, rewritten here)
+ */
+function systemdEligibility(r: WorkflowRecord): RunEligibility {
+  if (r.trigger.kind === "daemon") return { allowed: false, reason: DAEMON_REFUSAL };
+  if (r.trigger.kind !== "schedule") return { allowed: false, reason: "A path-watched or on-demand systemd unit starts when something triggers it, not from this page." };
+  if (!LABEL_RE.test(r.name) || !SYSTEMD_SERVICE_RE.test(`${r.name}.service`)) return { allowed: false, reason: `"${r.name}" is not a com.lifeos.* systemd unit.` };
+  if (!r.enabled) return { allowed: false, reason: "This workflow is disabled." };
+  if (r.installed !== "loaded") return { allowed: false, reason: `systemd does not have its timer active (${r.installed}), so there is nothing to start.` };
+  return { allowed: true, label: r.name };
+}
 
 /** Reason shown for any record the live endpoint does not list (skills). */
 export const DEFAULT_REFUSAL = REFUSED_BY_RUNTIME.skill;
@@ -62,9 +82,10 @@ export function launchdLabel(r: WorkflowRecord): string | null {
  * else is refused with one plain sentence the page shows on the disabled button.
  */
 export function runEligibility(r: WorkflowRecord): RunEligibility {
+  if (r.runtime === "systemd") return systemdEligibility(r);
   if (r.runtime !== "launchd" && r.runtime !== "agent-job") return { allowed: false, reason: REFUSED_BY_RUNTIME[r.runtime] };
   if (r.runtime === "launchd" && r.trigger.kind === "daemon") {
-    return { allowed: false, reason: "A daemon is already meant to be running. Starting it again would mean killing it first, and this page never kills a run." };
+    return { allowed: false, reason: DAEMON_REFUSAL };
   }
   if (r.runtime === "launchd" && r.trigger.kind !== "schedule") {
     return { allowed: false, reason: "An on-demand launchd service starts when something asks for it, not from this page." };
@@ -105,6 +126,17 @@ export function kickstartArgv(uid: string, label: string): string[] {
   return ["launchctl", "kickstart", `gui/${uid}/${label}`];
 }
 
+/**
+ * The argv that starts one LifeOS systemd user service on Linux. `start` on an already running unit is a no-op,
+ * `--no-block` returns once the start is queued, and `--` keeps the unit name from ever reading as a flag. Never
+ * restart, stop or kill: this page never ends an in-flight run.
+ */
+export function systemdStartArgv(label: string): string[] {
+  const unit = `${label}.service`;
+  if (!LABEL_RE.test(label) || !SYSTEMD_SERVICE_RE.test(unit)) throw new Error(`label "${label}" is not a com.lifeos.* systemd unit`);
+  return ["systemctl", "--user", "start", "--no-block", "--", unit];
+}
+
 /* ── Live state ───────────────────────────────────────────────────────── */
 
 /** `launchctl list` → label → pid (null when loaded but not running). Header and junk lines are skipped. */
@@ -121,6 +153,27 @@ export function parseLaunchctlList(text: string): Map<string, number | null> {
   return out;
 }
 
+/**
+ * `systemctl --user show -p Id,ActiveState,MainPID -- <com.lifeos.*.service…>` → label → pid (null when the
+ * service is not running). A service counts as running while it is active, activating or reloading with a main
+ * process, which is a daemon that is up or a timer's run in flight. Non-LifeOS and template ids are skipped.
+ */
+export function parseSystemdServices(text: string): Map<string, number | null> {
+  const out = new Map<string, number | null>();
+  for (const block of text.split(/\n\s*\n/)) {
+    const f: Record<string, string> = {};
+    for (const line of block.split("\n")) {
+      const eq = line.indexOf("=");
+      if (eq > 0) f[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+    }
+    if (!f.Id || !SYSTEMD_SERVICE_RE.test(f.Id)) continue;
+    const pid = /^\d+$/.test(f.MainPID ?? "") ? Number(f.MainPID) : 0;
+    const up = f.ActiveState === "active" || f.ActiveState === "activating" || f.ActiveState === "reloading";
+    out.set(f.Id.slice(0, -".service".length), up && pid > 0 ? pid : null);
+  }
+  return out;
+}
+
 export interface LiveState {
   generatedAt: string;
   /** Eligibility per non-skill record id. Records not listed are refused with `defaultReason`. */
@@ -128,22 +181,23 @@ export interface LiveState {
   defaultReason: string;
   /** Records whose launchd label has a live process right now. */
   running: Array<{ id: string; label: string; pid: number }>;
-  /** False when `launchctl list` could not be read, so `running` is not evidence of anything. */
+  /** False when the live listing (`launchctl list` on macOS, `systemctl --user show` on Linux) could not be read, so `running` is not evidence of anything. */
   launchctlRead: boolean;
 }
 
-export function buildLiveState(inv: Inventory, launchctl: string | null, now: Date): LiveState {
+export function buildLiveState(inv: Inventory, launchctl: string | null, now: Date, systemdShow: string | null = null): LiveState {
   const runnable: Record<string, RunEligibility> = {};
   const running: LiveState["running"] = [];
   const pids = launchctl == null ? new Map<string, number | null>() : parseLaunchctlList(launchctl);
+  const units = systemdShow == null ? new Map<string, number | null>() : parseSystemdServices(systemdShow);
   for (const r of inv.records) {
     if (r.runtime === "skill") continue;
     runnable[r.id] = runEligibility(r);
-    const label = launchdLabel(r);
-    const pid = label ? pids.get(label) : undefined;
+    const label = r.runtime === "systemd" ? r.name : launchdLabel(r);
+    const pid = label ? (r.runtime === "systemd" ? units : pids).get(label) : undefined;
     if (label && typeof pid === "number") running.push({ id: r.id, label, pid });
   }
-  return { generatedAt: now.toISOString(), runnable, defaultReason: DEFAULT_REFUSAL, running, launchctlRead: launchctl != null };
+  return { generatedAt: now.toISOString(), runnable, defaultReason: DEFAULT_REFUSAL, running, launchctlRead: launchctl != null || systemdShow != null };
 }
 
 /* ── Activity ─────────────────────────────────────────────────────────── */

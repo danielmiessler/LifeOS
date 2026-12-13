@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 /**
- * @version 1.0.16.2
+ * @version 1.0.16.3
  * CodexProgress.ts — supervised `codex exec` wrapper with live progress to Pulse.
  * (Named ForgeProgress.ts until 2026-09-10, when the Forge agent folded into Astra; the
  * `forge.model.*` event types and the `forge-*` artifact prefix an older run wrote stay as
@@ -56,6 +56,7 @@
  */
 
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams, spawnSync } from "node:child_process";
+import { withAgentCard } from "./StartupContext";
 import { createInterface } from "node:readline";
 import { accessSync, constants, createWriteStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, type WriteStream } from "node:fs";
 import { mkdir, readdir, readFile, readlink, rename, rm, symlink, rmdir } from "node:fs/promises";
@@ -1096,8 +1097,10 @@ export default async function main(argv: string[]): Promise<number> {
     }
     const home = homeDir(), codexPath = fleet ? "codex" : preflightCodex(home);
     if (!codexPath) { finish('{"verdict":"unavailable","reason":"codex CLI not found (looked in ~/.bun/bin, ~/.local/bin, /opt/homebrew/bin, /usr/local/bin and on PATH)"}', resultFile, binding); return 2; }
-    const prompt = await readPrompt(args.prompt);
-    if (prompt.length === 0) throw new Error("no prompt provided; pass --prompt or pipe stdin data");
+    const asked = await readPrompt(args.prompt);
+    if (asked.length === 0) throw new Error("no prompt provided; pass --prompt or pipe stdin data");
+    // Every model this runs is told the system's context and tools (Agents ISC-1124); a Fleet run is told they are not on its machine.
+    const prompt = withAgentCard(asked, { remote: Boolean(args.host) });
     const state: RunState = { startMs: Date.now(), childAlive: true, timedOut: false, interrupted: false }, ring: RingEntry[] = [];
     reapStaleCodex(paths.pidFile);
     let eventsStart = 0; // where this run's lines begin in the slug's events file

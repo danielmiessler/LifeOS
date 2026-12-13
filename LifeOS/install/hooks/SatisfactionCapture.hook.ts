@@ -8,7 +8,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 }
 
 /**
- * @version 1.0.7.16
+ * @version 1.0.7.17
  * SatisfactionCapture.hook.ts - Implicit & Explicit Satisfaction Rating
  *
  * PURPOSE:
@@ -121,6 +121,11 @@ const LIST_ENUMERATION = /^\s*\d{1,2}\s*[,;&]\s*\d/;
 // evaluates, an answer commands. Leading punctuation is skipped so the common
 // "1, yes fix properly" and "1 - go" forms are covered too.
 // public PR #1889, @bnkath2o
+// A leading digit followed by a question is the principal asking about item N, not
+// scoring the work: "3 - is that normal for this project" is not a rating of 3.
+// Bare-digit path only, like IMPERATIVE_STARTERS. public issue #3265
+const QUESTION_STARTERS = /^[,;:\-\s]*\s*(is|are|was|were|isn'?t|aren'?t|does|doesn'?t|did|didn'?t|can|could|should|would|will|what|why|how|who|where|when|which)\b/i;
+
 const IMPERATIVE_STARTERS = /^[,;:\-\s]*\s*(go\b|yes\b|no\b|ok\b|okay\b|sure\b|do\b|does\b|don'?t\b|proceed\b|continue\b|approved?\b|confirm\w*\b|agreed?\b|correct\b|commit\b|push\b|run\b|fix\b|build\b|add\b|remove\b|delete\b|skip\b|defer\b|park\b|hold\b|stop\b|wait\b|turn on\b|turn off\b|enable\b|disable\b|file it\b|send it\b|ship it\b|make\b|use\b|try\b|check\b|show\b|tell\b|give\b|start\b|apply\b|revert\b|retry\b)/i;
 
 // ── Stdin Reader ──
@@ -325,6 +330,9 @@ export function parseExplicitRating(
   // loses a ledger row, a false positive writes a permanent failure record.
   // public PR #1889, @bnkath2o
   if (rest && IMPERATIVE_STARTERS.test(rest)) return null;
+
+  // A question after the digit asks about item N; it does not score the work (public issue #3265).
+  if (rest && (QUESTION_STARTERS.test(rest) || rest.endsWith('?'))) return null;
 
   // "1 test fails on CI" is a count opening a sentence (public issue #2635, @gjaworski86).
   if (countThenClause(afterNumber, rest)) return null;

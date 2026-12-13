@@ -12,6 +12,7 @@ import { toggleRoomReveal } from "@/lib/room-field/reveal";
 const SEEING: string[] = [
   "Earth's phase, its tilt, the face turned toward the landing site and its day and night sides all come from the clock. City lights show on the night side.",
   "North is up and east is to the right, the way Earth is usually shown.",
+  "The number at the top of Earth is how much of it is lit as we see it from the Moon, the same figure as PHASE in the panel. Where the header or a page covers the top, it sits at the highest open spot on Earth.",
   "One liberty: from the site Earth really hangs 60 to 75 degrees up and about 2 degrees wide. It is drawn lower and far larger so it can share the view with the horizon.",
   "The stars to magnitude 5 and the five bright planets sit in their true directions from Earth, the brightest named. Distances from Earth's edge are at the sky's own scale, so the enlarged Earth hides only what is really behind it.",
   "The amber disc is the Sun, placed the same way: behind Earth during an eclipse, beside it when close, and at the sky's edge with its distance from Earth when it is out of view.",

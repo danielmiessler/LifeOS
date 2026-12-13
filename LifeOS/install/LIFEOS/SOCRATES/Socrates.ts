@@ -42,13 +42,14 @@ import { state } from "./adapters/state";
 import { ulwork } from "./adapters/ulwork";
 import { threatmodel } from "./adapters/threatmodel";
 import { telosRisks } from "./adapters/telos-risks";
+import { telosLinks } from "./adapters/telos-links";
 import { usage } from "./adapters/usage";
 import { evals } from "./adapters/evals";
 import { plans } from "./adapters/plans";
 import { promises } from "./adapters/promises";
 import { checks } from "./adapters/checks";
 
-const ADAPTERS: Adapter[] = [workflowsScanner, atlas, achilles, services, launchdPath, backups, ownership, finance, bunker, secrets, state, ulwork, threatmodel, telosRisks, usage, evals, vigil, plans, promises, checks];
+const ADAPTERS: Adapter[] = [workflowsScanner, atlas, achilles, services, launchdPath, backups, ownership, finance, bunker, secrets, state, ulwork, threatmodel, telosRisks, telosLinks, usage, evals, vigil, plans, promises, checks];
 
 const CADENCE_MS: Record<Question["cadence"], number> = {
   hourly: 3600_000,
@@ -196,8 +197,10 @@ if (import.meta.main) {
       console.log(JSON.stringify({ due: due.length, answers: total, routed: { registered: routed.registered, ticketed: routed.ticketed, emailed: routed.emailed, closed: routed.closed, held: routed.held.length, errors: routed.errors.length }, snapshot: SNAPSHOT_PATH }));
       store.close();
       // Dead-man switch: the tick completed. The cloud site-health worker pages
-      // from its own machine if this hourly job goes quiet for ~2 cycles. Never throws.
-      const hb = await sendHeartbeat("com.lifeos.socrates", 2 * 3600 + 600);
+      // from its own machine if this hourly job goes quiet for three cycles. Never throws.
+      // 3h10m since 2026-12-10 (Bunker ISC-296): at 2h10m one lost beat on the worker's shared store paged
+      // "stopped checking in" and then "recovered" an hour later (2 pairs in 14 days).
+      const hb = await sendHeartbeat("com.lifeos.socrates", 3 * 3600 + 600);
       if (!hb.ok) console.error(`[socrates] ${hb.reason}`);
       break;
     }

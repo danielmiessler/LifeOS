@@ -57,11 +57,16 @@ export function judgeLevelForModel(judgeModel?: string, subjectModel?: string): 
   const raw = judgeModel.trim().toLowerCase();
   // Resolve capability intent from the live registry, never a versioned id map.
   // 'sol' and 'astra' are the OpenAI aliases; the API-lane keys and ids stay accepted while scheduled jobs use them.
+  // Both rungs are Astra's since 2026-12-13 (Router F48); 'sol' and Sol's own id still name the high level, so an old spec grades.
   const lanes = [['', 'openaiLow', 'low'], ['', 'openaiMedium', 'medium'],
     ['sol', 'openaiHigh', 'high'], ['astra', 'openaiMax', 'high']] as const;
-  for (const [alias, key, level] of lanes) {
-    if ((alias && raw === alias) || raw === key.toLowerCase() || raw === CROSS_VENDOR[key].toLowerCase()) return level;
+  for (const [alias, key, level] of lanes) if ((alias && raw === alias) || raw === key.toLowerCase()) return level;
+  // An id several rungs share reads as the highest rung that carries it, so Astra's id is never read as the low rung.
+  for (const [alias, key, level] of [...lanes].reverse()) {
+    if (raw === CROSS_VENDOR[key].toLowerCase() || (alias && raw === CROSS_VENDOR[alias]?.toLowerCase())) return level;
   }
+  // Luna's id named the low and medium rungs until 2026-12-13 and read as low; an old spec that pins it still grades there.
+  if (CROSS_VENDOR.luna && raw === CROSS_VENDOR.luna.toLowerCase()) return 'low';
   if (['low', 'medium', 'high', 'max'].includes(raw)) return raw === 'max' ? ceiling : raw as EffortLevel;
 
   // Bare alias, or an exact current id.

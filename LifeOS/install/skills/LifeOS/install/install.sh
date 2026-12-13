@@ -103,8 +103,20 @@ sha256_of() {
 is_hex() { [ "${#1}" -eq "$2" ] && case "$1" in *[!0-9a-f]*) return 1 ;; *) return 0 ;; esac; }
 
 # Questions and the hand-off read the terminal, never stdin: under `curl | bash` stdin is the script
-# pipe. LIFEOS_TTY is a test seam; for everyone else it is /dev/tty.
-TTY_DEV="${LIFEOS_TTY:-/dev/tty}"
+# pipe. LIFEOS_TTY is a test seam; for everyone else it is the controlling terminal.
+# Name that terminal's own device (/dev/ttys003, /dev/pts/3), not the generic /dev/tty: on macOS Bun cannot
+# register /dev/tty with kqueue, so `exec claude < /dev/tty` dies with "EINVAL: invalid argument, kqueue"
+# (public issue #2977). Prints /dev/tty when there is no controlling terminal or its device cannot be opened.
+resolve_tty_dev() {
+  local name dev
+  name="$(ps -o tty= -p "$$" 2>/dev/null | tr -d '[:space:]')"
+  case "$name" in
+    "" | "?" | "??" | "-") echo /dev/tty; return 0 ;;
+  esac
+  dev="/dev/$name"
+  if [ -c "$dev" ] && ( : < "$dev" ) 2>/dev/null; then echo "$dev"; else echo /dev/tty; fi
+}
+TTY_DEV="${LIFEOS_TTY:-$(resolve_tty_dev)}"
 has_terminal() { ( : < "$TTY_DEV" ) 2>/dev/null; }
 
 # >>> LIFEOS CONSENT: generated from Intents/Setup.md by Tools/ConsentSync.ts --write; do not edit by hand >>>
@@ -312,7 +324,7 @@ fi
 LIFEOS_REPO="${LIFEOS_REPO:-github.com/danielmiessler/LifeOS}"
 LIFEOS_REPO="${LIFEOS_REPO#https://}"; LIFEOS_REPO="${LIFEOS_REPO#http://}"
 LIFEOS_REPO="${LIFEOS_REPO#github.com/}"; LIFEOS_REPO="${LIFEOS_REPO%.git}"
-LIFEOS_FALLBACK_TAG="v10.0.215.1"
+LIFEOS_FALLBACK_TAG="v10.0.311.1"
 # A release named by LIFEOS_VERSION or LIFEOS_TAG is installed as named, whatever is published.
 LIFEOS_TAG_FORCED=0
 LIFEOS_TAG_FALLBACK=0

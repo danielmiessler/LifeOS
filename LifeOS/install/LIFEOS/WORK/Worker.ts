@@ -33,6 +33,7 @@ import type { ReplayInput } from "../REPLAY/index";
 import { WORK_BOARD_STREAM, WORK_BOARD_WRITER, type Origin } from "./lib/replay";
 import { realGhRunner, type GhRunner } from "./lib/gh";
 import { WORKER_ENV, blockCard, showCard, openContext, statusOf, type WorkCtx } from "./lib/work";
+import { unsaved } from "../TOOLS/lib/Worktrees";
 
 export const WORK_STATE_SUBDIR = ["MEMORY", "STATE", "work-dispatch"] as const;
 export const defaultStateDir = (): string => join(getLifeosDir(), ...WORK_STATE_SUBDIR);
@@ -416,7 +417,8 @@ export function finishWorkdir(w: Workdir): { kept: boolean } {
     return { kept: !empty };
   }
   invariant(w.repo && w.branch, "a worktree workdir names its repo and branch");
-  const dirty = git(w.dir, ["status", "--porcelain"]).out.trim().length > 0;
+  // ISC-1394: the one unsaved-work rule (lib/Worktrees), so files a repo hides and ignored results hold the worktree too.
+  const dirty = unsaved(w.dir).length > 0;
   const ahead = git(w.repo, ["rev-list", "--count", `HEAD..${w.branch}`]).out.trim() !== "0";
   if (dirty || ahead) return { kept: true };
   git(w.repo, ["worktree", "remove", "--force", w.dir]);

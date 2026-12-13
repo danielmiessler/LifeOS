@@ -1001,7 +1001,7 @@ function deployViaServices(entry: LaunchdComponent, ctx: Ctx): ComponentResult {
   r.ready = true;
 
   // The registry's own label — not a reconstructed one. A vendor-labelled service
-  // (a third-party sidecar such as sh.brew.moshi-hook) has no com.lifeos. prefix to add back.
+  // (a third-party sidecar) has no com.lifeos. prefix to add back.
   const label = entry.label;
 
   if (!ctx.apply) {

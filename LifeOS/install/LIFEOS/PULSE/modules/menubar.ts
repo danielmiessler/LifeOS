@@ -14,15 +14,16 @@
  *
  * Read-only. No capture, no mutation. Register in pulse.ts like the conduit module.
  */
+import "../../TOOLS/LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { existsSync, readFileSync, statSync } from "node:fs"
-import { homedir } from "node:os"
 import { join } from "node:path"
 import { workflowsConfigPath } from "../../TOOLS/WorkflowsConfig"
+import { getClaudeDir } from "../../TOOLS/Paths"
 
 const MODULE_NAME = "menubar"
 const state = { running: false, startedAt: null as Date | null }
 
-const CLAUDE = join(homedir(), ".claude")
+const CLAUDE = getClaudeDir()
 const LIFEOS = join(CLAUDE, "LIFEOS")
 const OBS = join(LIFEOS, "MEMORY", "OBSERVABILITY")
 const STATE_DIR = join(LIFEOS, "PULSE", "state")

@@ -403,7 +403,10 @@ export function namedPairwiseJudge(name: string): (a: string, b: string, questio
     for (let attempt = 0; attempt < 3; attempt++) {
       const res = await judge.ask(buildPairwisePrompt(a, b, question));
       if (!res.ok) { last = `error: ${res.error ?? 'no reply'}`; continue; }
-      const j = extractJson(res.text) as { winner?: string; reason?: string } | null;
+      const j = extractJson(res.text) as { winner?: string; reason?: string; error?: string } | null;
+      // A judge that says it could not read the input (a transport cut the prompt) is a verifier failure with its own
+      // words, never a retry that ends as "unparseable" (ERR-20261211-052514-b4a7).
+      if (typeof j?.error === 'string' && j.error.trim()) throw new Error(`pairwise judge ${name} could not judge: ${j.error}${typeof j.reason === 'string' ? ` (${j.reason.slice(0, 300)})` : ''}`);
       const w = typeof j?.winner === 'string' ? j.winner.toUpperCase() : '';
       if ((w !== 'A' && w !== 'B' && w !== 'TIE') || typeof j?.reason !== 'string' || !j.reason.trim()) { last = 'returned unparseable verdict'; continue; }
       return { winner: w === 'A' ? 'A' : w === 'B' ? 'B' : 'tie', reason: String(j.reason), ...(res.model ? { executed_model: res.model } : {}) };

@@ -32,6 +32,7 @@ import { activeMode, flips as modeFlips, type Flip } from "./Mode";
 import { InvariantViolation, invariant } from "../TOOLS/Invariant";
 import { dayKey, principalTimezone } from "../TOOLS/lib/Timezone";
 import { CROSS_VENDOR, parseClaudeId } from "../TOOLS/models";
+import { hasMoved, modelOn } from "../TOOLS/lib/AgentModelMoves";
 import { getClaudeDir, lifeosPath } from "../TOOLS/Paths";
 import { listSessions, parseSession, turnAt, type Turn } from "./ModelRetro";
 import { threshold as fableThreshold, verdictPath, type Verdict } from "./FableRoute";
@@ -141,10 +142,23 @@ export function familyOfModel(raw: string): { family: string; lab: Lab } {
 const WRAPPER_AGENTS: Record<string, { family: string; lab: Lab }> = {
   Neon: { family: "Neon", lab: "google" }, Carbon: { family: "Carbon", lab: "google" }, Argon: { family: "Argon", lab: "google" },
   Sol: { family: "Sol", lab: "openai" }, Astra: { family: "Astra", lab: "openai" }, Grok: { family: "Grok", lab: "xai" },
-  CodexResearcher: { family: "Sol", lab: "openai" }, Pentest: { family: "Other", lab: "openai" },
+  Pentest: { family: "Other", lab: "openai" },
   GeminiResearcher: { family: "Other", lab: "google" }, Gemini: { family: "Other", lab: "google" },
   Qwen: { family: "Other", lab: "local" }, Inkling: { family: "Other", lab: "local" },
 };
+
+/**
+ * The family a wrapper agent's run is filed under. A wrapper whose registry slot has moved (CodexResearcher: Sol, then Astra) is
+ * read by the OpenAI model its meta file names, else by the model the slot held the day the run began; the Claude carrier a
+ * meta file names is not the model that ran. Router R468.
+ */
+function wrapperFamily(agent: string, metaModel: unknown, startMs: number): { family: string; lab: Lab } | undefined {
+  if (!hasMoved(agent)) return WRAPPER_AGENTS[agent];
+  const named = typeof metaModel === "string" && metaModel.trim() ? familyOfModel(metaModel) : null;
+  if (named?.lab === "openai") return named;
+  const model = modelOn(agent, CROSS_VENDOR[agent[0]!.toLowerCase() + agent.slice(1)] ?? null, startMs);
+  return model ? familyOfModel(model) : { family: "Other", lab: "openai" };
+}
 
 /** The agents a worker-run row may name and still count as routing. Gauntlet lanes, vision and Assay judges and the helper scripts are not here. */
 export const DISPATCH_AGENTS: ReadonlySet<string> = new Set(["Neon", "Carbon", "Argon", "Sol", "Astra", "Grok"]);
@@ -329,7 +343,7 @@ function creditSubagents(turns: Turn[], subDir: string): Worker[] {
     if (at < 0) continue;
     let meta: { agentType?: unknown; model?: unknown } = {};
     try { meta = JSON.parse(readFileSync(file.replace(/\.jsonl$/, ".meta.json"), "utf8")); } catch { /* no meta beside it */ }
-    const wrapped = WRAPPER_AGENTS[String(meta.agentType ?? "")];
+    const wrapped = wrapperFamily(String(meta.agentType ?? ""), meta.model, first);
     if (wrapped) {
       const end = lastTimestamp(file);
       out.push({ turn: at, ...wrapped, span: { from: first, to: Number.isFinite(end) && end >= first ? end : first } });

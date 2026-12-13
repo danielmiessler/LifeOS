@@ -12,7 +12,7 @@ Excalidraw-style technical diagrams with three-tier typography and the install p
 - A 24-item story explanation of the input content existed before the diagram was composed, and the composition (static or animated) was constructed from it.
 - The generation prompt carries every element of the diagram look: the palette ground (§ Palette), the three typography tiers, the title and subtitle (unless a blog header), 1-3 insights, architect-style object styling, and the bold directives under Gotchas.
 - The ground is the flat palette ground with no grid, texture or decoration.
-- The type shows three distinct tiers: an elegant wedge-serif italic title over a regular subtitle, geometric sans labels, and 1-3 condensed italic insights wrapped in asterisks.
+- The type shows three distinct tiers: an elegant wedge-serif italic title over a regular subtitle, geometric sans labels, and 1-3 condensed italic insights in the primary accent colour.
 - Place the title and subtitle at top left. A blog header can omit them when the page already carries the title. Figures in the post body need their own title and subtitle. `AnimatedDiagram.ts build` requires them unless the spec sets `untitled: "blog-header"` or `"deck"`.
 - The trimmed image is landscape (aspect at least 1.4, generated at 16:9 or 21:9) with the diagram spanning the full frame width.
 - The DA-name signature sits in the bottom-right of the art, visible, with no blank strip beside it.
@@ -119,7 +119,7 @@ SUBTITLE: Same elegant wedge-serif but regular weight (not italic). Smaller size
 
 LABELS: Geometric sans-serif font (like Avenir or Futura but slightly warmer, clean and technical with even stroke weight). Medium size, charcoal #2D2D2D color, used for all box labels and component names. Hand drawn versions of this.
 
-INSIGHTS: Condensed italic sans-serif font (sporty editorial style like sports jerseys or magazine callouts, narrow and slanted). Smaller size, [PRIMARY ACCENT NAME] [PRIMARY HEX] color, used for callouts with asterisks like "*key insight*".Hand drawn versions of this.
+INSIGHTS: Condensed italic sans-serif font (sporty editorial style like sports jerseys or magazine callouts, narrow and slanted). Smaller size, [PRIMARY ACCENT NAME] [PRIMARY HEX] color, used for callouts such as "key insight" (the italic and the colour carry the emphasis; never put asterisks or any other marker characters inside the quoted text). Hand drawn versions of this.
 
 DIAGRAM CONTENT:
 Title: '[TITLE]' (Top left, left-justified)
@@ -136,7 +136,7 @@ Then add the bold directives under Gotchas, the components and arrows from the C
 | Header (wedge-serif) | elegant wedge-serif italic, high stroke contrast, not generic serif | 3-4x body text | Black #000000 |
 | Subtitle (wedge-serif) | same serif, regular, sentence case, no period at the end | 1.3x body text | Charcoal #2D2D2D |
 | Labels (geometric-sans) | geometric sans, warm, even stroke; box labels, node names, identifiers | medium, readable | Charcoal #2D2D2D or Black #000000 |
-| Insights (condensed-italic) | condensed sporty italic, always in asterisks, e.g. "*this is the bottleneck*", "*critical path*" | 60-70% of labels | Primary accent (default) or secondary accent |
+| Insights (condensed-italic) | condensed sporty italic in the accent colour, with no asterisks or other marker characters around the words (the model draws any character you quote), e.g. "this is the bottleneck", "critical path" | 60-70% of labels | Primary accent (default) or secondary accent |
 
 ### Palette
 

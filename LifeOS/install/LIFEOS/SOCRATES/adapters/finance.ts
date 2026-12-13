@@ -1,3 +1,4 @@
+import "../../TOOLS/LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { PRIVATE_SKILL_NAMES } from "../../TOOLS/CodeDataBoundary.ts";
 import { existsSync } from "node:fs";
 /**
@@ -9,14 +10,14 @@ import { existsSync } from "node:fs";
  * key is read from env at call time and never stored or logged.
  */
 
-import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Adapter } from "./types";
 import type { AnswerInput } from "../Store";
 import type { Question } from "../Registry";
+import { getClaudeDir } from "../../TOOLS/Paths";
 
 const VERSION = "finance/1.0.0";
-const CLAUDE = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+const CLAUDE = getClaudeDir();
 
 async function monthlyBurn(): Promise<{ burn: number; entries: number; pending: number } | null> {
   // The expenses tool is a private skill; on an install without it the question is

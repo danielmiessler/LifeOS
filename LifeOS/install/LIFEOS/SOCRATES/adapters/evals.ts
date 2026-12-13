@@ -12,14 +12,14 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Adapter } from "./types";
 import type { AnswerInput } from "../Store";
 import type { Question } from "../Registry";
+import { getClaudeDir } from "../../TOOLS/Paths";
 
 const VERSION = "evals/1.0.0";
-const CLAUDE = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+const CLAUDE = getClaudeDir();
 const CENSUS = join(CLAUDE, "LIFEOS/TOOLS/EvalCensus.ts");
 
 interface CoverageRow { suite: string; judged: number; earned: boolean; reason: string; age_days: number | null; red: boolean }

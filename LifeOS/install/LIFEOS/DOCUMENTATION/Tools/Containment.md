@@ -1,6 +1,6 @@
 ---
 last_updated: 2026-09-15
-version: 1.0.3.8
+version: 1.0.3.9
 ---
 
 # LifeOS Containment Policy
@@ -140,7 +140,7 @@ The release candidate build produces a release. A zone in `containment-zones.ts`
     - **References:** every path, import, skill name, hook and command a shipped file names resolves to something the payload carries, and no shipped file names a private skill (the `_` prefix is the privacy contract).
     - **Contract:** the install contract, the shape of the public settings, version consistency and size.
     - **Boot:** a throwaway HOME on the host installs the payload, with every core service declined, and boots Pulse on a spare port; the prebuilt dashboard under `LIFEOS/PULSE/Observability/out/` is scanned like any shipped file.
-    - **Needles, review, experience:** a brute-force sweep for known sensitive literals, a two-vendor read of every shipped text file, and the install-experience tests. The daily `/ic` result is recorded beside the verdict as report only.
+    - **Needles, review, experience:** a brute-force sweep for known sensitive literals, a two-vendor read of every shipped text file, and the install-experience tests. Fresh checks of host wiring, components and documentation gate the cut. The daily `/ic` summary remains advisory.
 5. **Every check passes → the candidate is green.** Any fail → fix source or refine the classification; never hide with allowlist unless the file legitimately needs the pattern.
 6. **Public publish is a separate step.** The shippable release artifact is the self-contained `LIFEOS/LIFEOS_RELEASES/{VERSION}/LifeOS/` skill. It stays under `LIFEOS/LIFEOS_RELEASES/{VERSION}/` until a deliberate publish action ships it to the public repo.
 

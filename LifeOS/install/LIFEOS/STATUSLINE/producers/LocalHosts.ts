@@ -365,6 +365,41 @@ export function withFleetActivity(fleet: unknown, activity: unknown, nowS: numbe
   };
 }
 
+/** One run Fleet placed on a machine, as the Fleet area draws it (Fleet ISA ISC-1551): the use row's kind, safe label and start, and whether this session started it. */
+export interface PlacedRun { kind: string; label: string; startedAt?: string; mine?: true }
+/** The kinds a use row may carry (FLEET/lib/use.ts UseKind); a row of any other kind is not drawn. */
+const PLACED_KINDS = new Set(["worker", "skiff", "job", "browser"]);
+/**
+ * A use row's label, cut again here to what lib/use.ts safeLabel allows: letters, digits, dot, dash and underscore, and
+ * one slash only between two such parts (a worker's slug and lane). No space, so no argument survives; anything else
+ * reads as its last clean part.
+ */
+const placedLabel = (v: unknown): string => {
+  if (typeof v !== "string") return "";
+  const parts = v.split("/").map((p) => p.replace(/[^A-Za-z0-9._-]/g, "").slice(0, 24)).filter(Boolean);
+  return parts.length === 2 ? `${parts[0]}/${parts[1]}` : parts.at(-1) ?? "";
+};
+/** The most placed runs one machine's row carries. */
+export const PLACED_MAX = 12;
+/**
+ * The Fleet reading with each machine's runs out (Fleet ISA ISC-1551): `placed` is every live use row on that machine
+ * (FLEET/lib/use.ts allUse), oldest first, a row of `session` marked mine. Takes and returns the raw cache JSON, like
+ * withFleetActivity; rows for a machine the reading does not list are dropped.
+ */
+export function withFleetOut(fleet: unknown, rows: readonly { host: string; kind: string; label: string; at: string; session: string }[], session?: string): unknown {
+  const f = fleet as { at?: unknown; hosts?: unknown } | null;
+  if (!f || typeof f.at !== "number" || !Array.isArray(f.hosts)) return fleet;
+  return {
+    ...f,
+    hosts: f.hosts.map((h) => {
+      const { placed: _old, ...o } = (h ?? {}) as Record<string, unknown>;
+      const here = rows.filter((r) => r.host === o.host && PLACED_KINDS.has(r.kind)).slice(0, PLACED_MAX);
+      if (here.length === 0) return o;
+      return { ...o, placed: here.map((r): PlacedRun => ({ kind: r.kind, label: placedLabel(r.label), ...(isoTime(r.at) ? { startedAt: r.at } : {}), ...(session && r.session === session ? { mine: true as const } : {}) })) };
+    }),
+  };
+}
+
 /** The five-minute check's own load is drawn only while the check is this fresh (two check cycles). */
 export const FLEET_CHECK_LOAD_STALE = 600;
 

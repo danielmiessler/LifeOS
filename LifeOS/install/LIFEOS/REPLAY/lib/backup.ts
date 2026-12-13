@@ -7,15 +7,18 @@
  * a local folder under the Replay state dir, together with every object (payloads over 64 KB) those rows point
  * to. `offsite` copies changed ciphertext and the encrypted manifest to the configured backup store under the
  * product's backup prefix, and deletes there what the local backup dropped. Nothing goes into a git repo:
- * the record is kept forever (ISC-107), and a git history would keep a redacted object's ciphertext forever too. A file is re-encrypted only when its bytes change, so a sealed day is written once, and a
- * backed-up file whose live file is gone (a redacted object) is dropped from the backup. Customer segments are never backed up here: an app's data stays with
- * the app and its own backup.
+ * the record is kept forever (ISC-107), and a git history would keep a redacted object's ciphertext forever too. A file is re-encrypted only when its bytes change, so a sealed day is written once.
+ * A backed-up file is dropped only when an erasure tombstone in the record names it: the object of a row a `redact`
+ * tombstone targets, or a segment or object a `prune` tombstone lists. A file whose live copy is merely gone stays in
+ * the backup and is reported in `missing`, and when more than `maxDrops` are missing at once the record looks lost
+ * or wiped, so that run writes nothing and refuses (public issue #3240). Customer segments are never backed up here:
+ * an app's data stays with the app and its own backup.
  *
  * `restoreDrill` decrypts the whole backup into a fresh directory with the Keychain identity, checks every
  * segment against the manifest, runs `verify` on the restored record, and checks each restored segment is
  * the live segment or an earlier prefix of it (the record only appends). It never writes the live record.
  * `fetchOffsite` downloads the R2 copy into a fresh folder, so the same drill proves the offsite copy alone (ISC-108).
- * @version 1.0.1.0
+ * @version 1.0.2.0
  */
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -44,8 +47,47 @@ export interface BackupResult {
   unchanged: number;
   segments: number;
   objects: number;
-  /** Backed-up files dropped because their live file is gone. */
+  /** Backed-up files dropped because an erasure tombstone in the record names them. */
   removed: string[];
+  /** Backed-up files whose live file is gone with no erasure tombstone naming them: kept in the backup. */
+  missing: string[];
+  /** Set when the run refused because too many backed-up files lost their live file; nothing was written or dropped. */
+  refused?: { reason: string; would_drop: number; max_drops: number; sample: string[] };
+}
+
+/** More backed-up files than this losing their live file with no tombstone, in one run, reads as a lost record. */
+export const DEFAULT_MAX_DROPS = 10;
+
+const OBJ_HASH = /^[0-9a-f]{64}$/;
+const objectRel = (h: string): string => `objects/${h.slice(0, 2)}/${h}.json`;
+
+/** What the record's erasure tombstones name, gathered segment by segment as backup reads them. */
+interface Erasures {
+  /** Row ids a `redact` tombstone targets. */
+  targets: Set<string>;
+  /** Row id -> the object it points at, for every row that has one. */
+  objOf: Map<string, string>;
+  /** Record-relative paths a `prune` tombstone lists (segments, and objects by `object_sha256`). */
+  paths: Set<string>;
+}
+
+/** Add one segment's tombstones and object pointers to `acc`. A line that does not parse is skipped: verify reports it. */
+function readErasures(raw: string, acc: Erasures): void {
+  const tombs = raw.includes('"kind":"redact"') || raw.includes('"kind":"prune"');
+  const objs = raw.includes('"obj":"');
+  if (!tombs && !objs) return;
+  for (const l of raw.split("\n")) {
+    if (!(tombs && (l.includes('"kind":"redact"') || l.includes('"kind":"prune"'))) && !(objs && l.includes('"obj":"'))) continue;
+    let r: { id?: unknown; stream?: unknown; kind?: unknown; obj?: unknown; data?: unknown };
+    try { r = JSON.parse(l) as typeof r; } catch { continue; }
+    if (typeof r.id === "string" && typeof r.obj === "string" && OBJ_HASH.test(r.obj)) acc.objOf.set(r.id, r.obj);
+    if (r.stream !== "statvs" || !r.data || typeof r.data !== "object") continue;
+    const d = r.data as { target?: unknown; segments?: unknown; object_sha256?: unknown };
+    if (r.kind === "redact" && typeof d.target === "string") acc.targets.add(d.target);
+    if (r.kind !== "prune") continue;
+    if (Array.isArray(d.segments)) for (const s of d.segments) if (typeof (s as { segment?: unknown })?.segment === "string") acc.paths.add((s as { segment: string }).segment);
+    if (Array.isArray(d.object_sha256)) for (const h of d.object_sha256) if (typeof h === "string" && OBJ_HASH.test(h)) acc.paths.add(objectRel(h));
+  }
 }
 
 export interface RestoreDrillResult {
@@ -135,7 +177,7 @@ export function keychainIdentity(): string | null {
   return /^AGE-SECRET-KEY-(PQ-)?1/.test(id) ? id : null;
 }
 
-export function backup(opts: { recordDir?: string; dir?: string; recipient?: string } = {}): BackupResult {
+export function backup(opts: { recordDir?: string; dir?: string; recipient?: string; maxDrops?: number } = {}): BackupResult {
   const record = resolve(opts.recordDir ?? replayDir());
   const dir = resolve(opts.dir ?? backupDir());
   assertSeparate(record, dir);
@@ -144,18 +186,36 @@ export function backup(opts: { recordDir?: string; dir?: string; recipient?: str
   const prev = readManifest(dir);
   // A new recipient means every segment is re-encrypted to it, so no file is left readable only by an old key.
   const manifest: BackupManifest = { v: 1, recipient, segments: prev && prev.recipient === recipient ? { ...prev.segments } : {} };
+  const maxDrops = opts.maxDrops ?? DEFAULT_MAX_DROPS;
+  invariant(Number.isInteger(maxDrops) && maxDrops >= 0, "maxDrops is a whole number of files");
   const written: string[] = [];
   let unchanged = 0;
   const segs = listSegments(record, [...BACKED_UP]);
   const want = new Map<string, string>();
   const objs = new Set<string>();
+  const erasures: Erasures = { targets: new Set(), objOf: new Map(), paths: new Set() };
   for (const seg of segs) {
     want.set(seg.rel, seg.abs);
-    for (const m of readFileSync(seg.abs, "utf8").matchAll(/"obj":"([0-9a-f]{64})"/g)) objs.add(m[1]!);
+    const raw = readFileSync(seg.abs, "utf8");
+    for (const m of raw.matchAll(/"obj":"([0-9a-f]{64})"/g)) objs.add(m[1]!);
+    readErasures(raw, erasures);
   }
   for (const h of objs) {
-    const rel = `objects/${h.slice(0, 2)}/${h}.json`;
+    const rel = objectRel(h);
     if (existsSync(join(record, rel))) want.set(rel, join(record, rel));
+  }
+  const named = new Set(erasures.paths);
+  for (const [id, h] of erasures.objOf) if (erasures.targets.has(id)) named.add(objectRel(h));
+  // Decided before any write. Only a file an erasure tombstone names leaves the backup; a file merely gone live stays,
+  // and a wiped record (many gone, its tombstones gone with it) leaves the backup, and so the offsite copy, exactly as it was.
+  const gone = Object.keys(manifest.segments).filter((rel) => !want.has(rel) && !existsSync(join(record, rel)));
+  const drops = gone.filter((rel) => named.has(rel));
+  const missing = gone.filter((rel) => !named.has(rel));
+  if (missing.length > maxDrops) {
+    return {
+      dir, written: [], unchanged: 0, segments: segs.length, objects: objs.size, removed: [], missing,
+      refused: { reason: `${missing.length} backed-up files have no live file and no erasure tombstone (more than ${maxDrops}); the record looks lost or wiped, so nothing was written or dropped`, would_drop: missing.length, max_drops: maxDrops, sample: missing.slice(0, 5) },
+    };
   }
   for (const [rel, abs] of want) {
     const plain = new Uint8Array(readFileSync(abs));
@@ -169,15 +229,16 @@ export function backup(opts: { recordDir?: string; dir?: string; recipient?: str
     written.push(rel);
   }
   const removed: string[] = [];
-  for (const [rel, entry] of Object.entries(manifest.segments)) {
-    if (want.has(rel) || existsSync(join(record, rel))) continue;
+  for (const rel of drops) {
+    const entry = manifest.segments[rel]!;
+    invariant(named.has(rel) && !existsSync(join(record, rel)), "a backup file is dropped only when an erasure tombstone names it and its live file is gone");
     invariant(resolve(join(dir, entry.cipher)).startsWith(dir + "/"), "a dropped backup file must sit inside the backup dir");
     if (existsSync(join(dir, entry.cipher))) unlinkSync(join(dir, entry.cipher));
     delete manifest.segments[rel];
     removed.push(rel);
   }
   if (written.length > 0 || removed.length > 0 || !prev || prev.recipient !== recipient) writeAtomic(dir, join(dir, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
-  return { dir, written, unchanged, segments: segs.length, objects: objs.size, removed };
+  return { dir, written, unchanged, segments: segs.length, objects: objs.size, removed, missing };
 }
 
 export function restoreDrill(opts: { recordDir?: string; dir?: string; identity?: string } = {}): RestoreDrillResult {

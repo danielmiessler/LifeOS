@@ -80,6 +80,18 @@ export function card(fields: Partial<Card> = {}): Card {
   result.undeclared = CARD_SLOTS.filter(k => !result.inferred.includes(k) && (k === "steps" ? !result.steps.length || result.steps.every(s => s.executor === "unknown") : result[k] === null));
   return result;
 }
+/**
+ * How late a scheduled job is, by its last run and the period of its schedule: null while it is within two periods plus
+ * 15 minutes, "medium" past that, "high" past six periods. The one rule behind Inventory's `late` finding and Vigil's late alert.
+ */
+export function lateSeverity(periodMinutes: number | null | undefined, lastRunAt: string | null | undefined, now: Date): "medium" | "high" | null {
+  if (!periodMinutes || !lastRunAt) return null;
+  const last = Date.parse(lastRunAt);
+  if (!Number.isFinite(last)) return null;
+  const periods = (now.getTime() - last) / (periodMinutes * 60_000);
+  return periods > 2 + 15 / periodMinutes ? (periods > 6 ? "high" : "medium") : null;
+}
+
 export function record(runtime: Runtime, name: string, title: string, group: string, trigger: Trigger, definedIn: string, fields: Partial<WorkflowRecord> = {}): WorkflowRecord {
   return { id: `${runtime}:${name}`, runtime, name, title: title.slice(0, 200), group: group.slice(0, 200),
     enabled: true, declared: true, installed: "deployed", trigger, evidence: emptyEvidence(), card: card(), definedIn,

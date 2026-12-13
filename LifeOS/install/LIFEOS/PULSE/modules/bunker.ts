@@ -14,11 +14,12 @@
  *   POST /api/bunker/refresh  → re-read the snapshot file now
  */
 
+import "../../TOOLS/LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { join } from "path";
 import { existsSync, readFileSync, readdirSync } from "fs";
 import { homedir } from "node:os";
 import { workflowsConfigPath } from "../../TOOLS/WorkflowsConfig"
-import { lifeosPath } from "../../TOOLS/Paths"
+import { claudeDirFor, lifeosPath } from "../../TOOLS/Paths"
 import { loadLifeosConfig } from "../../TOOLS/LifeosConfig"
 
 const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();
@@ -169,8 +170,9 @@ export function health(): { status: string; details?: Record<string, unknown> } 
 // from ~/.config/workflows/config.yaml (subdomain + auth_token) — nothing
 // user-specific is hardcoded here (this file ships in releases).
 
-interface ScanCheck { target: string; category: string; check: string; status: string; evidence?: string; severity: string }
-interface ScanReport { timestamp: string; summary: { pass: number; fail: number; error: number; skip: number }; checks: ScanCheck[] }
+/** `app`, when the scanner sets it, names the Bunker app a check belongs to. */
+export interface ScanCheck { target: string; category: string; check: string; status: string; evidence?: string; severity: string; app?: string }
+export interface ScanReport { timestamp: string; summary: { pass: number; fail: number; error: number; skip: number }; checks: ScanCheck[] }
 
 let scanCache: { at: number; report: ScanReport } | null = null;
 let pentestCache: { at: number; online: boolean } | null = null;
@@ -253,12 +255,18 @@ export interface AppSecurity {
   failing: { target: string; category: string; check: string; severity: string }[];
 }
 
-function securityForApp(appName: string, report: ScanReport): AppSecurity | null {
+export function securityForApp(appName: string, report: ScanReport): AppSecurity | null {
   const name = appName.toLowerCase().replace(/[^a-z0-9]/g, "");
+  // A report whose checks name their app is matched exactly. The substring match below is the fallback for a scanner
+  // that names no app, and it over-matches: an app "book" took every target containing "book", and an app named after
+  // an apex domain took every subdomain's findings. public PR #3159 (item 10), @photomohsen
+  const appAware = report.checks.some((c) => typeof c.app === "string" && c.app !== "");
   // Normalize the target exactly like the name: keeping "." on the target side
   // only meant an app named after its domain ("docs.example" → "docsexample")
   // never matched its own target. public issue #2243, @pai-scaffolde
-  const checks = report.checks.filter((c) => c.target.toLowerCase().replace(/[^a-z0-9]/g, "").includes(name));
+  const checks = appAware
+    ? report.checks.filter((c) => c.app === appName)
+    : report.checks.filter((c) => c.target.toLowerCase().replace(/[^a-z0-9]/g, "").includes(name));
   if (checks.length === 0) return null;
   const failing = checks.filter((c) => c.status === "fail");
   const errors = checks.filter((c) => c.status === "error").length;
@@ -341,7 +349,7 @@ function cfCreds(): { acct: string; token: string } | null {
   let token = process.env.CLOUDFLARE_API_TOKEN;
   if (!acct || !token) {
     try {
-      const env = readFileSync(join(HOME, ".claude", ".env"), "utf8");
+      const env = readFileSync(join(claudeDirFor(process.env, HOME), ".env"), "utf8");
       acct ||= env.match(/^CLOUDFLARE_ACCOUNT_ID=["']?([^"'\n]+)/m)?.[1];
       token ||= env.match(/^CLOUDFLARE_API_TOKEN=["']?([^"'\n]+)/m)?.[1];
     } catch { /* no env file */ }

@@ -9,9 +9,10 @@
  *   bun skills/Brand/Tools/SiteDrift.ts --links         # also probe every link on living pages
  *   bun skills/Brand/Tools/SiteDrift.ts --strict        # exit 3 when a page has no row or a row's source is gone
  *
- * Which copy of the site it reads: the remote's default branch, fetched first, because that is what is
- * deployed. A checkout that is behind its remote, or that holds someone's uncommitted edit, is never the
- * evidence. A repo with no remote is read at its last commit. --worktree reads the files as they sit on
+ * Which copy of the site it reads: the remote's default branch, fetched first (LIFEOS/TOOLS/lib/RemoteTree.ts),
+ * because that is the site as published. What Cloudflare serves can still differ (a deploy that went live and
+ * failed to push); the deploy ledger is the record of that. A checkout that is behind its remote, or that holds
+ * someone's uncommitted edit, is never the evidence. A repo with no remote is read at its last commit. --worktree reads the files as they sit on
  * disk (for a tree a run is editing), --repo <dir> names another checkout of the same site, --ref <ref>
  * names the ref, --no-fetch skips the fetch.
  *
@@ -19,14 +20,19 @@
  * LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Brand/Surfaces.md. It reports leads and never edits anything:
  * a source newer than a page says the source moved, never that the page is wrong.
  *
- * Exit codes: 0 report written · 1 config missing or invalid · 3 (--strict) unregistered page or missing source.
+ * It changes nothing on the site; it does run git fetch in $BLOG_REPO.
+ *
+ * Exit codes: 0 report written · 1 config missing or invalid, or a git read failed · 3 (--strict) unregistered page
+ * or missing source · 4 the fetch failed, so the remote ref read may be stale (report still written; --no-fetch accepts it).
  * Test seams: --surfaces <file> · --feed-file <file> · --no-feed · --now <iso> · --max-stamp-days <n> (default 60).
  * The report's "read" field says which copy was read (from, commit, note).
  */
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { lookup } from "node:dns/promises";
 import { getClaudeDir } from "../../../LIFEOS/TOOLS/Paths.ts";
+import { publishedTree, type Tree } from "../../../LIFEOS/TOOLS/lib/RemoteTree.ts";
 
 export type PageClass = "living" | "generated" | "static";
 export type PageRow = { page: string; sources: string[]; cls: PageClass; truth: string; updatedBy: string };
@@ -182,53 +188,38 @@ function gitDate(file: string): string | null {
   if (r.exitCode === 0 && s) return new Date(s).toISOString();
   return existsSync(file) ? statSync(file).mtime.toISOString() : null;
 }
-/** One copy of the site: paths are relative to the repo root. */
-export type Tree = { from: string; commit: string | null; note: string; has(rel: string): boolean; read(rel: string): string; date(rel: string): string | null; pages(contentRel: string, postDirs: string[]): string[] };
-const git = (repo: string, args: string[], ms = 30000) => {
-  const r = Bun.spawnSync(["git", "-C", repo, ...args], { timeout: ms });
-  return { ok: r.exitCode === 0, out: r.stdout.toString() };
-};
-function worktreeTree(repo: string): Tree {
-  const isFile = (rel: string) => existsSync(join(repo, rel)) && statSync(join(repo, rel)).isFile();
-  return {
-    from: "working tree", commit: null, note: "",
-    has: isFile,
-    read: (rel) => readFileSync(join(repo, rel), "utf8"),
-    date: (rel) => gitDate(join(repo, rel)),
-    pages: (contentRel, postDirs) => discover(join(repo, contentRel), postDirs).map((f) => (contentRel ? contentRel + "/" + f : f)),
-  };
+export type LinkVerdict = "dead" | "refused" | "unreachable";
+/**
+ * A link is dead only when both probes say so: 404 or 410, or a host with no DNS record. A 403, 429,
+ * 5xx or 999 is a site refusing a bot and is never a reason to remove a link (first run, 2026-12-09:
+ * LinkedIn answered 999 and Amazon 503 to links that work). Returns null for a link that answered.
+ */
+export function classifyLink(probes: { status: number; dns: boolean }[]): LinkVerdict | null {
+  if (probes.some((p) => p.status > 0 && p.status < 400)) return null;
+  const dead = (p: { status: number; dns: boolean }) => p.status === 404 || p.status === 410 || !p.dns;
+  if (probes.length >= 2 && probes.every(dead)) return "dead";
+  if (probes.some((p) => p.status >= 400)) return "refused";
+  return "unreachable";
 }
-function refTree(repo: string, ref: string, note: string): Tree {
-  const all = new Set(git(repo, ["ls-tree", "-r", "--name-only", "-z", ref], 60000).out.split("\0").filter(Boolean));
-  return {
-    from: ref, commit: git(repo, ["rev-parse", "--short", ref]).out.trim() || null, note,
-    has: (rel) => all.has(rel),
-    read: (rel) => git(repo, ["show", ref + ":" + rel]).out,
-    date: (rel) => { const s = git(repo, ["log", "-1", "--format=%cI", ref, "--", rel]).out.trim(); return s ? new Date(s).toISOString() : null; },
-    pages: (contentRel, postDirs) => {
-      const pre = contentRel ? contentRel + "/" : "";
-      return discoverPaths([...all].filter((p) => p.startsWith(pre)).map((p) => p.slice(pre.length)), postDirs).map((f) => pre + f);
-    },
-  };
-}
-/** The deployed copy by default: the remote's default branch after a fetch; the last commit when there is no remote. */
-export function siteTree(repo: string, o: { worktree?: boolean; ref?: string; fetch?: boolean } = {}): Tree {
-  if (o.worktree || !git(repo, ["rev-parse", "--git-dir"]).ok) return worktreeTree(repo);
-  if (o.ref) return refTree(repo, o.ref, "");
-  if (!git(repo, ["remote"]).out.split("\n").includes("origin")) return refTree(repo, "HEAD", "no remote: the last commit is read");
-  const fetched = o.fetch !== false && git(repo, ["fetch", "-q", "origin"], 45000).ok;
-  const head = git(repo, ["rev-parse", "--abbrev-ref", "origin/HEAD"]).out.trim();
-  const ref = [head, "origin/main", "origin/master"].find((r) => r && r !== "origin/HEAD" && git(repo, ["rev-parse", "--verify", "-q", r + "^{commit}"]).ok) ?? "HEAD";
-  return refTree(repo, ref, fetched ? "" : (o.fetch === false ? "not fetched" : "fetch failed") + ": this is the remote as of the last fetch");
-}
-async function probe(url: string): Promise<number> {
+async function probeOnce(url: string): Promise<{ status: number; dns: boolean }> {
+  let dns = true;
+  try { await lookup(new URL(url).hostname); } catch { dns = false; }
+  if (!dns) return { status: 0, dns };
   for (const method of ["HEAD", "GET"]) {
     try {
       const r = await fetch(url, { method, redirect: "follow", signal: AbortSignal.timeout(12000), headers: { "user-agent": "Mozilla/5.0 (link check)" } });
-      if (r.status < 400 || method === "GET") return r.status;
-    } catch { if (method === "GET") return 0; }
+      if (r.status < 400 || method === "GET") return { status: r.status, dns };
+    } catch { if (method === "GET") return { status: 0, dns }; }
   }
-  return 0;
+  return { status: 0, dns };
+}
+async function checkLink(url: string): Promise<{ url: string; verdict: LinkVerdict; statuses: number[] } | null> {
+  const first = await probeOnce(url);
+  if (classifyLink([first]) === null) return null;
+  await Bun.sleep(1500);
+  const second = await probeOnce(url);
+  const verdict = classifyLink([first, second]);
+  return verdict ? { url, verdict, statuses: [first.status, second.status] } : null;
 }
 
 if (import.meta.main) {
@@ -260,10 +251,14 @@ if (import.meta.main) {
   const postDirs = (vars.get("$SITE_POST_DIRS") ?? "").split(",").map((s) => s.trim()).filter(Boolean);
   const retired = parseRetired(md);
   const contentRel = content === cfgRepo ? "" : content.slice(cfgRepo.length + 1);
-  const tree = siteTree(repo, { worktree: flag("--worktree"), ref: opt("--ref"), fetch: !flag("--no-fetch") });
+  let tree!: Tree;
+  try { tree = publishedTree(repo, { worktree: flag("--worktree"), ref: opt("--ref"), fetch: !flag("--no-fetch") }); }
+  catch (e) { stop((e as Error).message); }
+  const pre = contentRel ? contentRel + "/" : "";
+  const pageFiles = (): string[] => discoverPaths(tree.files().filter((p) => p.startsWith(pre)).map((p) => p.slice(pre.length)), postDirs).map((f) => pre + f);
 
   const registered = new Set(rows.flatMap((r) => r.sources));
-  const unregistered = tree.pages(contentRel, postDirs).filter((f) => !registered.has(f));
+  const unregistered = pageFiles().filter((f) => !registered.has(f));
   const missing = rows.flatMap((r) => r.sources.filter((s) => !tree.has(s)).map((s) => r.page + " → " + s));
 
   let feed: FeedItem[] = [];
@@ -289,7 +284,8 @@ if (import.meta.main) {
     const entry: Record<string, unknown> = { page: r.page, class: r.cls, sources: r.sources, updatedBy: r.updatedBy, lastChanged: lastChanged?.slice(0, 10) ?? null,
       ageDays: lastChanged ? Math.floor((now.getTime() - new Date(lastChanged).getTime()) / 864e5) : null };
     if (r.cls === "living" && lastChanged) {
-      const text = files.filter((f) => /\.(md|txt)$/.test(f)).map((f) => tree.read(f)).join("\n");
+      // Every registered text source is read, data files included: /projects keeps its cards in a .ts file.
+      const text = files.filter((f) => /\.(md|txt|ts|js|json|vue|ya?ml|html)$/.test(f)).map((f) => tree.read(f)).join("\n");
       // A truth source is a file on this machine (absolute, or under the config root) or a file of the site itself.
       const truth = ticks(r.truth).map((t) => expand(t, vars)).map((t) => {
         const abs = t.startsWith("/") ? t : join(ROOT, t);
@@ -305,20 +301,19 @@ if (import.meta.main) {
       if (flag("--links")) {
         const base = (vars.get("$BLOG_URL") ?? "").replace(/\/$/, "");
         const urls = links(text).map((u) => (u.startsWith("/") ? base + u : u)).filter((u) => /^https?:\/\//.test(u));
-        const bad: { url: string; status: number }[] = [];
+        const found: { url: string; verdict: LinkVerdict; statuses: number[] }[] = [];
         for (let i = 0; i < urls.length; i += 12) {
-          const batch = urls.slice(i, i + 12);
-          const st = await Promise.all(batch.map(probe));
-          st.forEach((s, j) => { if (s === 0 || s >= 400) bad.push({ url: batch[j], status: s }); });
+          for (const r of await Promise.all(urls.slice(i, i + 12).map(checkLink))) if (r) found.push(r);
         }
         entry.linksChecked = urls.length;
-        entry.badLinks = bad;
+        entry.deadLinks = found.filter((f) => f.verdict === "dead");
+        entry.otherLinks = found.filter((f) => f.verdict !== "dead");
       }
     }
     pages.push(entry);
   }
 
-  const report = { ok: true, file: SURFACES, generated: now.toISOString(), read: { from: tree.from, commit: tree.commit, note: tree.note }, feed: feedNote || feed.length + " items", unregistered, missing, pages };
+  const report = { ok: true, file: SURFACES, generated: now.toISOString(), read: { from: tree.from, commit: tree.commit, fresh: tree.fresh, note: tree.note }, feed: feedNote || feed.length + " items", unregistered, missing, pages };
   if (json) console.log(JSON.stringify(report, null, 1));
   else {
     console.log("Reading " + tree.from + (tree.commit ? " @ " + tree.commit : "") + (tree.note ? " (" + tree.note + ")" : ""));
@@ -327,12 +322,14 @@ if (import.meta.main) {
     for (const m of missing) console.log("  MISSING " + m);
     for (const p of pages as any[]) {
       if (p.class !== "living") { console.log(p.page + " [" + p.class + "] last changed " + p.lastChanged + " · " + p.updatedBy); continue; }
-      console.log(p.page + " [living] last changed " + p.lastChanged + " (" + p.ageDays + "d) · posts since " + p.postsSince + " · sources newer " + p.truthNewer.length + " · retired names " + p.retired.length + " · stale stamps " + p.staleStamps.length + (p.badLinks ? " · bad links " + p.badLinks.length + "/" + p.linksChecked : ""));
+      console.log(p.page + " [living] last changed " + p.lastChanged + " (" + p.ageDays + "d) · posts since " + p.postsSince + " · sources newer " + p.truthNewer.length + " · retired names " + p.retired.length + " · stale stamps " + p.staleStamps.length + (p.deadLinks ? " · dead links " + p.deadLinks.length + " · refused or unreachable " + p.otherLinks.length + " of " + p.linksChecked : ""));
       for (const t of p.truthNewer) console.log("    source moved " + t.changed + " " + t.file);
       for (const h of p.retired) console.log("    retired name " + h.name + " → " + h.now + " (line " + h.line + "): " + h.text);
       for (const s of p.staleStamps) console.log('    stamp "' + s.text + '" is ' + s.ageDays + "d old (line " + s.line + ")");
-      for (const b of p.badLinks ?? []) console.log("    link " + b.status + " " + b.url);
+      for (const b of p.deadLinks ?? []) console.log("    dead link (" + b.statuses.join(", ") + ") " + b.url);
+      for (const b of p.otherLinks ?? []) console.log("    " + b.verdict + " (" + b.statuses.join(", ") + "), not dead: " + b.url);
     }
   }
+  if (!tree.fresh && !flag("--no-fetch")) { console.error("SiteDrift: " + tree.note + "; rerun when the remote answers, or pass --no-fetch to accept it."); process.exit(4); }
   process.exit(flag("--strict") && (unregistered.length || missing.length) ? 3 : 0);
 }

@@ -208,7 +208,7 @@
       "A trivial task may direct-write a minimal Goal+Criteria ISA; a substantial or persistent-identity build runs Skill(\"ISA\", \"check completeness\") before building.",
       "Two ISA homes: project ISA at <project>/ISA.md (system of record) vs task ISA at MEMORY/WORK/{slug}/ISA.md (ad-hoc work).",
       "Astra: cross-vendor agent running OpenAI's flagship via codex exec — AUDIT mode is the read-only second look on high-blast-radius work, BUILD mode writes production code; Opus is the Anthropic counterpart.",
-      "The cross-vendor audit (Sol in audit mode) absorbed the old Cato agent in 2026-06-17 and the Forge agent in 2026-09-10; discretionary, scaled to blast radius, never a correctness dependency.",
+      "The cross-vendor audit (Astra in audit mode) absorbed the old Cato agent in 2026-06-17 and the Forge agent in 2026-09-10; discretionary, scaled to blast radius, never a correctness dependency.",
       "PromptProcessing.hook.ts runs at UserPromptSubmit — it names the tab and session; the executor picks response depth adaptively, no modes or effort tiers.",
       "Verification Doctrine Rule 1: live-probe for user-facing artifacts. The phrase should-work is forbidden — evidence required.",
       "Verification Doctrine: every done-claim closes on tool evidence, and a second look scales with blast radius.",

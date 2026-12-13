@@ -46,7 +46,7 @@ Loaded at every session startup by the `lifeos` launcher (`LIFEOS/TOOLS/StartupC
 ## Preferences
 
 - **Units:** Metric (Celsius, meters, kilograms)
-- **Tools:** `Read` for file contents; the harness's own search tools where it has them, else `rg` over `grep`, `fd` over `find`, `bat` over `cat` through the shell. In portable skill code: prefer language-native fs APIs; if shelling out, prefer `find` for guaranteed availability.
+- **Tools:** `Read` for file contents; the harness's own search tools where it has them, else `rg` over `grep`, `fd` over `find`, `bat` over `cat` through the shell, each when installed (`bun LIFEOS/TOOLS/Doctor.ts` names any that is missing); under `LIFEOS/` use `fd -L`, since `LIFEOS/USER` is a symlink. In portable skill code: prefer language-native fs APIs; if shelling out, prefer `find` for guaranteed availability.
 - **Decision style:** (interview — build vs ask, simple vs clever)
 
 ---

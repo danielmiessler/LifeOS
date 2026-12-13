@@ -36,6 +36,25 @@ export function transportAfterSetup(current: string | undefined, hasPhotonProjec
   if (current !== undefined) return current;
   return hasPhotonProject ? undefined : "linq";
 }
+/** The Tex line: the one asked for (--line= or the bridge config's), else the only line; several lines and none asked is a refusal. */
+export function pickLine(lines: string[], wanted: string | undefined, from: "--line" | "bridge config" = "bridge config"): { line: string } | { error: string } {
+  const real = lines.filter(Boolean);
+  if (wanted) return real.includes(wanted) ? { line: wanted } : { error: from === "--line" ? "the number given with --line= is not on this Linq account" : "the line the bridge config names is not on this Linq account; pass --line=<number>" };
+  if (real.length === 1) return { line: real[0]! };
+  return { error: `this Linq account has ${real.length} lines; pass --line=<number> to say which one Tex uses` };
+}
+
+/**
+ * Review 2026-12-11: what setup may do with a subscription to the Worker's own URL. The Worker holds one signing
+ * secret, and setup replaces it, so every subscription to this URL must be one setup replaces: Tex's line alone, or no
+ * filter on a one-line account. Anything else (another line, several lines, no filter on a multi-line account) would
+ * stop delivering or stop verifying once the secret changes, so setup refuses before it creates or deletes anything.
+ */
+export function subscriptionFate(sub: { phone_numbers?: string[] }, line: string, accountLines: number): "replace" | "conflict" {
+  const nums = sub.phone_numbers ?? [];
+  if (nums.length === 0) return accountLines === 1 ? "replace" : "conflict";
+  return nums.every(n => n === line) ? "replace" : "conflict";
+}
 const API = "https://api.linqapp.com/api/partner/v3";
 // One list with the Worker's filter (src/classify.ts), so a subscribed event is never dropped and a kept one never missing.
 const EVENTS = [...KEPT_EVENTS, ...RECORDED_EVENTS];
@@ -75,16 +94,28 @@ async function main(): Promise<number> {
   const numbers = await linq(key, "GET", "/phone_numbers");
   const list: { phone_number?: string; id?: string }[] = numbers.phone_numbers ?? numbers.data ?? numbers;
   invariant(Array.isArray(list) && list.length > 0, "the Linq account has at least one line");
-  const line = list[0]!.phone_number!;
-  console.log(`Linq line: ${line}${list.length > 1 ? ` (first of ${list.length})` : ""}`);
+  // The line Tex already uses stays the line; a new install with several lines must name one, never get list[0] by default.
+  const cfgPath0 = lifeosPath("USER", "RELAY", "state", "bridge-config.json");
+  const current: string | undefined = (() => { try { return JSON.parse(readFileSync(cfgPath0, "utf8")).linq?.line; } catch { return undefined; } })();
+  const named = process.argv.find(a => a.startsWith("--line="))?.slice(7);
+  const pick = pickLine(list.map(l => l.phone_number ?? ""), named ?? current, named ? "--line" : "bridge config");
+  if ("error" in pick) { console.error(pick.error); return 1; }
+  const line = pick.line;
+  console.log(`Linq line: ending ${line.slice(-4)}${list.length > 1 ? ` (one of ${list.length})` : ""}`);
 
   const target = `${WORKER_URL}/linq/webhook`;
   const existing = await linq(key, "GET", "/webhook-subscriptions");
-  const subs: { id: string; target_url: string }[] = existing.subscriptions ?? existing.data ?? existing.webhook_subscriptions ?? [];
-  for (const s of subs.filter(s => s.target_url === target)) {
-    await linq(key, "DELETE", `/webhook-subscriptions/${s.id}`);
-    console.log(`removed an older subscription to the same URL (${s.id.slice(0, 8)})`);
+  const subs: { id: string; target_url: string; phone_numbers?: string[] }[] = existing.subscriptions ?? existing.data ?? existing.webhook_subscriptions ?? [];
+  // The replacement is created and its secret is live on the Worker before any older subscription is removed, so a
+  // failed step leaves the working subscription in place and inbound texting never goes dark.
+  // Every subscription to this URL is replaced, and only when each one carries Tex's line alone (subscriptionFate).
+  const ours = subs.filter(s => s.target_url === target);
+  const conflicts = ours.filter(s => subscriptionFate(s, line, list.length) === "conflict");
+  if (conflicts.length) {
+    console.error(`${conflicts.length} subscription(s) to this Worker carry lines other than Tex's (${conflicts.map(s => s.id.slice(0, 8)).join(", ")}); replacing the signing secret would cut them off. Nothing was changed. Split or remove them in Linq first.`);
+    return 1;
   }
+  const older = ours;
   // A one-line account needs no line filter, and a free Shared Line refuses one (403 code 2006); Linq's own CLI never sends it.
   const sub = await linq(key, "POST", "/webhook-subscriptions", { target_url: target, subscribed_events: EVENTS, ...(list.length > 1 ? { phone_numbers: [line] } : {}) });
   invariant(typeof sub.signing_secret === "string" && sub.signing_secret.length > 0, "Linq returned a signing secret");
@@ -93,8 +124,13 @@ async function main(): Promise<number> {
   const set = spawnSync("bun", [join(DIR, "../../TOOLS/Secrets.ts"), "set", "LINQ_WEBHOOK_SECRET"], { input: sub.signing_secret, stdio: ["pipe", "inherit", "inherit"] });
   if (set.status !== 0) { console.error("could not store LINQ_WEBHOOK_SECRET"); return 1; }
 
-  const push = spawnSync("bun", [join(DIR, "deploy.ts"), "secrets"], { cwd: DIR, stdio: "inherit" });
+  // Setup is about texting: it pushes only what texting reads and never touches a call secret (review 2026-12-11).
+  const push = spawnSync("bun", [join(DIR, "deploy.ts"), "secrets", "--texting"], { cwd: DIR, stdio: "inherit" });
   if (push.status !== 0) { console.error("could not push the Worker's secrets"); return 1; }
+  for (const s of older.filter(s => s.id !== sub.id)) {
+    await linq(key, "DELETE", `/webhook-subscriptions/${s.id}`);
+    console.log(`removed an older subscription to the same URL (${s.id.slice(0, 8)})`);
+  }
 
   const cfgPath = lifeosPath("USER", "RELAY", "state", "bridge-config.json");
   const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));

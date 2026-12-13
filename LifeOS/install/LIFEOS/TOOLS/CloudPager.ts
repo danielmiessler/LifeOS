@@ -5,17 +5,22 @@
  * The cloud dead-man switch (the site-health worker) pages by email. A local watcher can go quiet
  * at night while the machine's scheduler is frozen, and an email alone can sit unread for hours.
  * The always-on Pulse
- * process polls the worker's /status every 5 minutes and texts once per transition:
- * an app that just went red, an app that just recovered. Same-state polls stay silent.
+ * process polls the worker's /status every 5 minutes and texts once per episode the WORKER has decided
+ * (Bunker ISC-290, D-28): down when the worker holds a red episode open, back when the worker closed it.
+ * It keeps no confirmation rule of its own, so the mail and the text can never tell two different stories.
  *
  * Named limit: this runs on the Mac. A sleeping or dead Mac still gets only the email leg.
  *
  *   bun LIFEOS/TOOLS/CloudPager.ts once [--dry-run]
  *
- * State: MEMORY/STATE/cloud-pager.json — { red: { <app name>: <since ISO> }, pending?: { <app name>: <since ISO> } }.
- * An app pages only once it has stayed red for CONFIRM_MS (pending until then), and only a paged app pages its recovery,
- * so a red that clears within minutes (a heartbeat at its limit) never reaches the phone. One run at a time (a lock file).
- * Pages say names and outcomes in plain words, never the worker's check labels or service ids.
+ * State: MEMORY/STATE/cloud-pager.json — { red: { <app name>: <since ISO> } }: the apps texted as down.
+ * An app is texted when the worker holds its episode open and it is red now: the worker's two confirming cycles
+ * are the only hold, so a text never trails or misses a page the mail already sent. When the worker closes the
+ * episode (55 minutes out of red) the app is texted once more, by what it closed on: "is back" on green,
+ * or "working again, a lesser check still failing" on degraded, and never "back" for an app that
+ * only left red (2026-12-10: "Surface is back" went out with two of its checks still failing).
+ * One run at a time (a lock file). Pages say what is true in plain words: down only when the home was not
+ * served (ISC-291).
  */
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { lifeosPath } from "./Paths.ts";
@@ -30,44 +35,87 @@ import { closeSync, openSync, statSync } from "node:fs";
 
 const STATE_PATH = lifeosPath("MEMORY", "STATE", "cloud-pager.json");
 const LOCK_PATH = lifeosPath("MEMORY", "STATE", "cloud-pager.lock");
-/** A red must hold this long before it pages: a heartbeat that misses its limit by minutes and recovers stays quiet. */
-export const CONFIRM_MS = 15 * 60_000;
 /** A lock older than this belongs to a run that died. */
 export const LOCK_STALE_MS = 10 * 60_000;
 
-export interface StatusApp { name: string; state: string; url?: string; checks?: Array<{ label: string; ok: boolean }> }
-/** red: apps paged as down, with when they went red. pending: apps red but not yet held for CONFIRM_MS. */
-export interface PagerState { red: Record<string, string>; pending?: Record<string, string> }
-export interface Transitions { wentRed: StatusApp[]; recovered: string[]; next: PagerState }
+/** A row of the worker's /status. `alerted` is "red" while the worker holds an episode open; `reason` says why a red row is red. */
+export interface StatusApp { name: string; state: string; type?: string; url?: string; since?: string; updated_at?: string; alerted?: string | null; reason?: string; checks?: Array<{ label: string; ok: boolean; path?: string; critical?: boolean; security?: boolean }> }
+/** red: apps texted as down, with when. unreachableSince: when the worker's /status first stopped answering, cleared the moment it answers. */
+export interface PagerState { red: Record<string, string>; unreachableSince?: string }
+/** The worker's rows are evidence only while it is cycling. Past this age they are not, and that itself is the news (ISC-294). */
+export const STALE_MS = 60 * 60_000;
+/** The row that stands for the worker itself when it has gone quiet. */
+export const MONITOR_NAME = "app-monitoring";
+/** eased: apps whose episode the worker closed while a lesser check still fails: the outage is over, the app is not all green. */
+export interface Transitions { wentRed: StatusApp[]; recovered: string[]; eased?: string[]; next: PagerState }
 
 // ── Pure (tested) ────────────────────────────────────────────────────────────
 
-export function transitions(prev: PagerState, apps: StatusApp[], nowIso: string, confirmMs: number = CONFIRM_MS): Transitions {
-  const next: PagerState = { red: {}, pending: {} };
+export function transitions(prev: PagerState, apps: StatusApp[], nowIso: string): Transitions {
+  const next: PagerState = { red: {} };
   const wentRed: StatusApp[] = [];
-  const now = Date.parse(nowIso);
+  const recovered: string[] = [];
+  const eased: string[] = [];
   for (const a of apps) {
-    if (a.state !== "red") continue;
-    if (prev.red[a.name]) { next.red[a.name] = prev.red[a.name]!; continue; }
-    const since = prev.pending?.[a.name] ?? nowIso;
-    if (now - Date.parse(since) >= confirmMs) { next.red[a.name] = since; wentRed.push(a); }
-    else next.pending![a.name] = since;
+    const open = a.alerted === "red"; // the worker's own confirmed, still-open episode
+    if (prev.red[a.name]) {
+      // Texted as down. While the worker holds the episode open it stays, silently, whatever its state this cycle;
+      // so does an app that is red again before the worker has confirmed it. Once the worker has closed the
+      // episode the app leaves the ledger, so its next outage is texted: back if it closed on green, eased if not.
+      if (open || a.state === "red") next.red[a.name] = prev.red[a.name]!;
+      else if (a.state === "green") recovered.push(a.name);
+      else eased.push(a.name);
+      continue;
+    }
+    if (open && a.state === "red") { next.red[a.name] = nowIso; wentRed.push(a); }
   }
-  // A paged app that is now green recovered. An app removed from the checker leaves the ledger silently.
-  // A pending app that cleared was never paged.
-  const present = new Set(apps.map((a) => a.name));
-  const recovered = Object.keys(prev.red).filter((n) => !next.red[n] && present.has(n));
-  return { wentRed, recovered, next };
+  // An app removed from the checker is absent from `apps`, so it leaves the ledger silently, never "is back".
+  return { wentRed, recovered, eased, next };
+}
+
+/** True when the worker's newest row is older than staleMs: it has stopped cycling, or its store has stopped taking writes. */
+export function monitoringStale(apps: StatusApp[], nowIso: string, staleMs: number = STALE_MS): { stale: boolean; newest: string | null } {
+  const times = apps.map((a) => Date.parse(a.updated_at ?? "")).filter((t) => Number.isFinite(t));
+  if (times.length === 0) return { stale: false, newest: null };
+  const newest = Math.max(...times);
+  return { stale: Date.parse(nowIso) - newest >= staleMs, newest: new Date(newest).toISOString() };
+}
+
+/**
+ * The rows the pager acts on (ISC-294). While the worker is cycling: its rows, plus a green row for monitoring itself.
+ * Once it has gone quiet its rows are no evidence about any app, so every app already texted is held exactly where it
+ * was, nothing new is paged from them, and one red row says monitoring stopped.
+ */
+export function withMonitor(prev: PagerState, apps: StatusApp[], nowIso: string, staleMs: number = STALE_MS): StatusApp[] {
+  const m = monitoringStale(apps, nowIso, staleMs);
+  if (!m.stale) return [...apps.filter((a) => a.name !== MONITOR_NAME), { name: MONITOR_NAME, state: "green", alerted: "" }];
+  const held = Object.keys(prev.red).filter((n) => n !== MONITOR_NAME).map((n): StatusApp => ({ name: n, state: "red", alerted: "red", since: prev.red[n] }));
+  return [...held, { name: MONITOR_NAME, state: "red", alerted: "red", reason: "watcher", since: m.newest ?? nowIso }];
 }
 
 /** How a page names an app: a heartbeat job by its job, anything else by its name, always in words. */
 export function appWords(name: string): string { return plainName(name); }
 
-/** Why an app is down, in plain words: the worker's failing check when it reads as prose, else nothing. */
+/** True when the row is a plain outage or a quiet watcher: the two shapes the word "down" is true for. */
+const isDown = (a: StatusApp): boolean => !a.reason || a.reason === "down" || a.reason === "watcher";
+
+/**
+ * What is wrong, in plain words, from the worker's own reason (ISC-291): "down" only when the home was not served.
+ * A failing check's label is quoted only when it reads as prose, and for a not-working app it is the critical one.
+ */
 export function downWhy(a: StatusApp): string {
-  if (/^heartbeat:/i.test(a.name)) return " stopped checking in";
-  const label = a.checks?.find((c) => !c.ok)?.label?.trim() ?? "";
-  return label && !machineryIn(label).length ? ` is down: ${label.replace(/[.\s]+$/, "")}` : " is down";
+  if (a.name === MONITOR_NAME) return " has stopped checking your apps";
+  if (a.reason === "watcher" || a.type === "heartbeat" || /^heartbeat:/i.test(a.name)) return " stopped checking in";
+  if (a.reason === "exposed") return " is serving something it should refuse";
+  const failing = a.checks?.filter((c) => !c.ok) ?? [];
+  const boundary = (c: { label: string; security?: boolean }): boolean => c.security === true || /\[security\]/i.test(c.label);
+  // The worker's own pick: a critical check that is not a boundary row (severity.ts); those are critical as exposures.
+  // A down app quotes its home check or nothing: the first failing row of a dead site is whichever page was probed first.
+  const cause = a.reason === "not-working" ? failing.find((c) => c.critical && !boundary(c)) ?? failing[0]
+    : a.reason === "down" ? failing.find((c) => c.path === "/" && !boundary(c)) : failing[0];
+  const label = cause?.label?.trim() ?? "";
+  const said = label && !machineryIn(label).length ? `: ${label.replace(/[.\s]+$/, "")}` : "";
+  return a.reason === "not-working" ? ` is up, but a key part of it is failing${said}` : ` is down${said}`;
 }
 
 /** Pages are capped here (F13); a card over the cap drops whole app lines, never half of one. */
@@ -80,9 +128,13 @@ export function composePage(t: Transitions): string | null {
   const lines: string[] = [];
   for (const a of t.wentRed) lines.push(`🔴 ${appWords(a.name)}${downWhy(a)}.`);
   for (const n of t.recovered) lines.push(`✅ ${appWords(n)} is back.`);
+  for (const n of t.eased ?? []) lines.push(`✅ ${appWords(n)} is working again. A lesser check is still failing.`);
   if (lines.length === 0) return null;
-  const down = t.wentRed.length, up = t.recovered.length, apps = (n: number) => `${n} app${n === 1 ? "" : "s"}`;
-  const title = down && up ? `${apps(down)} down, ${up} recovered` : down ? `${apps(down)} down` : `${apps(up)} recovered`;
+  const down = t.wentRed.length, up = t.recovered.length + (t.eased?.length ?? 0), apps = (n: number) => `${n} app${n === 1 ? "" : "s"}`;
+  const word = t.wentRed.every(isDown) ? "down" : "in trouble";
+  // "recovered" is said only when every closing app is green; an app that closed with a lesser check failing is "working again".
+  const upWord = (t.eased?.length ?? 0) > 0 ? "working again" : "recovered";
+  const title = down && up ? `${apps(down)} ${word}, ${up} ${upWord}` : down ? `${apps(down)} ${word}` : `${apps(up)} ${upWord}`;
   return textCard({ kind: down ? "down" : "recovered", title, body: lines, cap: PAGE_CAP });
 }
 
@@ -95,9 +147,25 @@ export function readState(): PagerState | null {
 export function writeState(s: PagerState): void {
   invariant(s && typeof s.red === "object", "cloud-pager state must carry red");
   for (const [name, iso] of Object.entries(s.red)) invariant(name.length > 0 && !Number.isNaN(Date.parse(iso)), `red[${name}] must be an ISO time`);
-  for (const [name, iso] of Object.entries(s.pending ?? {})) invariant(name.length > 0 && !Number.isNaN(Date.parse(iso)) && !s.red[name], `pending[${name}] must be an ISO time for an app not already paged`);
+  invariant(s.unreachableSince === undefined || !Number.isNaN(Date.parse(s.unreachableSince)), "unreachableSince must be an ISO time");
   mkdirSync(join(STATE_PATH, ".."), { recursive: true });
   writeFileSync(STATE_PATH, JSON.stringify(s, null, 2) + "\n");
+}
+
+/**
+ * One poll's decision, pure (ISC-294). `apps` is null when /status did not answer and empty when it answered with
+ * no rows: either way there is no evidence about any app, so every texted app is held where it was. A worker that
+ * has not answered for STALE_MS is the same news as one whose rows are that old, and is said once.
+ */
+export function plan(prev: PagerState, apps: StatusApp[] | null, nowIso: string, staleMs: number = STALE_MS): Transitions {
+  const red = prev.red ?? {};
+  if (apps && apps.length > 0) return transitions({ red }, withMonitor({ red }, apps, nowIso, staleMs), nowIso);
+  const since = prev.unreachableSince ?? nowIso;
+  const quiet = Date.parse(nowIso) - Date.parse(since) >= staleMs;
+  const next: PagerState = { red: { ...red }, unreachableSince: since };
+  if (!quiet || red[MONITOR_NAME]) return { wentRed: [], recovered: [], eased: [], next };
+  next.red[MONITOR_NAME] = nowIso;
+  return { wentRed: [{ name: MONITOR_NAME, state: "red", alerted: "red", reason: "watcher", since }], recovered: [], eased: [], next };
 }
 
 export async function fetchStatus(): Promise<StatusApp[] | null> {
@@ -172,24 +240,29 @@ async function onceLocked(opts: { dryRun: boolean }, configured: boolean): Promi
   }
   if (!opts.dryRun) { try { rmSync(NOT_CONFIGURED_MARKER, { force: true }); } catch { /* ignore */ } }
   const apps = await fetchStatus();
-  if (!apps) return { polled: false, configured: true, wentRed: [], recovered: [], text: null };
   const nowIso = new Date().toISOString();
   const prev = readState();
-  // First run ever: the pager reports TRANSITIONS from the moment it starts. Rows already
-  // red were paged by the worker's email leg; texting them now would be a day-old alarm.
-  // They are recorded as the baseline and named in the log line instead.
+  // First run ever: the pager reports TRANSITIONS from the moment it starts. Episodes the worker already holds
+  // open were paged by its email leg; texting them now would be a day-old alarm. They are recorded as the
+  // baseline and named in the log line instead. Only confirmed episodes seed: an unconfirmed red that cleared
+  // would otherwise text "is back" for an outage nobody was told about.
   if (!prev) {
-    const seeded: PagerState = { red: Object.fromEntries(apps.filter((a) => a.state === "red").map((a) => [a.name, nowIso])), pending: {} };
+    if (!apps || apps.length === 0) return { polled: false, configured: true, wentRed: [], recovered: [], text: null };
+    const seeded: PagerState = { red: Object.fromEntries(apps.filter((a) => a.alerted === "red").map((a) => [a.name, nowIso])) };
     if (!opts.dryRun) writeState(seeded);
     return { polled: true, seeded: Object.keys(seeded.red), wentRed: [], recovered: [], text: null };
   }
-  const t = transitions(prev, apps, nowIso);
+  const polled = !!apps && apps.length > 0;
+  const t = plan(prev, apps, nowIso);
   const text = composePage(t);
+  const names = { wentRed: t.wentRed.map((a) => a.name), recovered: [...t.recovered, ...(t.eased ?? [])] };
   let sent: { ok: boolean; reason: string } | undefined;
   if (text && !opts.dryRun && inQuietHours()) {
-    // Quiet hours: send nothing and leave the ledger where it was, so a red that is still red
+    // Quiet hours: send nothing and leave the texted apps where they were, so a red that is still red
     // at the end of the window pages then, and one that recovered overnight never pages at all.
-    return { polled: true, wentRed: t.wentRed.map((a) => a.name), recovered: t.recovered, text, sent: { ok: false, reason: "quiet hours" } };
+    // The unreachable clock still runs, so a worker that went quiet overnight is said when the window ends.
+    writeState({ red: prev.red ?? {}, ...(t.next.unreachableSince ? { unreachableSince: t.next.unreachableSince } : {}) });
+    return { polled, configured: true, ...names, text, sent: { ok: false, reason: "quiet hours" } };
   }
   if (text && !opts.dryRun) {
     const r = sendOwnText(text, "cloudpager");
@@ -200,7 +273,7 @@ async function onceLocked(opts: { dryRun: boolean }, configured: boolean): Promi
   } else if (!text && !opts.dryRun) {
     writeState(t.next);
   }
-  return { polled: true, wentRed: t.wentRed.map((a) => a.name), recovered: t.recovered, text, sent };
+  return { polled, configured: true, ...names, text, sent };
 }
 
 if (import.meta.main) {

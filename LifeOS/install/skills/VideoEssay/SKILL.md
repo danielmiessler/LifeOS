@@ -2,7 +2,7 @@
 metadata:
   short-description: "Create DA-narrated video essays from content and a stance, with argument, visuals, narration, rendering, and review. Not for recorded camera footage."
 name: VideoEssay
-version: 1.0.3.11
+version: 1.0.4.0
 evals:
   deterministic:
     - command: "bun skills/VideoEssay/Tools/DesignAudit.ts --check style-doc"
@@ -19,7 +19,7 @@ description: Turns content plus a stance into a video essay narrated by the DA, 
 
 **Contents:** Ideal State · Intent Routing · Tools · Data & Config · Quality loop · Gotchas · Examples
 
-The DA's own video format, in two modes, each a fully automated production that proves itself before the user sees it. Essay mode argues first, then renders. Voice mode (`run.json` `mode: "voice"`) turns the author's post, read by their recording, their voice clone or the DA reading their exact words (`run.json` `narrator` `recorded` | `clone` | `da`), into a video of the real post page scrolling with the spoken sentence highlighted, inserts directed from what the post argues (`LIFEOS/TOOLS/VideoMeaning`: MeaningMap, Direction, a two-vendor plan review), and the reader's portrait in the corner badge (the author's, or the DA's on a DA-read run).
+The DA's own video format, in two modes, each a fully automated production that proves itself before the user sees it. Essay mode argues first, then renders. Voice mode (`run.json` `mode: "voice"`) turns the author's post, read by their recording, their voice clone or the DA reading their exact words (`run.json` `narrator` `recorded` | `clone` | `da`), into a video of concepts by default (`run.json` `picture: "concept"`): a storyboard drawn from what the post argues (MeaningMap, then `Meaning/Storyboard.json` with a two-vendor review), then one bespoke animated scene per beat, authored all at once, linted and previewed, each acting out its idea on the spoken words, with the disclaimer as a lower-third and the reader's configured portrait in the corner badge. `--picture page` is the opt-in for the older form: the real post page scrolling with the spoken sentence highlighted and inserts directed from a Direction (`LIFEOS/TOOLS/VideoMeaning`).
 
 ## Ideal State
 
@@ -55,13 +55,18 @@ The DA's own video format, in two modes, each a fully automated production that 
 
 | Tool | Contract |
 |------|----------|
-| `Tools/Run.ts --run <slug> [--from stage] [--to stage] [--force] [--music ambient\|pulse] [--accept-review-shortfall] [--polish]` | essay: lint, then narrate → score beside capture, then build, then verify beside thumbnail, then describe once verify passes (other stages wait only for what they read); after any failure no stage starts; voice: clean → align → plan → meaning → lint → capture → build → verify → describe |
+| `Tools/Run.ts --run <slug> [--picture page\|concept] [--from stage] [--to stage] [--force] [--music ambient\|pulse] [--accept-review-shortfall] [--polish]` | essay: lint, then narrate → score beside capture, then build, then verify beside thumbnail, then describe once verify passes (other stages wait only for what they read); after any failure no stage starts; voice, concept picture (default): clean → align with map beside them → storyboard → scenes → lint → build → verify → eval → describe; voice, page picture: clean → align → plan → meaning → lint → capture → build → verify → eval → describe; every stage's seconds go to `Out/timings.json` |
+| `Tools/Storyboard.ts` (library; run by `Meaning.ts --step storyboard`) | the concept storyboard: draft prompt, `validateStoryboard` (covers tile the narration, cues spoken in order in their beat, carries in the map, no post sentence on screen), the two-judge review (median ≥ 4 of 5, no critical), hand-written detection and provenance, `Meaning/Direction.rendered.json` for the critique |
+| `Tools/AuthorScenes.ts --run <slug> [--beats a,b] [--force] [--concurrency 8]` | the `scenes` stage: one model call per scene beat, all at once, each candidate linted and retried with its lint output (at most twice), previewed, then kept as `Scenes/<id>.scene.ts` and recorded in `Scenes/manifest.json`; exit 0 all pass, 1 names each failed beat with its last lint report, 2 usage |
+| `Tools/SceneCheck.ts lint\|preview --run <slug> --beat <id> [--file <path>] [--at 0.5,2] [--guides]` | a scene's static and runtime lint (`Scenes/lint/<id>.json`), and preview frames exactly as the render shows them (`Scenes/preview/<id>/`) |
+| `Tools/Transcribe.ts <file.wav> --out <dir> [--words] [--quality fast\|accurate]` | the one speech-to-text path (Align on recordings, Clean, Verify): mlx_whisper on the GPU first, CPU whisper only as the fallback, cached by the wav's sha |
+| `Tools/Timings.ts --run <slug> [--json]` | where a run's minutes went: `Out/timings.json`, each stage's seconds and the wall time against the 600 s budget |
 
 ## Data & Config
 
 Everything personal lives in the user zone. First-time setup is [Setup.md](Setup.md), and `bun skills/VideoEssay/Tools/Setup.ts --check` reports what is still missing. With no config file every tool stops and names Setup.md.
 
-- `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/VideoEssay/Config.json`: `fonts` (a missing face is an error, never a fallback), `fontFamilies`, `avatar`, `runsRoot`, `blogBaseUrl`, `possessive`, `presenter`, `narrators.da`, `colors`, `badge`, `disclaimer` (the disclaimer card's text per narrator; required for clone runs), `skipParagraphs` and `styleFile`; each field's meaning and default is in the Setup.md field table, the face roles and colour keys in Setup.md § Faces and colours. Relative paths resolve against the config dir. Never change `narrators.da.label` for one run; pass `--label` at ingest instead.
+- `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/VideoEssay/Config.json`: `fonts` (a missing face is an error, never a fallback), `fontFamilies`, `avatar`, `runsRoot`, `blogBaseUrl`, `possessive`, `presenter`, `narrators.da`, `colors`, `badge`, `disclaimer` (the disclaimer lower-third's text per narrator; required for clone runs), `skipParagraphs` and `styleFile`; each field's meaning and default is in the Setup.md field table, the face roles and colour keys in Setup.md § Faces and colours. Relative paths resolve against the config dir. Never change `narrators.da.label` for one run; pass `--label` at ingest instead.
 - `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/VideoEssay/public/`: created by `Setup.ts` and linked from `Tools/public`. It holds the avatar cut-out and staged runs, never the skill tree.
 - Voices: narration is synthesized on ElevenLabs (`LIFEOS/TOOLS/ElevenTTS.ts`, eleven_v4). The DA reads with its one voice, `LIFEOS_CONFIG.toml` `[da.voices.main]`: its `voice_id` names the ElevenLabs voice (no separate presenter voice). The author's clone uses `[principal.voice]` plus one env id, `ELEVENLABS_PRINCIPAL_VOICE_ID`, the clone's voice id. Key: `ELEVENLABS_API_KEY`. v4 ignores speed, so none is sent and no chunk is stretched afterward; a voice's configured pace direction (`[da.voices.*]` and `[principal.voice]` `pace`) is performed by v4 through ElevenTTS. Setup.md § `LIFEOS_CONFIG.toml` and § Accounts and secrets have the details.
 - Names: the badge label defaults to the first word of `principal.name` and the reader to the DA display name, both from `LIFEOS_CONFIG.toml`. A DA-read badge shows `READ BY <READER> · <POSSESSIVE> AI` (`THEIR AI` unless Config.json `possessive` says otherwise); a post the DA wrote itself (`--label <DA NAME>` at ingest) reads `WRITTEN AND READ BY <READER>`. Neither ever carries a voice-vendor logo or a clone credit.
@@ -73,7 +78,7 @@ Everything personal lives in the user zone. First-time setup is [Setup.md](Setup
 
 Before the critique, every render passes the Assay video eval set (`video-eval`, `skills/Assay/Tools/VideoEval.ts`) in `Run.ts`'s `eval` stage, as each intent's `## Evals` section declares it; a blocking result fails the run.
 
-Nothing this skill produces reaches the user as a first draft. The artifact goes through `Skill("ArtDirection")`: a direction council before new or large work, then the cross-vendor critique panel (`skills/ArtDirection/Tools/Critique.ts`) scores it against the rubric and names defects (for a run with a `Meaning/Direction.rendered.json`, pass `--direction <run>/Meaning/Direction.rendered.json` so each beat is also judged against its own rationale), then this skill iterates on those defects until the bar or reports the shortfall. Record the user's verdict with `skills/ArtDirection/Tools/Calibrate.ts`.
+Nothing this skill produces reaches the user as a first draft: it goes through the quality loop, which is `Skill("ArtDirection")`'s, and this skill iterates on the defects it names. For a run with a `Meaning/Direction.rendered.json`, pass `--direction <run>/Meaning/Direction.rendered.json` to `Critique.ts` so each beat is also judged against its own rationale.
 
 Hand-over is `skills/ArtDirection/Tools/Deliver.ts`. It refuses without a passing critique of those exact bytes and a passing Proof receipt (`skills/Assay/Tools/Proof.ts run --artifact <file>`), and it writes the delivery receipt the gate reads. Critique `Out/essay.mp4` with `--out <run>` so `Critique.json` sits one level above it, then run `Deliver.ts --artifact <run>/Out/essay.mp4 --critique <run>/Critique.json --to ~/Downloads/<slug>/`. The thumbnail ships as the ≤ 2 MB q85 JPEG (`Intents/Produce.md`), critiqued and delivered the same way.
 
@@ -82,6 +87,7 @@ Hand-over is `skills/ArtDirection/Tools/Deliver.ts`. It refuses without a passin
 
 These change what a run does. Failures the tools already handle are documented at their fix sites in `Tools/` (the `Capture.ts` header, `Ingest.ts`, `Clean.ts`, `Narrate.ts`, `Build.ts`, `Page.ts`, `Verify.ts`); read those when debugging that tool.
 
+- **Hand-written storyboards and scenes win.** A `Meaning/Storyboard.json` with no `storyboard.provenance.json` (or edited since) is never drafted over or reviewed, and a `Scenes/<id>.scene.ts` with no manifest entry (or edited since) is never overwritten; both are still validated or linted every run, and a failing one stops the run. To let the pipeline draft or author again, delete the file.
 - **`Tools/public` must be the symlink into the USER store, never a real directory.** A stray empty `public/` dir (left behind by moving the store, for one) makes every Build and Setup fail on the `publicDir` invariant; delete it and let `Setup.ts` recreate the link.
 - **HyperFrames `check` fails on text layered under a chapter card (`content_overlap`) unless both card text blocks carry `data-layout-allow-overlap`; the attribute is not inherited.**
 - **Narration's word timings come from ElevenLabs' timestamped speech (`ElevenTTS.ts`) on the model `TTS_MODEL` names (`CROSS_VENDOR.elevenVoice`).** Do not switch `TTS_MODEL` without re-probing that the new model still returns word timings; captions and beat timing depend on them.

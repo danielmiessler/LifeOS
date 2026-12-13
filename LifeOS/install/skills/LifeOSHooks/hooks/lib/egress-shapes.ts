@@ -1,5 +1,5 @@
 /**
- * @version 1.0.3.5
+ * @version 1.0.3.6
  * egress-shapes.ts — the secret-VALUE shapes and sensitive-path rules, alone.
  *
  * PURE: no imports, no I/O. Extracted from egress-class-core.ts on 2026-09-05 (that file and
@@ -18,30 +18,33 @@ export type EgressDataClass = "RESTRICTED" | "CONFIDENTIAL" | "INTERNAL" | "PUBL
  * (public-deny-list.ts compiles this list to git ERE) all read it. A family that one scanner
  * refuses and another passes is the bug class this closes (LOSIntegrity 2026-10-13, ranks 3-4).
  * Add a new family HERE, never to a consumer's own list. */
+// A leading `\b` cannot match after a literal backslash escape (`\n`, `\t`), so a token right after one was
+// missed (GHSA-jh3h-j8vm-cwx4, @Raazgar). Each such shape starts with a negative lookbehind that also allows
+// that start; public-deny-list.ts drops a negative lookbehind whole, as it drops `\b`, so the git ERE is unchanged.
 export const SECRET_VALUE_SHAPES: readonly RegExp[] = [
   /sk-or-v1-[A-Za-z0-9]{16,}/,            // OpenRouter
-  /\bcsk-[A-Za-z0-9]{16,}/,               // Cerebras
-  /\bsk-(?:ant-|proj-|live-)?[A-Za-z0-9_-]{20,}/, // OpenAI / Anthropic-style (includes sk-ant-api03-…, sk-proj-…, sk-live-…, sk-…)
-  /\bghp_[A-Za-z0-9]{20,}/,               // GitHub PAT
-  /\bglpat-[A-Za-z0-9_-]{16,}/,           // GitLab PAT
-  /\bAKIA[0-9A-Z]{16}\b/,                 // AWS access key id
-  /\bxox[baprs]-[A-Za-z0-9-]{10,}/,       // Slack
+  /(?<![A-Za-z0-9_](?<!\\[nrtfvb]))csk-[A-Za-z0-9]{16,}/,               // Cerebras
+  /(?<![A-Za-z0-9_](?<!\\[nrtfvb]))sk-(?:ant-|proj-|live-)?[A-Za-z0-9_-]{20,}/, // OpenAI / Anthropic-style (includes sk-ant-api03-…, sk-proj-…, sk-live-…, sk-…)
+  /(?<![A-Za-z0-9_](?<!\\[nrtfvb]))ghp_[A-Za-z0-9]{20,}/,               // GitHub PAT
+  /(?<![A-Za-z0-9_](?<!\\[nrtfvb]))glpat-[A-Za-z0-9_-]{16,}/,           // GitLab PAT
+  /(?<![A-Za-z0-9_](?<!\\[nrtfvb]))AKIA[0-9A-Z]{16}\b/,                 // AWS access key id
+  /(?<![A-Za-z0-9_](?<!\\[nrtfvb]))xox[baprs]-[A-Za-z0-9-]{10,}/,       // Slack
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,   // PEM private keys
-  /\bAIza[0-9A-Za-z_-]{30,}/,             // Google API key
+  /(?<![A-Za-z0-9_](?<!\\[nrtfvb]))AIza[0-9A-Za-z_-]{30,}/,             // Google API key
   /Bearer\s+[A-Za-z0-9._~+\/=-]{24,}/,    // bearer tokens, the whole token68 alphabet (public issue #2861, @tbouquet)
   // Folded in from the redaction-only list on 2026-10-13: each is a live credential, so each refuses as well as redacts.
-  /\bgithub_pat_[A-Za-z0-9_]{20,}/,                                 // GitHub fine-grained PAT
-  /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/,  // JWT
+  /(?<![A-Za-z0-9_](?<!\\[nrtfvb]))github_pat_[A-Za-z0-9_]{20,}/,                                 // GitHub fine-grained PAT
+  /(?<![A-Za-z0-9_](?<!\\[nrtfvb]))eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/,  // JWT
   // Telegram bot token, bare or inside api.telegram.org/bot<token>/ (the colon
   // split it past SECRET_ASSIGNMENT). GHSA-8qfr-7fpx-68x9, @godagoo
   /(?<!\d)\d{8,10}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])/,
   // URL userinfo `scheme://user:pass@host`; an `@` must follow, so `http://host:8080/` is untouched. GHSA-8qfr-7fpx-68x9 class follow-up, @godagoo
   /(?<=[A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s:@\/]*:[^\s@\/]+(?=@)/,
   // 2026-09-30 (Proof safety scan): the modern token families.
-  /\bgh[opsu]_[A-Za-z0-9]{36}/,                                    // GitHub token (oauth, PAT, server-to-server, user-to-server), fixed 36
-  /\bnpm_[A-Za-z0-9]{36}/,                                         // npm access token
-  /\b[sr]k_live_[A-Za-z0-9]{24,}/,                                  // Stripe live secret / restricted key
-  /\bxoxe(?:\.xox[bp])?-[A-Za-z0-9-]{10,}/,                         // Slack config / rotation token (xoxe-, xoxe.xoxp-)
+  /(?<![A-Za-z0-9_](?<!\\[nrtfvb]))gh[opsu]_[A-Za-z0-9]{36}/,                                    // GitHub token (oauth, PAT, server-to-server, user-to-server), fixed 36
+  /(?<![A-Za-z0-9_](?<!\\[nrtfvb]))npm_[A-Za-z0-9]{36}/,                                         // npm access token
+  /(?<![A-Za-z0-9_](?<!\\[nrtfvb]))[sr]k_live_[A-Za-z0-9]{24,}/,                                  // Stripe live secret / restricted key
+  /(?<![A-Za-z0-9_](?<!\\[nrtfvb]))xoxe(?:\.xox[bp])?-[A-Za-z0-9-]{10,}/,                         // Slack config / rotation token (xoxe-, xoxe.xoxp-)
   // AWS secret access key: 40 base64 chars, matched ONLY directly after an aws secret label (a bare 40-char run is far too
   // common to be a shape). The lookbehind keeps the label out of the match, so redaction leaves the label and replaces the value.
   /(?<=(?:aws[_ -]?secret[_ -]?(?:access[_ -]?)?key|secret[_ -]?access[_ -]?key)["']?\s*[:=]\s*["']?)[A-Za-z0-9\/+=]{40}(?![A-Za-z0-9\/+=])/i,

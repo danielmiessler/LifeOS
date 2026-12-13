@@ -2,7 +2,7 @@
 name: ReadIt
 metadata:
   short-description: "Read articles, files, pasted text, or the last answer aloud in the DA voice; pause, resume, or stop. Use the Explain skill's Teach intent for interactive spoken lessons."
-version: 1.0.0.13
+version: 1.0.0.14
 evals:
   manual:
     reason: "spoken delivery must be heard for pacing, intelligibility, and whether the requested content was read"
@@ -44,7 +44,7 @@ bun ~/.claude/skills/ReadIt/Tools/ReadIt.ts stop | pause | resume | status
 - Voice: `LIFEOS_CONFIG.toml` `[da.voices.reader]` when it exists, else `[da.voices.main]`. `--voice <name>` picks any `[da.voices.<name>]` profile; `--voice principal` uses the voice id in `ELEVENLABS_PRINCIPAL_VOICE_ID`. Speech goes through `LIFEOS/TOOLS/ElevenTTS.ts` (ElevenLabs, eleven_v4).
 - Key: `ELEVENLABS_API_KEY` in the env file. Never printed, never in a URL.
 - Pronunciations: `LIFEOS/USER/PRINCIPAL/PRONUNCIATIONS.json`, through the one LifeOS pass (`LIFEOS/TOOLS/Pronounce.ts`) that ElevenTTS runs on every chunk, homographs like "live" included.
-- Audio and state: `~/Library/Caches/LifeOS/ReadIt/<run>/` (tmpdir on other platforms). Playback is macOS `afplay`.
+- Audio and state: `~/Library/Caches/LifeOS/ReadIt/<run>/` (`$XDG_CACHE_HOME/lifeos-readit` on other platforms). Playback is macOS `afplay`, or `ffplay` on Windows (ffmpeg on the PATH; pause is not available there). Other platforms refuse `read`.
 - A headless channel (`LIFEOS_NOTIFICATION_CHANNEL=headless`, or no terminal identity) prints `skipped: headless` and exits 0. Scheduled jobs never speak.
 
 ## Data & Config

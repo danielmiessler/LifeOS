@@ -45,11 +45,12 @@ export function contiguousRects(rects: readonly SentenceRect[]): SentenceRect[] 
 /** The page's fixed placement for reading: its scale, the screen x of page x 0, and the clip in image pixels. */
 export interface ReadLayout { scale: number; offsetX: number; viewportPage: number; clip: Rect }
 
-/** The post column in image pixels: the union of every narrated sentence's lines. */
+/** The post column in image pixels: the union of every placed narrated sentence's lines (an unplaced one has none). */
 export function postColumn(post: ReadPost): { left: number; right: number; top: number; bottom: number; body: number } {
   let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
   const heights: number[] = [];
   for (const s of post.sentences) {
+    if (!s.rects.length) continue;
     const b = sentenceBounds(s);
     left = Math.min(left, b.left); right = Math.max(right, b.right); top = Math.min(top, b.top); bottom = Math.max(bottom, b.bottom);
     for (const r of s.rects) heights.push(r.h);

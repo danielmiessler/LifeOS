@@ -132,7 +132,16 @@ export default function TodayPage() {
     }
   };
   // A recommendation marked done is dismissed in Prioritize, the store that owns it; the band drops it at once (ISC-1395).
-  const doneItem = async (item: { key: string; text: string }) => {
+  const doneItem = async (item: { key: string; text: string }, action: "done" | "delete" = "done") => {
+    // A to-do on Line of sight (ISC-1488) closes its follow-up, the same as its row on the To do card, and leaves the band.
+    if (item.key.startsWith("todo:")) {
+      await closeTodo(item.key.slice(5), action);
+      queryClient.setQueryData<TodayPayload>(apiKey("/api/today"), (d) => {
+        if (!d?.horizons || d.todos?.items.some((i) => "todo:" + i.key === item.key)) return d;
+        return { ...d, horizons: { ...d.horizons, today: d.horizons.today.filter((x) => x.key !== item.key) } };
+      });
+      return;
+    }
     try {
       await apiSend("/api/prioritize/dismiss", "POST", { id: item.key.slice(4), title: item.text });
       queryClient.setQueryData<TodayPayload>(apiKey("/api/today"), (d) => {

@@ -2,7 +2,7 @@
 last_updated: 2026-11-04T19:00:00Z
 last_updated_by: da
 convention: lifeos-freshness-v1
-version: 1.0.5.0
+version: 1.0.5.1
 ---
 
 # Atlas — the map of the estate
@@ -25,7 +25,7 @@ Modeled on CNCF Cartography's design (sync-and-expire collectors, per-source obs
 | Event hints | `~/.local/state/lifeos/atlas/events.jsonl` |
 | Hint hook | `hooks/AtlasEventCapture.hook.ts` (PostToolUse: Bash, Write, Edit, MultiEdit) |
 | Background service | `com.lifeos.atlas` — launchd (macOS, 15-min tick + WatchPaths on events file) or a systemd --user timer plus a path unit on the events file (Linux, 15-min `OnUnitActiveSec`; the path unit is the WatchPaths equivalent and fires `census estate tick` as soon as `events.jsonl` changes); installed by `LIFEOS/CENSUS/estate/InstallAtlas.ts` |
-| Pulse | module `PULSE/modules/atlas.ts` → `GET /api/atlas`, `GET/POST /api/atlas/insights` → page `/atlas` (tier1 nav): the 3D estate Map + Insights + Browse + Gaps + Models tabs |
+| Pulse | module `PULSE/modules/atlas.ts` → `GET /api/atlas`, `GET /api/atlas/insights`, `POST /api/atlas/insights/regenerate` → page `/atlas` (tier1 nav): the 3D estate Map + Insights + Browse + Gaps + Models tabs |
 | Insights cache | `MEMORY/STATE/atlas-insights.json` (Inference narrative, keyed by metric content hash) |
 
 ## Architecture

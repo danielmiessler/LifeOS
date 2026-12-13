@@ -1,5 +1,5 @@
 /**
- * @version 1.0.3.9
+ * @version 1.0.3.10
  * notification-channel.ts — Channel isolation for desktop VoiceServer.
  *
  * The Pulse VoiceServer at localhost:31337/notify is the DESKTOP voice channel.
@@ -48,10 +48,9 @@ const INTERACTIVE_FRONT_DOOR_BUNDLES = new Set([
   'com.t3tools.t3code',
 ]);
 
-export function getNotificationChannel(): NotificationChannel {
-  const raw = process.env.LIFEOS_NOTIFICATION_CHANNEL;
+export function getNotificationChannel(env: Record<string, string | undefined> = process.env): NotificationChannel {
+  const raw = env.LIFEOS_NOTIFICATION_CHANNEL;
   if (raw && raw.length > 0) return raw as NotificationChannel;
-  const env = process.env;
   if (env.TERM || env.TERM_PROGRAM || env.KITTY_WINDOW_ID || env.SSH_TTY) return 'desktop';
   // public PR #2105, @pai-scaffolde: the Claude desktop app sets no TERM-family var, only this
   if (env.CLAUDE_CODE_ENTRYPOINT === 'claude-desktop') return 'desktop';

@@ -22,6 +22,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { join } from 'node:path';
 import { getClaudeDir, lifeosPath } from '../Paths'; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { invariant } from '../Invariant';
+import { ledgeredFetch } from '../lib/YouTubeQuota';
 
 export const PINNED_OAUTH_EXCHANGE_URI = 'https://oauth2.googleapis.com/token';
 /** Token URIs a Google Desktop client JSON legitimately carries. */
@@ -160,7 +161,7 @@ async function main(): Promise<void> {
         }
 
         // Verify: whose channel is this, and do we hold the upload scope?
-        const chResp = await fetch('https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true', {
+        const chResp = await ledgeredFetch('YouTubeAuth', 'oauth')('https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true', {
           headers: { Authorization: `Bearer ${tok.access_token}` },
           signal: AbortSignal.timeout(30000),
         });

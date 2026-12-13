@@ -4,6 +4,7 @@ import { resolve, join, relative, extname } from "node:path";
 import { homedir } from "node:os";
 import { parseFrontmatter } from "../lib/frontmatter";
 import { MODULE_DEFAULTS, LEGACY_SECTION_KEYS } from "../lib/modules";
+import { getClaudeDir } from "../../TOOLS/Paths";
 
 const args = process.argv.slice(2);
 const stagingArg = args.find((a) => !a.startsWith("--"));
@@ -59,7 +60,7 @@ function loadProhibitedStrings(): string[] {
   const candidates = [
     process.env.LIFEOS_RELEASE_AUDIT_STRINGS,
     join(homedir(), ".config/LIFEOS/USER/CONFIG/release-audit-strings.json"),
-    join(homedir(), ".claude/LIFEOS/USER/CONFIG/release-audit-strings.json"),
+    join(getClaudeDir(), "LIFEOS/USER/CONFIG/release-audit-strings.json"),
   ].filter(Boolean) as string[];
   for (const p of candidates) {
     try {

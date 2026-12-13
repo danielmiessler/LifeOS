@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.2.11
+ * @version 1.0.2.12
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -30,6 +30,7 @@ import * as path from "path";
 import * as os from "os";
 import { homedir } from "node:os";
 import { getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { toLf } from "./lib/Eol"; // public issue #3246, @chris-wickes
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
 for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -115,6 +116,7 @@ function listISAFiles(workDir: string): string[] {
 // ============================================================================
 
 function parseFrontmatter(content: string): ISAFrontmatter {
+  content = toLf(content);
   if (!content.startsWith("---\n")) {
     return {};
   }

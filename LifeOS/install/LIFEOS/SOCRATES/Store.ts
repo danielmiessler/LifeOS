@@ -33,9 +33,10 @@ import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { invariant } from "../TOOLS/Invariant";
 import { readJsonl, writeJsonAtomic } from "../TOOLS/TextStore";
+import { getClaudeDir } from "../TOOLS/Paths";
 export { readJsonl };
 
-const CLAUDE = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+const CLAUDE = getClaudeDir();
 export const SOCRATES_DIR = process.env.SOCRATES_DIR ?? join(homedir(), ".local/state/lifeos/socrates");
 export const FINDINGS_PATH = process.env.SOCRATES_FINDINGS ?? join(CLAUDE, "LIFEOS/USER/SOCRATES/findings.jsonl");
 export const SNAPSHOT_PATH = join(SOCRATES_DIR, "snapshot.json");

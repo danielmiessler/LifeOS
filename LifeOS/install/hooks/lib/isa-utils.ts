@@ -1,5 +1,5 @@
 /**
- * @version 1.0.7.17
+ * @version 1.0.7.18
  */
 // isa-utils.ts -- Shared ISA functions for hooks
 //
@@ -24,7 +24,9 @@ import { writeFileSync, readFileSync, readdirSync, realpathSync, statSync, exist
 import { join, basename, dirname, resolve, type PlatformPath } from 'path';
 import { createHash } from 'crypto';
 import { parseIsaClaimsText, isaBody, claimText, stripBulletPrefix, BRIDGE_HEADING_RE, claimsProgressText } from '../../LIFEOS/TOOLS/lib/IsaClaims';
+import { CRITERIA_HEADING_RE } from '../../LIFEOS/TOOLS/lib/IsaSections';
 import { invariant } from '../../LIFEOS/TOOLS/Invariant';
+import { uniKey } from '../../LIFEOS/TOOLS/lib/UnicodeKey'; // public discussion #3107
 import { lifeosPath, liveTreePath } from './paths';
 import { nativePath, rootRelativeKey } from './portable-path';
 import { appendWorkEvents, diffRegistry, foldToSnapshot, readLiveRegistry, workEventsPath } from './work-events';
@@ -225,8 +227,9 @@ export function writeFrontmatterField(content: string, field: string, value: str
 // runs to the next H2); legacy ISAs keep a `## Claims`/`## Criteria` section
 // that sorts before their `## Features` pointer table, so they are unaffected —
 // and a legacy pointer table has no `- [ ]` lines to mis-parse regardless.
-export const CRITERIA_HEADING_RE =
-  /^(?:##\s+(?:ISC\s+)?Criteria\b[^\n]*|##\s+Claims\b[^\n]*|##\s+IDEAL\s+STATE\s+CRITERIA\b[^\n]*|###\s+Criteria\b[^\n]*|##\s+Features\b[^\n]*)$/im;
+// The regex is generated from SECTION_ALIASES in LIFEOS/TOOLS/lib/IsaSections, the one list of section names, and
+// imported here rather than copied by hand (public discussion #3087, @drpaulobernardy).
+export { CRITERIA_HEADING_RE };
 
 // Canonical heading the template emits and migrations target.
 // Short, unambiguous, what most live ISAs already use.
@@ -1425,8 +1428,13 @@ export function updateSessionNameInWorkJson(sessionUUID: string, sessionName: st
  * `isa` pointer everywhere. The legacy `currentMode` param is accepted and
  * ignored so callers didn't need a lockstep change.
  */
+// Harness-injected turns (a subagent hand-back, a task notification) are not the principal's task: a row created
+// on one would show the injected text as its title (public issue #3195).
+const HARNESS_TASK_RE = /^\s*(?:\[Subagent hand-back\]|<task-notification>|<system-reminder>)/i;
+
 export function upsertSession(sessionUUID: string, sessionName: string, task: string, mode: 'native' | 'starting' = 'native', _currentMode?: 'minimal' | 'native' | 'algorithm'): void {
   try {
+    if (HARNESS_TASK_RE.test(task)) task = '';
     const registry = readRegistry();
     const timestamp = new Date().toISOString();
 
@@ -1484,11 +1492,7 @@ export function upsertSession(sessionUUID: string, sessionName: string, task: st
         const now = new Date();
         const pad = (n: number) => n.toString().padStart(2, '0');
         const datePrefix = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}00`;
-        const taskSlug = (task || sessionName || 'session')
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, '-')
-          .replace(/^-|-$/g, '')
-          .slice(0, 40);
+        const taskSlug = uniKey(task || sessionName || 'session', { max: 40, fallback: '' }); // non-Latin tasks keep a hash so same-minute sessions get distinct rows
         slug = `${datePrefix}_${taskSlug}`;
       }
 

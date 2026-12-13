@@ -2,7 +2,7 @@
 name: Broadcast
 metadata:
   short-description: "Publish to X, LinkedIn, Bluesky, Instagram, X Articles, and Omny podcasts from one CLI; copy is written elsewhere first."
-version: 1.0.7.12
+version: 1.0.7.13
 evals:
   deterministic:
     - command: 'bun "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/skills/Broadcast/src/index.ts" post --content "**Testing** my Broadcast setup" --platforms twitter --dry-run'

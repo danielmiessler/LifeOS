@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.1.8
+ * @version 1.0.1.9
  * ProseInCode — fails on doctrine prose living inside source comments.
  *
  * BLE exempts `.ts`, which is right for code and wrong for the essays that collect above it:
@@ -27,6 +27,7 @@
 import { readFileSync, existsSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { isOutOfScope } from "./lib/CheckScope";
 
 const ROOT = getClaudeDir();
 const DEFAULT_SCAN = ["hooks", "LIFEOS/TOOLS", "LIFEOS/ATLAS", "LIFEOS/PULSE/modules", "skills"];
@@ -106,7 +107,7 @@ function walk(dir: string, acc: string[] = []): string[] {
     const p = join(dir, e);
     let st;
     try { st = statSync(p); } catch { continue; } // dangling symlink — not this tool's problem
-    if (st.isDirectory()) walk(p, acc);
+    if (st.isDirectory()) { if (!isOutOfScope(relative(ROOT, p))) walk(p, acc); } // the shared /ic scope list (public issue #3298)
     else if (/\.tsx?$/.test(e) && !/\.(test|spec)\.tsx?$/.test(e)) acc.push(p);
   }
   return acc;

@@ -15,12 +15,13 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { claudeDirFor } from "../../TOOLS/Paths";
 
 const MODULE_NAME = "vera";
 /** Resolved at use, so a test or an install that moves its data directory points the module elsewhere by environment. */
 const snapshotPath = (): string => process.env.VERA_DATA_DIR
   ? join(process.env.VERA_DATA_DIR, "pulse-snapshot.json")
-  : join(process.env.HOME || homedir(), ".claude/LIFEOS/USER/VERA/pulse-snapshot.json");
+  : join(claudeDirFor(process.env, process.env.HOME || homedir()), "LIFEOS/USER/VERA/pulse-snapshot.json");
 
 /** Ledger changes are event-driven, not scheduled — stale after 7 days. */
 const STALE_MS = 7 * 24 * 3600_000;

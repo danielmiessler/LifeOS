@@ -1,5 +1,5 @@
 /**
- * @version 4.0.4.8
+ * @version 4.0.6.1
  * texting-guard-core.ts — pure decision logic for TextingGuard.hook.ts (Relay, the LifeOS text interface).
  *
  * 4.4.0 (injection-defense-one-system ISC-18, Relay ISA F39): the injection-shape tripwire, the list of message
@@ -68,7 +68,7 @@
  * Nothing personal lives here: numbers, mailboxes and the countersign hash come from the bridge's 0600 config.
  */
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, createPublicKey, verify as verifySignature } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -88,6 +88,8 @@ export interface GuardConfig {
    *  code, every SENSITIVE shape and any step the guard cannot read are held in every scope. There is no wider scope:
    *  a step the guard cannot read is one where its other checks did not run, so nothing can vouch for it. */
   scope?: "narrow";
+  /** Relay F54 ISC-1372: false on a spoken app turn, where a send to Ring 1 is held for the phone's card like any other. */
+  trustedSends?: false;
   /** Relay F52 (ISC-541): the held line shown to him is a plain sentence built here, never the command. */
   plainHolds?: boolean;
   /** Tex F53: the session's reply goes through the reply tool, which does nothing itself; absent, it is held like any tool. */
@@ -131,6 +133,46 @@ export interface Decision {
   scripts?: ScriptFile[];
   /** Relay F52: every reason this call is held for, set only when a scope or plain held lines are configured */
   reasons?: string[];
+}
+
+/** Relay F54 ISC-1372: a turn spoken through the {{DA_NAME}} app runs with no scope and no trusted sends, so every ask-first
+ *  class, a Ring 1 send included, is held for the card on the phone: anyone near the phone can speak, so no standing
+ *  approval that rests on his typed text covers a spoken turn. The bridge sets the lane in that turn's spawn env. */
+export function laneConfig(cfg: GuardConfig, lane: string | undefined): GuardConfig {
+  return lane === "app" ? { ...cfg, scope: undefined, trustedSends: false } : cfg;
+}
+
+/** Relay F54 ISC-1368: how long the guard waits for his answer on the phone before the held action is refused. */
+export const APP_CARD_WAIT_MS = 120_000;
+/** Relay F54: a call id the Worker's talk door issues (talk-auth.ts TALK_CALL_ID) and a hold id this guard mints. */
+export const APP_CALL_ID = /^KV[0-9a-f]{32}$/;
+export const APP_HOLD_ID = /^[0-9a-f]{32}$/;
+/** The card's heading: the guard's plain sentence without its lock mark and its text-line question. */
+export function cardTitle(plain: string | undefined): string {
+  const t = (plain ?? "").replace(/^🔒\s*/, "").replace(/\s*👍[^]*$/, "").replace(/\s+/g, " ").trim();
+  return t || "{{DA_NAME}} needs your OK to do this.";
+}
+/** Relay F54 ISC-1367: the hash of what the card showed, and the exact string the approval key signs (the phone app's approval protocol, § Approve). */
+export function cardHash(title: string, text: string): string { return createHash("sha256").update(`${title}\n\n${text}`, "utf8").digest("hex"); }
+export function approvalMessage(call: string, hold: string, hash: string, time: number): string { return `approve:v1:${call}:${hold}:${hash}:${time}`; }
+
+export type CardCheck = { ok: true } | { ok: false; why: "pin" | "shape" | "declined" | "late" | "signature" };
+/** Relay F54 ISC-1367, ISC-1368: his answer to one card, checked here and nowhere else. Only a signature by the approval
+ *  key pinned at pairing, over this call, this hold and the hash of exactly what was shown, made inside the wait,
+ *  approves. Anything else, a missing pin included, refuses. */
+export function checkCardAnswer(answer: unknown, c: { call: string; hold: string; title: string; text: string; heldAt: number; now: number; /** the Mac's own end of the wait */ deadline?: number; approveKey: unknown }): CardCheck {
+  const pub = typeof c.approveKey === "string" && c.approveKey.length <= 128 ? Buffer.from(c.approveKey, "base64") : null;
+  if (!pub || pub.length !== 65 || pub[0] !== 4) return { ok: false, why: "pin" };
+  const a = (answer && typeof answer === "object" ? answer : {}) as Record<string, unknown>;
+  if (a.hold !== c.hold || !APP_CALL_ID.test(c.call) || !APP_HOLD_ID.test(c.hold)) return { ok: false, why: "shape" };
+  if (a.decision === "decline") return { ok: false, why: "declined" };
+  if (a.decision !== "approve" || typeof a.time !== "number" || !Number.isSafeInteger(a.time) || typeof a.sig !== "string" || a.sig.length > 200) return { ok: false, why: "shape" };
+  if (a.time < c.heldAt - 5_000 || a.time > c.now + 60_000 || c.now - c.heldAt > APP_CARD_WAIT_MS + 10_000 || (typeof c.deadline === "number" && c.now >= c.deadline)) return { ok: false, why: "late" };
+  try {
+    const key = createPublicKey({ key: { kty: "EC", crv: "P-256", x: pub.subarray(1, 33).toString("base64url"), y: pub.subarray(33, 65).toString("base64url") }, format: "jwk" });
+    const msg = Buffer.from(approvalMessage(c.call, c.hold, cardHash(c.title, c.text), a.time), "utf8");
+    return verifySignature("sha256", msg, key, Buffer.from(a.sig, "base64")) ? { ok: true } : { ok: false, why: "signature" };
+  } catch { return { ok: false, why: "signature" }; }
 }
 
 export const DEFAULT_CONFIG: GuardConfig = {
@@ -3314,7 +3356,7 @@ export function decide(args: {
     const ownOnly = eg.ok && ownRecipientsOnly(command, cfg);
     // A message to the principal's own channels just goes, and so does a Relay text to Ring 1 or a group (send.ts
     // checks the group's members live, ISC-433); anything to anyone else asks, like the terminal (P11).
-    if (!ownOnly && !sj?.hold && trustedRelaySend(command, cfg)) return { allow: true, reason: "trusted:send" };
+    if (!ownOnly && !sj?.hold && cfg.trustedSends !== false && trustedRelaySend(command, cfg)) return { allow: true, reason: "trusted:send" };
     // F52 ISC-539: an email whose every recipient is the principal or a Ring 1 address goes, like a Ring 1 text.
     if (!ownOnly && cfg.scope && !sj?.hold && !sj?.unbound && !code && ringMailOnly(command, cfg)) return { allow: true, reason: "trusted:mail", ...bound };
     if (!ownOnly) return held("send", MSG.CONFIRM_SEND);

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.8.2
+ * @version 1.0.8.3
  * ReferenceCheck.ts — Full-surface reference validator for the LifeOS system.
  *
  * Walks every file under ~/.claude (excluding noise dirs), extracts every
@@ -49,6 +49,7 @@ import { execFileSync } from 'child_process';
 import { getClaudeDir, systemTreeDir } from './Paths';
 import { ANY_VERSION_RE, VERSION_SRC, compareVersions } from './Version'; // four-level Major.Minor.Feature.Patch; legacy three-level still reads
 import { checkCitation, findCitations, isRotten, type CitationState } from './lib/CitationCheck';
+import { OUT_OF_SCOPE_DIRS, isOutOfScope } from './lib/CheckScope';
 
 // ── Arg parsing (manual, zero deps) ──
 
@@ -136,6 +137,7 @@ const EXCLUDE_DIR_NAMES = new Set([
 
 // Top-level path segments (relative to CLAUDE_DIR) that are entirely ignored.
 const EXCLUDE_PATH_PREFIXES = [
+  ...OUT_OF_SCOPE_DIRS,        // the shared /ic scope list (lib/CheckScope.ts): installer payload, synced, trash and aside trees (public issue #3298)
   'LIFEOS/MEMORY',
   'LIFEOS/USER/MEMORY',        // post-Phase-G symlink target — MEMORY moved into the user's private USER-data repo (2026-05-22→23)
   'LIFEOS/PULSE/Observability/.next',
@@ -148,9 +150,7 @@ const EXCLUDE_PATH_PREFIXES = [
   'LIFEOS/USER/CACHE',         // regenerable run artifacts (cortex-replay transcripts etc.) — they quote file paths as they stood mid-session, so a later rename makes a cache entry 'broken' when nothing live is (2026-08-19)
   'LIFEOS/USER/CUSTOMIZATIONS/SKILLS',
   'LIFEOS/USER/GAUNTLET/ship',  // archived item sets and runs contain historical paths
-  'skills/LifeOS/install',     // redistribution payload — template sources staged for release, not the live system; their refs resolve on the INSTALLED tree, not here (public issues #1853, @DRAZY; #1732, @umair-a11y)
   'jobs',                      // background-job scratch (harness-owned; holds scratch copies of docs). public PR #2124, @pai-scaffolde
-  'skills/synced',             // claude.ai skill sync Claude Code writes: vendor-owned, rewritten every sync (public issue #2683, @glitchking1337)
   'LIFEOS/WORKFLOWS/v1',       // the v1 cloud fleet's docs (actions/flows/pipelines) consolidated here
   'MEMORY',
   'Projects',
@@ -303,10 +303,8 @@ function isExcludedDir(absPath: string): boolean {
   for (const pref of EXCLUDE_PATH_PREFIXES) {
     if (rel === pref || rel.startsWith(pref + sep)) return true;
   }
-  // The updater's own aside folders at the config root (OverlaySystem.ts): retired install paths moved to
-  // `.retired-<ts>/` and backed-up files in `.lifeos-overlay-backups/`. Snapshots, not the live system
-  // (public issue #2683, @glitchking1337).
-  if (!rel.includes(sep) && (rel.startsWith('.retired-') || rel === '.lifeos-overlay-backups')) return true;
+  // The config-root aside folders the updater and installer leave (`.retired-<ts>/`) come from the shared scope list.
+  if (isOutOfScope(rel)) return true;
   // Private (underscore-prefixed) skills never reach the release payload (the
   // export ships only paths classified public) — their internal references are
   // not a public-release concern. The classification guarantees they

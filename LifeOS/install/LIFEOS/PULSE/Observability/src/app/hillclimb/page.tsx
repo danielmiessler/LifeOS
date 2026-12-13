@@ -8,7 +8,7 @@
  * parts live in HillClimbViews.tsx (F44, ISC-1022).
  */
 import { useMemo, useState } from "react";
-import { Activity, History, Lightbulb, Mountain } from "lucide-react";
+import { Activity, History, Lightbulb, Mountain, Ruler } from "lucide-react";
 import { PageShell, PageHeader, TabBar } from "@/components/ui/chrome";
 import { QuietState } from "@/app/atlas/atlasMarks";
 import { useApi } from "@/lib/api";
@@ -16,8 +16,9 @@ import SampleMark from "@/components/SampleMark";
 import { sampleOf } from "@/lib/samples";
 import { ClimbCard, ClimbGlance, ExperimentsPanel, HillsTab, HistoryGlance, IdeasTab } from "./HillClimbViews";
 import type { Status } from "./hillclimbData";
+import { MEASUREMENT_PATH, MeasurementTab, type MeasurementRead } from "./MeasurementTab";
 
-type Tab = "running" | "hills" | "ideas" | "history";
+type Tab = "running" | "hills" | "ideas" | "history" | "measurement";
 
 export default function HillClimbPage() {
   const q = useApi<Status>("/api/hillclimb", { refetchInterval: 60_000 });
@@ -26,6 +27,8 @@ export default function HillClimbPage() {
   // a compact mark (Pulse ISA F67, ISC-1325).
   const sample = sampleOf(s);
   const [tab, setTab] = useState<Tab>("running");
+  // How much is measured at all (ISC-1484): Assay's own read, fetched only once the tab is open.
+  const m = useApi<MeasurementRead>(tab === "measurement" ? MEASUREMENT_PATH : null, { refetchInterval: 60_000, staleTime: 30_000 });
   const running = useMemo(() => (s?.climbs ?? []).filter((c) => c.status === "open").sort((a, b) => a.idleDays - b.idleDays), [s]);
   const closed = useMemo(() => (s?.climbs ?? []).filter((c) => c.status !== "open"), [s]);
   return (
@@ -46,6 +49,7 @@ export default function HillClimbPage() {
             { id: "hills", label: "Hills", icon: Mountain, hint: s.hills.loading && !s.hills.at ? "…" : s.counts.hills },
             { id: "ideas", label: "Ideas", icon: Lightbulb, hint: s.counts.ideas },
             { id: "history", label: "History", icon: History, hint: closed.length },
+            { id: "measurement", label: "Measurement", icon: Ruler },
           ]} />
           <div className="flex flex-col gap-5 min-w-0">
             {tab === "running" && (running.length === 0
@@ -53,6 +57,7 @@ export default function HillClimbPage() {
               : <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">{running.map((c) => <ClimbCard key={c.id} c={c} sample={sample} />)}</div>)}
             {tab === "hills" && <HillsTab s={s} sample={sample} />}
             {tab === "ideas" && <IdeasTab s={s} sample={sample} />}
+            {tab === "measurement" && <MeasurementTab read={sample ? undefined : m.data} failed={m.isError} />}
             {tab === "history" && (closed.length === 0
               ? <QuietState icon={<History className="w-4 h-4" />} title="No closed climbs" body="A climb lands here once it stops, with how it ended." />
               : <>

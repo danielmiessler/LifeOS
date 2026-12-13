@@ -80,7 +80,7 @@ export function activeSentence(t: number, words: readonly Word[], sentences: rea
 
 export interface Bounds { top: number; bottom: number; left: number; right: number }
 
-/** The union box of a sentence's line rects. A sentence with no rects is a contract violation upstream. */
+/** The union box of a sentence's line rects. An unplaced sentence has none: callers skip it, and passing one here throws. */
 export function sentenceBounds(s: PostSentence): Bounds {
   if (s.rects.length === 0) throw new Error(`sentence ${s.id} has no rects`);
   let top = Infinity, bottom = -Infinity, left = Infinity, right = -Infinity;
@@ -164,7 +164,9 @@ export function inComfort(b: Bounds, y: number, opts: CameraOptions): boolean {
 export function planCamera(events: readonly SentenceEvent[], sentences: readonly PostSentence[], opts: CameraOptions): CameraPlan {
   const byId = new Map(sentences.map((s) => [s.id, s]));
   const lead = opts.lead ?? CAMERA_DEFAULTS.lead;
-  const first = events.length ? byId.get(events[0].id) : undefined;
+  // An unplaced sentence (no rects) never moves the camera: it opens on, and moves for, placed sentences only.
+  const placed = (id: string) => { const s = byId.get(id); return s && s.rects.length ? s : undefined; };
+  const first = events.map((e) => placed(e.id)).find(Boolean);
   const framed = first ? framingFor(sentenceBounds(first), opts) : 0;
   const plan: CameraPlan = { initial: framed, keys: [] };
   let settled = framed;
@@ -180,7 +182,7 @@ export function planCamera(events: readonly SentenceEvent[], sentences: readonly
     }
   }
   for (const [i, ev] of events.entries()) {
-    const s = byId.get(ev.id);
+    const s = placed(ev.id);
     if (!s) continue;
     const b = sentenceBounds(s);
     if (inComfort(b, settled, opts)) continue;
@@ -216,8 +218,24 @@ function finite(v: unknown): v is number {
 }
 
 /**
+ * The share of the post's sentences Capture must place on the page. `Capture.ts --verify` and Build hold this one
+ * floor, so a capture the verify passes always builds, and one it fails never does.
+ */
+export const SENTENCE_COVERAGE_MIN = 0.9;
+
+/** A sentence line box Capture could have measured: finite, positive size, wholly inside the page image. */
+export function rectOnPage(b: Record<string, unknown>, pageWidth: number, pageHeight: number): boolean {
+  if (![b.x, b.y, b.w, b.h].every(finite)) return false;
+  const { x, y, w, h } = b as { x: number; y: number; w: number; h: number };
+  return w > 0 && h > 0 && x >= 0 && y >= 0 && x + w <= pageWidth && y + h <= pageHeight;
+}
+
+/**
  * Validate Assets/post.sentences.json (written by Capture) before anything trusts it. Throws with the
  * offending sentence named: a malformed map would otherwise render a video with the wrong line marked.
+ * Every rect must be finite, positive and on the page. A sentence Capture could not find is recorded as
+ * `unplaced: true` with no rects and is read with no highlight; an empty rect list without that mark, or a mark
+ * on a sentence that has rects, is malformed. At least SENTENCE_COVERAGE_MIN of the sentences must be placed.
  */
 export function parsePostSentences(raw: unknown): PostSentences {
   const fail = (why: string): never => { throw new Error(`post.sentences.json: ${why}`); };
@@ -235,14 +253,23 @@ export function parsePostSentences(raw: unknown): PostSentences {
     seen.add(o.id as string);
     if (typeof o.p !== "string" || !o.p) fail(`${where}: p missing`);
     if (!Number.isInteger(o.i0) || !Number.isInteger(o.i1) || (o.i0 as number) < 0 || (o.i1 as number) < (o.i0 as number)) fail(`${where}: need integers 0 <= i0 <= i1`);
-    if (!Array.isArray(o.rects) || o.rects.length === 0) fail(`${where}: rects must be non-empty`);
+    if (!Array.isArray(o.rects)) fail(`${where}: rects must be an array`);
+    if (o.unplaced !== undefined) {
+      if (o.unplaced !== true) fail(`${where}: unplaced must be true when present`);
+      if ((o.rects as unknown[]).length) fail(`${where}: marked unplaced but carries rects`);
+      return { id: o.id as string, p: o.p as string, i0: o.i0 as number, i1: o.i1 as number, rects: [], unplaced: true };
+    }
+    if ((o.rects as unknown[]).length === 0) fail(`${where}: rects must be non-empty (a sentence Capture could not place is recorded as unplaced: true)`);
     const rects = (o.rects as unknown[]).map((q) => {
       const b = (q ?? {}) as Record<string, unknown>;
       if (![b.x, b.y, b.w, b.h].every(finite) || (b.w as number) <= 0 || (b.h as number) <= 0) fail(`${where}: every rect needs finite x, y and positive w, h`);
+      if (!rectOnPage(b, r.pageWidth as number, r.pageHeight as number)) fail(`${where}: a rect lies outside the ${r.pageWidth}×${r.pageHeight} page`);
       return { x: b.x as number, y: b.y as number, w: b.w as number, h: b.h as number };
     });
     return { id: o.id as string, p: o.p as string, i0: o.i0 as number, i1: o.i1 as number, rects };
   });
+  const placedCount = sentences.filter((s) => !s.unplaced).length;
+  if (placedCount < SENTENCE_COVERAGE_MIN * sentences.length) fail(`only ${placedCount}/${sentences.length} sentences placed, below the ${Math.round(SENTENCE_COVERAGE_MIN * 100)}% Capture --verify requires; re-capture`);
   const parsed: PostSentences = { pageWidth: r.pageWidth as number, pageHeight: r.pageHeight as number, sentences };
   if (r.title !== undefined) {
     const t = (r.title ?? {}) as Record<string, unknown>;

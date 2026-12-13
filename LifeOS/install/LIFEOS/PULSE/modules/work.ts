@@ -35,6 +35,7 @@ import { getDAName } from "../../../hooks/lib/identity";
 import { homedir } from "node:os";
 import type { WorkCtx } from "../../WORK/lib/work";
 import type { BoardRowLite, BoardCacheBox } from "../../WORK/lib/board";
+import { claudeDirFor, lifeosDirFor } from "../../TOOLS/Paths";
 
 /**
  * The dispatchable board's engine (the core Work library and the Replay record it reads), loaded on first use and
@@ -90,7 +91,7 @@ for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 
 
 const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();
-const LIFEOS_DIR = process.env.LIFEOS_DIR || join(HOME, ".claude", "LIFEOS");
+const LIFEOS_DIR = lifeosDirFor(process.env, HOME);
 const PULSE_STATE_DIR = join(LIFEOS_DIR, "PULSE", "state");
 const CACHE_PATH = join(PULSE_STATE_DIR, "work-cache.json");
 const MODULE = "work";
@@ -222,7 +223,7 @@ export function extractSlug(title: string): string | undefined {
 
 /** Where local work ISAs live: MEMORY/WORK under the LifeOS tree (MEMORY itself may be a symlink into the USER repo). */
 function workMemoryRoot(): string {
-  return join(HOME, ".claude", "LIFEOS", "MEMORY", "WORK");
+  return join(claudeDirFor(process.env, HOME), "LIFEOS", "MEMORY", "WORK");
 }
 
 /**

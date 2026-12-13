@@ -12,13 +12,14 @@ import { readFileSync } from "fs"
 import { join } from "path"
 import { homedir } from "node:os";
 import { parseEnv } from "../../TOOLS/Env";
+import { claudeDirFor } from "../../TOOLS/Paths";
 
 const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
 const LOOKAHEAD_MS = 30 * 60 * 1000
 
 function loadEnv(): Record<string, string> {
   try {
-    const content = readFileSync(join(HOME, ".claude", ".env"), "utf-8")
+    const content = readFileSync(join(claudeDirFor(process.env, HOME), ".env"), "utf-8")
     // public issue #2100, @bowlax: use unified parseEnv to handle CRLF and export prefix
     return parseEnv(content)
   } catch {}

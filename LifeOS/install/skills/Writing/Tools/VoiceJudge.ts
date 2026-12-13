@@ -26,7 +26,13 @@
  * Exit codes: 0 pass · 1 fail · 2 did not run (usage error, no config, no exemplars, audit unavailable).
  *
  * Usage:
- *   bun VoiceJudge.ts <draft> [--short [--linkedin] | --blind] [--json] [--threshold 0.7]
+ *   bun VoiceJudge.ts <draft> [--short [--linkedin] | --blind] [--scaffold] [--intent <intent.md>] [--json] [--threshold 0.7]
+ * --intent strips the lines the intent declares under `### Mandated lines` before judging (post-voice-check ISA ISC-15).
+ *
+ * --scaffold is for an output whose format a skill requires (a StoryExplanation CSE's "📖 STORY EXPLANATION:" header
+ * and its numbered lines): the audit reads only the sentences, never the label and list markers the format mandates,
+ * which it otherwise flags as AI scaffolding on every run. The receipt records the stripped text it read, so the full
+ * text with its scaffold still has no record at a send gate. (post-voice-check ISA ISC-13.)
  *
  * --blind runs the blind AI-writing audit alone, for an email, a Discord message or an article, and records its
  * verdict the same way; the send tools for those channels refuse text with no passing record.
@@ -306,6 +312,40 @@ export function postText(draftText: string): string {
 }
 
 /**
+ * The sentences of an output whose format a skill mandates: a leading label header (a markdown heading, or an
+ * optional emoji then a capitalized label ending in a colon) and each line's list marker removed, the words kept.
+ * Pure. (post-voice-check ISA ISC-13.)
+ */
+export function stripScaffold(text: string): string {
+  const lines = text.split(/\r?\n/);
+  while (lines.length && !lines[0].trim()) lines.shift();
+  if (lines.length && /^\s*(#{1,6}\s+\S.*|[^\p{L}\p{N}\s]*\s*\p{Lu}[\p{Lu}\p{N}\s()'&-]*:)\s*$/u.test(lines[0])) lines.shift();
+  return lines.map((l) => l.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, "")).join("\n").trim();
+}
+
+/**
+ * The patterns an intent declares under its `### Mandated lines` heading: each bullet's first backticked span is a regex
+ * (multiline) for text the intent requires on every output. Pure. (post-voice-check ISA ISC-15.)
+ */
+export function mandatedPatterns(intentText: string): RegExp[] {
+  const m = /^###\s+Mandated lines\s*$([\s\S]*?)(?=^#{1,3}\s|(?![\s\S]))/m.exec(intentText);
+  if (!m) return [];
+  return [...m[1]!.matchAll(/^\s*-\s+`([^`]+)`/gm)].map((x) => new RegExp(x[1]!, "gm"));
+}
+
+/** The text with every mandated match removed and blank runs collapsed; `unmatched` names patterns that found nothing. Pure. */
+export function stripMandated(text: string, patterns: RegExp[]): { text: string; unmatched: string[] } {
+  const unmatched: string[] = [];
+  let out = text;
+  for (const p of patterns) {
+    const next = out.replace(p, "");
+    if (next === out) unmatched.push(p.source);
+    out = next;
+  }
+  return { text: out.replace(/\n{3,}/g, "\n\n").trim(), unmatched };
+}
+
+/**
  * The blind audit by itself, for anything we write that is not a short post: an email, a Discord message, an article.
  * Records the verdict for the exact text, as --short does, so the send tools admit it. (post-voice-check ISA ISC-7.)
  */
@@ -438,10 +478,10 @@ if (import.meta.main) {
     const i = argv.indexOf(f);
     return i !== -1 ? argv[i + 1] : undefined;
   };
-  const files = argv.filter((a, i) => !a.startsWith("--") && argv[i - 1] !== "--threshold");
+  const files = argv.filter((a, i) => !a.startsWith("--") && argv[i - 1] !== "--threshold" && argv[i - 1] !== "--intent");
 
   if (!files[0]) {
-    console.error("usage: VoiceJudge.ts <draft> [--short [--linkedin] | --blind] [--json] [--threshold 0.7]");
+    console.error("usage: VoiceJudge.ts <draft> [--short [--linkedin] | --blind] [--scaffold] [--intent <intent.md>] [--json] [--threshold 0.7]");
     process.exit(2);
   }
 
@@ -451,7 +491,16 @@ if (import.meta.main) {
   const mode = argv.includes("--short") || linkedin ? "short" : "long";
   let report: JudgeReport;
   try {
-    report = blindOnly ? await auditMessage(await Bun.file(files[0]).text(), files[0]) : await judgeVoice(await Bun.file(files[0]).text(), files[0], threshold, mode, undefined, undefined, { linkedin });
+    const raw = await Bun.file(files[0]).text();
+    let draft = argv.includes("--scaffold") ? stripScaffold(postText(raw)) : raw;
+    const intentPath = arg("--intent");
+    if (intentPath) {
+      // The format the intent requires is the skill's, not the writer's: the blind read never sees it (ISC-15).
+      const s = stripMandated(postText(draft), mandatedPatterns(await Bun.file(intentPath).text()));
+      for (const u of s.unmatched) console.error(`VoiceJudge: ${intentPath} declares a mandated line this text does not carry: /${u}/`);
+      draft = s.text;
+    }
+    report = blindOnly ? await auditMessage(draft, files[0]) : await judgeVoice(draft, files[0], threshold, mode, undefined, undefined, { linkedin });
   } catch (e) {
     if (e instanceof WritingConfigInvalid) {
       console.error(`VoiceJudge: invalid config — ${e.message}`);

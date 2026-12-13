@@ -206,6 +206,8 @@ export type PanelRow = {
  * Level = mean of the two latest weekly means; prior = the two weeks before that.
  * Both windows are calendar-bound to the target's newest week (level within 14 days of it, prior
  * within 28), so a gap in reporting never lets a months-old week stand in for a recent one.
+ * A week with under half the usual samples, mostly the newest one still filling in, is left out of all of these
+ * (2026-12-12: 9 samples against a usual 110 turned a 39% COVID rise into an 18% fall); latestSample keeps it.
  * Position = where the level sits in the 12-month range of weekly means, in thirds.
  */
 export function summarizePanel(rows: WeekRow[]): PanelRow[] {
@@ -222,8 +224,10 @@ export function summarizePanel(rows: WeekRow[]): PanelRow[] {
   }
   const out: PanelRow[] = [];
   for (const [target, rs] of best) {
-    const weeks = rs.map((r) => ({ wk: String(r.wk).slice(0, 10), v: Number(r.avg_conc), n: Number(r.n), latest: String(r.latest).slice(0, 10) })).filter((w) => Number.isFinite(w.v)).sort((a, b) => (a.wk < b.wk ? 1 : -1));
-    if (!weeks.length) continue;
+    const reported = rs.map((r) => ({ wk: String(r.wk).slice(0, 10), v: Number(r.avg_conc), n: Number(r.n), latest: String(r.latest).slice(0, 10) })).filter((w) => Number.isFinite(w.v)).sort((a, b) => (a.wk < b.wk ? 1 : -1));
+    if (!reported.length) continue;
+    const usual = reported.map((w) => w.n).sort((a, b) => a - b)[reported.length >> 1];
+    const weeks = reported.filter((w) => w.n >= usual / 2);
     const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
     const anchor = Date.parse(weeks[0].wk);
     const within = (days: number) => (w: { wk: string }) => anchor - Date.parse(w.wk) < days * DAY;
@@ -240,7 +244,7 @@ export function summarizePanel(rows: WeekRow[]): PanelRow[] {
       target,
       name: TARGETS[target] ?? target,
       units: rs[0].pcr_target_units ?? "",
-      latestSample: weeks.map((w) => w.latest).sort().pop()!,
+      latestSample: reported.map((w) => w.latest).sort().pop()!,
       level,
       priorLevel: prior,
       changePct,

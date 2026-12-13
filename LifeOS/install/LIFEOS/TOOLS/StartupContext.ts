@@ -1,5 +1,5 @@
 /**
- * @version 1.1.0.3
+ * @version 1.1.2.0
  * StartupContext.ts — what every LifeOS session starts with, in one place (2026-11-06).
  *
  * CLAUDE.md is gone. It used
@@ -8,10 +8,14 @@
  *   - the `lifeos` launcher appends `startupPrompt()` (the Constitution, then the identity files and the Preferences);
  *   - Tex and headless jobs append `startupPrompt()` too, with a door note that their own output contract governs the reply
  *     (since 2026-12-09, after a paired replay of real turns; `{ constitution: false }` remains for tests and a lean caller);
- *   - subagents get `subagentDigest()` through the SubagentStart hook, capped under Claude Code's 10,000 characters.
+ *   - subagents get `subagentDigest()` through the SubagentStart hook, capped under Claude Code's 10,000 characters: the
+ *     agent card (AgentSystem.md § Agent card, which Worker.ts adds to every worker brief and ask too), the Preferences
+ *     sections that fit, and the builder contract;
+ *   - every fast voice (the desk, the phone app, the call, a guest body) gets {{DA_NAME}}'s identity sections from
+ *     `fastVoiceIdentity()`, cut from the identity file by a heading list in USER config (2026-12-11, One {{DA_NAME}} ISC-28).
  * The statusline and HeaderMirror read STARTUP_FILES for the same list.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { getClaudeDir } from "./Paths";
 
@@ -27,6 +31,11 @@ export const STARTUP_FILES = [
 
 /** Preferences sections a subagent must hold: how to commit, what never to touch, how code is written. */
 export const SUBAGENT_SECTIONS = ["Repo conventions", "Environment", "Code invariants"] as const;
+/**
+ * Which sections go in first when the cap cannot hold all three beside the agent card and the builder contract: how code
+ * is written and what never to touch before how to commit, since the builder contract tells a subagent never to commit.
+ */
+export const SUBAGENT_FIT_ORDER = ["Code invariants", "Environment", "Repo conventions"] as const satisfies readonly (typeof SUBAGENT_SECTIONS)[number][];
 /** Claude Code saves SubagentStart context over 10,000 characters to a file the model is not asked to read. */
 export const SUBAGENT_CAP = 9500;
 
@@ -98,6 +107,10 @@ export function startupPrompt(opts: { root?: string; constitution?: boolean; len
     }
     parts.push(part);
   }
+  // The headless doors (jobs, and Tex, which runs jobs' shape) carry the agent card too (Agents ISC-1124). The terminal door
+  // does not: its turn one already holds the Constitution and Preferences the card is drawn from, and the turn-one ceiling
+  // takes no addition without a cut. A root without the agents doc skips it.
+  if (opts.lenient) { try { parts.push(agentCard(root)); } catch { /* no AgentSystem.md here: nothing to add */ } }
   warnOverCeiling(root);
   return parts.join("\n\n");
 }
@@ -172,39 +185,151 @@ export class DigestHeadingMissing extends Error {
  * that do not fit. A missing required heading throws DigestHeadingMissing with
  * the sections found so far in its `.digest`.
  */
-/** AgentSystem.md § Builder contract, the one home of the rules every building or reviewing subagent works to (Agents ISC-97). */
-export function builderContract(root = ROOT): string {
+/** One `## <heading>` section of AgentSystem.md, trimmed; throws when the file or the section is gone. */
+function agentDocSection(root: string, heading: string, role: string): string {
   const path = join(root, "LIFEOS/DOCUMENTATION/Agents/AgentSystem.md");
-  if (!existsSync(path)) throw new Error(`StartupContext: ${path} is missing; the builder contract has no home`);
-  const section = readFileSync(path, "utf8").split(/\n(?=## )/).find((s) => /^## Builder contract\s*$/m.test(s.split("\n")[0]!));
-  if (!section) throw new Error("StartupContext: AgentSystem.md has no ## Builder contract section");
+  if (!existsSync(path)) throw new Error(`StartupContext: ${path} is missing; the ${role} has no home`);
+  const section = readFileSync(path, "utf8").split(/\n(?=## )/).find((s) => s.split("\n")[0]!.trim() === `## ${heading}`);
+  if (!section) throw new Error(`StartupContext: AgentSystem.md has no ## ${heading} section`);
   return section.trim();
 }
 
+/** AgentSystem.md § Builder contract, the one home of the rules every building or reviewing subagent works to (Agents ISC-97). */
+export function builderContract(root = ROOT): string {
+  return agentDocSection(root, "Builder contract", "builder contract");
+}
+
+/** AgentSystem.md § Agent card: what every agent we start, of any lab, is told about the system and its tools (Agents ISC-1124). */
+export function agentCard(root = ROOT): string {
+  return agentDocSection(root, "Agent card", "agent card");
+}
+
+/** The install the card's paths name: the real directory, never an account slot's view of it, which can be pruned. */
+function installDir(): string {
+  try { return dirname(realpathSync(join(ROOT, "LIFEOS"))); } catch { return ROOT; }
+}
+
+/** The line that opens the card after a task; also how a run that already carries the card is recognized. */
+export const AGENT_CARD_LEAD = "Context for this run, not part of the task: the system you are running in and the tools it gives you.";
+/** Said after the card on a Fleet run, where nothing of the install exists on the machine. */
+export const FLEET_CARD_NOTE = "This run is on a Fleet machine, where none of the paths above exist. Copies of the Constitution and the Preferences, taken from the install when this run started, are in `../context/` from your task folder (`CONSTITUTION.md`, `PREFERENCES.md`): read the sections your task touches before you act on them. Nothing else of the system is here; name in your report anything you needed that was not.";
+
+/**
+ * What a delegated model actually receives: its task unchanged, then the agent card, marked as context (Agents ISC-1124).
+ * CodexProgress.ts and GeminiProgress.ts apply it to every prompt they run, so no caller can leave it out. `~/.claude`
+ * becomes the install's real path, because a Google run's HOME is its own run home where `~` names nothing of ours; a
+ * Fleet run keeps `~/.claude` and is told the install is not there. A prompt that already carries the card is returned
+ * as it is. Pure given the card.
+ */
+export function withAgentCard(task: string, o: { card?: string; claudeDir?: string; remote?: boolean } = {}): string {
+  if (task.includes(AGENT_CARD_LEAD)) return task;
+  const card = (o.card ?? agentCard()).split("~/.claude").join(o.remote ? "~/.claude" : (o.claudeDir ?? installDir()));
+  return `${task.trimEnd()}\n\n---\n\n${AGENT_CARD_LEAD}\n\n${card}${o.remote ? `\n\n${FLEET_CARD_NOTE}` : ""}\n`;
+}
+
+/**
+ * The card first, then the Preferences sections that fit under SUBAGENT_CAP in SUBAGENT_FIT_ORDER, then the builder
+ * contract. The card and the contract always go in; a section that does not fit is named with the command that loads
+ * it. A missing required heading throws DigestHeadingMissing with what the found sections build in its `.digest`.
+ */
 export function subagentDigest(root = ROOT): string {
-  if (claudeMdImports(root).has("LIFEOS/USER/CONFIG/PREFERENCES.md")) return builderContract(root); // subagents load CLAUDE.md and its imports themselves
+  const contract = builderContract(root);
+  const card = agentCard(root);
+  if (claudeMdImports(root).has("LIFEOS/USER/CONFIG/PREFERENCES.md")) return `${card}\n\n${contract}`; // subagents load CLAUDE.md and its imports themselves
   const path = join(root, "LIFEOS/USER/CONFIG/PREFERENCES.md");
   if (!existsSync(path)) throw new Error(`StartupContext: LIFEOS/USER/CONFIG/PREFERENCES.md is missing under ${root}; subagentDigest has nothing to read`);
   const prefs = readFileSync(path, "utf8");
   const sections = new Map(prefs.split(/\n(?=## )/).map((s) => [s.split("\n")[0]!.replace(/^## /, "").trim(), s.trim()]));
-  let out = "LifeOS rules for this subagent, from the principal's Preferences (the main session holds the rest):";
-  const left: string[] = [];
-  const missing: string[] = [];
-  for (const name of SUBAGENT_SECTIONS) {
+  const head = "LifeOS rules for this subagent, from the principal's Preferences (the main session holds the rest):";
+  const missing = SUBAGENT_SECTIONS.filter((n) => !sections.has(n));
+  const note = (left: string[]) => left.length ? `(Not included for size: ${left.join(", ")}; load one with \`bun ~/.claude/LIFEOS/TOOLS/SystemContext.ts load preferences "<heading>"\`.)` : "";
+  // Room for the card, the head, the contract and the longest possible note, so the whole digest stays under the cap.
+  let room = SUBAGENT_CAP - [card, head, contract, note([...SUBAGENT_SECTIONS])].reduce((n, s) => n + s.length + 2, 0);
+  const kept = new Set<string>();
+  for (const name of SUBAGENT_FIT_ORDER) {
     const s = sections.get(name);
-    if (!s) { missing.push(name); continue; }
-    if (out.length + s.length + 2 > SUBAGENT_CAP) { left.push(name); continue; }
-    out += `\n\n${s}`;
+    if (!s || s.length + 2 > room) continue;
+    kept.add(name);
+    room -= s.length + 2;
   }
-  if (left.length) out += `\n\n(Not included for size: ${left.join(", ")}; read LIFEOS/USER/CONFIG/PREFERENCES.md.)`;
+  const left = SUBAGENT_SECTIONS.filter((n) => sections.has(n) && !kept.has(n));
+  const out = [card, head, ...SUBAGENT_SECTIONS.filter((n) => kept.has(n)).map((n) => sections.get(n)!), note(left)].filter(Boolean).join("\n\n");
   if (missing.length) throw new DigestHeadingMissing(missing, out);
-  return `${out}\n\n${builderContract(root)}`;
+  return `${out}\n\n${contract}`;
+}
+
+/** Where the heading list for the fast voices' identity lives (USER data: the headings name the principal's own sections). */
+export const FAST_VOICE_IDENTITY_FILE = "LIFEOS/USER/CONFIG/fast-voice-identity.json";
+
+/** Who an identity section may reach: an addressed body only the principal opens, or a public one that hears other people too. */
+export type IdentityAudience = "addressed" | "public";
+export interface IdentitySection { title: string; heading: string; text: string }
+
+/** Thrown when the identity file lacks a heading the fast-voice list names, so a runtime keeps its last good copy rather than speaking with a hole in it. */
+export class IdentityHeadingMissing extends Error {
+  constructor(readonly missing: string[]) {
+    super(`StartupContext: the identity file lacks ${missing.map((h) => `"${h}"`).join(", ")}, which ${FAST_VOICE_IDENTITY_FILE} names; restore the heading or update the list`);
+    this.name = "IdentityHeadingMissing";
+  }
+}
+
+/**
+ * The body under one heading, up to the next heading of any level, cut to `max` characters at a paragraph end, or at a
+ * sentence end when one paragraph is longer than `max`; never mid-sentence. Null when the heading is not in the text.
+ */
+export function cutSection(md: string, heading: string, max: number): string | null {
+  const lines = md.split("\n");
+  const at = lines.findIndex((l) => l.trim() === heading.trim());
+  if (at < 0) return null;
+  const end = lines.findIndex((l, i) => i > at && /^#{1,6} /.test(l));
+  const body = lines.slice(at + 1, end < 0 ? undefined : end).join("\n").trim();
+  if (body.length <= max) return body;
+  const kept: string[] = [];
+  let n = 0;
+  for (const p of body.split(/\n\s*\n/)) {
+    if (n + p.length + (kept.length ? 2 : 0) > max) break;
+    kept.push(p); n += p.length + (kept.length > 1 ? 2 : 0);
+  }
+  if (kept.length) return kept.join("\n\n");
+  const first = body.slice(0, max);
+  const stop = Math.max(first.lastIndexOf(". "), first.lastIndexOf(".\n"));
+  return stop > 0 ? first.slice(0, stop + 1) : "";
+}
+
+/**
+ * {{DA_NAME}}'s identity sections for a fast voice, cut by one export for every body (One {{DA_NAME}} ISC-28): the desk, the phone
+ * app, the call, and the public-safe part for a guest body. The heading list is USER config; with no list (a blank
+ * install) there is nothing to export and the result is empty. A listed heading missing from the file throws.
+ */
+export function fastVoiceIdentity(audience: IdentityAudience, root = ROOT): IdentitySection[] {
+  const cfgPath = join(root, FAST_VOICE_IDENTITY_FILE);
+  if (!existsSync(cfgPath)) return [];
+  const cfg = JSON.parse(readFileSync(cfgPath, "utf8")) as { source: string; sections: { title: string; heading: string; audience: IdentityAudience; max?: number }[] };
+  const srcPath = join(root, "LIFEOS/USER", cfg.source);
+  if (!existsSync(srcPath)) return [];
+  const md = readFileSync(srcPath, "utf8");
+  const wanted = cfg.sections.filter((s) => audience === "addressed" || s.audience === "public");
+  const out: IdentitySection[] = [];
+  const missing: string[] = [];
+  for (const s of wanted) {
+    const text = cutSection(md, s.heading, s.max ?? 6000);
+    if (text === null) missing.push(s.heading);
+    else out.push({ title: s.title, heading: s.heading, text });
+  }
+  if (missing.length) throw new IdentityHeadingMissing(missing);
+  return out;
+}
+
+/** The sections as one markdown block, each under its title, for a prompt file. */
+export function fastVoiceIdentityText(audience: IdentityAudience, root = ROOT): string {
+  return fastVoiceIdentity(audience, root).map((s) => `## ${s.title}\n\n${s.text}`).join("\n\n");
 }
 
 if (import.meta.main) {
   const cmd = process.argv[2];
   if (cmd === "write") console.log(writeStartupPrompt());
   else if (cmd === "digest") console.log(subagentDigest());
+  else if (cmd === "identity") console.log(fastVoiceIdentityText(process.argv[3] === "public" ? "public" : "addressed"));
   else if (cmd === "sizes") {
     const check = turnOneCheck();
     console.log(JSON.stringify({ startup: startupPrompt().length, tex: startupPrompt({ constitution: false }).length, digest: subagentDigest().length, turn_one: check.chars, ceiling: "ceiling" in check ? check.ceiling : null, ceiling_status: check.status }));
@@ -213,5 +338,5 @@ if (import.meta.main) {
     const check = turnOneCheck();
     console.log(JSON.stringify(check));
     process.exit(check.status === "over" || check.status === "invalid" ? 1 : 0);
-  } else { console.error("usage: StartupContext.ts write|digest|sizes|ceiling"); process.exit(2); }
+  } else { console.error("usage: StartupContext.ts write|digest|sizes|ceiling|identity [addressed|public]"); process.exit(2); }
 }

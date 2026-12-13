@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 2.0.5.7
+ * @version 2.0.8.0
  * TextingGuard.hook.ts — PreToolUse security boundary for Relay (the LifeOS text interface).
  *
  * In-thread confirmation is the default. Set `approve.trustNotificationServer: true` in bridge-config.json
@@ -58,11 +58,11 @@ function failClosed(): never {
   process.stderr.write("[TEXTING-GUARD] The text-session guard hit an internal error and refused this action. Do not retry; tell the principal this one needs a terminal session for now.");
   process.exit(2);
 }
-const { existsSync, readFileSync, writeFileSync } = await import("node:fs");
+const { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } = await import("node:fs");
 const { join } = await import("node:path");
 const { randomBytes } = await import("node:crypto");
 const { homedir } = await import("node:os");
-const { DEFAULT_CONFIG, HELD_SUMMARY_MAX, MSG, approvalMarker, decide, fingerprint, heldSummaryText, missingInputFiles, plainHeld, summarize } = await import("./lib/texting-guard-core.ts");
+const { APP_CALL_ID, APP_CARD_WAIT_MS, DEFAULT_CONFIG, HELD_SUMMARY_MAX, MSG, approvalMarker, cardTitle, checkCardAnswer, decide, fingerprint, heldSummaryText, laneConfig, missingInputFiles, plainHeld, summarize } = await import("./lib/texting-guard-core.ts");
 type AuthState = import("./lib/texting-guard-core.ts").AuthState;
 type GuardConfig = import("./lib/texting-guard-core.ts").GuardConfig;
 // Keep the guard's dependencies confined to hooks/lib and Node built-ins.
@@ -90,6 +90,56 @@ const POLL_MIN_MS = 500, POLL_MAX_MS = 10_000;
 
 const CONFIG_PATH = join(stateDir, "bridge-config.json");
 const AUTH_PATH = join(stateDir, "texting-auth.json");
+/** Relay F54 ISC-1367, ISC-1368: an app turn's held action waits here for his tap on Approve on the phone. The bridge carries
+ *  each hold to the phone and writes his answer; this process checks it against the pin `deploy.ts talk-approve` wrote. */
+const CARD_HOLDS = join(stateDir, "talk-holds");
+const CARD_ANSWERS = join(stateDir, "talk-answers");
+const APPROVE_PIN = join(stateDir, "talk-approve-key.json");
+const CARD_MSG = {
+  declined: "[TEXTING-CONFIRM-CARD] He did not approve this on his phone (he chose not now, or the card ran out), so it did not run. Do NOT retry it and do NOT try another way. Tell him in one short spoken sentence that you didn't do it and that he can ask again.",
+  nopin: "[TEXTING-CONFIRM-CARD] This needs his OK on his phone, and his phone is not set up to approve things yet (it needs pairing once more), so it did not run. Do NOT retry it and do NOT try another way. Tell him that in one short spoken sentence.",
+  refused: "[TEXTING-CONFIRM-CARD] His phone's answer could not be verified, so this did not run. Do NOT retry it and do NOT try another way. Tell him in one short spoken sentence that it didn't go through and that he can ask again.",
+  changed: "[TEXTING-CONFIRM-CARD] What this step would run changed while he was approving it, so it did not run. Do NOT retry it. Tell him in one short spoken sentence that it didn't go through and that he can ask again.",
+};
+type CardResult = "ok" | "declined" | "nopin" | "refused";
+/** Relay F54 ISC-1368: the hold exists only while this process waits; nothing is stored that could be approved later. */
+async function requestCard(title: string, text: string): Promise<CardResult> {
+  const call = process.env.LIFEOS_TEXTING_CALL ?? "";
+  let approveKey: unknown;
+  try { approveKey = (JSON.parse(readFileSync(APPROVE_PIN, "utf8")) as { approveKey?: unknown }).approveKey; } catch { approveKey = undefined; }
+  if (typeof approveKey !== "string") { log("card_no_pin"); return "nopin"; }
+  if (!APP_CALL_ID.test(call)) { log("card_no_call"); return "refused"; }
+  const hold = randomBytes(16).toString("hex");
+  const heldAt = Date.now();
+  const until = Math.min(heldAt + APP_CARD_WAIT_MS, DEADLINE_AT - 10_000);
+  const holdFile = join(CARD_HOLDS, `${hold}.json`), answerFile = join(CARD_ANSWERS, `${hold}.json`);
+  mkdirSync(CARD_HOLDS, { recursive: true, mode: 0o700 });
+  mkdirSync(CARD_ANSWERS, { recursive: true, mode: 0o700 });
+  writeFileSync(holdFile, JSON.stringify({ hold, call, title, text, expires_at: until }), { flag: "wx", mode: 0o600 });
+  log("card_held", { hold });
+  try {
+    while (Date.now() < until) {
+      await new Promise((r) => setTimeout(r, Math.max(0, Math.min(300, until - Date.now()))));
+      if (!existsSync(answerFile)) continue;
+      let answer: unknown;
+      try { answer = JSON.parse(readFileSync(answerFile, "utf8")); } catch { log("card_refused", { hold, why: "unreadable" }); return "refused"; }
+      // Sol audit 2026-12-12: the pin is read again (a revoke or re-pair mid-wait voids the answer), and the Mac's own
+      // deadline is checked after the read, so an answer that lands late never runs.
+      let pinNow: unknown;
+      try { pinNow = (JSON.parse(readFileSync(APPROVE_PIN, "utf8")) as { approveKey?: unknown }).approveKey; } catch { pinNow = undefined; }
+      if (pinNow !== approveKey) { log("card_refused", { hold, why: "pin-changed" }); return "refused"; }
+      const r = checkCardAnswer(answer, { call, hold, title, text, heldAt, now: Date.now(), deadline: until, approveKey });
+      if (r.ok) { log("card_approved", { hold }); return "ok"; }
+      log(r.why === "declined" ? "card_declined" : "card_refused", { hold, why: r.why });
+      return r.why === "declined" ? "declined" : "refused";
+    }
+    log("card_timeout", { hold });
+    return "declined";
+  } finally {
+    rmSync(holdFile, { force: true });
+    rmSync(answerFile, { force: true });
+  }
+}
 function log(event: string, data: Record<string, unknown> = {}) {
   try {
     // Load builtins here so import failures can use the same private log path.
@@ -236,7 +286,16 @@ async function main() {
   const tapConfigured = approve.enabled && approve.trustNotificationServer && !!approve.approveTopic && !!approve.pushTopic && !!approve.accessToken;
   const auth = loadAuth();
   const now = Date.now();
-  const d = decide({ toolName, toolInput, auth: auth[sender!], cfg, now, tapConfigured, cwd: typeof input.cwd === "string" ? input.cwd : undefined });
+  // Relay F54 ISC-1372: a spoken app turn (the bridge sets the lane in its spawn) runs with no scope, no trusted sends and
+  // no tap lane, so every ask-first class waits for the card on the phone.
+  const lane = process.env.LIFEOS_TEXTING_LANE;
+  const laneCfg = laneConfig(cfg, lane);
+  const tap = tapConfigured && lane !== "app";
+  if (lane === "app") log("app_lane", {});
+    // Sol audit 2026-12-12: a yes given by text never releases an app turn's action; only the phone's card can.
+  const judgeAuth = lane === "app" && auth[sender!] ? { ...auth[sender!], approved: undefined } : auth[sender!];
+  const judge = (at: number) => decide({ toolName, toolInput, auth: judgeAuth, cfg: laneCfg, now: at, tapConfigured: tap, cwd: typeof input.cwd === "string" ? input.cwd : undefined });
+  const d = judge(now);
   // GHSA-6q53: a call that runs non-anchored files carries its own fingerprint (the command plus each file's hash)
   // and summary (the file, its size and every flagged line); every other call keeps fingerprint() and summarize().
   const summary = d.summary ?? summarize(toolName, toolInput);
@@ -283,6 +342,18 @@ async function main() {
       log("too_long_to_hold", { length, reason: d.reason });
       deny(MSG.CONFIRM_TOO_LONG, { kind: "CONFIRM_TOO_LONG", reason: d.reason });
     }
+  }
+  // Relay F54 ISC-1367, ISC-1368: on an app turn the held action waits for his tap on Approve on the phone, checked here.
+  if (d.kind === "CONFIRM" && lane === "app") {
+    const r = await requestCard(cardTitle(plainHeld(d.reasons ?? [d.reason], toolName, toolInput, laneCfg)), heldSummaryText(summary));
+    if (r === "ok") {
+      // The step is judged again after the wait, so a script or file it reads that changed meanwhile is not run.
+      const again = judge(Date.now());
+      // Sol audit 2026-12-12: it must still be the same held step for the same reason, never a new verdict.
+      if (again.kind === "CONFIRM" && again.reason === d.reason && (again.fingerprint ?? fingerprint(toolName, toolInput)) === actionFp) { log("allow_after_card", { reason: d.reason }); process.exit(0); }
+      deny(CARD_MSG.changed, { kind: "CONFIRM_CARD", reason: d.reason });
+    }
+    deny(CARD_MSG[r], { kind: "CONFIRM_CARD", reason: d.reason });
   }
   if (d.kind === "CONFIRM") {
     // In-thread confirm: the bridge maps the principal's next short yes to approve(); the model re-issues the exact call.

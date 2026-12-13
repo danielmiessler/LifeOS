@@ -1,10 +1,12 @@
 import { chmodSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { homedir } from "node:os";
 import { join } from "node:path";
+import { getClaudeDir } from "../../TOOLS/Paths.ts";
+// The guard core is code: it loads from beside the bridge, never from a root an environment variable can move (public PR #3156, @photomohsen).
+import { normalizeNumber } from "../../../hooks/lib/texting-guard-core.ts";
 
-const root = join(homedir(), ".claude");
-const { normalizeNumber } = await import(join(root, "hooks/lib/texting-guard-core.ts"));
+// Config and contacts live under the install root, ~/.claude only on a default install (public PR #3156, @photomohsen).
+const root = getClaudeDir();
 
 /** Sync address-book destinations without exposing contact values in results or errors. */
 export function syncContactChannels(opts: { contactsPath?: string; configPath?: string } = {}): { numbers: number; emails: number } {

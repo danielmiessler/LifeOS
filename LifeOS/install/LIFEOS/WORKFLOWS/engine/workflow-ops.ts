@@ -126,6 +126,8 @@ export interface RunSummary {
   occurrence_key: string;
   started_at: string;
   finished_at: string;
+  /** Why a run that did not succeed ended as it did (ISC-361). */
+  reason?: string;
 }
 
 /** `--since` takes an ISO time or a duration back from now (`90m`, `6h`, `2d`); null when it is neither. */
@@ -136,11 +138,14 @@ export function parseSince(value: string, now: number = Date.now()): number | nu
   return Number.isFinite(t) ? t : null;
 }
 
+/** Why a run that did not succeed ended as it did (ISC-361): its row's failure reason, or for a row written before reasons (or by a cloud runner) its error. */
+const whyOf = (r: LedgerRecord): string | undefined => r.failure_reason ?? r.error;
+
 export function listRuns(ledger: string, filter: { workflow?: string; status?: string; since?: number; limit?: number }): RunSummary[] {
   const { records } = readLedger(ledger);
   const rows = records
     .filter(r => (!filter.workflow || r.workflow === filter.workflow) && (!filter.status || r.status === filter.status) && (filter.since === undefined || Date.parse(r.finished_at) >= filter.since))
-    .map(r => ({ run_id: r.run_id, workflow: r.workflow, status: r.status as string, trigger: r.trigger, occurrence_key: r.occurrence_key, started_at: r.started_at, finished_at: r.finished_at }));
+    .map(r => ({ run_id: r.run_id, workflow: r.workflow, status: r.status as string, trigger: r.trigger, occurrence_key: r.occurrence_key, started_at: r.started_at, finished_at: r.finished_at, ...(r.status !== "succeeded" && whyOf(r) ? { reason: whyOf(r) } : {}) }));
   return rows.slice(-(filter.limit ?? 50)).reverse();
 }
 

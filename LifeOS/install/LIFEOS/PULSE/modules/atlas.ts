@@ -19,9 +19,10 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { insightsCachePath, insightsPayload, readInsightsCache } from "../../CENSUS/estate/Insights";
+import { getClaudeDir } from "../../TOOLS/Paths";
 
 const MODULE_NAME = "atlas";
-const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+const CLAUDE_DIR = getClaudeDir();
 const WORKFLOW_CLI = join(CLAUDE_DIR, "LIFEOS", "WORKFLOWS", "workflow.ts");
 /** Resolved at use, so a test or an install that moves its state directory points the module elsewhere by environment. */
 const snapshotPath = (): string => process.env.ATLAS_SNAPSHOT_PATH || join(homedir(), ".local/state/lifeos/atlas/snapshot.json");

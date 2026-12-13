@@ -18,10 +18,11 @@ import * as tls from "node:tls";
 import type { Adapter } from "./types";
 import type { AnswerInput } from "../Store";
 import type { Question } from "../Registry";
+import { getClaudeDir } from "../../TOOLS/Paths";
 
 const VERSION = "ownership/1.1.0";
 const SNAPSHOT = join(homedir(), ".local/state/lifeos/atlas/snapshot.json");
-const CLAUDE = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+const CLAUDE = getClaudeDir();
 const releasedPath = () =>
   process.env.SOCRATES_RELEASED_DOMAINS ?? join(CLAUDE, "LIFEOS/USER/SOCRATES/released-domains.json");
 const WARN_DAYS = 45;

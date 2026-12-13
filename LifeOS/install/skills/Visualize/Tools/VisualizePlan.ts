@@ -26,7 +26,7 @@ import { SECRET_SHAPES, outputPath, slugify, wrap, writeHtml } from "./Visualize
 
 // ---------- model ----------
 
-export const MATERIALS = ["wood", "brass", "brass-dark", "steel", "membrane", "dark"] as const;
+export const MATERIALS = ["wood", "brass", "brass-dark", "steel", "membrane", "dark", "pad"] as const;
 export type Material = (typeof MATERIALS)[number];
 
 /** A citation: the file the fact came from and a verbatim quote that appears in it. */
@@ -232,7 +232,7 @@ function bounds(model: PlanModel) {
 
 // ---------- SVG ----------
 
-const DEFAULT_Z: Record<Material, number> = { dark: 0, wood: 1, steel: 1, membrane: 2, brass: 3, "brass-dark": 3 };
+const DEFAULT_Z: Record<Material, number> = { dark: 0, wood: 1, steel: 1, membrane: 2, pad: 2, brass: 3, "brass-dark": 3 };
 const LABEL_FONT = "Avenir Next, Segoe UI, system-ui, sans-serif";
 const BODY_FONT = "Avenir Next, Segoe UI, system-ui, sans-serif";
 const INK = { text: "#a7b4c6", darkInk: "#2b1d08", headInk: "#3a2814" };
@@ -284,7 +284,7 @@ export function renderSvg(model: PlanModel): string {
     const body = (shape: string) => parts.push(shape.replace(/^<(\w+)/, (_m, tag) => `<${tag} data-body="1"`));
     if (p.shape === "rect") {
       const w = p.w! * S, d = p.d! * S;
-      const fill = p.optional ? "none" : p.material === "wood" ? "url(#g-wood)" : p.material === "steel" ? "#59636e" : p.material === "membrane" ? "#e6dfcf" : p.material === "dark" ? "#262b31" : `url(#g-${p.material})`;
+      const fill = p.optional ? "none" : p.material === "wood" ? "url(#g-wood)" : p.material === "steel" ? "#59636e" : p.material === "membrane" ? "#e6dfcf" : p.material === "dark" || p.material === "pad" ? "#262b31" : `url(#g-${p.material})`;
       const stroke = p.optional ? "#d9b25a" : p.material === "wood" ? "#5b3f22" : "#8c98a5";
       body(`<rect x="${r(cx - w / 2)}" y="${r(cy - d / 2)}" width="${r(w)}" height="${r(d)}" rx="${r(base * 0.25)}" fill="${fill}" stroke="${stroke}" stroke-width="${r(base * 0.12)}"${p.optional ? ` stroke-dasharray="${r(base * 0.45)} ${r(base * 0.33)}"` : ""}/>`);
       if (p.material === "wood" && !p.optional) {
@@ -313,6 +313,13 @@ export function renderSvg(model: PlanModel): string {
         body(`<circle cx="${r(cx)}" cy="${r(cy)}" r="${r(rad)}" fill="#e6dfcf" stroke="#c89b63" stroke-width="${r(base * 0.33)}"/>`);
         parts.push(`<circle cx="${r(cx)}" cy="${r(cy)}" r="${r(rad - base * 0.33)}" fill="none" stroke="#b8ad95" stroke-width="${r(base * 0.055)}"/>`);
         parts.push(text(cx, cy, size, Math.min(base * 1.25, rad * 0.62), INK.headInk));
+      } else if (p.material === "pad") {
+        // Electronic drum pad: a black playing surface with concentric zone rings inside a lighter hoop.
+        body(`<circle cx="${r(cx)}" cy="${r(cy)}" r="${r(rad)}" fill="#15181d" stroke="#aeb9c6" stroke-width="${r(base * 0.26)}"/>`);
+        for (const f of [0.8, 0.58, 0.36]) parts.push(`<circle cx="${r(cx)}" cy="${r(cy)}" r="${r(rad * f)}" fill="none" stroke="#6f7f93" stroke-opacity="0.75" stroke-width="${r(base * 0.06)}"/>`);
+        parts.push(`<circle cx="${r(cx)}" cy="${r(cy)}" r="${r(rad * 0.12)}" fill="#3a4350"/>`);
+        parts.push(text(cx, cy + rad * 0.47, size, Math.min(base * 0.8, rad * 0.36), "#dfe6ee"));
+        if (p.tag) parts.push(text(cx, cy - rad * 0.47, p.tag, Math.min(base * 0.55, rad * 0.26), "#dfe6ee", 600, ` letter-spacing="${r(base * 0.05)}"`));
       } else {
         const fill = p.material === "wood" ? "url(#g-wood)" : p.material === "steel" ? "#59636e" : "#262b31";
         body(`<circle cx="${r(cx)}" cy="${r(cy)}" r="${r(rad)}" fill="${p.optional ? "none" : fill}" stroke="#8c98a5" stroke-width="${r(base * 0.11)}"${p.optional ? ` stroke-dasharray="${r(base * 0.45)} ${r(base * 0.33)}"` : ""}/>`);
@@ -611,7 +618,7 @@ Exit: 0 rendered · 1 model refused · 2 usage error`);
   }
   if (process.argv.includes("--schema")) {
     console.log(JSON.stringify(EXAMPLE, null, 2));
-    console.log(`\nmaterials: ${MATERIALS.join(", ")}\n  wood = shell/board with end bands · brass = cymbal-style metal disc · brass-dark = flanged disc (china) · steel = hardware · membrane = light head with rim · dark = seat or black object\nshapes: circle (dia) · rect (w, d) · every piece, order line, cost and decision cites { file, quote } and the quote must appear in the file`);
+    console.log(`\nmaterials: ${MATERIALS.join(", ")}\n  wood = shell/board with end bands · brass = cymbal-style metal disc · brass-dark = flanged disc (china) · pad = electronic drum pad with zone rings · steel = hardware · membrane = light head with rim · dark = seat or black object\nshapes: circle (dia) · rect (w, d) · every piece, order line, cost and decision cites { file, quote } and the quote must appear in the file`);
     return 0;
   }
   const modelPath = arg("--model");

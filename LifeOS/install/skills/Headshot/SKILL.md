@@ -6,7 +6,7 @@ evals:
   manual:
     reason: "Headshots are identity-bearing visual outputs; face fidelity and professional suitability require review against the supplied reference images."
     falsifier: "The staged image does not preserve the supplied subject's identity, has visible generation defects, or fails the requested professional framing."
-version: 1.0.2.8
+version: 1.0.2.9
 description: Generates professional AI headshots of the principal via Nano Banana Pro from 1-3 reference images, staged to Downloads for review. USE WHEN headshot, profile picture, avatar, photo of me, LinkedIn photo, profile image, new headshot, portrait, generate my photo, professional photo, casual headshot, update profile pic. NOT FOR general art or diagrams (Art), non-headshot images of the principal (Art with reference images), video avatars (HyperFrames), headshots of anyone else.
 ---
 
@@ -41,7 +41,7 @@ Everything about the subject lives in `<configRoot>/LIFEOS/USER/CUSTOMIZATIONS/S
 
 ## Quality loop
 
-Nothing this skill produces reaches the owner as a first draft. The artifact goes through `Skill("ArtDirection")`: a direction council before new or large work, then the cross-vendor critique panel (`skills/ArtDirection/Tools/Critique.ts`) scores it against the rubric and names defects, then this skill iterates on those defects until the bar or reports the shortfall. Hand-over is `skills/ArtDirection/Tools/Deliver.ts`, which refuses without a passing critique. Record the owner's verdict with `skills/ArtDirection/Tools/Calibrate.ts`.
+Nothing this skill produces reaches the owner as a first draft. The artifact goes through the quality loop, which is `Skill("ArtDirection")`'s, and this skill iterates on the defects it names. Hand-over is `skills/ArtDirection/Tools/Deliver.ts`, which refuses without a passing critique.
 
 ## Gotchas
 

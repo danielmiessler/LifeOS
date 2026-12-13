@@ -15,7 +15,7 @@
  * `--voice <name>` picks any [da.voices.*] profile, or `principal` for the principal's clone.
  * Speech goes through ElevenTTS.ts (eleven_v4; bracket audio tags like [sighs] pass through, paired angle tags are dropped).
  * The audio plays exactly as rendered: no gain, tempo stretch or re-encode (ElevenLabs voice ISA ISC-15).
- * Key: ELEVENLABS_API_KEY from the env file. Playback: macOS `afplay`. A headless channel (no
+ * Key: ELEVENLABS_API_KEY from the env file. Playback: macOS `afplay`; Windows `ffplay` (no pause there). A headless channel (no
  * terminal identity, or LIFEOS_NOTIFICATION_CHANNEL=headless) never plays: the tool prints a skipped line
  * and exits 0. Audio and state live under ~/Library/Caches/LifeOS/ReadIt ($XDG_CACHE_HOME/lifeos-readit elsewhere).
  * Pure pieces (stripMarkdown, chunkText, applyPronunciations, state I/O) are exported for tests.
@@ -159,6 +159,34 @@ export async function synthesize(text: string, voice: VoiceSettings, outPath: st
 
 // ---------- state ----------
 
+// ---------- playback ----------
+
+/** How one platform plays a chunk: the player argv prefix, the duration probe, and whether pause works. */
+export interface PlaybackPlan { player: string; playerArgs: string[]; probe: string; canPause: boolean; hideWindows: boolean }
+
+/**
+ * macOS plays with afplay. Windows plays with ffplay, the player Pulse's voice server uses off macOS, and
+ * measures with ffprobe; both are resolved from PATH to a full path, because a bare-name spawn on Windows can
+ * run a same-named program from the current folder first. Bun on Windows has no SIGSTOP/SIGCONT, so pause is
+ * off there. Every other platform is refused with the reason.
+ */
+export function playbackPlan(os: NodeJS.Platform, which: (bin: string) => string | null): PlaybackPlan | { error: string } {
+  if (os === "darwin") return { player: "afplay", playerArgs: [], probe: "ffprobe", canPause: true, hideWindows: false };
+  if (os === "win32") {
+    const ffplay = which("ffplay");
+    const ffprobe = which("ffprobe");
+    if (!ffplay || !ffprobe) return { error: "playback needs ffplay and ffprobe on the PATH (both part of ffmpeg): winget install Gyan.FFmpeg" };
+    return { player: ffplay, playerArgs: ["-nodisp", "-autoexit", "-loglevel", "quiet"], probe: ffprobe, canPause: false, hideWindows: true };
+  }
+  return { error: "playback needs macOS afplay or Windows ffplay; other platforms are not wired yet" };
+}
+
+function currentPlan(): PlaybackPlan {
+  const plan = playbackPlan(platform(), (bin) => Bun.which(bin));
+  if ("error" in plan) throw new Error(plan.error);   // an expected, operator-visible failure, not an invariant
+  return plan;
+}
+
 export function cacheRoot(): string {
   // Elsewhere: the owner-only XDG cache root, never the shared /tmp (the audio is what the DA just said; round-22 audit).
   const root = platform() === "darwin" ? join(homedir(), "Library", "Caches", "LifeOS", "ReadIt") : cacheDir("lifeos-readit");
@@ -195,10 +223,10 @@ function killQuietly(pid?: number, sig: NodeJS.Signals = "SIGTERM"): void {
   try { process.kill(pid, sig); } catch { /* already gone */ }
 }
 
-async function probeDuration(path: string): Promise<number> {
+async function probeDuration(path: string, plan: PlaybackPlan): Promise<number> {
   let p: ReturnType<typeof Bun.spawn>;
   try {
-    p = Bun.spawn(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path], { stdout: "pipe", stderr: "pipe" });
+    p = Bun.spawn([plan.probe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path], { stdout: "pipe", stderr: "pipe", windowsHide: plan.hideWindows });
   } catch {
     throw new Error("ffprobe not found: install ffmpeg (brew install ffmpeg) so ReadIt can measure the first chunk");
   }
@@ -240,7 +268,7 @@ function stopCurrent(root: string): ReadState | null {
 
 async function cmdRead(args: string[]): Promise<void> {
   if (isHeadless()) { console.log("skipped: headless channel, nothing played"); return; }
-  invariant(platform() === "darwin", "playback needs macOS afplay; other platforms are not wired yet");
+  const plan = currentPlan();   // before any paid synthesis
   const raw = await readInput(args);
   const title = argValue(args, "--title") ?? raw.trim().split("\n")[0].replace(/^#+\s*/, "").slice(0, 80) ?? "untitled";
   const spoken = stripMarkdown(raw);
@@ -262,7 +290,7 @@ async function cmdRead(args: string[]): Promise<void> {
   let first: number;
   try {
     await synthesize(chunks[0], voice, chunkPath(runDir, 0));
-    first = await probeDuration(chunkPath(runDir, 0));
+    first = await probeDuration(chunkPath(runDir, 0), plan);
     invariant(first > 0, "first chunk has no playable duration");
   } catch (e) {
     const s = readState(root);
@@ -275,7 +303,7 @@ async function cmdRead(args: string[]): Promise<void> {
   // State first: the player reads it as soon as it starts and exits when it does not match its runDir.
   state.status = "playing";
   writeState(state, root);
-  const child = spawn(process.execPath, [import.meta.path, "play", "--dir", runDir], { detached: true, stdio: "ignore", env: process.env });
+  const child = spawn(process.execPath, [import.meta.path, "play", "--dir", runDir], { detached: true, stdio: "ignore", env: process.env, windowsHide: plan.hideWindows });
   invariant(child.pid, "player did not start");
   child.unref();
   const started = readState(root);
@@ -292,6 +320,7 @@ async function cmdRead(args: string[]): Promise<void> {
 async function cmdPlay(args: string[]): Promise<void> {
   const runDir = argValue(args, "--dir");
   invariant(runDir && existsSync(runDir), "play needs --dir <runDir>");
+  const plan = currentPlan();
   const root = cacheRoot();
   const { chunks, voice } = JSON.parse(readFileSync(join(runDir, "chunks.json"), "utf8")) as { chunks: string[]; voice: VoiceSettings };
   let current: ReturnType<typeof spawn> | null = null;
@@ -327,14 +356,14 @@ async function cmdPlay(args: string[]): Promise<void> {
       if (w.status !== "paused") break;
       await Bun.sleep(200);
     }
-    current = spawn("afplay", [chunkPath(runDir, i)], { stdio: "ignore" });
+    current = spawn(plan.player, [...plan.playerArgs, chunkPath(runDir, i)], { stdio: "ignore", windowsHide: plan.hideWindows });
     const st = readState(root);
     if (!st || st.runDir !== runDir || st.status === "stopped") {   // replaced or stopped between the wait and the spawn
       killQuietly(current.pid, "SIGKILL");
       return;
     }
     st.current = i; st.afplayPid = current.pid; writeState(st, root);
-    if (st.status === "paused") killQuietly(current.pid, "SIGSTOP");   // paused between the wait and the spawn
+    if (st.status === "paused" && plan.canPause) killQuietly(current.pid, "SIGSTOP");   // paused between the wait and the spawn
     await new Promise<void>((resolve) => current!.on("exit", () => resolve()));
     current = null;
   }
@@ -351,6 +380,8 @@ function cmdStop(): void {
 function cmdPause(): void {
   const s = readState(cacheRoot());
   if (!s || s.status !== "playing") { console.log("nothing playing"); return; }
+  const plan = playbackPlan(platform(), (bin) => Bun.which(bin));
+  if ("error" in plan || !plan.canPause) { console.log(`pause is not available on this platform; still playing: ${s.title} (chunk ${s.current + 1}/${s.chunks}). Use stop to end it.`); return; }
   killQuietly(s.afplayPid, "SIGSTOP");
   s.status = "paused"; writeState(s);
   console.log(`paused: ${s.title} (chunk ${s.current + 1}/${s.chunks})`);

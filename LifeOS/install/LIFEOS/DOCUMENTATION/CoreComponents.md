@@ -1,6 +1,6 @@
 ---
 convention: lifeos-freshness-v1
-version: 1.0.16.11
+version: 1.0.16.12
 ---
 
 # LifeOS Core Components
@@ -188,7 +188,7 @@ Progressive execution keeps routine checks token-free: fast asserts run first, a
 
 ### 26. Helm
 
-The optional LifeOS terminal. Rex is the Helm terminal (`install.sh --rex`): it keeps every session alive in its own server, Helm adds the chord set and floating panes, and LifeOS hooks put each Claude session's status icon and name on its sidebar row, so you can see every run at a glance. Rex is in beta and installed by you, so the plain install stays on Ghostty with herdr inside it as the workspace for sessions, tabs and panes, where the hooks paint herdr's sidebar; kitty is the second fallback (`install.sh --kitty`), where they also paint kitty's own tabs. It is a configuration layer, not a fork: no terminal is patched, and Helm installs from the LifeOS tree with nothing extra to clone. LifeOS works in any terminal; Helm is the reference setup.
+The optional LifeOS terminal. Rex is the Helm terminal (`install.sh --rex`): it keeps every session alive in its own server, Helm adds the chord set and floating panes, and LifeOS hooks put each Claude session's status icon and name on its sidebar row, so you can see every run at a glance. Rex is in beta and installed by you, so running the optional Helm script without flags selects Ghostty with herdr inside it as the workspace for sessions, tabs and panes, where the hooks paint herdr's sidebar; kitty is the second fallback (`install.sh --kitty`), where they also paint kitty's own tabs. It is a configuration layer, not a fork: no terminal is patched, and Helm installs from the LifeOS tree with nothing extra to clone. LifeOS works in any terminal.
 
 → `Terminal/Helm.md`
 
@@ -264,7 +264,7 @@ Several components touch the same jobs. Each job has exactly one owner; the othe
 | Where a learned rule lives | `LIFEOS/RULES/SelfHealing.md` routing table | The memory reviewer only proposes; nothing writes doctrine without the principal's yes |
 | Threat intelligence: outside sources, their pulls and the match against the estate | Argus (building) | The collectors stay in Workflows; Achilles owns every finding a match produces, Cassandra the risk it shifts, Vigil who hears it |
 | Risk: life and estate risks, their coverage and their joins | Cassandra | TELOS holds the life-risk words and the ThreatModel register holds the estate rows; Achilles, Census, Aegis and Socrates feed it; Pulse `/risk` reads it |
-| Incident response: triage of every security alarm, the playbooks and the incident record | Aegis (triage live, the rest designed) | Vigil hands each high or critical security alarm to the `aegis-triage` workflow, except an Achilles event that names no resource. Vigil keeps detection and who hears what; Pulse `/ir` will read it |
+| Incident response: triage of every security alarm, the playbooks and the incident record | Aegis (triage live, the rest designed) | Vigil keeps detection and who hears what; Pulse `/ir` will read it |
 | Who a person is | [People](People/PeopleSystem.md) | Contact lists and profiles key on People records |
 | Who may reach the DA, and what each person gets | [Security Rings](SecurityRings/SecurityRingsSystem.md) | Ring files list members by People record id; Relay's chat-only allowlist is rebuilt from Ring 1, and channels build their answer rules from each ring's policy; anyone in no ring is Ring 3 |
 | Current state | Split by kind: Census (owned assets), Conduit (the principal's activity), Replay (everything that happened) | TELOS holds the ideal state and reads all three |

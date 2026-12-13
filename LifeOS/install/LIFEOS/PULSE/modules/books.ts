@@ -16,13 +16,12 @@
  * drift (ISC-1308). Null when the install names no provider, or the provider or its data is absent.
  */
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { getClaudeDir } from "../../TOOLS/Paths.ts";
 import { isSampleEntry, scaffoldOnly } from "../lib/scaffold.ts";
 
 const MODULE_NAME = "books";
-const USER_DIR = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "LIFEOS", "USER");
+const USER_DIR = join(getClaudeDir(), "LIFEOS", "USER");
 // Sources, first one that actually yields books wins: USER/BOOKS.md (the
 // pseudo-YAML store; the install scaffold ships an empty template of it, so an
 // existing file is not enough), then the `## Books` section of TELOS/TELOS.md

@@ -5,7 +5,25 @@
     "path must be a strict descendant of an overlay-owned root: hooks/, skills/, agents/, commands/, or LIFEOS/{TOOLS,DOCUMENTATION,ALGORITHM,RULES,PULSE,ATLAS,HERMES,USER_TEMPLATES,ROUTER,ASSAY,ERRATA,SOCRATES,VERA,PEOPLE,RELAY,CODEX,PI,AS3,GAUNTLET,MAESTRO,WORKFLOWS,DICTATION,LOCATION,REVIEW,SETUP,EVIDENCE,IDEALSTATE,STATUSLINE}/",
     "bare roots, CLAUDE.md, CONSTITUTION.md, settings*.json, .env*, USER, and LIFEOS/USER or LIFEOS/MEMORY are refused",
     "path is relative, never absolute and never containing a dot segment or backslash",
-    "an already-absent path is a no-op; present paths are moved into .retired-* and never deleted"
+    "an already-absent path is a no-op; present paths are moved into .retired-* and never deleted",
+    "agentFiles entries name a tool, agent (codex, opencode, pi, gemini, cursor) and relative path. Supply the generated first-line marker or sha256 for a whole file, or an exact command for shared JSON hooks. No links or traversal. Generated files move to dated Trash.",
+    "Set retired for an upstream retirement on upgrade. Omit it for optional wiring removed only by Replaced.ts add --old TOOL --apply."
+  ],
+  "agentFiles": [
+    {
+      "tool": "Pi",
+      "agent": "pi",
+      "path": "extensions/lifeos.ts",
+      "marker": "// ── LIFEOS-MANAGED (LIFEOS/PI/Mount.ts) v2 — generated, do not hand-edit ──",
+      "retired": "2026-10-24"
+    },
+    {
+      "tool": "Pi",
+      "agent": "pi",
+      "path": "APPEND_SYSTEM.md",
+      "marker": "<!-- ── LIFEOS-MANAGED (LIFEOS/PI/Render.ts) v2 — generated, do not hand-edit ── -->",
+      "retired": "2026-10-24"
+    }
   ],
   "envKeys": [
     {
@@ -15,6 +33,11 @@
     }
   ],
   "retirements": [
+    {
+      "path": "agents/Argon.md",
+      "retired": "2026-12-12",
+      "note": "Gemini 4 Argon retired: Neon beat it on every shared Gauntlet world and the Antigravity plan does not serve it, so each call spent the paid key. Use Neon or Carbon."
+    },
     {
       "path": "agents/ClaudeResearcherContext.md",
       "retired": "2026-09-23",
@@ -4316,7 +4339,7 @@
     {
       "path": "skills/BrightData",
       "retired": "2026-11-28",
-      "note": "Folded into Research: its fetch ladder and MarkdownPreCheck.ts moved to skills/Research; the paid Bright Data tiers were dropped (no key held)."
+      "note": "Folded into Research: its fetch ladder and MarkdownPreCheck.ts moved to skills/Research; the paid Bright Data tiers were dropped."
     },
     {
       "path": "skills/ComputerUse/Tools/BakeOff.ts",
@@ -4332,6 +4355,56 @@
       "path": "skills/ComputerUse/Instructions.md",
       "retired": "2026-11-29",
       "note": "Instructions file for the removed codex vision leg. The remaining leg carries its step prompt in Tools/ClaudeLeg.ts."
+    },
+    {
+      "path": "agents/Algorithm.md",
+      "retired": "2026-12-12",
+      "note": "Shipped in the v5.0.0 install payload and not carried into the 6.0.0 payload, so an upgrade across that boundary kept it and loaded its description into every session's agent roster. Nothing in the current release references it. (public issue #3260)"
+    },
+    {
+      "path": "agents/Architect.md",
+      "retired": "2026-12-12",
+      "note": "Shipped in the v5.0.0 install payload and not carried into the 6.0.0 payload, so an upgrade across that boundary kept it and loaded its description into every session's agent roster. Nothing in the current release references it. (public issue #3260)"
+    },
+    {
+      "path": "agents/Arthur.md",
+      "retired": "2026-12-12",
+      "note": "Shipped in the v5.0.0 install payload and not carried into the 6.0.0 payload, so an upgrade across that boundary kept it and loaded its description into every session's agent roster. Nothing in the current release references it. (public issue #3260)"
+    },
+    {
+      "path": "agents/Artist.md",
+      "retired": "2026-12-12",
+      "note": "Shipped in the v5.0.0 install payload and not carried into the 6.0.0 payload, so an upgrade across that boundary kept it and loaded its description into every session's agent roster. Nothing in the current release references it. (public issue #3260)"
+    },
+    {
+      "path": "agents/BrowserAgent.md",
+      "retired": "2026-12-12",
+      "note": "Shipped in the v5.0.0 install payload and not carried into the 6.0.0 payload, so an upgrade across that boundary kept it and loaded its description into every session's agent roster. Nothing in the current release references it. (public issue #3260)"
+    },
+    {
+      "path": "agents/Designer.md",
+      "retired": "2026-12-12",
+      "note": "Shipped in the v5.0.0 install payload and not carried into the 6.0.0 payload, so an upgrade across that boundary kept it and loaded its description into every session's agent roster. Nothing in the current release references it. (public issue #3260)"
+    },
+    {
+      "path": "agents/Engineer.md",
+      "retired": "2026-12-12",
+      "note": "Shipped in the v5.0.0 install payload and not carried into the 6.0.0 payload, so an upgrade across that boundary kept it and loaded its description into every session's agent roster. Nothing in the current release references it. (public issue #3260)"
+    },
+    {
+      "path": "agents/QATester.md",
+      "retired": "2026-12-12",
+      "note": "Shipped in the v5.0.0 install payload and not carried into the 6.0.0 payload, so an upgrade across that boundary kept it and loaded its description into every session's agent roster. Nothing in the current release references it. (public issue #3260)"
+    },
+    {
+      "path": "agents/Silas.md",
+      "retired": "2026-12-12",
+      "note": "Shipped in the v5.0.0 install payload and not carried into the 6.0.0 payload, so an upgrade across that boundary kept it and loaded its description into every session's agent roster. Nothing in the current release references it. (public issue #3260)"
+    },
+    {
+      "path": "agents/UIReviewer.md",
+      "retired": "2026-12-12",
+      "note": "Shipped in the v5.0.0 install payload and not carried into the 6.0.0 payload, so an upgrade across that boundary kept it and loaded its description into every session's agent roster. Nothing in the current release references it. (public issue #3260)"
     },
     {
       "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/1255-03abe64618dd94f9.js",
@@ -5502,6 +5575,451 @@
       "path": "skills/Research/Templates/ThreatLandscape.md",
       "retired": "2026-12-10",
       "note": "Shipped by public v8.761.0; not in v10.0.215.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/3155.0b954f858a4bf519.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/328-a08c988ec9c91096.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/3901-c7ecbab3d92e0639.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/5067.1c9dc7f54fea3cbe.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/5111.d43a2e9760190c00.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/5407-3d219bf040531486.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/6534-093a4f277d5e753f.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/6886-27d9bc48b7dd0538.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/7840.48219628723fd2d5.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/960-9939aab451f37397.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/9986.f7a162fabff8467d.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/achilles/page-0d9596536835faf9.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/agents/page-42a70e099a99824c.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/air/page-b4672d2b7123cdb6.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/algorithm/page-1c679b55a8968661.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/apps/page-af8112241cd129a6.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/assay/page-deb83538b242021f.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/atlas/page-bae8f6d846259b20.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/background/page-dc2f09b425f4f3ce.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/books/page-90d85685849478c0.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/bunker/page-daa4f8d5f0a39304.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/business/page-bdc0dee5bec049fa.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/conduit/page-cb251b409730c52b.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/content/page-7dd6d20428d80a19.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/corpus/page-05ddc6f4fb0bc2fe.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/docs/layout-76ab61bdff48ab46.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/docs/page-c9c8391adea989c6.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/errata/page-90cfb309fc30a08e.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/finances/page-0f68e95c5cf2b872.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/fleet/page-88d6f78cc7023ab7.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/gear/page-06ea8c7c83588362.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/growth/page-2f4ebde8f6eff719.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/health/page-7e511f0d5aa17821.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/hillclimb/page-123468a4f310358c.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/home-security/page-b6696888e1caf5e6.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/hooks/page-583d22fc00bc6ba8.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/house/page-0895b92c2971a480.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/layout-c62e00afefc93b22.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/ledger/page-b768f084ab546506.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/life/page-6696cf8070e8325b.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/local/page-f5d965a43699402e.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/memory/graph/page-df5d9ddf55439040.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/memory/health/page-176b452af186d09f.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/memory/knowledge/page-ad69014f4fd1c290.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/memory/layout-78cc31db9ca92eef.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/memory/page-2541e340a359ea7b.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/mine/page-71f16285ee753e64.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/not-found-d669289a594a61ce.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/page-0e141ad5bbdb4695.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/performance/page-125f32ea43d257a1.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/prioritize/page-d3f263d29bb5b637.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/relay/page-1f0b8b7a42c1c78b.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/replay/page-e659a142e1c76e48.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/review/page-1a71b498aa699392.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/risk/page-11df83f5ab43f50d.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/router/page-db2bf94457e3b06e.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/security/page-7b0ab02ec68a32b2.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/share/page-0ef074598bc0d4af.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/skills/page-36908d159b62da2f.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/socrates/page-4fd1b64d3f5f76d5.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/state/page-7c62b94eb41c8edc.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/styleguide/page-f24f703ed6ad553b.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/synapse/page-a7dbbf5d9172bbdc.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/system/graph/page-43046d8741ef88ba.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/system/layout-54dfde6470cd492d.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/system/page-286db980f0a0325f.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/telos/item/page-d28a382bdefc2a8c.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/telos/page-6151764529bda867.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/today/page-76d897e115a2b276.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/usage/page-8219b2838d92c432.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/velocity/commits/page-d0f0be67ec914040.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/velocity/page-59d2de626662e0d2.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/velocity/prs/page-9a11960545b5bfa2.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/velocity/workshop/page-2be8e2612b4ec3dd.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/vera/page-7c7d182b7b2f7c8c.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/vigil/page-8b058b5c98c44691.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/watcher/page-73e0594e94e31f3f.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/work/page-1bbea5d8fa970bcd.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/app/workflows/page-cdbf12835a95a3b5.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/main-app-4533711c0ab03f86.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/chunks/webpack-416a4989c72c120a.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/css/fa926a3eb522add6.css",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/release-d22913c037150f2ae7b15b62/_buildManifest.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/_next/static/release-d22913c037150f2ae7b15b62/_ssgManifest.js",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/assay.html",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/out/assay.txt",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/app/assay/AssayViews.tsx",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/app/assay/assayData.ts",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
+    },
+    {
+      "path": "LIFEOS/PULSE/Observability/src/app/assay/page.tsx",
+      "retired": "2026-12-13",
+      "note": "Shipped by public v10.0.215.1; not in v10.0.311.1."
     }
   ]
 }

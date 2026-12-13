@@ -10,6 +10,8 @@
  *   ship       a segment row older than an hour the shipper has not sent to the cloud record
  *   schedule   an installed workflow schedule whose firing times differ from a fresh compile
  *
+ * A headless session started with --safe-mode (LIFEOS/TOOLS/Inference.ts) runs no hooks, so TurnRecord can never fire there; its
+ * transcript still marks the prompt human. Such a transcript (entrypoint sdk-cli, no hook attachment line at all) is not judged.
  * Read-only on the record. `reportGaps` turns each gap into one Vigil event per check per day through
  * writeEventOnce; an event carries counts, short session ids and the fix command, never prompt or row content.
  * Without this comparison, gaps between the record and its sources can sit unseen for days.
@@ -27,7 +29,7 @@ import { writeEventOnce, type EventInput, type WriteEventOnceResult } from "./ev
 
 export type GapCheck = "turn" | "move" | "move-plugin" | "ship" | "schedule";
 export interface Gap { check: GapCheck; count: number; ids: string[]; fix: string }
-export interface ReconcileResult { from: string; to: string; seen: { prompts: number; refusals: number }; gaps: Gap[] }
+export interface ReconcileResult { from: string; to: string; seen: { prompts: number; refusals: number }; gaps: Gap[]; /** Transcripts not judged because no hook could have run in them; present only when some were. */ hookless?: number }
 
 export interface ReconcileOptions {
   now?: number;
@@ -72,12 +74,18 @@ function transcripts(projects: string, fromMs: number): { session: string; path:
   return out;
 }
 
+/** Whether a transcript is a headless session in which no hook ran: Claude Code's print mode (entrypoint sdk-cli) with --safe-mode leaves no hook attachment line. Pure. */
+export function isHooklessHeadless(text: string): boolean {
+  return text.includes('"entrypoint":"sdk-cli"') && !text.includes('"hookEvent":"');
+}
+
 /** The witness side, read cheaply: only lines that can be a human prompt or a failed tool result are parsed. */
-function witness(path: string, fromMs: number, toMs: number): { prompts: number[]; refusals: { ms: number; plugin: boolean }[] } {
+function witness(path: string, fromMs: number, toMs: number): { prompts: number[]; refusals: { ms: number; plugin: boolean }[]; hookless: boolean } {
   const prompts: number[] = [];
   const refusals: { ms: number; plugin: boolean }[] = [];
   let text: string;
-  try { text = readFileSync(path, "utf8"); } catch { return { prompts, refusals }; }
+  try { text = readFileSync(path, "utf8"); } catch { return { prompts, refusals, hookless: false }; }
+  if (isHooklessHeadless(text)) return { prompts, refusals, hookless: true };
   for (const raw of text.split("\n")) {
     const maybePrompt = raw.includes('"turnOrigin":"human"');
     const maybeRefusal = raw.includes('"is_error":true');
@@ -97,7 +105,7 @@ function witness(path: string, fromMs: number, toMs: number): { prompts: number[
       }
     }
   }
-  return { prompts, refusals };
+  return { prompts, refusals, hookless: false };
 }
 
 /** The local record's rows of one stream from the day before the window on. */
@@ -190,10 +198,11 @@ export function reconcile(opts: ReconcileOptions = {}): ReconcileResult {
   const turnGap = new Map<string, number>();
   const moveGap = new Map<string, number>();
   const pluginGap = new Map<string, number>();
-  let promptsSeen = 0, refusalsSeen = 0;
+  let promptsSeen = 0, refusalsSeen = 0, hookless = 0;
   for (const t of transcripts(projects, fromMs)) {
     if (opts.skipSessions?.has(t.session)) continue;
     const w = witness(t.path, fromMs, toMs);
+    if (w.hookless) { hookless++; continue; }
     for (const ms of w.prompts) { promptsSeen++; if (!take(turns.get(t.session), ms, 60_000, 60_000)) turnGap.set(t.session, (turnGap.get(t.session) ?? 0) + 1); }
     for (const r of w.refusals) {
       refusalsSeen++;
@@ -213,7 +222,7 @@ export function reconcile(opts: ReconcileOptions = {}): ReconcileResult {
   if (pluginGap.size) gaps.push({ check: "move-plugin", count: total(pluginGap), ids: [...pluginGap.keys()].map(short), fix: "Replay ISA ISC-121: the LifeOSHooks plugin cannot write rows yet" });
   if (ship.count) gaps.push({ check: "ship", count: ship.count, ids: ship.ids.slice(0, 5), fix: "tail ~/.local/state/lifeos/statvs/ship.log, then bun LIFEOS/REPLAY/core/tools/ship.ts --dry-run" });
   if (drifted.length) gaps.push({ check: "schedule", count: drifted.length, ids: drifted.map((d) => d.name).slice(0, 8), fix: "bun LIFEOS/WORKFLOWS/engine/schedule-install.ts drift --fix" });
-  return { from: new Date(fromMs).toISOString(), to: new Date(toMs).toISOString(), seen: { prompts: promptsSeen, refusals: refusalsSeen }, gaps };
+  return { from: new Date(fromMs).toISOString(), to: new Date(toMs).toISOString(), seen: { prompts: promptsSeen, refusals: refusalsSeen }, gaps, ...(hookless > 0 ? { hookless } : {}) };
 }
 
 /** reconcile with the turn and move rows read from the cloud record, the authority (ISC-170). */

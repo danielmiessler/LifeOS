@@ -1,12 +1,20 @@
 /**
  * app-focus adapter — the foreground application at poll time.
  *
- * Uses `osascript` via execFile (argument array, never a shell string — no
- * interpolation, per the security protocol). Captures the app NAME only, no window
- * title (window titles need Screen Recording permission; deferred to v1.1). Cheap:
- * one ~50ms osascript call per poll. Never throws — returns [] on any failure.
+ * Uses `/usr/bin/lsappinfo` via execFile (argument arrays, never a shell string — no
+ * interpolation, per the security protocol): `lsappinfo front` for the front app's ASN,
+ * then `lsappinfo info -only name <ASN>`. Captures the app NAME only, no window title
+ * (window titles need Screen Recording permission; deferred to v1.1). Cheap: two short
+ * lsappinfo calls per poll. Never throws — returns [] on any failure.
  *
- * macOS ONLY, and it says so now. `osascript` does not exist off macOS, so on any
+ * Why lsappinfo and not osascript: asking System Events for the frontmost process needs
+ * the macOS Automation permission. Under launchd that prompt names `bun`, so granting it
+ * lets every bun process script System Events; until it is answered the call times out
+ * and app-focus turns itself off. lsappinfo reads the same display name from Launch
+ * Services with no permission at all (public PR #3226, @asdf8675309). The locked screen
+ * reports as `loginwindow`, which is no time in any app, so it writes no event.
+ *
+ * macOS ONLY, and it says so now. `lsappinfo` does not exist off macOS, so on any
  * other platform every poll used to fall into the bare `catch` and return [] with no
  * log line. That hides the gap indefinitely: capture reports ok, events accumulate,
  * and the whole time model silently reads zero, because rollup derives every minute
@@ -26,8 +34,17 @@ import { ACTIVE_IDLE_MIN, localIdleMinutes } from "../../../LOCATION/Location.ts
 import type { ConduitConfig } from "../config.ts";
 import type { ConduitEvent } from "../types.ts";
 
-const FRONT_APP_SCRIPT =
-  'tell application "System Events" to get name of first application process whose frontmost is true';
+const LSAPPINFO = "/usr/bin/lsappinfo";
+const LOCK_SCREEN = "loginwindow";
+
+/** Runs a binary with an argument array and returns its stdout; injectable so tests never touch the real app list. */
+export type ExecFile = (file: string, args: string[]) => string;
+const execLsappinfo: ExecFile = (file, args) => execFileSync(file, args, { encoding: "utf8", timeout: 5000 });
+
+/** `lsappinfo info -only name <ASN>` prints the display name as the first quoted string. */
+export function parseAppName(out: string): string {
+  return out.match(/"([^"]*)"/)?.[1]?.trim() ?? "";
+}
 
 /** One line per process, not per poll — a 2-minute cron would drown the log. */
 let warned = false;
@@ -49,18 +66,17 @@ export function isIdle(idleMin: number | null): boolean {
   return idleMin !== null && idleMin >= ACTIVE_IDLE_MIN;
 }
 
-export function capture(config: ConduitConfig, idleMin: number | null = localIdleMinutes()): ConduitEvent[] {
+export function capture(config: ConduitConfig, idleMin: number | null = localIdleMinutes(), run: ExecFile = execLsappinfo): ConduitEvent[] {
   if (isIdle(idleMin)) return [];
   if (platform() !== "darwin") {
-    warnOnce(`app-focus requires macOS \`osascript\`, host is ${platform()}`);
+    warnOnce(`app-focus requires macOS \`lsappinfo\`, host is ${platform()}`);
     return [];
   }
   try {
-    const app = execFileSync("osascript", ["-e", FRONT_APP_SCRIPT], {
-      encoding: "utf8",
-      timeout: 5000,
-    }).trim();
-    if (!app) return [];
+    const asn = run(LSAPPINFO, ["front"]).trim();
+    if (!asn) return [];
+    const app = parseAppName(run(LSAPPINFO, ["info", "-only", "name", asn]));
+    if (!app || app === LOCK_SCREEN) return [];
     // Pin the interval this span represents onto the event, so rollup values it at the
     // interval in effect at capture time — not whatever the config says later.
     return [
@@ -73,10 +89,9 @@ export function capture(config: ConduitConfig, idleMin: number | null = localIdl
       },
     ];
   } catch (err) {
-    // On macOS a throw here is a real fault (Automation permission not granted,
-    // System Events unresponsive) — not an expected platform gap, so it is worth
-    // saying out loud exactly once.
-    warnOnce(`osascript failed: ${String((err as Error)?.message ?? err).slice(0, 120)}`);
+    // On macOS a throw here is a real fault (Launch Services unresponsive) — not an
+    // expected platform gap, so it is worth saying out loud exactly once.
+    warnOnce(`lsappinfo failed: ${String((err as Error)?.message ?? err).slice(0, 120)}`);
     return [];
   }
 }

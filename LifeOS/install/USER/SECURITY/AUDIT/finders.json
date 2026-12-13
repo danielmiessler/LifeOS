@@ -1,0 +1,121 @@
+{
+  "_doc": "The security audit's finders manifest (LIFEOS/TOOLS/SecurityAudit.ts). One finder per Achilles source. mode run executes its argv from the config root; continuous counts as ran when its workflow ran recently; manual and unbuilt are listed with a reason so the report shows the gap. side_effects may only be read, write, ticket or notify-principal: a finder never touches a target. Bring your own scanner by writing its findings to USER/SECURITY/ACHILLES/scanner-findings.json (see LIFEOS/TOOLS/AchillesSync.ts); switch a finder to run when you add one.",
+  "finders": [
+    {
+      "id": "workflows-scanner",
+      "source": "workflows-scanner",
+      "mode": "run",
+      "run": [
+        "bun",
+        "LIFEOS/TOOLS/AchillesSync.ts",
+        "--json"
+      ],
+      "side_effects": [
+        "read",
+        "write",
+        "ticket"
+      ]
+    },
+    {
+      "id": "socrates",
+      "source": "socrates",
+      "mode": "run",
+      "run": [
+        "bun",
+        "LIFEOS/SOCRATES/Socrates.ts",
+        "tick"
+      ],
+      "side_effects": [
+        "read",
+        "write",
+        "ticket",
+        "notify-principal"
+      ]
+    },
+    {
+      "id": "supplychain",
+      "source": "supplychain",
+      "mode": "run",
+      "run": [
+        "bun",
+        "LIFEOS/TOOLS/PackageScan.ts",
+        "--file",
+        "--json"
+      ],
+      "side_effects": [
+        "read",
+        "write"
+      ]
+    },
+    {
+      "id": "threatmodel",
+      "source": "threatmodel",
+      "mode": "manual",
+      "reason": "run by hand through the ThreatModel skill",
+      "side_effects": [
+        "read",
+        "write"
+      ]
+    },
+    {
+      "id": "codesweep",
+      "source": "codesweep",
+      "mode": "unbuilt",
+      "reason": "code sweep of the maintainer's own apps; maintainer-side, not in the public release",
+      "side_effects": [
+        "read",
+        "write"
+      ]
+    },
+    {
+      "id": "argus",
+      "source": "argus",
+      "mode": "unbuilt",
+      "reason": "threat-intel matching against the maintainer's stack inventory; maintainer-side, not in the public release",
+      "side_effects": [
+        "read",
+        "write"
+      ]
+    },
+    {
+      "id": "atlas",
+      "source": "atlas",
+      "mode": "unbuilt",
+      "reason": "asset coverage of the maintainer's estate; maintainer-side, not in the public release",
+      "side_effects": [
+        "read",
+        "write"
+      ]
+    },
+    {
+      "id": "synapse",
+      "source": "synapse",
+      "mode": "unbuilt",
+      "reason": "advisories routed from the maintainer's capture feed; maintainer-side, not in the public release",
+      "side_effects": [
+        "read",
+        "write"
+      ]
+    },
+    {
+      "id": "pentest",
+      "source": "pentest",
+      "mode": "unbuilt",
+      "reason": "authorized offensive assessments; maintainer-side, not in the public release",
+      "side_effects": [
+        "read",
+        "write"
+      ]
+    },
+    {
+      "id": "vulnmanagement",
+      "source": "vulnmanagement",
+      "mode": "unbuilt",
+      "reason": "stack CVE matching; maintainer-side, not in the public release",
+      "side_effects": [
+        "read",
+        "write"
+      ]
+    }
+  ]
+}

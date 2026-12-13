@@ -5,14 +5,16 @@
  * check state, one activity read per ship (Fleet ISA F13) and Replay's skiff rows. Holds no data of its own.
  *
  * Two colours carry the page: ship work (the ship running the job itself) is cyan, skiff work (the job inside a
- * throwaway VM the ship launched) is hand, and GPU use is violet. Other load is slate and idle is lead. A machine is drawn skiff-ready only when
+ * throwaway VM the ship launched) is hand, and GPU use is violet. A run Fleet placed on a machine (a worker's agent run, a
+ * heavy command, a batch job head, a browser check) is blue, drawn from the same source as the status line (ISC-1555). Other load is slate and idle is lead. A machine is drawn skiff-ready only when
  * Fleet's probe said so, and a stale check is marked stale (ISC-688).
  */
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { LucideIcon } from "lucide-react";
-import { Ship, Cpu, MemoryStick, Sailboat, Activity, Server, Workflow, TriangleAlert, Waves, BrainCircuit, Bot, Box, CircleDot } from "lucide-react";
+import { Ship, Cpu, MemoryStick, Sailboat, Activity, Server, Workflow, TriangleAlert, Waves, BrainCircuit, Bot, Box, CircleDot, Globe } from "lucide-react";
 import { PageShell, Panel, EmptyState } from "@/components/ui/chrome";
 import { useApi } from "@/lib/api";
+import { useObserverMode } from "@/contexts/ObserverModeContext";
 import SampleMark from "@/components/SampleMark";
 import { notSetUp, sampleOf } from "@/lib/samples";
 import { countWord } from "@/lib/count-words";
@@ -42,12 +44,15 @@ interface Proc { kind: Kind; label: string; pct: number; memGb: number; startedA
 interface WorkView { at: string; mode: Mode; ship: number; skiff: number; other: number; gpu: number | null; procs: Proc[] }
 interface TrailPoint { t: number; ship: number; skiff: number; other: number; gpu?: number | null }
 interface ShipJob { machine: string; kind: Kind; label: string; family?: string; startedAt: string; lastSeen: string; live: boolean; gpu?: true }
+/** A run Fleet placed on a machine and still has out (ISC-1555): the status line's own source, never a session, pid or run id. */
+type PlacedKind = "worker" | "skiff" | "job" | "browser";
+interface PlacedRun { host: string; kind: PlacedKind; label: string; startedAt: string }
 interface Status {
   /** False when the roster lists no machines: the page then shows a setup state. */
   configured?: boolean; reason?: string;
   generatedAt: string; checkedAt: string | null; stale: boolean;
   machines: MachineView[]; skiffs: Record<string, SkiffView[] | { error: string }>; runs: RunView[]; active?: ActiveView[];
-  work?: Record<string, WorkView>; trail?: Record<string, TrailPoint[]>; shipJobs?: ShipJob[];
+  work?: Record<string, WorkView>; trail?: Record<string, TrailPoint[]>; shipJobs?: ShipJob[]; placed?: PlacedRun[];
   cpu?: { ship: number; skiff: number; other: number; idle: number; unknown: number };
   modes?: { idle: number; ship: number; skiffs: number; both: number; down: number; unread: number; failed?: number };
   counts: { machines: number; up: number; cores: number; ramGb: number; gpuGb: number; slots: number; inference: number; skiffReady: number; skiffsOut: number; runs24h: number; failed24h: number; medianSeconds: number | null };
@@ -55,7 +60,7 @@ interface Status {
 }
 
 /** Ship work gets its own hue (cyan), apart from the halo all text uses, so it reads as a category; skiff work is hand. */
-const SHIP = "var(--fleet-ship)", SKIFF = "var(--hand)", OTHER = "var(--slate)", DOWN = "var(--flare)", GPU = "var(--fleet-gpu)";
+const SHIP = "var(--fleet-ship)", SKIFF = "var(--hand)", OTHER = "var(--slate)", DOWN = "var(--flare)", GPU = "var(--fleet-gpu)", PLACED = "var(--fleet-placed)";
 /** What a job runs on: CPU work is teal, GPU work purple.
  *  Ship CPU share uses the same teal, so teal always means CPU and purple always means GPU on this page. */
 const CPU = SHIP;
@@ -68,27 +73,53 @@ const jobLive = (j: ShipJob): boolean => j.live === true;
 
 const skiffsOf = (s: Status, name: string): SkiffView[] => { const v = s.skiffs[name]; return Array.isArray(v) ? v : []; };
 const readError = (s: Status, name: string): string | null => { const v = s.skiffs[name]; return v && !Array.isArray(v) ? v.error : null; };
-const shipWorkOf = (s: Status, name: string): Proc[] => (s.work?.[name]?.procs ?? []).filter((p) => p.work && p.kind !== "skiff");
-const isBusy = (s: Status, name: string): boolean => shipWorkOf(s, name).length > 0 || (s.active ?? []).some((k) => k.machine === name);
+/** The runs Fleet placed on a machine that the page draws (ISC-1555), by the status line's rule: none on a machine that is down, and a placed
+ *  skiff left out only while this page's own skiff list already shows a skiff there (an active skiff, or skiff load in the read). */
+const skiffShown = (s: Status, name: string): boolean => (s.active ?? []).some((k) => k.machine === name) || (s.work?.[name]?.skiff ?? 0) > 0;
+const placedOf = (s: Status, name: string): PlacedRun[] => {
+  if (!s.machines.some((m) => m.name === name && m.reachable)) return [];
+  const shown = skiffShown(s, name);
+  return (s.placed ?? []).filter((p) => p.host === name && !(p.kind === "skiff" && shown));
+};
+/** What a placed run reads as: a worker is "<lane> <slug>", any other run "<kind> <label>"; hidden, a worker is its lane only and any other run its kind only. */
+const placedWord = (p: PlacedRun, hide: boolean): string => {
+  if (p.kind === "worker") {
+    const cut = p.label.lastIndexOf("/"), lane = cut >= 0 ? p.label.slice(cut + 1) : "", slug = cut >= 0 ? p.label.slice(0, cut) : p.label;
+    return hide ? lane || "worker" : lane ? `${lane} ${slug}` : slug || "worker";
+  }
+  return hide || !p.label || p.label === p.kind ? p.kind : `${p.kind} ${p.label}`;
+};
+const PLACED_KIND_WORD: Record<PlacedKind, string> = { worker: "Worker run placed by Fleet", skiff: "Skiff placed by Fleet", job: "Job placed by Fleet", browser: "Browser check placed by Fleet" };
+const PLACED_ICON: Record<PlacedKind, LucideIcon> = { worker: Bot, skiff: Sailboat, job: Workflow, browser: Globe };
+/** A worker run is its machine's agent process, named once as the run, so that process is not also listed as a native job. */
+const shipWorkOf = (s: Status, name: string): Proc[] => {
+  const worker = placedOf(s, name).some((p) => p.kind === "worker");
+  return (s.work?.[name]?.procs ?? []).filter((p) => p.work && p.kind !== "skiff" && !(worker && p.kind === "agent"));
+};
+const isBusy = (s: Status, name: string): boolean => shipWorkOf(s, name).length > 0 || placedOf(s, name).length > 0 || (s.active ?? []).some((k) => k.machine === name);
+/** Runs out for the header and the Running now count: every placed run the page draws, a skiff included while the skiff list does not show it. */
+const placedCount = (s: Status): number => s.machines.reduce((n, m) => n + placedOf(s, m.name).length, 0);
 const agoS = (iso: string | null, now: number) => (iso ? Math.max(0, Math.round((now - Date.parse(iso)) / 1000)) : null);
 const agoText = (s: number | null) => (s == null ? "never" : s < 60 ? `${s}s ago` : s < 3600 ? `${Math.round(s / 60)}m ago` : `${Math.round(s / 3600)}h ago`);
 const short = (chip: string | null) => (chip ?? "").replace(/\(R\)|\(TM\)|CPU|@.*$/g, "").replace(/\s+/g, " ").trim();
 const fmtDur = (s: number) => (s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s` : s < 86400 ? `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m` : `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`);
 const pct1 = (n: number) => (n >= 10 ? Math.round(n) : Math.round(n * 10) / 10);
 
-type ShipMode = Mode | "down" | "unread" | "failed";
+type ShipMode = Mode | "placed" | "down" | "unread" | "failed";
 const modeOf = (s: Status, m: MachineView): ShipMode => {
   if (!m.reachable) return "down";
   const w = s.work?.[m.name];
-  if (w) return w.mode;
+  // A machine with a run out never reads Idle, and one whose only listed work is placed runs (its worker's own agent process
+  // hidden) reads placed whatever the raw mode says; real native jobs or skiffs keep their mode (ISC-1555).
+  if (w) return (w.mode === "idle" || w.mode === "ship") && placedOf(s, m.name).length > 0 && shipWorkOf(s, m.name).length === 0 ? "placed" : w.mode;
   const v = s.skiffs[m.name];
   return v && !Array.isArray(v) ? "failed" : "unread";
 };
-const MODE_TEXT: Record<ShipMode, string> = { ship: "Running native", skiffs: "Running in skiff VMs", both: "Native and in skiff VMs", idle: "Idle", down: "Down", unread: "Reading", failed: "Read failed" };
-const MODE_COLOR: Record<ShipMode, string> = { ship: SHIP, skiffs: SKIFF, both: SKIFF, idle: "var(--pewter)", down: DOWN, unread: "var(--pewter)", failed: "var(--warn)" };
+const MODE_TEXT: Record<ShipMode, string> = { ship: "Running native", skiffs: "Running in skiff VMs", both: "Native and in skiff VMs", placed: "Runs placed by Fleet", idle: "Idle", down: "Down", unread: "Reading", failed: "Read failed" };
+const MODE_COLOR: Record<ShipMode, string> = { ship: SHIP, skiffs: SKIFF, both: SKIFF, placed: PLACED, idle: "var(--pewter)", down: DOWN, unread: "var(--pewter)", failed: "var(--warn)" };
 
 const MOTION = `
-html { --fleet-ship: var(--series-6); --fleet-gpu: var(--series-5); }
+html { --fleet-ship: var(--series-6); --fleet-gpu: var(--series-5); --fleet-placed: var(--series-2); }
 @keyframes fleet-orbit { to { transform: rotate(360deg); } }
 @keyframes fleet-flow { to { stroke-dashoffset: -28; } }
 @keyframes fleet-breathe { 0%, 100% { opacity: .55; } 50% { opacity: 1; } }
@@ -157,11 +188,12 @@ const DEVICE_WORD: Record<DeviceKind, string> = { mini: "Mac mini", "mini-m1": "
 
 /** What a machine's picture glows with (ISC-733): teal for native CPU work, purple when its GPU leads, hand for skiffs,
  *  flare when down, and ash when idle, the same colours the rest of the page uses for the same things. */
-type Tone = "cpu" | "gpu" | "skiff" | "idle" | "down";
-const TONE_COLOR: Record<Tone, string> = { cpu: SHIP, gpu: GPU, skiff: SKIFF, idle: "var(--ash)", down: DOWN };
+type Tone = "cpu" | "gpu" | "skiff" | "placed" | "idle" | "down";
+const TONE_COLOR: Record<Tone, string> = { cpu: SHIP, gpu: GPU, skiff: SKIFF, placed: PLACED, idle: "var(--ash)", down: DOWN };
 function toneOf(s: Status, m: MachineView): Tone {
   const md = modeOf(s, m), g = s.work?.[m.name]?.gpu;
   if (md === "down") return "down";
+  if (md === "placed") return "placed";
   if (md === "idle" || md === "unread" || md === "failed") return "idle";
   if (m.gpu && g != null && g >= 20) return "gpu";
   return md === "skiffs" ? "skiff" : "cpu";
@@ -512,7 +544,8 @@ function RightNow({ s, ordered, mark }: { s: Status; ordered: MachineView[]; mar
   const byName = new Map(s.machines.map((m) => [m.name, m]));
   const gpuJobs = jobs.filter((j) => j.p.gpu).length, cpuJobs = jobs.length - gpuJobs;
   const out = s.active ?? [], c = s.counts;
-  const quiet = [md.idle && `${md.idle} idle`, md.down && `${md.down} down`, md.unread && `${md.unread} reading`].filter(Boolean).join(" · ");
+  const idleN = s.machines.filter((m) => modeOf(s, m) === "idle").length, placedN = placedCount(s);
+  const quiet = [idleN && `${idleN} idle`, md.down && `${md.down} down`, md.unread && `${md.unread} reading`].filter(Boolean).join(" · ");
   return (
     <Panel variant="crystal" className="!p-0 overflow-hidden min-w-0">
       <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.7fr)_minmax(0,1fr)] min-w-0" data-fleet="right-now">
@@ -574,6 +607,7 @@ function RightNow({ s, ordered, mark }: { s: Status; ordered: MachineView[]; mar
         <CoreField s={s} ordered={ordered} />
         <div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-1 min-w-0">
           <p className="text-[13px] text-pewter min-w-0" data-fleet="native-vs-skiff"><b className="text-ash">Native</b> runs straight on the machine with all its cores, memory and GPU. <b style={{ color: SKIFF }}>Skiff</b> is a throwaway VM for one job: a few cores, no GPU, none of the ship's files, deleted when the job ends.</p>
+          {placedN > 0 && <span data-fleet="placed" className="text-[13px] font-bold whitespace-nowrap" style={{ color: PLACED }} title="Runs Fleet placed on a machine and still has out: worker agent runs, heavy commands, batch job heads, browser checks">{`${placedN} ${placedN === 1 ? "run" : "runs"} out, placed by Fleet`}</span>}
           {quiet && <span className="text-[13px] font-semibold text-pewter whitespace-nowrap">{quiet}</span>}
         </div>
       </div>
@@ -615,7 +649,9 @@ function FleetMap({ s }: { s: Status }) {
     const ship = (w?.ship ?? 0) / 100, skiff = (w?.skiff ?? 0) / 100, other = (w?.other ?? 0) / 100, mem = (m.load?.memPct ?? 0) / 100;
     const out = (s.active ?? []).filter((k) => k.machine === m.name);
     const top = shipWorkOf(s, m.name)[0];
+    const placedHere = placedOf(s, m.name).length;
     const caption = md === "down" ? (m.error ?? "unreachable")
+      : md === "placed" ? `${placedHere} run${placedHere === 1 ? "" : "s"} out`
       : md === "skiffs" ? `${out.length || ""} skiff${out.length === 1 ? "" : "s"} out`.trim()
       // The boats on the orbit already show the skiffs, so "+ skiffs" is dropped when it would cut the job's own label.
       : md === "both" ? (`${top?.label ?? "ship work"} + skiffs`.length <= captionMax(mode) ? `${top?.label ?? "ship work"} + skiffs` : (top?.label ?? "ship work"))
@@ -635,8 +671,8 @@ function FleetMap({ s }: { s: Status }) {
         </pattern>
       </defs>
       {views.slice(1).map((v, i) => {
-        const busy = v.md === "ship" || v.md === "skiffs" || v.md === "both";
-        const col = v.md === "down" ? DOWN : v.md === "skiffs" || v.md === "both" ? SKIFF : SHIP;
+        const busy = v.md === "ship" || v.md === "skiffs" || v.md === "both" || v.md === "placed";
+        const col = v.md === "down" ? DOWN : v.md === "skiffs" || v.md === "both" ? SKIFF : v.md === "placed" ? PLACED : SHIP;
         return (
           <g key={`lane-${v.m.name}`}>
             {(segs[i] ?? []).map(([x1, y1, x2, y2], k) => (
@@ -654,8 +690,8 @@ function FleetMap({ s }: { s: Status }) {
         const capCol = md === "ship" || md === "both" ? jobColor(top) : MODE_COLOR[md];
         // Translucent like every Pulse panel (ISC-972): tints over transparent, never a solid fill that blocks the backdrop.
         const hullFill = md === "ship" ? `color-mix(in srgb, ${jobColor(top)} 22%, transparent)` : md === "skiffs" ? `color-mix(in srgb, ${SKIFF} 18%, transparent)`
-          : md === "both" ? `color-mix(in srgb, ${SHIP} 18%, transparent)` : md === "down" ? "color-mix(in srgb, var(--abyss) 35%, transparent)" : "color-mix(in srgb, var(--lapis) 22%, transparent)";
-        const hullStroke = md === "ship" ? jobColor(top) : md === "skiffs" || md === "both" ? SKIFF : md === "down" ? DOWN : "var(--line-3)";
+          : md === "both" ? `color-mix(in srgb, ${SHIP} 18%, transparent)` : md === "placed" ? `color-mix(in srgb, ${PLACED} 18%, transparent)` : md === "down" ? "color-mix(in srgb, var(--abyss) 35%, transparent)" : "color-mix(in srgb, var(--lapis) 22%, transparent)";
+        const hullStroke = md === "ship" ? jobColor(top) : md === "skiffs" || md === "both" ? SKIFF : md === "placed" ? PLACED : md === "down" ? DOWN : "var(--line-3)";
         const pic = pictureBox(r, fit[deviceKind(m.model, m.os, m.chip)] ?? 1), orbit = orbitRadius(r, mode), boat = boatRadius(mode);
         const { text: nm, fs: nameFs } = nameMetrics(m.name, mode);
         const cap = captionText(caption, mode);
@@ -779,7 +815,7 @@ function Light({ on, label, why }: { on: boolean; label: string; why?: string | 
 
 /** One run: an icon for its kind, its label, how long it has run, and on its own line what kind of thing it is, so the
  *  native-versus-VM note ("Standing VM, not a skiff") always shows in full (ISC-737). Labels wrap; nothing is cut. */
-function RunLine({ icon: Icon, color, label, kind, secs, pct, approx, cores, unit, unitWhy }: { icon: LucideIcon; color: string; label: string; kind: string; secs: number; pct?: number; approx?: boolean; cores?: number | null; unit?: "CPU" | "GPU" | "VM"; unitWhy?: string }) {
+function RunLine({ icon: Icon, color, label, kind, secs, pct, approx, cores, unit, unitWhy }: { icon: LucideIcon; color: string; label: string; kind: string; secs: number; pct?: number; approx?: boolean; cores?: number | null; unit?: "CPU" | "GPU" | "VM" | "RUN"; unitWhy?: string }) {
   const used = pct != null && cores ? (pct / 100) * cores : null;
   const usedText = used == null ? null : used >= 10 ? String(Math.round(used)) : used >= 0.1 ? used.toFixed(1) : "<0.1";
   return (
@@ -798,6 +834,12 @@ function RunLine({ icon: Icon, color, label, kind, secs, pct, approx, cores, uni
       </div>
     </div>
   );
+}
+
+/** One run Fleet placed here (ISC-1555): blue, worded as the status line words it; under observer mode a worker is its lane and any other run its kind. */
+function PlacedLine({ p, now }: { p: PlacedRun; now: number }) {
+  const { observerMode } = useObserverMode();
+  return <RunLine icon={PLACED_ICON[p.kind]} color={PLACED} unit="RUN" unitWhy="A run Fleet placed on this machine" label={placedWord(p, observerMode)} kind={PLACED_KIND_WORD[p.kind]} secs={Math.max(0, Math.round((now - Date.parse(p.startedAt)) / 1000))} />;
 }
 
 const unitWhyOf = (p: Proc) => (p.gpuInferred ? "GPU job: this Mac's GPU is busy and this is the job that uses it (a Mac cannot list GPU processes without root)" : p.gpu ? "GPU job: listed on the GPU by nvidia-smi" : "CPU job");
@@ -840,7 +882,8 @@ function Deck({ s, now, ordered }: { s: Status; now: number; ordered: MachineVie
               <div className="flex flex-col gap-2 min-w-0">
                 {shipWork.map((p) => <RunLine key={`${p.label}-${p.startedAt}`} icon={KIND_ICON[p.kind]} color={jobColor(p)} unit={p.gpu ? "GPU" : "CPU"} unitWhy={unitWhyOf(p)} label={p.label} kind={p.count && p.count > 1 ? `${KIND_WORD[p.kind]} · ${p.count} processes` : KIND_WORD[p.kind]} secs={Math.max(0, Math.round((now - Date.parse(p.startedAt)) / 1000))} pct={p.pct} approx={p.approx} cores={m.cores} />)}
                 {out.map((k) => <RunLine key={k.skiff} icon={Sailboat} color={SKIFF} unit="VM" unitWhy="In a skiff: a throwaway VM" label={k.label ?? "unlabelled"} kind="Skiff" secs={Math.max(0, Math.round((now - Date.parse(k.startedAt)) / 1000))} />)}
-                {!shipWork.length && !out.length && <span className="text-[13px] font-semibold text-pewter">{md === "down" ? "Unreachable" : w ? "Nothing running" : readError(s, m.name) ? <span style={{ color: "var(--warn)" }}>{`Activity read failed: ${readError(s, m.name)}`}</span> : "Reading what's running…"}</span>}
+                {placedOf(s, m.name).map((p) => <PlacedLine key={`${p.kind}-${p.label}-${p.startedAt}`} p={p} now={now} />)}
+                {!shipWork.length && !out.length && (placedOf(s, m.name).length === 0 || (!w && readError(s, m.name))) && <span className="text-[13px] font-semibold text-pewter">{md === "down" ? "Unreachable" : w ? "Nothing running" : readError(s, m.name) ? <span style={{ color: "var(--warn)" }}>{`Activity read failed: ${readError(s, m.name)}`}</span> : "Reading what's running…"}</span>}
                 <span className="block text-[13px] font-mono text-pewter truncate min-h-[1.5em]">{otherTop.length > 0 ? `also busy: ${otherTop.map((p) => `${p.label} ${m.cores ? ((p.pct / 100) * m.cores).toFixed(1) : pct1(p.pct)} ${m.cores ? "cores" : "%"}`).join(" · ")}` : ""}</span>
               </div>
               <div className="flex flex-col gap-1.5 min-w-0">
@@ -1151,7 +1194,7 @@ export default function FleetPage() {
   const [now, setNow] = useState(() => Date.now());
   const [picked, setWinK] = useState<(typeof WINDOWS)[number]["k"] | null>(null);
   const s = data;
-  const working = s ? Object.values(s.work ?? {}).some((w) => w.mode !== "idle") || (s.active?.length ?? 0) > 0 : false;
+  const working = s ? Object.values(s.work ?? {}).some((w) => w.mode !== "idle") || (s.active?.length ?? 0) > 0 || s.machines.some((m) => placedOf(s, m.name).length > 0) : false;
   // Until a window is picked, open on the smallest window that holds the latest start, so short bursts are drawn wide.
   const latest = s ? Math.max(0, ...s.runs.map((r) => Date.parse(r.at) - r.seconds * 1000), ...(s.active ?? []).map((k) => Date.parse(k.startedAt)), ...(s.shipJobs ?? []).map((j) => Date.parse(j.startedAt))) : 0;
   // Latched once chosen, so a short new job does not snap the window on the next poll.
@@ -1163,7 +1206,7 @@ export default function FleetPage() {
   useEffect(() => { const t = setInterval(() => setNow(Date.now()), busy ? 1000 : 5000); return () => clearInterval(t); }, [busy]);
   const ordered = useMemo(() => {
     if (!s) return [];
-    const rank: Record<ShipMode, number> = { both: 0, skiffs: 1, ship: 2, idle: 3, unread: 4, failed: 5, down: 6 };
+    const rank: Record<ShipMode, number> = { both: 0, skiffs: 1, ship: 2, placed: 2, idle: 3, unread: 4, failed: 5, down: 6 };
     return [...s.machines].sort((a, b) => rank[modeOf(s, a)] - rank[modeOf(s, b)] || Number(b.self) - Number(a.self) || (b.cores ?? 0) - (a.cores ?? 0));
   }, [s]);
   if (isPending) return <PageShell><div className="text-[13px] tabular-nums"><FleetHeader><Fresh ok title="Reading the fleet">Reading the fleet…</Fresh></FleetHeader></div></PageShell>;
@@ -1178,7 +1221,7 @@ export default function FleetPage() {
   const readAt = Object.values(s.work ?? {}).map((w) => w.at).sort().at(-1) ?? null;
   const readAge = agoS(readAt, now);
   const blocked = s.machines.filter((m) => m.reachable && !m.skiff.ready);
-  const shipJobsN = s.machines.reduce((n, m) => n + shipWorkOf(s, m.name).length, 0), skiffsN = s.active?.length ?? 0;
+  const shipJobsN = s.machines.reduce((n, m) => n + shipWorkOf(s, m.name).length, 0), skiffsN = s.active?.length ?? 0, placedN = placedCount(s);
   return (
     <PageShell>
       <div className="flex flex-col gap-7 min-w-0 text-[13px] tabular-nums" data-sampled={sample ? "" : undefined}>
@@ -1206,6 +1249,7 @@ export default function FleetPage() {
               <Swatch color={CPU} label="CPU job" />
               <Swatch color={GPU} label="GPU job and GPU use" />
               <Swatch color={SKIFF} label="Skiff VM" />
+              <Swatch color={PLACED} label="Run placed by Fleet" />
               <Swatch color={OTHER} label="Other load" />
               <Swatch color={DOWN} label="Unreachable" />
             </div>
@@ -1218,7 +1262,7 @@ export default function FleetPage() {
           </div>
           <div className="xl:col-span-5 min-w-0 flex flex-col gap-4">
           <Panel variant="crystal" className="min-w-0 flex flex-col gap-4">
-            <Head icon={Activity} mark={chip} title="Running now" meta={`${shipJobsN} native ${shipJobsN === 1 ? "job" : "jobs"} · ${skiffsN} ${skiffsN === 1 ? "skiff" : "skiffs"} out`} />
+            <Head icon={Activity} mark={chip} title="Running now" meta={`${placedN > 0 ? `${placedN} ${placedN === 1 ? "run" : "runs"} out · ` : ""}${shipJobsN} native ${shipJobsN === 1 ? "job" : "jobs"} · ${skiffsN} ${skiffsN === 1 ? "skiff" : "skiffs"} out`} />
             <Steady><div className="flex flex-col gap-4" data-fleet="running">
               {ordered.filter((m) => isBusy(s, m.name)).map((m) => {
                 const w = s.work?.[m.name], md = modeOf(s, m);
@@ -1232,6 +1276,7 @@ export default function FleetPage() {
                     </div>
                     {sw.map((p) => <RunLine key={`${p.label}-${p.startedAt}`} icon={KIND_ICON[p.kind]} color={jobColor(p)} unit={p.gpu ? "GPU" : "CPU"} unitWhy={unitWhyOf(p)} label={p.label} kind={KIND_WORD[p.kind]} secs={Math.max(0, Math.round((now - Date.parse(p.startedAt)) / 1000))} pct={p.pct} approx={p.approx} cores={m.cores} />)}
                     {out.map((k) => <RunLine key={k.skiff} icon={Sailboat} color={SKIFF} unit="VM" unitWhy="In a skiff: a throwaway VM" label={k.label ?? "unlabelled"} kind="Skiff" secs={Math.max(0, Math.round((now - Date.parse(k.startedAt)) / 1000))} />)}
+                    {placedOf(s, m.name).map((p) => <PlacedLine key={`${p.kind}-${p.label}-${p.startedAt}`} p={p} now={now} />)}
                   </div>
                 );
               })}

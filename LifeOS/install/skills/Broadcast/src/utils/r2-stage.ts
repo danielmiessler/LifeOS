@@ -11,7 +11,6 @@
  */
 
 import { readFileSync, existsSync } from 'fs';
-import { join } from 'path';
 import { getEnvPath } from '../../../../LIFEOS/TOOLS/Paths.ts';
 import { AwsClient } from 'aws4fetch';
 import { getMimeType } from './media';
@@ -29,9 +28,8 @@ export interface MediaHost {
 
 /** Parse ~/.claude/.env into key/value pairs (no shell, no deps). */
 function loadEnv(): Record<string, string> {
-  const envPath = process.env.LIFEOS_CONFIG_DIR
-    ? join(process.env.LIFEOS_CONFIG_DIR, '.env')
-    : getEnvPath();
+  // Canonical .env is the install's (Secrets.ts set writes it), never $LIFEOS_CONFIG_DIR/.env.
+  const envPath = getEnvPath();
   const out: Record<string, string> = {};
   if (!existsSync(envPath)) return out;
   const content = readFileSync(envPath, 'utf-8');

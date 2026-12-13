@@ -1,10 +1,8 @@
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { loadValidRings, type RingPolicy } from "../../RINGS/policy.ts";
 import { identityBlock, type Speaker } from "./identity.ts";
-
-const { inference } = await import(join(homedir(), ".claude/LIFEOS/TOOLS/Inference.ts"));
-const { getDAName, getPrincipalName } = await import(join(homedir(), ".claude/hooks/lib/identity.ts"));
+// Code loads from beside the bridge, so a relocated install starts and no root variable can swap it (public PR #3156, @photomohsen).
+import { inference } from "../../TOOLS/Inference.ts";
+import { getDAName, getPrincipalName } from "../../../hooks/lib/identity.ts";
 
 const daName = getDAName();
 const principalName = getPrincipalName();

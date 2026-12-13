@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.1.5
+ * @version 1.0.2.0
  * TimeContext.hook.ts — inject a LIVE, per-turn wall-clock line on UserPromptSubmit
  * so the assistant always knows the current time, date, and day of week.
  *
@@ -100,5 +100,9 @@ if (import.meta.main) {
     // A mode that holds Fable never shares a prompt with a Fable line, even when it was turned on mid-judgment.
     if (on?.holdFable && fable) { fable = null; (await import("../LIFEOS/ROUTER/FableRoute")).clearVerdict(input.session_id); }
   } catch { /* no block */ }
-  if (out || reach || shape || fable || mode) process.stdout.write((out ?? "") + (reach ?? "") + (shape ? `${shape}\n` : "") + (fable ? `${fable}\n` : "") + (mode ?? ""));
+  // Vigil ISA F32 (ISC-1429): while this Mac is busy or over its limit, every prompt says so, with where the work can
+  // go and that nothing is cut to fit. One kernel read, and it fails open. Text-message turns keep their cached prefix.
+  let load: string | null = null;
+  if (!texting) { try { load = (await import("../LIFEOS/TOOLS/MachineLoad")).machineLoadContext("session"); } catch { /* no block */ } }
+  if (out || reach || shape || fable || mode || load) process.stdout.write((out ?? "") + (reach ?? "") + (shape ? `${shape}\n` : "") + (fable ? `${fable}\n` : "") + (mode ?? "") + (load ?? ""));
 }

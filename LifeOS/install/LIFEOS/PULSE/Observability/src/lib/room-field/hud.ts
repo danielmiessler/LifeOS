@@ -6,7 +6,7 @@
 import { rgba } from "./engine";
 import { type TranquilityView } from "./geometry";
 import { type IsFree } from "./open-field";
-import { BOTH_W, DIAL_W, MIN_SCALE, drawOrrery, sunFromUs, type Orrery } from "./orrery";
+import { BOTH_W, DIAL_W, MIN_SCALE, drawOrrery, earthLitLabel, sunFromUs, type Orrery } from "./orrery";
 
 /** The statusline's cosmos figures (LIFEOS/TOOLS/Cosmos.ts, served at /api/cosmos): how fast Earth, and the Moon with it, is moving. */
 export interface Motion {
@@ -66,6 +66,11 @@ export interface HudFrame {
  * through the dark half it adds a gibbous bulge (over half lit). Canvas angles grow clockwise, so this says which way.
  * Found 2026-12-07 by the orrery's critique: the old test had the two cases swapped, so 98% lit drew a thin crescent.
  */
+/** The PHASE row's words. One figure everywhere (the dial, the number on Earth, the header icon): earthLitLabel. */
+export function phaseText(lit: number, waxing: boolean): string {
+  return `${earthLitLabel(lit)} lit · ${waxing ? "waxing" : "waning"}`;
+}
+
 export function terminatorAnticlockwise(lit: number, sunSide: number): boolean {
   return (lit > 0.5) !== (sunSide > 0);
 }
@@ -228,7 +233,7 @@ export function drawGroundHud(f: HudFrame): void {
     ["EARTH", narrow
       ? `${Math.round(f.T.earth.distKm).toLocaleString("en-US")} km · ${(f.T.earth.distKm / 299792.458).toFixed(2)} s`
       : `${Math.round(f.T.earth.distKm).toLocaleString("en-US")} km · light ${(f.T.earth.distKm / 299792.458).toFixed(2)} s · ${T.earth.angDiam.toFixed(2)}° wide`],
-    ["PHASE", `${Math.round(T.earth.lit * 100)}% lit · ${f.waxing ? "waxing" : "waning"}`],
+    ["PHASE", phaseText(T.earth.lit, f.waxing)],
     eclipse
       ? ["ECLIPSE", eclipse.text]
       : [f.sun.up ? "DAY" : "NIGHT", `${f.sun.up ? "sunset" : "sunrise"} in ${span(f.sun.next.getTime() - f.date.getTime())}`],

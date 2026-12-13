@@ -7,7 +7,7 @@ Runs a council: one question, the same brief to one strong model from each lab, 
 ## Commands
 
 ```bash
-bun Council.ts run --question <text | @file | -> [--option <text>]... [--context <file>]... [--depth quick|full|deep] [--members anthropic,openai,google] [--out <dir>] [--json]
+bun Council.ts run --question <text | @file | -> [--option <text>]... [--context <file>]... [--depth quick|full|deep] [--members anthropic,openai,google,xai] [--out <dir>] [--json]
 bun Council.ts check <council.json> [--verdict <verdict.md>] [--deliverable <council.md>]
 bun Council.ts render <council.json>
 ```
@@ -20,7 +20,7 @@ bun Council.ts render <council.json>
 | `--option` | One per option, two or more. Members then also return the number of the option they pick, so agreement is measurable even in one round. |
 | `--context` | One per file. Each is read whole and sent to every member with its byte count and its path relative to where the council was run (the bare file name for a file outside it, so no home path reaches a lab). More than 400,000 bytes in total, a missing file, or a credential shape in any of it stops the run before a model is called. |
 | `--depth` | `quick`, `full` (default) or `deep`. |
-| `--members` | Labs to seat, comma-separated, from `anthropic`, `openai`, `google`. Default all three; two is the floor. Seats are lettered in this order. |
+| `--members` | Labs to seat, comma-separated, from `anthropic`, `openai`, `google`, `xai`. Default all four; two is the floor. Seats are lettered in this order. |
 | `--out` | Directory for `council.json` and `transcript.md`. Default: a new directory under the system temp directory, printed on stderr as `run: <path>`. |
 | `--json` | Print the run file instead of the transcript. |
 
@@ -36,9 +36,9 @@ A full Debate runs every lab at its top level (Fable for Anthropic); `deep` adds
 
 Google runs its strongest model at its highest thinking setting at both `high` and `max`. A Claude member whose answer came from a lower tier than its level asks for (Inference.ts retries a failed `max` call one tier down) is recorded with `downgraded: true` and shown in the transcript as having run below the level.
 
-Levels resolve to models in `LIFEOS/TOOLS/models.ts` through `Inference.ts`. Every call runs with vendor fallback off.
+Levels resolve to models in `LIFEOS/TOOLS/models.ts` through `Inference.ts`. Every call runs with vendor fallback off. The xAI seat runs the registry's Grok model at every depth through `GrokQuery.ts` on `XAI_API_KEY`, with room for a 16,000-token answer and the depth's deadline; it has no other vendor behind it, so a failed call is a missing seat.
 
-A seat runs another model when the skill's user config names one: `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Council/config.json` with `{ "seat_models": { "<lab>": "<models.ts registry key>" } }`, for `anthropic` or `google`. `run` reads it on every council; a key that is not in the registry, a model from another lab, or an `openai` entry is a usage error (64) before any call. A named seat whose lab answers with a different model is named missing.
+A seat runs another model when the skill's user config names one: `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Council/config.json` with `{ "seat_models": { "<lab>": "<models.ts registry key>" } }`, for `anthropic` or `google`. `run` reads it on every council; a key that is not in the registry, a model from another lab, or an `openai` or `xai` entry is a usage error (64) before any call. A named seat whose lab answers with a different model is named missing.
 
 ## Stop rule
 

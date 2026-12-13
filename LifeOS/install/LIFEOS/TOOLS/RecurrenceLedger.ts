@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.1.6
+ * @version 1.0.1.7
  * RecurrenceLedger.ts — derived failure-class ledger over the observability streams.
  *
  * PURPOSE:
@@ -33,6 +33,7 @@
 
 import * as fs from "fs";
 import * as path from "path";
+import { uniKey } from "./lib/UnicodeKey"; // public discussion #3107
 import { getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 
 // ── Paths (LIFEOS_DIR override mirrors the hook/test convention) ────────────
@@ -95,7 +96,7 @@ export interface ClassReportRow {
 
 // ── Class-ID derivation (deterministic, no LLM) ──────────────────────────────
 function slugify(s: string, cap = 48): string {
-  return s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, cap) || "unknown";
+  return uniKey(s, { max: cap, fallback: "unknown" });
 }
 
 /** Normalized signature for a tool error: first meaningful line, digits and paths stripped. */

@@ -16,11 +16,16 @@
  * Usage (tool contract; the real judge is VisionJudge pairwise for images or
  * the text pairwise in Judge.ts):
  *   bun Tournament.ts --candidates a.png,b.png,c.png --question "which better recovers the argument?" [--generator <model-id>] [--json]
+ *   bun Tournament.ts --candidates v1.md,v2.md --question "..." --judges neon,opus [--sources a.txt,b.md] --generator <model-id> --out round.json
+ *     (a named cross-lab panel over file candidates; the round record feeds Proof's climbed check, Assay ISA ISC-1480/1481)
  * Exit 0 stable winner · 1 unstable (or every pair tied) · 2 verifier unavailable.
  */
 import { parseArgs } from 'node:util';
-import { randomUUID } from 'node:crypto';
-import { readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { getLifeosDir } from '../../../LIFEOS/TOOLS/Paths.ts';
 import { parseClaudeId } from '../../../LIFEOS/TOOLS/models.ts';
 import { invariant } from '../../../LIFEOS/TOOLS/Invariant.ts';
 import type { PairwiseCalibrationStatus } from './PairwiseCalibrate.ts';
@@ -171,6 +176,222 @@ export function familyOf(id: string | null | undefined): string | null {
 export function sameFamily(generator: string | null | undefined, judge: string): boolean {
   const g = familyOf(generator);
   return g !== null && g === familyOf(judge);
+}
+
+// ── A cross-lab panel and the climb record (Assay ISA ISC-1480, ISC-1481) ─────────────────────────────────
+
+/** Several judges as one: each reads the same ordering; a side wins only when every judge picks it, else a tie. */
+export function panelJudge(seats: { name: string; judge: PairwiseJudge }[]): PairwiseJudge {
+  invariant(seats.length >= 2, 'a panel needs at least two judges');
+  return async (a, b, question) => {
+    const vs = await Promise.all(seats.map((s) => s.judge(a, b, question)));
+    const first = vs[0]!.winner;
+    const agreed = first !== 'tie' && vs.every((v) => v.winner === first);
+    return {
+      winner: agreed ? first : 'tie',
+      reason: seats.map((s, i) => `${s.name}: ${vs[i]!.winner} (${vs[i]!.reason.replace(/\s+/g, ' ').slice(0, 240)})`).join(' | '),
+      executed_model: vs.map((v) => v.executed_model ?? 'unknown').join('+'),
+    };
+  };
+}
+
+/** A judge over file candidates: the bracket keeps the paths, the judge reads each file's text. */
+export function fileTextJudge(judge: PairwiseJudge, read: (p: string) => string = (p) => readFileSync(p, 'utf8')): PairwiseJudge {
+  return (a, b, question) => judge(read(a), read(b), question);
+}
+
+/** The sha256 of a text's body: a leading YAML frontmatter block removed, then trimmed, so a status flip never unbinds it. Pure. */
+export function bodySha256(text: string): string {
+  return createHash('sha256').update(text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim()).digest('hex');
+}
+
+export const ROUND_SCHEMA = 'tournament-round/4';
+/** A challenger must change at least this share of the holder's words, so a tie means something (r 2026-12-10: Fable 10%, Neon 5%; unmeasured, tune on labels). */
+export const MIN_CHALLENGER_CHANGE = 0.05;
+/** An artifact still counts as the climb's holder after a change this small (a typo fix), measured the same way. */
+export const MAX_POST_CLIMB_EDIT = 0.01;
+
+/** The share of words that differ between two texts' bodies: 1 - LCS / longer length, over whitespace tokens. Pure. */
+export function wordChange(a: string, b: string): number {
+  const strip = (t: string) => t.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').split(/\s+/).filter(Boolean);
+  const x = strip(a), y = strip(b);
+  const n = Math.max(x.length, y.length);
+  if (n === 0) return 0;
+  let prev = new Uint32Array(y.length + 1), cur = new Uint32Array(y.length + 1);
+  for (let i = 1; i <= x.length; i++) {
+    for (let j = 1; j <= y.length; j++) cur[j] = x[i - 1] === y[j - 1] ? prev[j - 1]! + 1 : Math.max(prev[j]!, cur[j - 1]!);
+    [prev, cur] = [cur, prev];
+    cur.fill(0);
+  }
+  return 1 - prev[y.length]! / n;
+}
+export interface RoundCandidate { path: string; sha256: string; body_sha256: string }
+export interface RoundRecord {
+  schema: typeof ROUND_SCHEMA;
+  ran_at: string;
+  /** the id of the round this one continues, or null for a climb's first round: rounds chain by digest */
+  previous: string | null;
+  question: string;
+  generator: string | null;
+  /** the generator's lab (vendor), resolved when the round ran */
+  generator_lab: string | null;
+  judges: { name: string; model: string; lab: string }[];
+  sources: { path: string; sha256: string }[];
+  candidates: RoundCandidate[];
+  winner: RoundCandidate | null;
+  stable: boolean;
+  /** whether the shuffled rerun ran; a round without it proves no stability and never counts */
+  rerun: boolean;
+  /** each pair's reading per ordering, so a lab split can be audited later */
+  readings: { a: string; b: string; result: Winner; forward: string; flipped: string }[];
+  /** the change between this round's first candidate (the incumbent) and each challenger, as wordChange */
+  challenger_change: number[];
+  /** Tournament's exit: 0 a stable winner, 1 unstable or every pair tied (no challenger beat the field), 2 the verifier failed */
+  exit: 0 | 1 | 2;
+  same_family: boolean;
+  summary: string;
+  /** HMAC-SHA256 of the record without this field, under the Keychain key; set by storeRound, checked by loadRound */
+  sig?: string;
+}
+
+/** The macOS login Keychain item whose key signs every stored round. */
+export const ROUND_KEY_SERVICE = 'lifeos-tournament-rounds';
+
+/**
+ * The round-signing key, read from the Keychain; `create` makes it on the first store. There is no environment
+ * override: a key a caller could set for one command would let it sign its own rounds (the SendGate rule).
+ */
+export function roundKey(create = false): string | null {
+  const read = (): string | null => {
+    try { const k = execFileSync('security', ['find-generic-password', '-s', ROUND_KEY_SERVICE, '-w'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).trim(); return k.length >= 16 ? k : null; } catch { return null; }
+  };
+  const have = read();
+  if (have || !create) return have;
+  try { execFileSync('security', ['add-generic-password', '-a', 'lifeos', '-s', ROUND_KEY_SERVICE, '-w', randomBytes(32).toString('hex')], { stdio: ['ignore', 'ignore', 'ignore'], timeout: 5000 }); } catch { /* raced or denied: the read below decides */ }
+  return read();
+}
+
+/** The signature over a record with its sig field left out. Pure. */
+export function signRound(rec: RoundRecord, key: string): string {
+  const { sig: _sig, ...rest } = rec;
+  return createHmac('sha256', key).update(JSON.stringify(rest)).digest('hex');
+}
+
+/**
+ * Where Tournament keeps its round records: content-addressed (the file name is the sha256 of its bytes), written only by
+ * Tournament's CLI, read by Proof's climbed check by id. NODE_ENV=test may point it elsewhere. (Assay ISA ISC-1481.)
+ */
+export function roundsDir(): string {
+  const o = process.env.LIFEOS_TOURNAMENT_ROUNDS;
+  return o && process.env.NODE_ENV === 'test' ? o : join(getLifeosDir(), 'MEMORY', 'STATE', 'Tournament', 'rounds');
+}
+
+/** The record one round leaves for Proof's climbed check. Reads the candidate and source files. */
+export function roundRecord(r: TournamentResult, o: { candidates: string[]; question: string; generator: string | null; generatorLab: string | null; judges: { name: string; model: string; lab: string }[]; sources: string[]; previous: string | null; ranAt?: string }): RoundRecord {
+  const cand = (p: string): RoundCandidate => {
+    const bytes = readFileSync(p);
+    return { path: resolve(p), sha256: createHash('sha256').update(bytes).digest('hex'), body_sha256: bodySha256(bytes.toString('utf8')) };
+  };
+  const candidates = o.candidates.map(cand);
+  return {
+    schema: ROUND_SCHEMA, ran_at: o.ranAt ?? new Date().toISOString(), previous: o.previous, question: o.question,
+    generator: o.generator, generator_lab: o.generatorLab, judges: o.judges,
+    sources: o.sources.map((p) => ({ path: resolve(p), sha256: createHash('sha256').update(readFileSync(p)).digest('hex') })),
+    candidates, winner: r.winner ? candidates[o.candidates.indexOf(r.winner)] ?? null : null,
+    stable: r.stable, rerun: r.rerun !== null, exit: r.exit, same_family: r.models.same_family, summary: r.summary,
+    readings: [...r.log, ...(r.rerun?.log ?? [])].map((p) => ({ a: resolve(p.a), b: resolve(p.b), result: p.result, forward: p.forward.reason.slice(0, 600), flipped: p.flipped.reason.slice(0, 600) })),
+    challenger_change: o.candidates.slice(1).map((c) => wordChange(readFileSync(o.candidates[0]!, 'utf8'), readFileSync(c, 'utf8'))),
+  };
+}
+
+/** Writes a round into the store and returns its id, the sha256 of the bytes written. */
+export function storeRound(rec: RoundRecord, dir: string = roundsDir(), key: string | null = roundKey(true)): string {
+  invariant(key !== null && key.length >= 16, `no round-signing key: the Keychain item ${ROUND_KEY_SERVICE} could not be read or made`);
+  invariant(rec.schema === ROUND_SCHEMA, `a stored round is ${ROUND_SCHEMA}`);
+  invariant(rec.candidates.length >= 2 && rec.judges.length >= 1, 'a stored round names its candidates and judges');
+  invariant(rec.winner === null || rec.candidates.some((c) => c.sha256 === rec.winner!.sha256), "a stored round's winner is one of its candidates");
+  const text = JSON.stringify({ ...rec, sig: signRound(rec, key) }, null, 2) + '\n';
+  const id = createHash('sha256').update(text).digest('hex');
+  mkdirSync(dir, { recursive: true });
+  const path = join(dir, `${id}.json`);
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, text);
+  renameSync(tmp, path);
+  return id;
+}
+
+/**
+ * A stored round by id: the file's bytes must hash to the id and carry a signature under the Keychain key, or it is
+ * refused. A file written by hand, even one named by its own hash, has no valid signature (Sol audit 3, 2026-12-10).
+ */
+export function loadRound(id: string, dir: string = roundsDir(), key: string | null = roundKey()): RoundRecord {
+  invariant(/^[0-9a-f]{64}$/.test(id), `a round id is a sha256: ${id}`);
+  const text = readFileSync(join(dir, `${id}.json`), 'utf8');
+  invariant(createHash('sha256').update(text).digest('hex') === id, `round ${id.slice(0, 12)} does not hash to its id`);
+  const rec = JSON.parse(text) as RoundRecord;
+  invariant(key !== null, `round ${id.slice(0, 12)} cannot be checked: no round-signing key in the Keychain`);
+  const want = Buffer.from(signRound(rec, key), 'hex'), got = Buffer.from(typeof rec.sig === 'string' && /^[0-9a-f]{64}$/.test(rec.sig) ? rec.sig : '', 'hex');
+  invariant(want.length === got.length && timingSafeEqual(want, got), `round ${id.slice(0, 12)} is not signed by Tournament`);
+  return rec;
+}
+
+/**
+ * Why these rounds, given in climb order with their ids, do not show a climb that ended on `artifactText`, or null.
+ * A climb is two or more rounds chained by digest, read by judges from two or more labs with at least one lab other than
+ * the generator's, the same question, judges and sources in every round, and the shuffled rerun in every round. The
+ * first round has a stable winner among its own candidates. Every challenger changes at least MIN_CHALLENGER_CHANGE of
+ * the incumbent's words. Each later round carries the previous
+ * holder and a challenger no earlier round saw, and is held by whoever won it, or by the previous holder when no
+ * challenger beat the field (Tournament exit 1: tied or unstable, the rule HillClimb keeps the incumbent on). A round
+ * whose verifier failed (exit 2) holds nothing. The last two rounds are held by the same body, and that body is the
+ * artifact's, or differs from it by at most MAX_POST_CLIMB_EDIT (a typo fix). Reads the holder's file only for that
+ * last case. (Assay ISA ISC-1481.)
+ */
+export function climbProblem(rounds: { id: string; record: RoundRecord }[], artifactText: string): string | null {
+  if (rounds.length < 2) return `a climb needs at least two recorded rounds; ${rounds.length} given`;
+  if (new Set(rounds.map((r) => r.id)).size !== rounds.length) return 'the same round is listed twice';
+  const seen = new Set<string>();
+  const holders: string[] = [];
+  for (const [i, { record: r }] of rounds.entries()) {
+    const n = i + 1;
+    if (r.schema !== ROUND_SCHEMA) return `round ${n} is not a ${ROUND_SCHEMA} record`;
+    if (i > 0 && r.previous !== rounds[i - 1]!.id) return `round ${n} does not continue round ${i} (its previous is ${String(r.previous).slice(0, 12)})`;
+    const labs = new Set(r.judges.map((j) => j.lab));
+    if (r.judges.length < 2 || labs.size < 2) return `round ${n} was read from ${labs.size} lab; a climb needs judges from two labs`;
+    if (!r.rerun) return `round ${n} skipped the shuffled rerun, so it proves no stability`;
+    if (i > 0) {
+      const f = rounds[0]!.record, key = (x: RoundRecord) => JSON.stringify([x.question, x.judges.map((j) => j.model).sort(), x.sources.map((s) => s.sha256).sort()]);
+      if (key(r) !== key(f)) return `round ${n} changed the question, the judges or the sources from round 1`;
+    }
+    if (r.exit === 2) return `round ${n}'s verifier failed (${r.summary}); it holds nothing`;
+    let holder: string;
+    if (r.exit === 0 && r.stable && r.winner) {
+      if (!r.candidates.some((c) => c.sha256 === r.winner!.sha256 && c.body_sha256 === r.winner!.body_sha256)) return `round ${n}'s winner is not one of its candidates`;
+      holder = r.winner.body_sha256;
+    } else if (i > 0 && r.exit === 1) holder = holders[i - 1]!;
+    else return `round ${n} had no stable winner (${r.summary})`;
+    // Every round's challengers are measured against its first candidate; from round 2 on that is the previous holder.
+    if (r.challenger_change.length === 0 || r.challenger_change.some((x) => x < MIN_CHALLENGER_CHANGE)) return `round ${n}'s challenger changes ${Math.round(Math.min(...r.challenger_change, 0) * 1000) / 10}% of the words; a challenger must change at least ${MIN_CHALLENGER_CHANGE * 100}%, or a tie means nothing`;
+    if (i > 0) {
+      if (r.candidates[0]?.body_sha256 !== holders[i - 1]) return `round ${n} did not seed round ${i}'s holder first as its incumbent`;
+      if (!r.candidates.some((c) => !seen.has(c.body_sha256))) return `round ${n} brought no new challenger`;
+      if (r.challenger_change.length === 0 || r.challenger_change.some((x) => x < MIN_CHALLENGER_CHANGE)) return `round ${n}'s challenger changes ${Math.round(Math.min(...r.challenger_change, 0) * 1000) / 10}% of the words; a challenger must change at least ${MIN_CHALLENGER_CHANGE * 100}%, or a tie means nothing`;
+    }
+    for (const c of r.candidates) seen.add(c.body_sha256);
+    holders.push(holder);
+  }
+  const last = holders[holders.length - 1]!, prev = holders[holders.length - 2]!;
+  if (last !== prev) return 'the last two rounds were held by different bodies: the climb had not stopped improving';
+  if (last !== bodySha256(artifactText)) {
+    // A typo fix after the climb keeps it: the holder's text is on disk at its recorded path, and the change is tiny.
+    const final = rounds[rounds.length - 1]!.record.candidates.find((c) => c.body_sha256 === last);
+    let holderText: string | null = null;
+    try { holderText = final ? readFileSync(final.path, 'utf8') : null; } catch { holderText = null; }
+    if (!holderText || bodySha256(holderText) !== last) return "the climb's holder is not this artifact's body, and its recorded text is gone, so a later edit cannot be measured";
+    const change = wordChange(holderText, artifactText);
+    if (change > MAX_POST_CLIMB_EDIT + 1e-9) return `the artifact changes ${Math.round(change * 1000) / 10}% of the climb holder's words; past ${MAX_POST_CLIMB_EDIT * 100}% it needs its own climb`;
+  }
+  return null;
 }
 
 // ── First tier: one judgment-layer choice question before any judge model ─────────────────────────────────
@@ -444,6 +665,8 @@ export interface TournamentOptions {
   generator?: string | null;
   /** the model behind `judge` */
   judgeModel: string;
+  /** a panel's models: same_family holds only when every one is the generator's family (ISC-1480) */
+  judgeModels?: string[];
   /** seed for the shuffled rerun; the default is fixed so runs are reproducible */
   seed?: number;
   /** Diagnostic only: omitting the rerun cannot establish verified stability. */
@@ -459,7 +682,8 @@ export interface TournamentOptions {
 }
 
 export async function runTournament(candidates: string[], opts: TournamentOptions): Promise<TournamentResult> {
-  const models = { generator: opts.generator ?? null, judge: opts.judgeModel, same_family: sameFamily(opts.generator, opts.judgeModel) };
+  const sameAll = opts.judgeModels?.length ? opts.judgeModels.every((m) => sameFamily(opts.generator, m)) : sameFamily(opts.generator, opts.judgeModel);
+  const models = { generator: opts.generator ?? null, judge: opts.judgeModel, same_family: sameAll };
   const seeding = [...candidates];
   const record = opts.calibration?.record;
   const bound = opts.calibration?.earned && record?.earned && opts.calibrationRuntime === record.mode
@@ -574,6 +798,10 @@ if (import.meta.main) {
       calibration: { type: 'string' },
       'register-caller': { type: 'boolean', default: false },
       callers: { type: 'string' },
+      judges: { type: 'string' },
+      sources: { type: 'string' },
+      out: { type: 'string' },
+      previous: { type: 'string' },
     },
   });
   if (values['register-caller']) {
@@ -590,11 +818,32 @@ if (import.meta.main) {
   const images = candidates.every(isImageCandidate);
   let judge: PairwiseJudge;
   let judgeModel: string;
+  let panelSeats: { name: string; model: string; lab: string }[] | null = null;
+  let generatorLab: string | null = null;
+  if (values.judges && candidates.every(isImageCandidate)) { console.error('--judges is for text candidates; image rounds use the vision judge'); process.exit(64); }
+  const sources = values.sources ? values.sources.split(',').map((s) => s.trim()).filter(Boolean) : [];
+  for (const s of sources) if (!existsSync(s)) { console.error(`--sources: no such file ${s}`); process.exit(64); }
+  const question = sources.length
+    ? `${values.question}\n\nThe source material both candidates draw on, for checking accuracy and fidelity:\n\n${sources.map((s) => `=== ${s.split('/').pop()} ===\n${readFileSync(s, 'utf8')}`).join('\n\n')}`
+    : values.question;
   if (images) {
     const { judgeImagePairwise } = await import('./VisionJudge.ts');
     const { CROSS_VENDOR } = await import('../../../LIFEOS/TOOLS/models.ts');
     judge = imagePairwiseJudge({ allowIdentity: values['allow-identity'], publicMaterial: values.public }, judgeImagePairwise);
     judgeModel = CROSS_VENDOR.gemini;
+  } else if (values.judges) {
+    // A named cross-lab panel (ISC-1480): each name resolves to its model; two families at least, and no first tier.
+    const { namedPairwiseJudge } = await import('./Judge.ts');
+    const { judgeRequest, vendorOf } = await import('../../../LIFEOS/ASSAY/JudgeCall.ts');
+    const names = values.judges.split(',').map((s) => s.trim()).filter(Boolean);
+    panelSeats = names.map((name) => { const model = judgeRequest(name).id; return { name, model, lab: vendorOf(model) }; });
+    generatorLab = values.generator ? vendorOf(values.generator) : null;
+    if (new Set(panelSeats.map((s) => s.lab)).size < 2) { console.error(`--judges needs judges from two labs; got ${panelSeats.map((s) => `${s.name} (${s.lab})`).join(', ')}`); process.exit(64); }
+    const files = candidates.filter((c) => existsSync(c)).length;
+    if (files !== 0 && files !== candidates.length) { console.error('--judges: every candidate must be a file, or none'); process.exit(64); }
+    const panel = panelJudge(names.map((name) => ({ name, judge: namedPairwiseJudge(name) })));
+    judge = files ? fileTextJudge(panel) : panel;
+    judgeModel = `panel:${panelSeats.map((s) => s.model).join('+')}`;
   } else {
     const { judgeTextPairwise, textPairwiseModel } = await import('./Judge.ts');
     judge = judgeTextPairwise;
@@ -606,7 +855,7 @@ if (import.meta.main) {
   // F10 first tier, pairs only. Text and image pairs both go to Assay's judge(); images ride as attached media, never
   // as paths in text (ISC-53). An unregistered caller has no budget row, so it is not asked, and the JSON says why.
   let firstTier: FirstTierOptions | undefined;
-  if (candidates.length === 2) {
+  if (candidates.length === 2 && !panelSeats) {
     try {
       const assay = await import('../../../LIFEOS/ASSAY/Assay.ts');
       firstTier = assay.safeCallerConfig(PAIRWISE_CALLER)
@@ -616,7 +865,15 @@ if (import.meta.main) {
       firstTier = { unavailable: `judgment layer did not load: ${(e as Error).message}` };
     }
   }
-  const r = await runTournament(candidates, { judge, question: values.question, generator: values.generator ?? null, judgeModel, rerun: !values['no-rerun'], concurrency, calibration, calibrationRuntime: images ? 'image' : 'text', firstTier });
+  const r = await runTournament(candidates, { judge, question, generator: values.generator ?? null, judgeModel, judgeModels: panelSeats?.map((s) => s.model), rerun: !values['no-rerun'], concurrency, calibration, calibrationRuntime: images ? 'image' : 'text', firstTier });
+  if (panelSeats) {
+    // Every panel round goes to Tournament's content-addressed store, the only place Proof's climbed check reads (ISC-1481);
+    // --out also keeps a copy where the caller wants one. A round that found no winner is stored too.
+    const rec = roundRecord(r, { candidates, question: values.question, generator: values.generator ?? null, generatorLab, judges: panelSeats, sources, previous: values.previous ?? null });
+    const id = storeRound(rec);
+    if (values.out) writeFileSync(values.out, JSON.stringify(rec, null, 2) + '\n');
+    console.error(`round: ${id}`);
+  }
   if (values.json) console.log(JSON.stringify(r, null, 2));
   else {
     console.log(`\n🏆 ${r.summary}\n`);

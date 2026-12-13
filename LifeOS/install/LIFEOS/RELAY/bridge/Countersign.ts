@@ -9,10 +9,12 @@
  */
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { homedir } from "node:os";
+import { getClaudeDir } from "../../TOOLS/Paths.ts";
+// The guard core is code: it loads from beside the bridge, never from a root an environment variable can move (public PR #3156, @photomohsen).
+import * as core from "../../../hooks/lib/texting-guard-core.ts";
 
-const CONFIG = join(homedir(), ".claude/LIFEOS/USER/RELAY/state/bridge-config.json");
-const core = await import(join(homedir(), ".claude/hooks/lib/texting-guard-core.ts"));
+// The bridge config lives under the install root, ~/.claude only on a default install (public PR #3156, @photomohsen).
+const CONFIG = join(getClaudeDir(), "LIFEOS/USER/RELAY/state/bridge-config.json");
 
 const mode = process.argv[2];
 const phrase = (await Bun.stdin.text()).trim();

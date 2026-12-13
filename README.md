@@ -30,9 +30,9 @@
 
 ---
 
-<a href="https://github.com/danielmiessler/LifeOS/releases/tag/v10.0.215.1"><img src="https://raw.githubusercontent.com/danielmiessler/LifeOS/main/Releases/v10.0.215.1/art/release-art.png" width="100%"></a>
+<a href="https://github.com/danielmiessler/LifeOS/releases/tag/v10.0.311.1"><img src="https://raw.githubusercontent.com/danielmiessler/LifeOS/main/Releases/v10.0.311.1/art/release-art.png" width="100%"></a>
 
-LifeOS 10.0.215.1, Built for Your First Hour, is out. The [release notes](./Releases/v10.0.215.1/README.md) cover everything that changed since 8.761.0.
+LifeOS 10.0.311.1, Pulse Fixes for Every Install, is out. The [release notes](./Releases/v10.0.311.1/README.md) cover everything that changed since 10.0.215.1.
 
 **LifeOS** is the AI harness that moves you from your current state to your ideal state. Models are already extraordinary at executing; what they almost never get is clear direction on what to do. LifeOS is an **intent engineering platform**: it captures who you are, what you care about, and what you're ultimately trying to achieve, then conveys that intent to your AI on every task—and verifies the output against it.
 
@@ -41,7 +41,7 @@ Because it carries your full intent, everything you do gets better—building ap
 > [!NOTE]
 > The system works toward your ideal state through steps you can verify. It calls the quality it aims for Euphoric Surprise.
 
-**Status:** Version 10.0.215.1 | **License:** [MIT](https://github.com/danielmiessler/LifeOS/blob/main/LICENSE)
+**Status:** Version 10.0.311.1 | **License:** [MIT](https://github.com/danielmiessler/LifeOS/blob/main/LICENSE)
 
 <div align="center">
 
@@ -57,7 +57,7 @@ Stars help more people find the project and keep it moving. It takes one click.
 
 ## What's new in 10
 
-10.0.215.1 is the first public release since 8.761.0. The full list is in the [release notes](./Releases/v10.0.215.1/README.md).
+10.0.311.1 fixes Pulse and the reports you sent after 10.0.215.1. The full list is in the [release notes](./Releases/v10.0.311.1/README.md).
 
 What it does now:
 
@@ -65,7 +65,7 @@ What it does now:
 - A fix reads verified only with a recorded proof (`LIFEOS/REVIEW/Review.ts prove`), and a check counts only after it has failed a known-bad case once.
 - Security is one design across every way in, described door by door in `LIFEOS/DOCUMENTATION/Security/SecurityModel.md`. The model treats instructions inside content as data. In auto mode, which the terminal uses only after you say yes to it, Claude Code's judge rules on any action that sends data out or changes how the system behaves. Native deny rules limit what a session can reach, and new installs enable Claude Code's Bash sandbox, which runs on macOS and on Linux with bubblewrap and socat. Text sessions add the texting guard, a hook every tool call passes through.
 - Fleet sends workers to your other machines over key-only SSH, carrying only their task folder.
-- Council puts one question to a strong model from each of Anthropic, OpenAI and Google, with a blind first round and then cross-examination.
+- Council puts one question to a strong model from each of Anthropic, OpenAI, Google and xAI, with a blind first round and then cross-examination.
 - Pulse is redrawn: pages grouped by what you need, a ⌘K search, layouts that work at phone width and 26 themes.
 
 Easier to start:
@@ -87,7 +87,6 @@ Upgrading from 8.761.0: ask your AI to update LifeOS, or hand it [INSTALL.md](./
 > Look, this thing is extremely powerful. It reads your files, runs your shell and acts in your accounts, which is exactly why it's useful and exactly why securing the machine it runs on is on you. It's free, MIT-licensed and comes with no warranty, so nobody is coming to rescue your dotfiles. Treat it like a brilliant new hire with root access: great to have, worth watching.
 
 The installer won't start until you agree to that. The details are in [SECURITY.md](./SECURITY.md).
-
 
 ---
 
@@ -119,7 +118,7 @@ It fetches the newest published release (`LIFEOS_VERSION=x.y.z` picks a specific
 
 ### What the installer does
 
-1. **Consent.** The installer shows the LifeOS Core consent before anything is fetched and goes ahead only on your yes. LifeOS is free and open source, provided as is, without warranty of any kind. It runs with access to your files, shell and accounts, so securing the machine it runs on is your responsibility. Installing LifeOS Core puts files under `~/.claude` and its data folder `~/.config/LIFEOS/USER`, adds the shell command, font and background services named below, and starts those services on this machine. This is all of it. It also lists, in full, the background services Core starts, the optional services you can turn on, the network endpoints Core contacts and the commands it pre-approves. To leave any service or default out, answer no and re-run with `LIFEOS_DECLINE=<names>` (for example `LIFEOS_DECLINE=pulse-menubar,statusline`), or tell your assistant after the install.
+1. **Consent.** The installer shows the LifeOS Core consent before anything is fetched and goes ahead only on your yes. LifeOS is free and open source, provided as is, without warranty of any kind. It runs with access to your files, shell and accounts, so securing the machine it runs on is your responsibility. Installing LifeOS Core puts files under `~/.claude` and its data folder `~/.config/LIFEOS/USER`, adds the shell command, font and background services named below, and starts those services on this machine. This is all of it. It also lists, in full: background services Core starts, optional services you can turn on individually, what Conduit records, an earlier install, also installed by default, network endpoints Core contacts and commands Core pre-approves. To leave any service or default out, answer no and re-run with `LIFEOS_DECLINE=<names>` (for example `LIFEOS_DECLINE=pulse-menubar,statusline`), or tell your assistant after the install.
 2. **Three questions.** The first run asks nothing after the consent but the Interview's three questions. Every other choice takes its default or waits for first use: extras, auto mode, Helm, optional services, Tex, keys and Doctor's fixes are named once in the closing report and asked when you reach for them. The questions: what to call you, what to call the assistant and what you want done first.
 3. **Extras later.** The other shipped skills are already in the release on disk. Run `lifeos add --list` to see what's available and what you've installed. Run `lifeos add Art` to add Art or `lifeos add Art,Broadcast` to add several at once. Each invocation also places the skills those choices need and their slash commands. Use `lifeos add --all` for the full library.
 
@@ -168,12 +167,12 @@ What actually makes LifeOS work: the **unique features** — the parts you won't
 - **Observability** — The agents dashboard — a live kanban of every run and every agent working. ([reference](./LifeOS/install/LIFEOS/DOCUMENTATION/Observability/ObservabilitySystem.md))
 - **Voice** — Spoken notifications. The system talks to you — work milestones, completions, alerts — in a voice you choose, so you can stay in flow without watching the terminal. ([reference](./LifeOS/install/LIFEOS/DOCUMENTATION/Notifications/NotificationSystem.md))
 - **Learning** — Every run reflects on itself. What worked, what didn't, and what a smarter version would have done gets captured and fed back into how the system behaves next time. ([reference](./LifeOS/install/LIFEOS/DOCUMENTATION/Memory/MemorySystem.md))
-- **Security** — Privacy and safety are enforced, not assumed. One design covers every way in: the model treats instructions inside content as data, Claude Code's auto-mode judge rules on actions that send data out once you turn auto mode on, and deny rules plus the Bash sandbox, where the host supports it, limit what a session can reach. ([reference](./LifeOS/install/LIFEOS/DOCUMENTATION/Security/README.md))
+- **Security** — Privacy and safety are enforced, not assumed. Security is one roll-up feature made of the components below. ([reference](./LifeOS/install/LIFEOS/DOCUMENTATION/Security/README.md))
 - **Tex** — Text your DA over iMessage and the real DA answers, with the same memory, identity, and security rules as a terminal session. ([reference](./LifeOS/install/LIFEOS/DOCUMENTATION/Tex/TexSystem.md))
 - **Custom Spinner Verbs** — The small touch that makes the system feel alive. While LifeOS works, the statusline shows a custom animated working-verb — your own vocabulary, colors, and animation — alongside rotating tips about the system. ([reference](./LifeOS/install/LIFEOS/DOCUMENTATION/Spinner/SpinnerSystem.md))
 - **Custom Tooltips** — Context where you need it. The dashboard's tooltips and freshness indicators explain what each number, chart, and badge means the moment you hover — so the surface teaches itself instead of sending you to a manual. ([reference](./LifeOS/install/LIFEOS/DOCUMENTATION/Pulse/Tooltips.md))
 - **Integrated Evals** — Assay is the one eval system: every eval and every judge in LifeOS runs through it (`LIFEOS/DOCUMENTATION/Assay/AssaySystem.md` § One eval system). ([reference](./LifeOS/install/skills/Assay/SKILL.md))
-- **Helm** — The optional LifeOS terminal. Rex is the Helm terminal (`bash ~/.claude/LIFEOS/DOCUMENTATION/Terminal/install.sh --rex`): it keeps every session alive in its own server, Helm adds the chord set and floating panes, and LifeOS hooks put each Claude session's status icon and name on its sidebar row, so you can see every run at a glance. ([reference](./LifeOS/install/LIFEOS/DOCUMENTATION/Terminal/Helm.md))
+- **Helm** — The optional LifeOS terminal. Rex is the Helm terminal (`install.sh --rex`): it keeps every session alive in its own server, Helm adds the chord set and floating panes, and LifeOS hooks put each Claude session's status icon and name on its sidebar row, so you can see every run at a glance. ([reference](./LifeOS/install/LIFEOS/DOCUMENTATION/Terminal/Helm.md))
 - **Computer Use** — The single front door (`skills/ComputerUse`) for driving browsers and native macOS apps. ([reference](./LifeOS/install/LIFEOS/DOCUMENTATION/ComputerUse/ComputerUseSystem.md))
 
 ---

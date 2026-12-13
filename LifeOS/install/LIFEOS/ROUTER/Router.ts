@@ -67,7 +67,7 @@ export function routeOf(type: string, text: string, registry: Record<string, str
   // its body runs a writing harness (Worker.ts, a codex workspace-write sandbox, an allowAll approval). Bash alone is the
   // contract-bound invocation channel a side lane uses to call its tool, as it was under the old disallowedTools rule.
   // An invocation, never a prose mention: GeminiResearcher names Worker.ts only to say builds run elsewhere (Sol and Neon review, 2026-11-20).
-  const writingHarness = /\bbun\s+\S*Worker\.ts\s+(?:<lane>|(?:sol|astra|neon|carbon|argon)\b)|--sandbox\s+workspace-write|--approval\s+allowAll/i.test(text);
+  const writingHarness = /\bbun\s+\S*Worker\.ts\s+(?:<lane>|(?:sol|astra|neon|carbon)\b)|--sandbox\s+workspace-write|--approval\s+allowAll/i.test(text);
   const readOnly = toolsLine
     ? !/\b(Edit|Write|MultiEdit|NotebookEdit)\b/.test(toolsLine) && !(/\bBash\b/.test(toolsLine) && writingHarness)
     : /^\s*-\s*Edit\s*$/m.test(fm) && /^\s*-\s*Write\s*$/m.test(fm);
@@ -276,7 +276,8 @@ if (import.meta.main) {
   const json = argv.includes("--json");
   const args = argv.filter((a) => a !== "--json");
   const cmd = args[0] ?? "lanes";
-  const claudeDir = process.env.CLAUDE_DIR ?? (cmd === "status" ? getClaudeDir() : join(process.env.HOME ?? "", ".claude"));
+  // Every command reads the roster from the install root, ~/.claude only on a default install (public PR #3156, @photomohsen).
+  const claudeDir = process.env.CLAUDE_DIR ?? getClaudeDir();
   const routes = roster(join(claudeDir, "agents"));
   if (cmd === "lanes") {
     if (json) console.log(JSON.stringify({ routes, ladder: WORK_LADDER, tiers: EFFORT_MODEL, levels: INTELLIGENCE_AGENT }, null, 2));

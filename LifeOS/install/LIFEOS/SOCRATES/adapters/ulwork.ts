@@ -9,14 +9,14 @@
  */
 
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Adapter } from "./types";
 import type { AnswerInput } from "../Store";
 import type { Question } from "../Registry";
+import { getClaudeDir } from "../../TOOLS/Paths";
 
 const VERSION = "ulwork/1.0.0";
-const CLAUDE = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+const CLAUDE = getClaudeDir();
 export const ATTENTION_PATH = process.env.SOCRATES_WORK_ATTENTION ?? join(CLAUDE, "LIFEOS/MEMORY/STATE/work-attention.json");
 /** WorkSweep runs hourly; twice that is the staleness line. */
 const MAX_AGE_MS = 2 * 60 * 60_000;

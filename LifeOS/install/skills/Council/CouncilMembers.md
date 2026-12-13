@@ -10,7 +10,7 @@ The difference between members is their lineage: different training data, differ
 
 - **Same bytes.** One system prompt and one round-one prompt for every member; the run file records their hash and `check` refuses a run where a member's differs. The hash covers what Council sends; each lab's transport then adds its own fixed wrapping (the Google lane, for one, appends a JSON-only line), the same for every question.
 - **Blind first.** Round one is one prompt sent to every seat at once, so no member sees another's answer before it commits.
-- **Letters, not names.** In cross-examination members see each other as A, B and C. No prompt the tool writes names a lab or a model, so an argument is weighed for what it says and not for who said it. The transcript the reader gets names each member by the model that ran.
+- **Letters, not names.** In cross-examination members see each other as A, B, C and D. No prompt the tool writes names a lab or a model, so an argument is weighed for what it says and not for who said it. The transcript the reader gets names each member by the model that ran.
 
 ## The labs
 
@@ -19,14 +19,15 @@ The difference between members is their lineage: different training data, differ
 | A | Anthropic | the `claude` login, on subscription |
 | B | OpenAI | the `codex` login, on subscription |
 | C | Google | the Antigravity plan login first; the Gemini API on `GOOGLE_API_KEY`, paid per token, when the plan cannot serve the call |
+| D | xAI | `LIFEOS/TOOLS/GrokQuery.ts` on `XAI_API_KEY`, paid per token; xAI has no subscription path |
 
-Each seat runs its lab's strongest model at the depth's level unless the skill's user config names another model for it: `seat_models` in `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Council/config.json` maps a lab to a registry key in `LIFEOS/TOOLS/models.ts` (`{ "seat_models": { "google": "<key>" } }`). It stays one seat per lab: a second model from a lab already seated would answer with that lab's habits twice, and the map would count the echo as agreement. A named seat is held to its model, so an answer from another model of the same lab is dropped and the lab named missing. The Anthropic and Google seats can be named; the OpenAI lane picks its model from the level alone.
+Each seat runs its lab's strongest model at the depth's level unless the skill's user config names another model for it: `seat_models` in `LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Council/config.json` maps a lab to a registry key in `LIFEOS/TOOLS/models.ts` (`{ "seat_models": { "google": "<key>" } }`). It stays one seat per lab: a second model from a lab already seated would answer with that lab's habits twice, and the map would count the echo as agreement. A named seat is held to its model, so an answer from another model of the same lab is dropped and the lab named missing. The Anthropic and Google seats can be named; the OpenAI lane picks its model from the level alone, and the xAI seat runs the registry's one Grok model at every depth.
 
-Three labs is the default and two is the floor. `--members anthropic,openai` leaves a lab out on purpose; a lab that fails during a run is named missing and the council goes on with the rest, as long as two labs remain.
+Four labs is the default and two is the floor. `--members anthropic,openai` leaves a lab out on purpose; a lab that fails during a run is named missing and the council goes on with the rest, as long as two labs remain.
 
 ## Launch
 
-The tool is the launch. Each member is one direct call through `LIFEOS/TOOLS/Inference.ts` on its own lab's vendor, all members of a round in parallel:
+The tool is the launch. Each member is one direct call through `LIFEOS/TOOLS/Inference.ts` on its own lab's vendor (the xAI member through `LIFEOS/TOOLS/GrokQuery.ts`, the one tool that reaches xAI, so its key loading and its refusal of credential-shaped text apply), all members of a round in parallel:
 
 ```bash
 bun ${LIFEOS_SKILL_DIR}/Tools/Council.ts run --question "<the decision>" [--option "<option>"]... [--context <file>]... [--depth quick|full|deep]

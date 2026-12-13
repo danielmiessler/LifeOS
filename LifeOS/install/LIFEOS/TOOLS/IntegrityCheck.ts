@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.1.91
+ * @version 1.0.1.92
  * IntegrityCheck.ts — Full-system integrity orchestrator for the LifeOS system.
  *
  * The deterministic backbone behind `/ic`. Runs one fast pass across every
@@ -54,11 +54,14 @@ import { homedir } from "node:os";
 // Inventory.ts, sources/validate.ts and ASSAY/Assay.ts are imported inside the one check each serves:
 // together they were most of this tool's start-up, paid again by every --section run and every spawned test.
 import { checkWorkflowDir, trackedWorkflowFiles } from "./WorkflowNames.ts";
-import { getClaudeDir, snapshotOf } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { defaultClaudeDir, getClaudeDir, snapshotOf } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { hasRegexEndAnchor } from "./lib/RegexEndAnchor"; // class of public issue #2063, @markb0
 import { findLeftoverTokens } from "./lib/DocLeftoverTokens";
 import { scanDeadAnchors } from "./lib/DeadAnchors";
 import { vendorSkillDirs } from "./lib/VendorSkills";
+import { INSTALL_PAYLOAD_DIR, isOutOfScope } from "./lib/CheckScope";
+import { treeWalk, type WalkSpec } from "./lib/TreeWalk";
+import { allowedBy, CODE_FILE as TREE_WALK_CODE_FILE, FIX as TREE_WALK_FIX, scanTreeWalks, TREE_WALK_ALLOWLIST, type AllowEntry } from "./lib/TreeWalkScan";
 import { checkTrustRootsCommitted as detectTrustRootDrift } from "./lib/TrustRootsCommitted";
 import { scanIssueRepoProvenance, ISSUE_WRITE_RE } from "./lib/IssueRepoProvenance";
 import { hasRealFetchCall } from "./lib/FetchCall";
@@ -95,7 +98,8 @@ const deep = args.includes('--deep');
 const verbose = args.includes('--verbose');
 // --no-stamp: run every check and write NOTHING — no last-run, no last-pass, no runs.jsonl row,
 // no layer-one snapshot (ISC-30). The fail-fast and ratchet re-check runs use it.
-const noStamp = args.includes('--no-stamp');
+const release = args.includes('--release');
+const noStamp = release || args.includes('--no-stamp');
 // --serial runs every check in this process, one after another (the parity reference for the concurrent runner).
 // --run-entry <i> is the concurrent runner's worker: run RUN_TABLE[i] alone and print its records as JSON.
 const serial = args.includes('--serial');
@@ -107,7 +111,7 @@ const acceptDrop = args.includes('--accept-drop');
 const sinceTag = args.includes('--since-tag');
 // --only is the same flag as --section (ISA Test Strategy rows use both spellings).
 const sectionIdx = args.indexOf('--section') > -1 ? args.indexOf('--section') : args.indexOf('--only');
-const section = sectionIdx > -1 ? (args[sectionIdx + 1] ?? '') : null;
+const section = sectionIdx > -1 ? (args[sectionIdx + 1] ?? '') : release ? 'replaced-live' : null;
 // A --no-stamp or --section run is read-only: no check raises a routine event from it, the same as it writes no stamp.
 // A full run's workers get neither flag, so the stamping run still emits (public issue #2810, @fish5421).
 const readOnly = noStamp || section !== null;
@@ -117,6 +121,7 @@ const runId = runIdIdx > -1 ? (args[runIdIdx + 1] ?? '') : null;
 /** Usage errors found in the flags; the main block prints them and exits 2 before any check runs. */
 const usageErrors: string[] = [];
 if (runId !== null && !/^[A-Za-z0-9][\w.:-]{0,127}$/.test(runId)) usageErrors.push('--run-id needs an id ([A-Za-z0-9][\\w.:-]{0,127})');
+if (release && section !== 'replaced-live') usageErrors.push('--release only measures replaced-live');
 if (section === '') usageErrors.push('--section needs a check name (see --help)');
 if (acceptDrop && noStamp) usageErrors.push('--accept-drop rewrites the layer-one snapshot; it cannot run with --no-stamp');
 if (acceptDrop && section !== null && section !== 'layer-one-monotone') usageErrors.push('--accept-drop runs only on a full run or --section layer-one-monotone');
@@ -440,55 +445,78 @@ function trackedSkillDirs(): string[] | null {
   const dirs = new Set(r.stdout.split('\0').map((p) => p.split('/')).filter((p) => p.length === 3).map((p) => p[1]!));
   return dirs.size ? [...dirs].filter((d) => existsSync(join(CLAUDE_DIR, 'skills', d, 'SKILL.md'))) : null;
 }
-/** find exits 1 when an entry vanished between its readdir and its stat (a lock or temp file the
- *  harness rotates mid-scan, e.g. history.jsonl.lock). That entry no longer exists, so nothing was
- *  left unchecked. True only when EVERY stderr line is such a vanish strictly under root and the path
- *  is still absent now; a missing root, an unreadable directory, a path that is back, or any other
- *  error stays a scan error (fail closed). */
-export function vanishedMidScan(root: string, stderr: string): boolean {
-  const under = root.endsWith('/') ? root : root + '/';
-  const lines = stderr.split('\n').map((l) => l.trim()).filter(Boolean);
-  return lines.length > 0 && lines.every((l) => {
-    const m = /^find: (.+): No such file or directory$/.exec(l);
-    return !!m && m[1].startsWith(under) && !existsSync(m[1]);
-  });
+
+/** Path endings pruned from every scan: install-payload copies, build and cache noise, and vendor-owned payloads,
+ *  so counts reflect the LIVE system. Each is a path test (any path ending in "/<ending>") of the find this replaced. */
+const PRUNED_ENDINGS: readonly string[] = [
+  'node_modules', '.git', 'install', 'LIFEOS_RELEASES', 'Backups', 'Archive', 'dist', '.next',
+  // Third-party plugin payloads (marketplace caches) are not the live
+  // system — their internal files are vendor-owned and get overwritten
+  // on plugin updates, so their broken refs are not ours to fix.
+  'Plugins/cache', 'Plugins/marketplaces',
+  // Harness-synced payloads (claude.ai skill/plugin sync since Claude Code 2.1.274:
+  // skills/synced/<org>_<user>/, Plugins/synced/) are vendor-owned and rewritten on
+  // every sync — never the live system, never ours to fix. Gitignored for the same reason.
+  'synced',
+  // Claude Code moves a turned-off synced skill or plugin to .trash/ and deletes it after cleanupPeriodDays;
+  // it is the harness's, not the install's (public issue #3220).
+  'skills/.trash', 'plugins/.trash', 'Plugins/.trash',
+].map((e) => '/' + e);
+
+/** Whether a walked path is out of every scan: a pruned ending, the stock install's lowercase plugin payloads
+ *  (public issue #2683, @glitchking1337), or a tree on the shared /ic scope list (lib/CheckScope.ts, public issue #3298). */
+function prunedFromScan(path: string): boolean {
+  if (PRUNED_ENDINGS.some((e) => path.endsWith(e))) return true;
+  if (path === join(CLAUDE_DIR, 'plugins', 'cache') || path === join(CLAUDE_DIR, 'plugins', 'marketplaces')) return true;
+  return (path === CLAUDE_DIR || path.startsWith(CLAUDE_DIR + '/')) && isOutOfScope(relative(CLAUDE_DIR, path));
 }
 
-// Enumerate files via `find` (guaranteed-available, recurses at any depth, no reimplemented
-// tree walker). `extraArgs` are appended to the base `find <root>` invocation.
-// install-payload copies and build/cache noise are pruned so counts reflect the LIVE system.
-export function findFiles(root: string, extraArgs: string[]): string[] {
-  const argv = [
-      root,
-      '(', '-path', '*/node_modules', '-o', '-path', '*/.git', '-o', '-path', '*/install',
-      '-o', '-path', '*/LIFEOS_RELEASES', '-o', '-path', '*/Backups', '-o', '-path', '*/Archive',
-      '-o', '-path', '*/dist', '-o', '-path', '*/.next',
-      // Third-party plugin payloads (marketplace caches) are not the live
-      // system — their internal files are vendor-owned and get overwritten
-      // on plugin updates, so their broken refs are not ours to fix.
-      '-o', '-path', '*/Plugins/cache', '-o', '-path', '*/Plugins/marketplaces',
-      // A stock install's plugin folder is lowercase `plugins/` (public issue #2683, @glitchking1337).
-      '-o', '-path', join(CLAUDE_DIR, 'plugins', 'cache'), '-o', '-path', join(CLAUDE_DIR, 'plugins', 'marketplaces'),
-      // Harness-synced payloads (claude.ai skill/plugin sync since Claude Code 2.1.274:
-      // skills/synced/<org>_<user>/, Plugins/synced/) are vendor-owned and rewritten on
-      // every sync — never the live system, never ours to fix. Gitignored for the same reason.
-      '-o', '-path', '*/synced',
-      ')', '-prune', '-o',
-      ...extraArgs, '-print',
-    ];
-  try {
-    return execFileSync('find', argv, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\n').filter(Boolean);
-  } catch (e: any) {
-    // An entry deleted between find's readdir and its stat is gone, not unscanned: return the full
-    // output with no gap recorded (rc-8.620.0: history.jsonl.lock vanished mid-scan and blocked /ic).
-    if (e?.status === 1 && vanishedMidScan(root, String(e?.stderr ?? ''))) return String(e?.stdout ?? '').split('\n').filter(Boolean);
-    // An enumeration failure is a scan error (exit 2), never an empty scope that reads as clean
-    //. find exits nonzero when ANY directory is unreadable and
-    // still prints the rest, so what it found is returned and the gap is recorded.
-    const how = e?.status !== undefined && e?.status !== null ? `exit ${e.status}` : `signal ${e?.signal ?? e?.code ?? 'unknown'}`;
-    scanError(`file enumeration under ${root.replace(HOME, '~')} failed (${how}): ${String(e?.stderr ?? e?.message ?? '').trim().split('\n')[0].slice(0, 200)} — coverage is incomplete`);
-    return String(e?.stdout ?? '').split('\n').filter(Boolean);
+/** Every entry under root that spec selects, by the in-process walk (lib/TreeWalk.ts, machine-overload ISA ISC-12),
+ *  with the scan prunes above plus any the caller adds. A directory that could not be read is a scan error
+ *  (exit 2), never an empty scope that reads as clean: what was found is returned and the gap is recorded. */
+export function findFiles(root: string, spec: WalkSpec = {}): string[] {
+  const { paths, failures } = treeWalk(root, {
+    ...spec,
+    prune: (path, name) => prunedFromScan(path) || (spec.prune?.(path, name) ?? false),
+  });
+  if (failures.length) {
+    const first = failures[0]!;
+    scanError(`file enumeration under ${root.replace(HOME, '~')} failed (${first.code}${failures.length > 1 ? `, ${failures.length} directories` : ''}): ${first.path.replace(HOME, '~')}: ${first.message.slice(0, 200)} — coverage is incomplete`);
   }
+  return paths;
+}
+
+// ── tree walks (machine-overload ISA ISC-12) ──
+// lane: every tracked code file. A spawned find over a tree or a recursive grep is minutes of CPU on a loaded Mac;
+// tools walk with rg, fd, Bun.Glob or lib/TreeWalk.ts. lib/TreeWalkScan.ts finds them; its allowlist holds the
+// reviewed exceptions, and an entry that no longer matches a tracked line is itself a finding. Blocking.
+function checkTreeWalks(): void {
+  if (!isGitCheckout()) { record('tree-walk', [], NOT_A_CHECKOUT); return; }
+  let files: string[];
+  try {
+    files = execFileSync('git', ['-C', CLAUDE_DIR, 'ls-files'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).split('\n').filter(Boolean);
+  } catch (e: any) {
+    scanError(`tree-walk: git ls-files failed: ${e?.message ?? e}`);
+    return;
+  }
+  const findings: Finding[] = [];
+  const used = new Set<AllowEntry>();
+  let walks = 0;
+  for (const rel of files) {
+    if (!TREE_WALK_CODE_FILE.test(rel) || isOutOfScope(rel)) continue;
+    const src = readEnumerated('tree_walk', join(CLAUDE_DIR, rel));
+    if (src === null) continue;
+    for (const hit of scanTreeWalks(rel, src)) {
+      walks++;
+      const allowed = allowedBy(hit);
+      if (allowed) { used.add(allowed); continue; }
+      findings.push({ detail: `${rel}:${hit.line}: runs ${hit.kind === 'find' ? 'a find over a tree' : 'a recursive grep'} (${hit.text.slice(0, 120)}). Fix: ${TREE_WALK_FIX}`, blocking: true });
+    }
+  }
+  for (const a of TREE_WALK_ALLOWLIST) {
+    if (!used.has(a)) findings.push({ detail: `tree-walk allowlist entry ${a.file} ("${a.contains}") matches no tracked line — drop it from lib/TreeWalkScan.ts`, blocking: true });
+  }
+  record('tree-walk', findings, findings.length === 0 ? `no unlisted tree walk in tracked code (${walks} reviewed exception(s))` : `${findings.length} tree-walk finding(s)`);
 }
 
 // ── email branding (every LifeOS email sender renders through EmailTemplate.ts) ──
@@ -510,7 +538,7 @@ function checkEmailBranding(): void {
   }
   for (const rel of files) {
     if (rel.endsWith('.test.ts')) continue;
-    if (isInstallPayloadPath(rel)) continue;                      // upstream's staged copy, not this install's senders (#2683)
+    if (isOutOfScope(rel)) continue;                              // upstream's staged copy and other out-of-scope trees, not this install's senders (#2683, #3298)
     if (rel.startsWith('hooks/')) continue;                       // guards reference send commands without sending
     if (rel === 'LIFEOS/TOOLS/gmail.ts' || rel === 'LIFEOS/TOOLS/EmailTemplate.ts') continue;
     // OpenAiAgent parses a job's gmail send flags to police recipients; it composes no email (2026-10-14).
@@ -548,7 +576,7 @@ function checkAscentVocabulary(): void {
   }
   let scanned = 0;
   for (const root of roots) {
-    for (const f of findFiles(root, ['-type', 'f', '(', '-name', '*.ts', '-o', '-name', '*.tsx', ')'])) {
+    for (const f of findFiles(root, { type: 'f', names: ['*.ts', '*.tsx'] })) {
       scanned++;
       const lines = readFileSync(f, 'utf8').split('\n');
       lines.forEach((raw, i) => {
@@ -618,7 +646,7 @@ function checkAscentVocabulary(): void {
   try {
     const RETIRED_STATIONS = ['OBSERVE', 'THINK', 'PLAN', 'BUILD', 'EXECUTE', 'VERIFY', 'LEARN', 'COMPLETE'];
     const historicalLine = /legacy|folded|retired|superseded|merged|history|was\b|before\b|20\d\d-\d\d-\d\d/i;
-    for (const f of findFiles(join(LIFEOS_DIR, 'DOCUMENTATION'), ['-type', 'f', '-name', '*.md'])) {
+    for (const f of findFiles(join(LIFEOS_DIR, 'DOCUMENTATION'), { type: 'f', names: ['*.md'] })) {
       const text = readFileSync(f, 'utf8');
       text.split('\n').forEach((line, i) => {
         if (historicalLine.test(line)) return;
@@ -647,7 +675,7 @@ function checkAscentVocabulary(): void {
     const derivesFromTable = /PHASE_TO_ASCENT|deriveAscent|ASCENT_STATES|ascentMeta|phaseBracket|phaseHasWorkStarted|applyAscent/;
     const phaseRoots = [join(CLAUDE_DIR, 'hooks'), join(LIFEOS_DIR, 'TOOLS'), join(LIFEOS_DIR, 'PULSE/Observability/src')];
     for (const root of phaseRoots) {
-      for (const f of findFiles(root, ['-type', 'f', '(', '-name', '*.ts', '-o', '-name', '*.tsx', ')'])) {
+      for (const f of findFiles(root, { type: 'f', names: ['*.ts', '*.tsx'] })) {
         if (f.endsWith('/ascent.ts') || f.endsWith('.test.ts')) continue; // the table itself, and its guards
         phaseScanned++;
         const raw = readFileSync(f, 'utf8');
@@ -856,7 +884,7 @@ export function isConfigRootPluginPath(p: string, configRoot: string): boolean {
 /** The installer payload under skills/LifeOS/install/ is upstream's own copy of the tree, staged for the next
  *  install; it carries what the live tree carries by design and is not this install's code (public issue #2683). */
 export function isInstallPayloadPath(rel: string): boolean {
-  return rel.startsWith('skills/LifeOS/install/');
+  return rel.startsWith(INSTALL_PAYLOAD_DIR + '/');
 }
 
 function checkNoPython(): void {
@@ -867,7 +895,7 @@ function checkNoPython(): void {
     /\/LIFEOS\/DOCUMENTATION\/Terminal\/kitty\//,
     /\/LIFEOS\/MEMORY\//,
   ];
-  const files = findFiles(CLAUDE_DIR, ["-name", "*.py", "-type", "f"])
+  const files = findFiles(CLAUDE_DIR, { type: 'f', names: ['*.py'] })
     .filter((p) => !EXEMPT.some((rx) => rx.test(p)) && !isConfigRootPluginPath(p, CLAUDE_DIR));
   for (const p of files) {
     findings.push({ detail: `Python file in the LifeOS tree: ${p.replace(CLAUDE_DIR, "~/.claude")} — rewrite as .ts`, blocking: true });
@@ -879,7 +907,7 @@ function checkNoPython(): void {
 function checkSchedulerParentWrites(): void {
   if (!isGitCheckout()) { record('scheduler-parent-writes', [], NOT_A_CHECKOUT); return; }
   try {
-    const files = findFiles(LIFEOS_DIR, ['-type', 'f', '(', '-name', '*.ts', '-o', '-name', '*.sh', ')', '!', '-name', '*.test.ts']);
+    const files = findFiles(LIFEOS_DIR, { type: 'f', names: ['*.ts', '*.sh'], notNames: ['*.test.ts'] });
     const findings = findSchedulerParentFindings(files.map((path) => ({ path, text: readFileSync(path, 'utf8') })))
       .map((f) => ({ detail: `${f.path.replace(HOME, '~')}:${f.line}: ${f.detail}`, blocking: true }));
     record('scheduler-parent-writes', findings, `${files.length} TypeScript/shell scheduler surfaces scoped`);
@@ -898,7 +926,7 @@ function checkDerivedFreshness(): void {
     const byPath = new Map(manifest.map((entry) => [entry.path, entry]));
     const surfaceFiles = [join(lifeos, 'LIFEOS_StatusLine.sh')];
     for (const dir of [join(root, 'hooks'), join(lifeos, 'PULSE', 'modules')]) {
-      if (existsSync(dir)) surfaceFiles.push(...findFiles(dir, ['-type', 'f']));
+      if (existsSync(dir)) surfaceFiles.push(...findFiles(dir, { type: 'f' }));
     }
     const ephemeral = /(?:^|\/)(?:response-[^/]*\.json|(?:jev-turn|router-pick|memory-review|agent-jobs|guard-layer-two)(?:\/|$))|(?:^|\/)[a-fA-F0-9]{32,}(?:\/|$)/; // jev-turn/ is the on-disk scratch dir glance-signals.ts still writes (name kept; Jev retired 2026-10-10)
     const references = new Set<string>();
@@ -921,8 +949,8 @@ function checkDerivedFreshness(): void {
     for (const artifact of [...references].sort()) {
       if (!byPath.has(artifact)) findings.push({ detail: `${artifact}: surface read absent from derived-artifacts.json`, blocking: true });
     }
-    // atomicWriteText/atomicWriteJSON (PULSE/lib/atomic-write.ts) are the shared atomic writers; a file using them writes.
-    const writeCall = /\b(?:writeFileSync|appendFileSync|Bun\.write|createWriteStream|atomicWriteText|atomicWriteJSON)\b/;
+    // Both Pulse's atomic writers and lib/Boundary.atomicWrite persist derived state.
+    const writeCall = /\b(?:writeFileSync|appendFileSync|Bun\.write|createWriteStream|atomicWriteText|atomicWriteJSON|atomicWrite)\s*\(/;
     for (const entry of manifest) {
       const writerPath = entry.writer ? join(root, entry.writer) : '';
       let hasWriter = false;
@@ -974,7 +1002,7 @@ function checkConfigRootLiteral(): void {
   if (!isGitCheckout()) { record('config-root-literal', [], NOT_A_CHECKOUT); return; }
   try {
     tracked = execFileSync('git', ['-C', CLAUDE_DIR, 'ls-files', 'LIFEOS', 'skills', 'hooks'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 })
-      .split('\n').filter((f) => f.endsWith('.ts') && !f.endsWith('.test.ts') && !CONFIG_ROOT_LITERAL_EXEMPT.has(f) && !isInstallPayloadPath(f));
+      .split('\n').filter((f) => f.endsWith('.ts') && !f.endsWith('.test.ts') && !CONFIG_ROOT_LITERAL_EXEMPT.has(f) && !isOutOfScope(f));
   } catch (e: any) {
     scanError(`config-root-literal: git ls-files failed — ${e.message}`);
     return;
@@ -1048,10 +1076,7 @@ function checkIssueRepoProvenance(): void {
     !dataRoots.some(dir => join(CLAUDE_DIR, path).startsWith(dir + '/')));
   const files = sourceCheckout ? tracked : [LIFEOS_DIR, join(CLAUDE_DIR, 'hooks')]
     .filter(dir => existsSync(dir))
-    .flatMap(dir => findFiles(dir, [
-      '(', '-path', dataRoots[0], '-o', '-path', dataRoots[1], ')', '-prune', '-o',
-      '-type', 'f', '(', '-name', '*.ts', '-o', '-name', '*.tsx', ')',
-    ]))
+    .flatMap(dir => findFiles(dir, { type: 'f', names: ['*.ts', '*.tsx'], prune: (path) => dataRoots.includes(path) }))
     .map(path => relative(CLAUDE_DIR, path))
     .filter(sourceFile);
   const inventory = sourceCheckout ? 'tracked' : 'installed';
@@ -1413,13 +1438,19 @@ async function checkServicesDoc(): Promise<void> {
     // The registry before the workflow filter, the same set `Services.ts doc` renders, so the expected rows never
     // depend on this machine's workflow definitions (public issue #2749, @gjaworski86).
     const { registryServices } = await import('./Services') as typeof import('./Services');
-    const generated = new Set(registryServices().filter(s => !s.perInstance).map(s => s.label));
+    const services = registryServices().filter(s => !s.perInstance);
+    const generated = new Set(services.map(s => s.label));
+    const findings: Finding[] = [];
     const documented = new Set<string>();
     for (const line of readFileSync(docPath, 'utf8').split('\n')) {
       const m = line.match(/^\| \*\*[^*]*\*\* `([^`]+)`/);
-      if (m) documented.add(m[1]);
+      if (!m) continue;
+      documented.add(m[1]);
+      const service = services.find(s => s.label === m[1]);
+      if (service && line.split('|')[4]?.trim() !== (service.optIn ? 'yes' : 'core')) {
+        findings.push({ detail: `${m[1]} opt-in disagrees with Services.ts. Regenerate the service table.`, blocking: true });
+      }
     }
-    const findings: Finding[] = [];
     for (const label of [...generated].sort()) {
       if (!documented.has(label)) findings.push({ detail: `${label} is in the Services.ts registry but not in the BackgroundServices.md table — regenerate with \`bun LIFEOS/TOOLS/Services.ts doc\``, blocking: true });
     }
@@ -1614,7 +1645,7 @@ export function fetchCallProblems(text: string): Array<{ line: number; problem: 
 
 function checkFetchTimeouts(): void {
   const findings: Finding[] = [];
-  const files = findFiles(TOOLS_DIR, ['-name', '*.ts', '-type', 'f']);
+  const files = findFiles(TOOLS_DIR, { type: 'f', names: ['*.ts'] });
   let fetchFiles = 0;
   let unsignalled = 0;
   for (const f of files) {
@@ -1709,7 +1740,7 @@ function checkVersionAnchors(): void {
   catch { scanError('version_anchors: ALGORITHM/LATEST unreadable'); record('version_anchors', [], 'SCAN ERROR (no LATEST)'); return; }
 
   const specRefRe = new RegExp(String.raw`(?:Algorithm|LIFEOS\/ALGORITHM)\/v(${VERSION_SRC})\.md`, 'g');
-  const docFiles = findFiles(DOC_DIR, ['-name', '*.md', '-type', 'f']);
+  const docFiles = findFiles(DOC_DIR, { type: 'f', names: ['*.md'] });
   for (const file of docFiles) {
     let content = '';
     { const _r = readEnumerated('version_anchors', file); if (_r === null) continue; content = _r; }
@@ -1798,6 +1829,16 @@ function checkMasterDocPaths(): void {
  * options and assignments) are skipped to reach the command word. Pure (FUNCTIONHOOKS ISA ISC-241).
  */
 export function directHookExecs(command: string): string[] {
+  const found: string[] = [];
+  for (const words of simpleCommands(command)) {
+    const head = words[commandWordIndex(words)];
+    if (head && /\.hook\.ts$/.test(head)) found.push(head);
+  }
+  return found;
+}
+
+/** Split a shell command into its simple commands (`;`, `&&`, `||`, `|`, `&`, newline, outside quotes), each as words with quotes removed. */
+function simpleCommands(command: string): string[][] {
   const segments: string[] = [];
   let quote: '"' | "'" | null = null;
   let current = '';
@@ -1815,24 +1856,64 @@ export function directHookExecs(command: string): string[] {
     current += c;
   }
   segments.push(current);
+  return segments.map(seg => (seg.match(/(?:"[^"]*"|'[^']*'|\S)+/g) ?? []).map(w => w.replace(/["']/g, '')));
+}
+
+/** Index of the command word: past leading `VAR=value` words and an `exec` or `env` with its options and assignments. */
+function commandWordIndex(words: string[]): number {
+  const isAssignment = (w: string) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w);
+  let i = 0;
+  while (i < words.length && isAssignment(words[i])) i++;
+  while (i < words.length && (words[i] === 'exec' || words[i] === 'env')) {
+    i++;
+    while (i < words.length && (isAssignment(words[i]) || words[i].startsWith('-'))) i++;
+  }
+  return i;
+}
+
+const HOOK_INTERPRETERS = new Set(['bun', 'node', 'deno', 'tsx', 'sh', 'bash', 'zsh']);
+
+/**
+ * The `.hook.ts` scripts a settings command actually runs: the command word itself, or the script operand of an
+ * interpreter (`bun …/X.hook.ts`, `/opt/homebrew/bin/bun run X.hook.ts`). A `.hook.ts` named only as a later
+ * argument or inside a quoted string is not run, so it is not a registration (public issue #3289). Pure.
+ */
+export function hookScriptOperands(command: string): string[] {
   const found: string[] = [];
-  for (const seg of segments) {
-    const words = (seg.match(/(?:"[^"]*"|'[^']*'|\S)+/g) ?? []).map(w => w.replace(/["']/g, ''));
-    let i = 0;
-    const isAssignment = (w: string) => /^[A-Za-z_][A-Za-z0-9_]*=/.test(w);
-    while (i < words.length && isAssignment(words[i])) i++;
-    while (i < words.length && (words[i] === 'exec' || words[i] === 'env')) {
-      i++;
-      while (i < words.length && (isAssignment(words[i]) || words[i].startsWith('-'))) i++;
-    }
+  for (const words of simpleCommands(command)) {
+    let i = commandWordIndex(words);
     const head = words[i];
-    if (head && /\.hook\.ts$/.test(head)) found.push(head);
+    if (!head) continue;
+    if (/\.hook\.ts$/.test(head)) { found.push(head); continue; }
+    if (!HOOK_INTERPRETERS.has(head.split('/').pop() ?? '')) continue;
+    i++;
+    while (i < words.length && (words[i].startsWith('-') || words[i] === 'run')) i++;
+    if (words[i] && /\.hook\.ts$/.test(words[i])) found.push(words[i]);
   }
   return found;
 }
 
+/**
+ * Where a registered hook script lives. The config root's own hooks/ (as `$HOME/.claude/hooks/X`, `~/.claude/hooks/X`,
+ * `$CLAUDE_CONFIG_DIR/hooks/X`, a relative `hooks/X`, or the absolute path of <configRoot>/hooks/X) is `hooksDir`,
+ * checked against hooks/ by name; any other absolute path (a private user hook registered from the user data tree,
+ * HookSystem.md Step 3) is `path`, checked for existence where it is. A path with a variable it cannot expand
+ * falls back to `hooksDir` by name, the old reading. Pure (public issue #3289).
+ */
+export function resolveHookScript(operand: string, configRoot: string, home: string): { kind: 'hooksDir'; base: string } | { kind: 'path'; abs: string } {
+  const base = operand.split('/').pop() ?? operand;
+  const expanded = operand
+    .replace(/^~(?=\/)/, home)
+    .replace(/\$\{HOME\}|\$HOME\b/g, home)
+    .replace(/\$\{CLAUDE_CONFIG_DIR\}|\$CLAUDE_CONFIG_DIR\b/g, configRoot);
+  if (expanded.includes('$') || !expanded.startsWith('/')) return { kind: 'hooksDir', base };
+  const abs = resolve(expanded);
+  if (abs === join(configRoot, 'hooks', base) || abs === join(defaultClaudeDir(home), 'hooks', base)) return { kind: 'hooksDir', base };
+  return { kind: 'path', abs };
+}
+
 // ── Check 3: hook_registration (bidirectional + parse-guard + direct-exec) ──
-function checkHookRegistration(): void {
+async function checkHookRegistration(): Promise<void> {
   const findings: Finding[] = [];
   const hooksDir = join(CLAUDE_DIR, 'hooks');
   const settingsPath = join(CLAUDE_DIR, 'settings.json');
@@ -1862,10 +1943,28 @@ function checkHookRegistration(): void {
     }
   }
 
+  // Registrations are read from the parsed hook commands, never from the raw settings text: a spinner tip or a
+  // _docs string that names a retired hook is not a registration, and a private hook registered by absolute path
+  // outside hooks/ is checked where it lives (public issue #3289, @gjaworski86; class of #1919).
   const registered = new Set<string>();
-  const re = /([A-Za-z0-9_]+\.hook\.ts)/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(settings)) !== null) registered.add(m[1]);
+  const registeredElsewhere = new Set<string>();
+  for (const groups of Object.values(events as Record<string, unknown>)) {
+    if (!Array.isArray(groups)) continue;
+    for (const g of groups) {
+      const entries = g && typeof g === 'object' && Array.isArray((g as any).hooks) ? (g as any).hooks : [];
+      for (const h of entries) {
+        const command = h && typeof h === 'object' && typeof h.command === 'string' ? h.command : '';
+        for (const op of hookScriptOperands(command)) {
+          const where = resolveHookScript(op, CLAUDE_DIR, homedir());
+          if (where.kind === 'hooksDir') registered.add(where.base);
+          else registeredElsewhere.add(where.abs);
+        }
+      }
+    }
+  }
+  for (const abs of registeredElsewhere) {
+    if (!existsSync(abs)) findings.push({ detail: `registered in settings.json but file missing: ${abs}`, blocking: true });
+  }
 
   let onDisk = new Set<string>();
   // If the hooks dir is unreadable, onDisk stays empty and the whole
@@ -1912,7 +2011,16 @@ function checkHookRegistration(): void {
     if (externalCallers(stem)) continue;
     findings.push({ detail: `on disk, not registered, and no hook calls it: hooks/${d}`, blocking: false });
   }
-  record('hook_registration', findings, `${registered.size} registered, ${onDisk.size} on disk`);
+  // The maintainer generates the shipped registry. A customer's own hooks can legitimately differ.
+  const doc = join(DOC_DIR, 'Hooks', 'HookSystem.md');
+  if (parsed && existsSync(join(CLAUDE_DIR, 'skills/_LIFEOS')) && existsSync(doc)) {
+    const { blockIsCurrent, renderBlock, buildRegistry, loadInstall } = await import('./HookRegistry');
+    const actual = renderBlock(buildRegistry(await loadInstall(CLAUDE_DIR, HOME)));
+    if (!blockIsCurrent(readFileSync(doc, 'utf8'), actual).current) {
+      findings.push({ detail: 'HookSystem.md differs from current registrations. Regenerate with bun LIFEOS/TOOLS/HookRegistry.ts --write', blocking: true });
+    }
+  }
+  record('hook_registration', findings, `${registered.size + registeredElsewhere.size} registered, ${onDisk.size} on disk`);
 }
 
 // ── Check 3b: hook_wiring (SEMANTIC — registered event must match declared TRIGGER) ──
@@ -2213,7 +2321,7 @@ function checkSpinnerTips(): void {
     : [];
   const publicSkills = skillDirs.filter(d => !d.startsWith('_')).length;
   const privateSkills = skillDirs.filter(d => d.startsWith('_')).length;
-  const intentCount = findFiles(join(CLAUDE_DIR, 'skills'), ['-name', '*.md', '-path', '*/Intents/*', '-type', 'f']).length;
+  const intentCount = findFiles(join(CLAUDE_DIR, 'skills'), { type: 'f', names: ['*.md'], path: '*/Intents/*' }).length;
   const hookCount = existsSync(join(CLAUDE_DIR, 'hooks'))
     ? readdirSync(join(CLAUDE_DIR, 'hooks')).filter(f => f.endsWith('.hook.ts')).length : 0;
   const countAnchors: Array<{ re: RegExp; live: number; unit: string; perSkill?: true }> = [
@@ -2235,7 +2343,7 @@ function checkSpinnerTips(): void {
       while ((m = a.re.exec(t)) !== null) {
         const skill = a.perSkill ? scopedSkill(t.slice(0, m.index)) : undefined;
         const intentsDir = skill ? join(CLAUDE_DIR, 'skills', skill, 'Intents') : '';
-        const live = skill ? (existsSync(intentsDir) ? findFiles(intentsDir, ['-name', '*.md', '-type', 'f']).length : 0) : a.live;
+        const live = skill ? (existsSync(intentsDir) ? findFiles(intentsDir, { type: 'f', names: ['*.md'] }).length : 0) : a.live;
         const unit = skill ? `${skill} intents` : a.unit;
         if (parseInt(m[1], 10) !== live) findings.push({ detail: `stale count in tip: "${m[0]}" — live is ${live} ${unit}`, blocking: true });
       }
@@ -2555,7 +2663,7 @@ function checkAgentSharedBlocks(): void {
 // ── Check 4: claude_imports (@-imports across every CLAUDE.md) ──
 function checkClaudeImports(): void {
   const findings: Finding[] = [];
-  const claudeMds = findFiles(CLAUDE_DIR, ['(', '-name', 'CLAUDE.md', '-o', '-name', 'CLAUDE.user.md', ')', '-type', 'f']);
+  const claudeMds = findFiles(CLAUDE_DIR, { type: 'f', names: ['CLAUDE.md', 'CLAUDE.user.md'] });
   let importCount = 0;
   for (const file of claudeMds) {
     let content = '';
@@ -2627,7 +2735,7 @@ function checkHeaderMirror(): void {
 function checkSkills(): void {
   const findings: Finding[] = [];
   const skillsDir = join(CLAUDE_DIR, 'skills');
-  const skillMds = findFiles(skillsDir, ['-name', 'SKILL.md', '-type', 'f']);
+  const skillMds = findFiles(skillsDir, { type: 'f', names: ['SKILL.md'] });
   for (const skillMd of skillMds) {
     const rel = skillMd.replace(CLAUDE_DIR + '/', '');
     let content = '';
@@ -2639,7 +2747,7 @@ function checkSkills(): void {
     if (!/^description:\s*\S/m.test(fm)) findings.push({ detail: `${rel}: missing frontmatter 'description:'`, blocking: true });
   }
   // Structural: an Intents/ or Tools/ dir with no sibling SKILL.md is a broken skill.
-  const structureDirs = findFiles(skillsDir, ['(', '-name', 'Intents', '-o', '-name', 'Tools', ')', '-type', 'd']);
+  const structureDirs = findFiles(skillsDir, { type: 'd', names: ['Intents', 'Tools'] });
   const flagged = new Set<string>();
   for (const sd of structureDirs) {
     const skillRoot = sd.slice(0, sd.lastIndexOf('/'));
@@ -2742,7 +2850,7 @@ function checkIntentLint(): void {
 function checkIntents(): void {
   const findings: Finding[] = [];
   const skillsDir = join(CLAUDE_DIR, 'skills');
-  const wfFiles = findFiles(skillsDir, ['-path', '*/Intents/*', '-name', '*.md', '-type', 'f']);
+  const wfFiles = findFiles(skillsDir, { type: 'f', names: ['*.md'], path: '*/Intents/*' });
   const cache = new Map<string, string>();
   for (const wf of wfFiles) {
     const rel = wf.replace(CLAUDE_DIR + '/', '');
@@ -2994,6 +3102,11 @@ async function checkOutputCoverage(): Promise<void> {
 export const QUALITY_CADENCE_HOURS: Readonly<Record<string, number>> = Object.freeze({
   'skill-run': 24, 'tool-run': 24, 'tool-call': 24, 'turn-end': 24, output: 72, errata: 72, label: 168, receipt: 168, render: 336,
 });
+/**
+ * Streams written only when the principal gives a verdict (a label row is a human answer on a review flag, LabelStore): no
+ * schedule makes a quiet week a broken writer, so they are never judged silent (public issue #3248).
+ */
+export const ON_DEMAND_STREAMS: ReadonlySet<string> = new Set(['label']);
 /** The day the seven streams were registered (streams.ts 1.3.0): a stream with no row is measured from here. */
 export const QUALITY_STREAMS_REGISTERED = '2026-10-25T08:00:00Z';
 const RUN_WINDOW_MS = 7 * 86_400_000;
@@ -3078,7 +3191,7 @@ export async function recordCoverage(nowMs: number = Date.now()): Promise<Record
     const silent_hours = Math.max(0, (nowMs - since) / 3_600_000);
     const relevant = everWritten || (stream === 'skill-run' && skillActivity);
     // Silent only while the install kept working: activity ran past the cadence after this stream's last row.
-    const silent = active && relevant && (lastAct - since) / 3_600_000 > cadence_hours;
+    const silent = active && relevant && !ON_DEMAND_STREAMS.has(stream) && (lastAct - since) / 3_600_000 > cadence_hours;
     return { stream, last: last[stream] ?? null, silent_hours: Math.round(silent_hours * 10) / 10, cadence_hours, silent, never: !last[stream] };
   });
   return { cutover, runs, matched, missing, streams, first_activity: active ? new Date(firstAct).toISOString() : null, last_activity: active ? new Date(lastAct).toISOString() : null };
@@ -3431,7 +3544,7 @@ async function checkRetiredTokens(): Promise<void> {
   const absent = (p: string) => { try { lstatSync(p); return false; } catch (e: any) { return e?.code === 'ENOENT'; } };
   for (const root of docRoots) {
     if (optional.has(root) && absent(root)) continue;
-    files.push(...findFiles(root, ['-type', 'f', '(', '-name', '*.md', '-o', '-name', '*.hbs', ')']));
+    files.push(...findFiles(root, { type: 'f', names: ['*.md', '*.hbs'] }));
   }
   files.push(join(CLAUDE_DIR, 'LIFEOS', 'CONSTITUTION.md'));
   // The Algorithm's doctrine is the Constitution (pushed above); every LIFEOS/ALGORITHM/v*.md and the changelog are history.
@@ -3460,7 +3573,7 @@ async function checkRetiredTokens(): Promise<void> {
   if (registry) {
     const codeFiles: string[] = [];
     for (const root of [join(CLAUDE_DIR, 'hooks'), join(CLAUDE_DIR, 'LIFEOS', 'TOOLS')]) {
-      codeFiles.push(...findFiles(root, ['-type', 'f', '(', '-name', '*.ts', '-o', '-name', '*.md', '-o', '-name', '*.hbs', ')']));
+      codeFiles.push(...findFiles(root, { type: 'f', names: ['*.ts', '*.md', '*.hbs'] }));
     }
     const regFiles = [...new Set([...files, ...codeFiles])].filter(f => !RETIRED_TEST_FILE.test(f.replace(CLAUDE_DIR, '')));
     const ships = registry.some(c => c.publicOnly) ? await releaseShipsPredicate() : null;
@@ -3546,7 +3659,7 @@ function checkStopGateParity(): void {
     // The documentation can give a source-tree count and a qualified public
     // release count. Accept either count when it matches the current tree so
     // the check works in both a checkout and an installed release.
-    const live = findFiles(join(CLAUDE_DIR, 'hooks'), ['-maxdepth', '1', '-name', '*.hook.ts']).length;
+    const live = findFiles(join(CLAUDE_DIR, 'hooks'), { maxDepth: 1, names: ['*.hook.ts'] }).length;
     const shipM = doc.match(/Public releases ship (\d+)/);
     const shipped = shipM ? Number(shipM[1]) : null;
     for (const m of doc.matchAll(/(\d+) `?\.hook\.ts`? (?:files exist )?on\s*\n?disk/g)) {
@@ -3567,7 +3680,7 @@ function checkDocPrivateNoteRefs(): void {
   const root = join(CLAUDE_DIR, 'LIFEOS', 'DOCUMENTATION');
   const re = /LIFEOS\/MEMORY\/KNOWLEDGE\/(?:Ideas|People|Companies|Research)\/[A-Za-z0-9._-]+\.md/g;
   let scanned = 0;
-  for (const f of findFiles(root, ['-type', 'f', '-name', '*.md'])) {
+  for (const f of findFiles(root, { type: 'f', names: ['*.md'] })) {
     const text = readScanInput('doc-private-note-refs', f);
     if (text === null) continue;
     scanned++;
@@ -3614,7 +3727,7 @@ function checkRetirementRegistry(): void {
   // construction and declare retirements that are already accounted for.
   const roots = [join(CLAUDE_DIR, 'LIFEOS', 'DOCUMENTATION'), join(CLAUDE_DIR, 'LIFEOS', 'RULES')];
   const files: string[] = [];
-  for (const root of roots) files.push(...findFiles(root, ['-type', 'f', '-name', '*.md']));
+  for (const root of roots) files.push(...findFiles(root, { type: 'f', names: ['*.md'] }));
   files.push(join(CLAUDE_DIR, 'LIFEOS', 'CONSTITUTION.md'));
 
   // date -> first place it was declared, so the finding names where to look.
@@ -3646,9 +3759,9 @@ function checkRetirementRegistry(): void {
   const tokens: string[] = [];
   try { for (const e of JSON.parse(readFileSync(REGISTRY, 'utf8')).capabilities ?? []) if (e?.token) tokens.push(String(e.token)); } catch { /* reported above */ }
   const isaRoots = [join(CLAUDE_DIR, 'LIFEOS'), join(CLAUDE_DIR, 'skills')];
-  const isas = isaRoots.flatMap((r) => findFiles(r, ['-type', 'f', '-name', 'ISA.md'])).filter((f) => !/\/MEMORY\//.test(f));
+  const isas = isaRoots.flatMap((r) => findFiles(r, { type: 'f', names: ['ISA.md'] })).filter((f) => !/\/MEMORY\//.test(f));
   const userDir = join(CLAUDE_DIR, 'LIFEOS', 'USER');
-  if (existsSync(userDir)) isas.push(...findFiles(realpathSync(userDir), ['-type', 'f', '-name', 'ISA.md']).filter((f) => !/\/MEMORY\//.test(f)));
+  if (existsSync(userDir)) isas.push(...findFiles(realpathSync(userDir), { type: 'f', names: ['ISA.md'] }).filter((f) => !/\/MEMORY\//.test(f)));
   const texts = [...files, ...isas].flatMap((f) => { try { return [{ path: f.replace(CLAUDE_DIR + '/', ''), text: readFileSync(f, 'utf8') }]; } catch { return []; } });
   const renames = unregisteredRenames(texts, tokens);
   for (const r of renames) findings.push({ detail: `rename of "${r.old}" to "${r.new}" is declared at ${r.where} but no RETIRED_CAPABILITIES.json token matches "${r.old}" — the old name keeps shipping until it is registered`, blocking: true });
@@ -3684,7 +3797,7 @@ function checkXTokenOwnership(): void {
     join(CLAUDE_DIR, 'hooks'),
   ];
   const files: string[] = [];
-  for (const root of roots) files.push(...findFiles(root, ['-type', 'f', '-name', '*.ts']));
+  for (const root of roots) files.push(...findFiles(root, { type: 'f', names: ['*.ts'] }));
   // The refresh GRANT specifically — the authorize flow's authorization_code
   // exchange also touches the token endpoint and stores refresh_token, and
   // that is legitimate (it seeds the worker's KV).
@@ -4331,7 +4444,7 @@ function checkGlanceThresholds(): void {
 
   let scanned = 0;
   for (const root of roots) {
-    for (const file of findFiles(root, ['-type', 'f', '-name', '*.ts'])) {
+    for (const file of findFiles(root, { type: 'f', names: ['*.ts'] })) {
       // Check exclusions
       if (EXCLUDE.some(ex => {
         if (ex.includes('*')) return new RegExp(ex.replace(/\./g, '\\.').replace(/\*/g, '.*')).test(file);
@@ -4401,7 +4514,7 @@ async function checkGlanceGates(): Promise<void> {
 
   let scanned = 0;
   for (const root of roots) {
-    for (const file of findFiles(root, ['-type', 'f', '-name', '*.ts'])) {
+    for (const file of findFiles(root, { type: 'f', names: ['*.ts'] })) {
       if (EXCLUDE.some(ex => {
         if (ex.includes('*')) return new RegExp(ex.replace(/\./g, '\\.').replace(/\*/g, '.*')).test(file);
         return file.includes(ex);
@@ -4428,7 +4541,7 @@ async function checkGlanceGates(): Promise<void> {
 // non-decreasing; an /ic check fails if any count decreased. Also enforces that
 // the commit-message guard refuses commits removing deterministic rules while
 // citing the judgment system by any of its names, current or retired 2026-10-10.
-function checkLayerOneMonotone(): void {
+async function checkLayerOneMonotone(): Promise<void> {
   const findings: Finding[] = [];
   const stateFile = join(CLAUDE_DIR, 'LIFEOS', 'MEMORY', 'STATE', 'layer-one-counts.json');
 
@@ -4453,13 +4566,12 @@ function checkLayerOneMonotone(): void {
     // 2. (PreToolGuard-deny retired 2026-10-24 with the dispatcher, ISA 20261024-native-security; the
     //    snapshot keeps its last count until an --accept-drop run on the principal's yes.)
 
-    // 3. egress-shapes.ts: count regex entries
-    const egreeFile = join(CLAUDE_DIR, 'hooks', 'lib', 'egress-shapes.ts');
-    if (existsSync(egreeFile)) {
-      const content = readFileSync(egreeFile, 'utf8');
-      // Look for arrays/exports of regexes
-      const matches = content.match(/\/[a-zA-Z]*\/g?/g) || [];
-      counts['egress-shapes'] = matches.length;
+    // 3. Count exported rules, including standalone expressions and path-class entries.
+    const egressFile = join(CLAUDE_DIR, 'hooks', 'lib', 'egress-shapes.ts');
+    if (existsSync(egressFile)) {
+      const rules = await import(egressFile);
+      counts['egress-shapes'] = Object.values(rules).flat().filter(rule =>
+        rule instanceof RegExp || (rule !== null && typeof rule === 'object' && 're' in rule && rule.re instanceof RegExp)).length;
     }
 
     // 4. settings.json permissions.deny entries
@@ -5146,10 +5258,12 @@ interface RunEntry { names: string[]; match: string[]; run: () => void | Promise
 async function checkReplacedLive(): Promise<void> {
   const findings: Finding[] = [];
   try {
-    const { check } = await import('./Replaced.ts');
-    const r = check();
-    for (const f of r.findings) findings.push({ detail: f, blocking: true });
-    record('replaced-live', findings, `${r.rows} replaced or retired things · ${r.residueChecked} leftover paths checked · ${r.memoryEntries} memory entries read`);
+    const { checkDetailed } = await import('./Replaced.ts');
+    const r = checkDetailed();
+    for (const error of r.errors) scanError('replaced-live: ' + error);
+    for (const f of r.findings) findings.push({ ...f, blocking: true });
+    for (const detail of r.info) findings.push({ detail, blocking: false });
+    record('replaced-live', findings, `${r.rows} replaced or retired things · ${r.residueChecked} leftover paths checked · ${r.memoryEntries} memory entries read · ${JSON.stringify(r.runners)}`);
   } catch (e: any) {
     scanError(`replaced-live: ${e?.message ?? e}`);
   }
@@ -5231,6 +5345,7 @@ export const RUN_TABLE: RunEntry[] = [
   entry(checkStatuslineEvalSafety, ['statusline-eval-safety']),
   entry(checkSymlinkLoops, ['symlink-loops']),
   entry(checkEmailBranding, ['email-branding']),
+  entry(checkTreeWalks, ['tree-walk']),
   entry(checkAscentVocabulary, ['ascent-vocabulary']),
   entry(checkBlockMessages, ['block-messages']),
   entry(checkSpinnerTips, ['spinner-tips']),
@@ -5264,6 +5379,7 @@ Usage: bun IntegrityCheck.ts [flags]
 
 Flags:
   --json             Structured JSON output
+  --release          Alias for --section replaced-live (the only blocking RC host check)
   --quiet            Suppress OK lines; findings only
   --verbose          List non-blocking findings too
   --deep             Print how to run the 13-agent deep audit (does not run agents)
@@ -5591,6 +5707,7 @@ async function main(): Promise<never> {
     } else {
       await runConcurrently(durations);
     }
+    if (section === 'replaced-live' && !checks.some(c => c.name === section)) scanError('missing replaced-live result');
   } catch (e: any) {
     if (jsonOutput) console.log(JSON.stringify({ error: e.message }, null, 2));
     else console.error(`SCAN ERROR: ${e.message}`);

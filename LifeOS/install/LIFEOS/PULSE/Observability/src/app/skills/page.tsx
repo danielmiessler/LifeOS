@@ -26,6 +26,7 @@ const FIRST_SKILL = {
 
 interface SkillDetail {
   name: string;
+  dir?: string;
   description: string;
   effort: string;
   content: string;
@@ -114,14 +115,14 @@ function SkillsLanding({ skills, answer }: { skills: SkillMeta[]; answer?: unkno
 function SkillDetailView({ skill }: { skill: SkillDetail }) {
   const [editing, setEditing] = useState(false);
   const [editContent, setEditContent] = useState(skill.content);
-  const skillPath = `/api/wiki/skills/${encodeURIComponent(skill.name)}`;
+  const skillPath = `/api/wiki/skills/${encodeURIComponent(skill.dir ?? skill.name)}`;
 
   const mutation = useApiMutation((content: string) => apiSend(skillPath, "PUT", { content }), {
     invalidates: [skillPath],
     onSuccess: () => setEditing(false),
   });
 
-  const isPrivate = skill.name.startsWith("_") && skill.name === skill.name.toUpperCase();
+  const isPrivate = isPrivateSkill(skill);
 
   return (
     <div

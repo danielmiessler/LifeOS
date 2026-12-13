@@ -1,6 +1,6 @@
 ---
 convention: lifeos-freshness-v1
-version: 1.0.2.4
+version: 1.0.2.5
 ---
 
 # The Upgrades System
@@ -69,7 +69,7 @@ Every generator shares one budget of the principal's attention (`../LifeOs/HillC
 
 ## Who works the queue
 
-The `upgrades-resolve` workflow runs on the install's configured schedule (Review ISA F20). It checks open records against the live system. Changes already in place expire with evidence. Changes the workflow rejects include a reason. Changes it builds and verifies get a Ledger entry. Decisions that need the principal go to Review as `ask` items. Today's Decide card and the daily brief surface at most three decisions at a time. A Yes on Today starts the work through Work Start. Prioritize no longer reads this store.
+Changes already in place expire with evidence. Changes the workflow rejects include a reason. Changes it builds and verifies get a Ledger entry. Decisions that need the principal go to Review as `ask` items. Today's Decide card and the daily brief surface at most three decisions at a time. A Yes on Today starts the work through Work Start. Prioritize no longer reads this store.
 
 ## Ledger integration
 

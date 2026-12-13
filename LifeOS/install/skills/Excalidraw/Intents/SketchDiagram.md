@@ -2,10 +2,6 @@
 
 Turn an idea, architecture, or process from the conversation into a hand-drawn-register Excalidraw diagram on the live canvas.
 
-## Handoff and approval
-
-The default handoff is the local `.excalidraw` file. Obtain explicit user approval before uploading the encrypted scene to `json.excalidraw.com`. The share link includes the key, so anyone with the link can open the scene.
-
 ## Ideal State
 
 - The diagram communicates the idea at a glance: no truncated text, no overlapping shapes, no arrows crossing unrelated elements, ≥40px gaps, fonts ≥16.
@@ -21,6 +17,10 @@ The default handoff is the local `.excalidraw` file. Obtain explicit user approv
 - The final render or handoff is never the local canvas screenshot and never the CLI `share`.
 - No label is styled by a post-`add` patch or a free-text workaround; the share expansion resets bound labels to their shape's stroke color and `fontSize`.
 - Quality-check failures are never glossed over: they are fixed before more elements are added, and a bad render is never passed over.
+
+## Handoff and approval
+
+The default handoff is the local `.excalidraw` file. Obtain explicit user approval before uploading the encrypted scene to `json.excalidraw.com`. The share link includes the key, so anyone with the link can open the scene.
 
 ## Inputs
 

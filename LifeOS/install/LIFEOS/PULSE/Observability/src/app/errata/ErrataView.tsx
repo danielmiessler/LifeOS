@@ -3,7 +3,7 @@
 // Pulse ISA F64: where every complaint stands. The drawing of /errata, kept apart from the page so a test renders it from
 // a fixture. The data is Review's (modules/review.ts → /api/review/complaints, built by REVIEW/Journey.ts); this file only
 // draws it and sends the principal's Fixed or Not fixed.
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import Link from "next/link";
 import { MessageSquareWarning, Flame, Layers, ListChecks, Check, X, MessageCircle, Compass, CalendarRange } from "lucide-react";
 import { useAsk } from "@/components/Ask";
@@ -440,7 +440,7 @@ export function ComplaintItem({ row, label, now, busy, error, onVerdict, starts,
  * Everything under the page heading: what went wrong with the read, if anything; the empty state when no complaint is
  * recorded; otherwise the anger series, the stage totals (which filter) and the rows, newest first.
  */
-export function ErrataView({ data, now, busy, rowErrors = {}, onVerdict, initialStage = "all", story, range = DEFAULT_RANGE, sampled = false, sample = null }: {
+export function ErrataView({ data, now, busy, rowErrors = {}, onVerdict, initialStage = "all", story, range = DEFAULT_RANGE, sampled = false, sample = null, checks }: {
   data: ComplaintsPayload; now: number; busy: string | null; rowErrors?: Record<string, string>;
   onVerdict: (row: ComplaintRow, fixed: boolean) => void; initialStage?: Stage | "all";
   /** The range's story; undefined while it is read. */
@@ -449,6 +449,8 @@ export function ErrataView({ data, now, busy, rowErrors = {}, onVerdict, initial
   sampled?: boolean;
   /** The sample's tag, for the compact mark in each card's header (the page header carries its one action). */
   sample?: SampleTag | null;
+  /** Whether complaints became checks (Pulse ISA ISC-1483), drawn under where they stand. */
+  checks?: ReactNode;
 }) {
   const mark = sample ? <SampleMark sample={sample} compact /> : undefined;
   const [stage, setStageRaw] = useState<Stage | "all">(initialStage);
@@ -489,6 +491,7 @@ export function ErrataView({ data, now, busy, rowErrors = {}, onVerdict, initial
           <StageTotals data={data} active={stage} onPick={setStage} sampled={sampled} />
         </Region>
       </div>
+      {checks}
       <Region name="rows" accent={SERIES[0]} icon={<ListChecks size={15} />} title="Every complaint, newest first"
         meta={(stage === "all" ? fmt(shown.length) : `${fmt(shown.length)} ${labels[stage]?.toLowerCase() ?? ""}`) + (focus ? " · " + focus.title : "")}
         actions={focus || mark ? (<>

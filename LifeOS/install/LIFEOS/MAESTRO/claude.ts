@@ -21,9 +21,10 @@ import { spawn } from "bun";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { homedir, tmpdir } from "os";
 import { join } from "path";
+import { claudeDirFor } from "../TOOLS/Paths";
 
 const HOME = homedir();
-const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR ?? join(HOME, ".claude");
+const CLAUDE_DIR = claudeDirFor(process.env, HOME);
 const SYSTEM_PROMPT = join(CLAUDE_DIR, "LIFEOS", "CONSTITUTION.md");
 const REAL_CLAUDE = process.env.MAESTRO_REAL_CLAUDE ?? join(HOME, ".local", "bin", "claude");
 const DROPPED = new Set(["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"]);
@@ -71,13 +72,13 @@ async function main() {
   let tmp: string | undefined;
   const finalArgs = [...args];
   if (!passthrough && existsSync(SYSTEM_PROMPT)) {
-    let promptFile = SYSTEM_PROMPT;
-    if (maestroPrompt.length) {
-      tmp = mkdtempSync(join(tmpdir(), "maestro-lifeos-"));
-      promptFile = join(tmp, "system-prompt.md");
-      const merged = [readFileSync(SYSTEM_PROMPT, "utf8"), "# Maestro host context\n\nThe LifeOS rules above win on any conflict.", ...maestroPrompt].join("\n\n");
-      writeFileSync(promptFile, merged, { mode: 0o600 });
-    }
+    // One composed file: the Constitution, the agent card every agent gets (Agents ISC-1124), then Maestro's own text.
+    let card: string[] = [];
+    try { card = [(await import("../TOOLS/StartupContext")).agentCard(CLAUDE_DIR)]; } catch { /* no agents doc: the Constitution alone */ }
+    tmp = mkdtempSync(join(tmpdir(), "maestro-lifeos-"));
+    const promptFile = join(tmp, "system-prompt.md");
+    const host = maestroPrompt.length ? ["# Maestro host context\n\nThe LifeOS rules above win on any conflict.", ...maestroPrompt] : [];
+    writeFileSync(promptFile, [readFileSync(SYSTEM_PROMPT, "utf8"), ...card, ...host].join("\n\n"), { mode: 0o600 });
     finalArgs.unshift("--append-system-prompt-file", promptFile);
   } else if (maestroPrompt.length) {
     for (const p of maestroPrompt) finalArgs.unshift("--append-system-prompt", p);

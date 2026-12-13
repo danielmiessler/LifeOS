@@ -53,7 +53,7 @@ export function geometry(env: Record<string, string | undefined>, cachedWidth: s
 
 /**
  * The pane's lines less a reserve for the conversation and the prompt: max(8, 35%) of them, 70% on a phone, whose
- * conversation is already narrow (Moshi in herdr on the iPhone is about 45x35, which leaves the status line 10 rows). At least 3 rows; Infinity when unknown.
+ * conversation is already narrow (a phone display can be about 45x35, which leaves the status line 10 rows). At least 3 rows; Infinity when unknown.
  */
 export function rowBudget(lines: number, phone = false): number {
   return lines > 0 ? Math.max(3, lines - Math.max(8, Math.round(lines * (phone ? 0.7 : 0.35)))) : Infinity;

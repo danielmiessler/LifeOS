@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 2.3.3.1
+ * @version 2.3.3.2
  * IsaCodeSyncGate.hook.ts — the finish half of code sync (ISASystem.md § Code sync).
  *
  * Ideal state (ISS, constitution § Self-Healing Infrastructure): when this session's work on a project with an ISA
@@ -41,6 +41,8 @@ import { dirname, isAbsolute, join, resolve } from "path";
 import { CRITERION_ID, governingIsa } from "../LIFEOS/TOOLS/IsaGoverning";
 import { changeRecord, errataHolds, recordGaps, sessionComplaints, UNKNOWN_ID_GAP } from "../LIFEOS/TOOLS/lib/IsaChangeRecord";
 import { getClaudeDir } from "../LIFEOS/TOOLS/Paths";
+import { readSync, syncDir, syncPath, writeSync, type SyncRepo } from "../LIFEOS/TOOLS/lib/IsaSync";
+import { lifeosPath } from "./lib/paths";
 import { gitFilterDriversOff, hardenGitArgv } from "../LIFEOS/TOOLS/lib/GitHarden";
 import { currentPrompt, transcriptToolCalls, type ToolCall } from "./lib/transcript-evidence";
 import type { HookInput } from "./lib/hook-io";
@@ -333,6 +335,22 @@ function oldestOf(repo: string, commits: string[]): string | null {
   return commits.find((c) => commits.every((o) => o === c || git(repo, ["merge-base", "--is-ancestor", c, o]).ok)) ?? commits[0]!;
 }
 
+/**
+ * The ISA as this turn left it. A commit made in another worktree of the repo never reaches this checkout, so its copy
+ * can be older than the turn's own work: read the newest commit of this turn that touched the ISA whenever HEAD does
+ * not contain it (2026-12-09: a worktree commit judged against a primary checkout six commits behind read criteria
+ * added upstream as dropped). Otherwise the file on disk, which carries uncommitted edits.
+ */
+export function isaAfter(repo: string, isaRel: string, w: RepoWork, abs: string): string {
+  const touching = commitsTouching(repo, isaRel, w);
+  const newest = touching.find((c) => touching.every((o) => o === c || git(repo, ["merge-base", "--is-ancestor", o, c]).ok)) ?? null;
+  if (newest && !git(repo, ["merge-base", "--is-ancestor", newest, "HEAD"]).ok) {
+    const at = git(repo, ["show", `${newest}:${isaRel}`]);
+    if (at.ok) return at.out;
+  }
+  try { return readFileSync(abs, "utf8"); } catch { return ""; }
+}
+
 /** The ISA as it stood before this turn: before its oldest commit here, else HEAD. Null when git has no such version (a new ISA). */
 export function isaBefore(repo: string, isaRel: string, w: RepoWork): string | null {
   const oldest = oldestOf(repo, commitsTouching(repo, isaRel, w));
@@ -426,6 +444,8 @@ export type OwedOpts = {
    * there, even when a later run of the same prompt works in another repository.
    */
   citedSincePrompt?: (id: string) => boolean;
+  /** Filled with every ISA this run checked, owed or not: the statusline's sync marks read the verdict from it. */
+  checked?: { repo: string; isa: string }[];
 };
 
 export function findOwed(calls: ToolCall[], opts: OwedOpts = {}): Owed[] {
@@ -452,6 +472,7 @@ export function findOwed(calls: ToolCall[], opts: OwedOpts = {}): Owed[] {
     for (const isa of isas) {
       const isaRel = isa.startsWith(repo + "/") ? isa.slice(repo.length + 1) : null;
       if (!isaRel) continue;
+      opts.checked?.push({ repo, isa });
       const problems: string[] = [];
       const unknownIds: string[] = [];
       const changed = code.get(isa) ?? [];
@@ -459,8 +480,7 @@ export function findOwed(calls: ToolCall[], opts: OwedOpts = {}): Owed[] {
         const shown = changed.slice(0, 4).join(", ") + (changed.length > 4 ? `, …and ${changed.length - 4} more` : "");
         problems.push(`Code changed this turn but the ISA did not: ${shown}. Update the ISA with the relevant criteria and evidence.`);
       }
-      let text = "";
-      try { text = readFileSync(isa, "utf8"); } catch { /* unreadable */ }
+      const text = isaAfter(repo, isaRel, work, isa);
       if (changed.length) codeIsas.push({ repo, isa, text });
       if (work.files.has(isaRel)) {
         const open = unexplainedOpenCriteria(repo, isaRel, work, text);
@@ -522,8 +542,76 @@ export function findOwed(calls: ToolCall[], opts: OwedOpts = {}): Owed[] {
   return owed;
 }
 
+/**
+ * The statusline's sync marks (LIFEOS/TOOLS/lib/IsaSync.ts), written from the verdict this Stop's gate run just reached,
+ * never a second computation: each ISA the gate checked is "owed" when it was charged a problem, else "synced", and an
+ * ISA not checked this run keeps its last verdict. Per repo this session worked in, the session's commits still
+ * unpushed and files still uncommitted are counted; a count git cannot give is null, so the mark is never a false
+ * green. Fails open: the gate's own verdict never depends on it.
+ */
+export type SyncSweep = { calls: ToolCall[]; owed: Owed[]; checked: { repo: string; isa: string }[] };
+
+/** This session's commits not on the upstream and files not committed, or null for a count git could not give. */
+function syncCounts(repo: string, commits: string[], files: string[]): Pick<SyncRepo, "ahead" | "dirty" | "commits" | "files"> {
+  let ahead: number | null = null, kept = commits;
+  if (git(repo, ["rev-parse", "--abbrev-ref", "@{u}"]).ok) {
+    const list = git(repo, ["rev-list", "@{u}..HEAD"]);
+    if (list.ok) { const on = new Set(list.out.split("\n").filter(Boolean)); kept = commits.filter((c) => on.has(c)); ahead = kept.length; }
+  }
+  let dirty: number | null = files.length ? null : 0, left = files;
+  if (files.length) {
+    const st = git(repo, ["status", "--porcelain", "-z", "--untracked-files=all", "--", ...files.map((f) => `:(literal)${f}`)]);
+    if (st.ok) {
+      const listed = new Set<string>();
+      const parts = st.out.split("\0");
+      for (let i = 0; i < parts.length; i++) {
+        const e = parts[i]!;
+        if (e.length < 4) continue;
+        listed.add(e.slice(3));
+        if (e[0] === "R" || e[0] === "C") i++; // a rename's source path follows it
+      }
+      left = files.filter((f) => listed.has(f));
+      dirty = left.length;
+    }
+  }
+  return { ahead, dirty, commits: kept, files: left };
+}
+
+export function recordSync(input: HookInput, sweep: SyncSweep, dir: string = syncDir(lifeosPath(""))): void {
+  const path = syncPath(dir, typeof input.session_id === "string" ? input.session_id : "");
+  if (!path) return;
+  const prev = readSync(path);
+  const byRepo = new Map<string, SyncRepo>((prev?.repos ?? []).map((r) => [r.repo, r]));
+  // The same memo findOwed filled for this Stop: no second transcript scan and no second repo walk.
+  const m = turnMemo(input, sweep.calls);
+  let touched = false;
+  if (m.turn) {
+    for (const repo of m.turn.repos) {
+      const work = m.work(repo);
+      if (work.files.size === 0 && work.commits.length === 0) continue;
+      touched = true;
+      const old = byRepo.get(repo);
+      const isas = new Map((old?.isas ?? []).map((v) => [v.isa, v.state]));
+      for (const c of sweep.checked) {
+        if (c.repo === repo) isas.set(c.isa, sweep.owed.some((o) => o.isa === c.isa && o.problems.length > 0) ? "owed" : "synced");
+      }
+      byRepo.set(repo, {
+        repo, isas: [...isas].map(([isa, state]) => ({ isa, state })), ahead: null, dirty: null,
+        commits: [...new Set([...(old?.commits ?? []), ...work.commits])],
+        files: [...new Set([...(old?.files ?? []), ...work.files])],
+      });
+    }
+  }
+  if (byRepo.size === 0) return;
+  const repos = [...byRepo.values()].map((r) => ({ repo: r.repo, isas: r.isas, ...syncCounts(r.repo, r.commits, r.files) }));
+  // An unchanged record is not rewritten, so the line wakes only when something moved.
+  if (!touched && prev && JSON.stringify(prev.repos) === JSON.stringify(repos)) return;
+  writeSync(path, { at: new Date().toISOString(), repos });
+}
+
 export async function run(input: HookInput): Promise<object | null> {
-  if ((input as { stop_hook_active?: boolean }).stop_hook_active) return null;
+  // A recovery pass is the same run (Stop feedback opens none), so its verdict feeds the sync marks; it never blocks.
+  const recovering = (input as { stop_hook_active?: boolean }).stop_hook_active === true;
   // Credit an ISA write only within the run it answers. Reminders and nudges stay in the same run.
   // The Errata window is the prompt's: a complaint recorded at the prompt is owed by the run that changes code for it.
   const turn = transcriptToolCalls(input.transcript_path, "run");
@@ -539,11 +627,13 @@ export async function run(input: HookInput): Promise<object | null> {
     }
     return prompt.some((text) => text.includes(id));
   };
+  const checked: SyncSweep["checked"] = [];
   const owed = findOwed(turn.calls, {
     session: typeof input.session_id === "string" ? input.session_id : undefined,
-    openedMs: currentPrompt(path)?.ms ?? turn.openedMs, memo: input, citedSincePrompt,
+    openedMs: currentPrompt(path)?.ms ?? turn.openedMs, memo: input, citedSincePrompt, checked,
   });
-  if (owed.length === 0) return null;
+  try { recordSync(input, { calls: turn.calls, owed, checked }); } catch { /* the statusline note fails open */ }
+  if (recovering || owed.length === 0) return null;
   const status = owed.flatMap((o) => [...(o.unpublished ? [`  ${o.isa}: ${o.unpublished}`] : []), ...(o.note ? [`  ${o.isa}: ${o.note}`] : [])]).join("\n");
   const lines = owed.filter((o) => o.problems.length > 0)
     .map((o) => `  ${o.isa}\n${o.problems.map((p) => `    ${p}`).join("\n")}`);

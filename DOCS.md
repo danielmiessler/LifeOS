@@ -22,7 +22,7 @@ curl -fsSL https://ourlifeos.ai/install.sh | bash
 
 ## Documentation
 
-Every document this release ships under `LIFEOS/DOCUMENTATION`, by folder (103 in all).
+Every document this release ships under `LIFEOS/DOCUMENTATION`, by folder (107 in all).
 
 ### Overview
 
@@ -43,6 +43,12 @@ Every document this release ships under `LIFEOS/DOCUMENTATION`, by folder (103 i
 ### Agents
 
 - [LifeOS Agent System](./LifeOS/install/LIFEOS/DOCUMENTATION/Agents/AgentSystem.md)
+
+### Agents/Harnesses
+
+- [Antigravity CLI (agy)](./LifeOS/install/LIFEOS/DOCUMENTATION/Agents/Harnesses/Antigravity.md)
+- [Codex CLI](./LifeOS/install/LIFEOS/DOCUMENTATION/Agents/Harnesses/Codex.md)
+- [Gemini CLI (key fallback)](./LifeOS/install/LIFEOS/DOCUMENTATION/Agents/Harnesses/GeminiCli.md)
 
 ### Algorithm
 
@@ -250,6 +256,7 @@ Every document this release ships under `LIFEOS/DOCUMENTATION`, by folder (103 i
 ### Telos
 
 - [The TELOS Risk Register (## Risks (RN))](./LifeOS/install/LIFEOS/DOCUMENTATION/Telos/RiskRegister.md)
+- [TELOS links](./LifeOS/install/LIFEOS/DOCUMENTATION/Telos/TelosLinks.md)
 
 ### Terminal
 

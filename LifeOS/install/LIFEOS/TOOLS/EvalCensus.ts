@@ -9,7 +9,8 @@
  *
  *   bun LIFEOS/TOOLS/EvalCensus.ts --dropped-baseline capture <file.json>
  *   bun LIFEOS/TOOLS/EvalCensus.ts --dropped-baseline compare <file.json> [--allow <regex>]
- *   bun LIFEOS/TOOLS/EvalCensus.ts                      # census table by type × lane × stage, then `repaired: N invalid: M`
+ *   bun LIFEOS/TOOLS/EvalCensus.ts                      # census table by type × lane × stage, open and closed ISAs counted apart (plus the combined total), then `repaired: N invalid: M`
+ *   bun LIFEOS/TOOLS/EvalCensus.ts --open               # same table over open ISAs only (closed = lib/IsaScope.ts CLOSED_PHASES); also narrows --json
  *   bun LIFEOS/TOOLS/EvalCensus.ts --format-strict      # same, exit 1 while repaired or invalid > 0 (ISC-36)
  *   bun LIFEOS/TOOLS/EvalCensus.ts --calibration-coverage [--json]   # every judged suite: earned or provisional (exit 1 while any is provisional)
  *   bun LIFEOS/TOOLS/EvalCensus.ts --without-eval [--scope projects,recent:14d] [--json]   # criteria with no eval, plus pairwise gaps (exit 1 while any lacks an eval)
@@ -33,6 +34,7 @@ import { BARE_WORD_TOOL, coverageOf, isJudgedType, parseClaimIds, parseTestStrat
 import { calibrationCoverage, seedSummaries, seedsDir, parseCalibrationSet } from "./lib/Calibration.ts";
 import { loadCallers, loadRegistry, thresholdRows, type CallerRegistry, type CallersConfig } from "../ASSAY/Assay.ts";
 import { loadGlanceQuestion } from "./lib/GlanceQuestion.ts";
+import { CLOSED_PHASES, isOpen } from "./lib/IsaScope.ts";
 
 interface FileRow { probes: number; dropped: number; sha: string }
 interface Baseline { capturedAt: string; files: number; probes: number; dropped: number; perFile: Record<string, FileRow> }
@@ -200,8 +202,9 @@ export interface CensusData {
 const normalizeReason = (r: string) => r.replace(/"[^"]*"/g, '"…"').replace(/\(\d+ < \d+;/, "(N < M;");
 
 /** Every ISA's rows by class, lane, stage, and (for eval rows naming a suite) calibrated or provisional. */
-export async function censusData(roots: string[] = censusRoots(), coverage = calibrationCoverage()): Promise<CensusData> {
-  const files = await isaFiles(roots);
+export async function censusData(roots: string[] = censusRoots(), coverage = calibrationCoverage(), openOnly = false): Promise<CensusData> {
+  const found = await isaFiles(roots);
+  const files = openOnly ? found.filter(isaIsOpen) : found;
   const cell = new Map<string, number>();
   const reasons = new Map<string, number>();
   const rows: CensusRow[] = [];
@@ -292,8 +295,34 @@ export async function pairingReport(files?: string[], registry?: CallerRegistry,
   return violations.length > 0 ? 1 : 0;
 }
 
-async function census(): Promise<FormatDebt> {
-  const files = await isaFiles();
+// ── Open apart from closed (20260930-assay-everywhere ISC-54) ─────────────────
+// One combined count hides whether the manual debt sits in live work or in
+// finished ISAs. "Open" is IsaScope's rule (frontmatter phase not in
+// CLOSED_PHASES; no phase is open), the same one --without-eval's recent scope uses.
+export interface IsaGroupCount { isas: number; probes: number; manual: number }
+export interface OpenClosedCount { open: IsaGroupCount; closed: IsaGroupCount; all: IsaGroupCount }
+export type CensusResult = FormatDebt & { open_closed: OpenClosedCount };
+
+/** Whether the ISA at this path is open by its frontmatter phase. */
+export function isaIsOpen(path: string): boolean {
+  return isOpen(readFileSync(path, "utf8"));
+}
+
+/** The census lines for the split: open, closed and the combined total, or only open under --open. */
+export function openClosedLines(c: OpenClosedCount, openOnly: boolean): string[] {
+  const line = (label: string, g: IsaGroupCount) => `${label} ISAs ${g.isas} · probes ${g.probes} · manual ${g.manual}`;
+  if (openOnly) return [`scope: open ISAs only (closed = phase ${[...CLOSED_PHASES].join("|")}, lib/IsaScope.ts)`, line("open", c.open)];
+  return [line("open", c.open), line("closed", c.closed), line("all", c.all)];
+}
+
+export interface CensusOptions { files?: string[]; openOnly?: boolean }
+
+export async function census(opts: CensusOptions = {}): Promise<CensusResult> {
+  const found = opts.files ?? await isaFiles();
+  const openOf = new Map(found.map((f) => [f, isaIsOpen(f)] as const));
+  const files = opts.openOnly ? found.filter((f) => openOf.get(f)) : found;
+  const group = (): IsaGroupCount => ({ isas: 0, probes: 0, manual: 0 });
+  const split: OpenClosedCount = { open: group(), closed: group(), all: group() };
   const cell = new Map<string, number>();
   let probes = 0, dropped = 0;
   const reasons = new Map<string, number>();
@@ -301,6 +330,8 @@ async function census(): Promise<FormatDebt> {
   for (const f of files) {
     const r = parseTestStrategyDiagnostic(f);
     probes += r.probes.length; dropped += r.dropped.length;
+    const manual = r.probes.filter((p) => p.type === "manual").length;
+    for (const g of [openOf.get(f) ? split.open : split.closed, split.all]) { g.isas++; g.probes += r.probes.length; g.manual += manual; }
     const rep = r.repaired?.length ?? 0, inv = r.invalid?.length ?? 0;
     debt.repaired += rep; debt.invalid += inv;
     if (rep || inv) debt.worst.push({ isa: f, repaired: rep, invalid: inv });
@@ -313,7 +344,9 @@ async function census(): Promise<FormatDebt> {
       reasons.set(k, (reasons.get(k) ?? 0) + 1);
     }
   }
-  console.log(`ISAs ${files.length} · probes ${probes} · dropped ${dropped} (${Math.round((dropped / (probes + dropped)) * 100)}% of rows)\n`);
+  console.log(`ISAs ${files.length} · probes ${probes} · dropped ${dropped} (${Math.round((dropped / (probes + dropped)) * 100)}% of rows)`);
+  for (const l of openClosedLines(split, opts.openOnly === true)) console.log(l);
+  console.log("");
   console.log("type\tlane\tstage\tcount");
   for (const [k, n] of [...cell.entries()].sort((a, b) => b[1] - a[1])) console.log(`${k}\t${n}`);
   console.log("\ndropped-row reasons:");
@@ -324,7 +357,7 @@ async function census(): Promise<FormatDebt> {
   console.log(`\nformat (ISC-36; repaired includes invalid; fix: the ISA row repair tool, maintainer-side):`);
   for (const w of debt.worst) console.log(`  ${String(w.repaired).padStart(5)} repaired ${String(w.invalid).padStart(5)} invalid  ${w.isa}`);
   console.log(`repaired: ${debt.repaired} invalid: ${debt.invalid} isas: ${isasWithDebt}`);
-  return debt;
+  return { ...debt, open_closed: split };
 }
 
 // ISC-22 / ISC-27 (20260908-universal-eval-reeval): the judged suites and whether
@@ -547,8 +580,9 @@ if (import.meta.main) {
     const a = args.indexOf("--allow");
     process.exit(await compare(file, a >= 0 && args[a + 1] ? new RegExp(args[a + 1]!) : null));
   }
-  if (args.includes("--json")) { console.log(JSON.stringify(await censusData(), null, 1)); process.exit(0); }
-  const debt = await census();
+  const openOnly = args.includes("--open");
+  if (args.includes("--json")) { console.log(JSON.stringify(await censusData(undefined, undefined, openOnly), null, 1)); process.exit(0); }
+  const debt = await census({ openOnly });
   // ISC-36 probe: --format-strict exits 1 while any row is repaired or invalid.
   if (args.includes("--format-strict")) process.exit(debt.repaired > 0 || debt.invalid > 0 ? 1 : 0);
 }

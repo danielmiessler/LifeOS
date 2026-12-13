@@ -3,7 +3,8 @@
 // tests/glow-skills.test.tsx pins them without a server. Colours are theme variables only (HALO-13).
 import { SERIES } from "@/lib/halo-series";
 
-export interface SkillMeta { name: string; dir?: string; description: string; effort: string; hasIntents: boolean; lastModified: string }
+// enabled is false when Claude Code's skillOverrides turns the skill off; an older server omits it, and absent means on.
+export interface SkillMeta { name: string; dir?: string; description: string; effort: string; hasIntents: boolean; enabled?: boolean; lastModified: string }
 export interface Part { key: string; label: string; value: number; color: string }
 
 // A skill is "private" purely by naming convention: its on-disk directory

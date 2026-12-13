@@ -19,6 +19,7 @@ bun skills/Assay/Tools/CutEval.ts ledger list
 bun skills/Assay/Tools/CutEval.ts ledger check [--record] [--json]
 bun skills/Assay/Tools/CutEval.ts sheet <name> [--n 12] [--out <file.html>]
 bun skills/Assay/Tools/CutEval.ts sheet read <labels.json>
+bun skills/Assay/Tools/CutEval.ts listen <name> [--n 24] [--json]
 ```
 
 Exit 0 ok · 1 a known moment that passed on the last recorded run fails, or a rate rose past it · 2 usage or input error.
@@ -49,6 +50,10 @@ One line per reported mistake: where in which raw recording, what should happen 
 ## The listening sheet
 
 `sheet` writes one self-contained page of short clips: flagged joins and as many unflagged joins, shuffled, named only Clip 1..N. Each clip plays the raw audio with the plan's cuts applied around that spot. The listener marks Mistake, Fine or Unsure and downloads the labels; `sheet read` reports precision per family beside the controls' mistake rate. The key stays with the case data, apart from the page.
+
+## The listener
+
+`listen` measures the cut step's listen the way it runs: Astra (GPT-6.3 on the codex subscription, through `AudioListen.ts`) hears the whole raw recording in stretches of at most 10 minutes and names every stumble, and the cut engine's own `placeStumble` turns each into a review spot. Each spot is scored against the published master: a hit when it sits on words he cut, a false alarm when it sits only on words he kept. The report also says how many of the runs he cut that the plan plays got a spot. `--oracle` measures the ear alone instead: blind moments picked from the master (his cuts the plan plays, review spans, and kept controls), each ruled cut or keep. Either way the plan is read, never changed, and the result goes to `listening/listen-<case>-<time>.json` in the case data. A disagreement can be the truth's fault too: of two identical takes, the alignment picks the one the published timing fits.
 
 ## Where things live
 

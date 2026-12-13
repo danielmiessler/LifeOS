@@ -6,7 +6,7 @@ import { renderAccount } from "../sections/Account";
 import { renderCosmos } from "../sections/Cosmos";
 import { renderQuote } from "../sections/Quote";
 
-const usageInputs = ["stdin.rate_limits", "usage.json", "codex-usage.json", "local-hosts.json", "fleet-hosts.json", "fleet-load.json", "fleet-activity.json", "antigravity-quota.json", "payment-env", "accounts-usage.json", "pool-served.json", "claude.json"];
+const usageInputs = ["stdin.rate_limits", "usage.json", "codex-usage.json", "local-hosts.json", "fleet-hosts.json", "fleet-load.json", "fleet-activity.json", "wake:MEMORY/STATE/fleet/use/all.wake", "antigravity-quota.json", "payment-env", "accounts-usage.json", "pool-served.json", "claude.json"];
 
 /**
  * Rows from the usage meters through the quote, in frame order. Owned by the bottom lane.

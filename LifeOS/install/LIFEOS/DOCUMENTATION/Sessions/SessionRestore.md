@@ -1,5 +1,5 @@
 ---
-version: 1.1.2.1
+version: 1.1.2.2
 ---
 
 # Session Restore
@@ -49,7 +49,7 @@ A session Rex brought back is running, so restore leaves it alone. Rex sends it 
 ```
 
 - Written at SessionStart by `hooks/KittyEnvPersist.hook.ts`. Claude runs that hook natively. The Codex bridge skips it by name (`SKIP_LIST` in `LIFEOS/CODEX/Bridge.ts`), so a Codex session writes no entry and restore cannot bring it back. `cwd` comes from the hook input, `pid` from walking up to the harness process, and `rex` is the Rex pane the session runs in, whose status mark outlives it.
-- Removed at SessionEnd by `hooks/SessionCleanup.hook.ts`. A killed terminal never reaches SessionEnd, so the file survives; that is how restore knows a session was still open. Dead entries older than 7 days are pruned (`pruneSessions`, `RESTORE_KEEP_DAYS`).
+- At SessionEnd, `hooks/SessionCleanup.hook.ts` removes the entry only for a deliberate end: `/exit` (or Ctrl-D), `/logout` or `/clear`. Any other end, such as a closed tab or a reboot, keeps it with `endedAt` and `endReason` stamped, so `restore --all` can reopen it (public issue #3237). A killed terminal never reaches SessionEnd, so its file survives too; that is how restore knows a session was still open. Dead entries older than 7 days are pruned (`pruneSessions`, `RESTORE_KEEP_DAYS`).
 - Liveness is decided at restore time, never stored, from one reading of the process list: the recorded pid must still run the harness, or Claude Code's own per-process registry must name the session. When the process list cannot be read, restore stops rather than call anything dead.
 - A restored session is stamped `restoredAt` before its tab opens, so a second restore, even one running beside the first, leaves it alone. A launch the terminal refuses takes the stamp back. The reopened session's own SessionStart rewrites the entry and drops the stamp.
 

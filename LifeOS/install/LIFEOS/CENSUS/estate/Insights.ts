@@ -62,6 +62,8 @@ What the graph reveals about coverage: auth_curation_gaps domains are served but
 ## How things interconnect
 What the edge structure shows: which zones carry the most blast radius (blast_zones — deleting them orphans the most owned records), and where convergence/single-points-of-failure sit (e.g. RUNS_ON onto one machine, CALLS fan-in). Name the top zones and their owned counts.
 
+Reading the numbers: stale counts assets unseen for two days or more and still worth a look; expired counts assets unseen for two weeks, kept only as history, so they are never work to do and never added to stale. ungoverned counts untrusted surfaces with no control of any kind; persistent_ungoverned lists persistent untrusted surfaces with no BLOCKING control, which may still carry advisory ones (advisory_only counts those), so the two do not contradict each other. An empty blast_zones means no DNS zone on Cloudflare owns records here; say that plainly, never that the metric is not populating.
+
 Rules: 200-320 words. Every sentence tied to a number in the data. CRITICAL: never state a worker/asset is "unused", "dead", "orphaned", or "burning money" unless unwired_workers or a stale count backs it — absence of one edge type is not absence of use. No marketing register, no dramatization, no filler. Output ONLY markdown — no preamble, no closing notes.`;
 
 export type Narrate = (metricsJson: string) => Promise<string | null>;

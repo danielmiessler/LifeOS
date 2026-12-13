@@ -1,5 +1,5 @@
 /**
- * @version 1.0.0.0
+ * @version 1.0.0.1
  * AgyCall — one Gemini call on the Antigravity plan, for every LifeOS tool that reads, watches, listens, judges or
  * searches with Gemini (Router ISA F36). {{PRINCIPAL_NAME}}, 2026-11-23
  *
@@ -8,23 +8,24 @@
  * signed-in home (lib/AgyHome.ts). agy's read_file takes text, images, audio and video, and its search_web searches the
  * web (both measured 2026-11-23), so a vision judge, a video watch, a transcript pass and a grounded question all fit.
  *
- * The caller keeps its API-key path as the fallback: a call the plan cannot serve (agy missing, the home signed out,
- * a limit reached, an error or an empty answer) comes back { served: false, reason }, and the caller says so and goes
- * to the key. Every call leaves one worker-run row, runner `agy` on the plan and `gemini` on the key (noteKeyCall),
+ * A refusal comes back with its code and reason. The caller checks the code before using the key. A call leaves a
+ * worker-run row, runner `agy` on the plan and `gemini` on the key (noteKeyCall),
  * so "is anything still on the key" is one Replay query. What only the key can do (image generation, the Gemini API's
  * own model listing, benches that measure the API model itself) never comes here.
  *
  * Tests: a bun test run (NODE_ENV=test) and LIFEOS_AGY_OFF=1 never start agy; the caller's key path runs as before.
  */
 import { spawn } from "node:child_process";
-import { constants, copyFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { constants, copyFileSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { agyBin, agyHome, closeRunHome, makeRunHome, reportSignedOut, signedInLaunch } from "./AgyHome";
+import { agyBin, agyHome, closeRunHome, makeRunHome, reportSignedOut, signInFile, signedInLaunch } from "./AgyHome";
 import { agyProfile, agyEnv, darwinUserCacheDir } from "./AgySandbox";
-import { agyNotServed, fitsSchemaShape, parseAgyJson } from "./AgyOutput";
-import { recordWorkerRun, type Tokens } from "./WorkerRun";
+import { agyNotServed, fitsSchemaShape, hasAnswer, parseAgyJson } from "./AgyOutput";
+import { recordWorkerRun, type PlanFailure, type ReasonCode, type Tokens, type WorkerRun } from "./WorkerRun";
 import { notServed, planCatalog, planModelFor } from "./AgyCatalog";
+import { planWithRetry } from "./WrapUp";
+import { InvariantViolation } from "../Invariant";
 
 export type AgyLevel = "low" | "medium" | "high" | "xhigh";
 
@@ -75,13 +76,18 @@ export const stdinMessage = (prompt: string): string => JSON.stringify({ event: 
 
 export type AgyCallResult =
   | { served: true; text: string; model: string; tokens: Tokens | null; durationMs: number }
-  | { served: false; reason: string };
+  | ({ served: false } & PlanFailure);
 
 /** Whether this process may start agy at all: never under bun test or with LIFEOS_AGY_OFF=1. Pure over env. */
-export function agyAllowed(env: Record<string, string | undefined> = process.env): string | null {
-  if (env.LIFEOS_AGY_OFF === "1") return "the plan is switched off for this process (LIFEOS_AGY_OFF=1)";
-  if (env.NODE_ENV === "test") return "tests never start agy";
+export function agyAllowed(env: Record<string, string | undefined> = process.env): PlanFailure | null {
+  if (env.LIFEOS_AGY_OFF === "1") return { code: "switched-off", reason: "the plan is switched off for this process (LIFEOS_AGY_OFF=1)" };
+  if (env.NODE_ENV === "test") return { code: "switched-off", reason: "tests never start agy" };
   return null;
+}
+
+/** Whether the workers' home holds a sign-in, without reading it. Only a file that is truly absent means none: one that cannot be looked at is a sign-in gone wrong (Router R424). */
+export function agyHasSignIn(persistent: string): boolean {
+  try { return lstatSync(signInFile(persistent), { throwIfNoEntry: false }) !== undefined; } catch (e) { return (e as NodeJS.ErrnoException).code !== "ENOENT"; }
 }
 
 /**
@@ -91,8 +97,20 @@ export function agyAllowed(env: Record<string, string | undefined> = process.env
  * runs keep GeminiProgress's AGY_SESSION_SETTINGS, which allows all three because a worker's task needs them; a plan
  * call's does not, so content it reads (a page, a file) cannot have it run commands or read files the Seatbelt policy
  * would still allow. agentMode "" keeps agy's default mode, as the worker settings do.
+ *
+ * A shell command and a file write are denied outright (Router R448, 2026-12-12). Left to the headless auto-deny, one
+ * refused tool ends the whole run SUCCESS with no answer ("no output produced"), and the caller pays the key for the same
+ * call: 34 of 74 Hydrogen searches that day, each after the model reached for curl. A deny rule comes back to the model
+ * as a tool error and it answers from what it has (measured: two live runs voided without the rule, two served with it).
+ * A call handed files keeps its reads, which need no rule inside its own folder. A call handed none (a search, a text
+ * judge) denies every read by rule too: live, a search told to read /etc/hosts ended empty under the auto-deny and
+ * answered under the rule.
  */
-export const AGY_CALL_SETTINGS = JSON.stringify({ permissions: { allow: [] }, agentMode: "", useG1Credits: false });
+export function agyCallSettings(hasFiles: boolean): string {
+  return JSON.stringify({ permissions: { allow: [], deny: ["command(*)", "write_file(*)", ...(hasFiles ? [] : ["read_file(*)"])] }, agentMode: "", useG1Credits: false });
+}
+/** The settings of a call that was handed files. */
+export const AGY_CALL_SETTINGS = agyCallSettings(true);
 
 /** The one prompt agy gets: instructions, the files to read by name, the search rule, then the task. Pure. */
 export function agyPrompt(i: Pick<AgyCallInput, "prompt" | "system" | "search" | "textProtocol">, fileNames: string[]): string {
@@ -184,19 +202,19 @@ export const PLAN_FILE_LIMIT_BYTES = 100_000_000;
  * outranks everything read off its streams: a tool that printed "sandbox-exec:" once turned a good answer into a Seatbelt
  * refusal. A Seatbelt refusal is sandbox-exec failing, so it also needs a non-zero exit. Pure.
  */
-export function agyCallRefusal(p: { parsed: { message: string; error: string | null }; code: number | null; timedOut: boolean; sandboxRefused: boolean; unavailable: string | null; seconds: number }): string | null {
-  if (!p.parsed.error && p.parsed.message.trim()) return null;
-  if (p.sandboxRefused && typeof p.code === "number" && p.code !== 0) return `Seatbelt could not start (sandbox-exec exited ${p.code}); agy never runs unconfined`;
-  if (p.timedOut) return `agy timed out after ${p.seconds} s`;
+export function agyCallRefusal(p: { parsed: ReturnType<typeof parseAgyJson>; code: number | null; timedOut: boolean; sandboxRefused: boolean; unavailable: PlanFailure | null; seconds: number }): PlanFailure | null {
+  if (!p.parsed.error && hasAnswer(p.parsed)) return null;
+  if (p.sandboxRefused && typeof p.code === "number" && p.code !== 0) return { code: "sandbox", reason: `Seatbelt could not start (sandbox-exec exited ${p.code}); agy never runs unconfined` };
+  if (p.timedOut) return { code: "timeout", reason: `agy timed out after ${p.seconds} s` };
   if (p.unavailable) return p.unavailable;
-  if (p.parsed.error) return `agy: ${p.parsed.error}`;
-  return `agy exited ${p.code} with no answer`;
+  if (p.parsed.error !== null) return { code: p.parsed.errorCode, reason: `agy: ${p.parsed.error}` };
+  return { code: "no-answer", reason: `agy exited ${p.code} with no answer` };
 }
 
 /** Why the plan cannot read these files, or null when each is within agy's read limit (Router R364). Pure. */
-export function overPlanLimit(files: { name: string; bytes: number }[]): string | null {
+export function overPlanLimit(files: { name: string; bytes: number }[]): PlanFailure | null {
   const big = files.find((f) => f.bytes > PLAN_FILE_LIMIT_BYTES);
-  return big ? `${big.name} is ${(big.bytes / 1e6).toFixed(1)} MB, over the plan's 100 MB read limit` : null;
+  return big ? { code: "file-too-large", reason: `${big.name} is ${(big.bytes / 1e6).toFixed(1)} MB, over the plan's 100 MB read limit` } : null;
 }
 
 /** Clone-name for a caller file inside the scratch directory: its base name, numbered when two share one. Pure. */
@@ -213,21 +231,33 @@ export function scratchNames(files: string[]): string[] {
 
 /** One Gemini call on the plan, or why the plan could not serve it. Never runs agy outside Seatbelt. */
 export async function agyCall(i: AgyCallInput): Promise<AgyCallResult> {
+  const started = Date.now();
   // First, before anything can start agy (R364). A file that cannot be read at all fails at the clone below, as before.
   const tooBig = overPlanLimit((i.files ?? []).flatMap((f) => { try { return [{ name: basename(f), bytes: statSync(f).size }]; } catch { return []; } }));
-  if (tooBig) return { served: false, reason: tooBig };
+  if (tooBig) return { served: false, ...tooBig };
   const off = agyAllowed();
-  if (off) return { served: false, reason: off };
-  const bin = agyBin();
-  if (!bin) return { served: false, reason: "agy (Antigravity's CLI) is not installed" };
-  // ISC-1: a model the plan does not serve never starts agy; the plan's own list says which it serves.
+  if (off) return { served: false, ...off };
+  // ISC-1: a model the plan does not serve never starts agy; the plan's own list says which it serves. It is asked first, so a
+  // machine without agy still sends a model the plan never serves to its key path instead of stopping as not-installed.
   i.signal?.throwIfAborted();
   const catalog = await planCatalog({}, i.signal);
   i.signal?.throwIfAborted(); // an aborted call never falls back to the key
   const planned = planModelFor(i.model, i.level ?? "medium", catalog?.ids ?? null);
-  if (!planned) return { served: false, reason: notServed(i.model, catalog) ?? `the plan does not serve ${i.model}` };
-  const model = planned.id;
+  if (!planned) return { served: false, code: "model-not-on-plan", reason: notServed(i.model, catalog) ?? `the plan does not serve ${i.model}` };
+  const bin = agyBin();
+  if (!bin) return { served: false, code: "not-installed", reason: "agy (Antigravity's CLI) is not installed" };
   const persistent = agyHome();
+  const timeoutMs = i.timeoutMs ?? 30 * 60_000;
+  return planWithRetry(
+    (budgetMs) => agyAttempt(i, bin, planned, persistent, budgetMs ?? Math.max(1, timeoutMs - (Date.now() - started))),
+    timeoutMs, () => Date.now() - started,
+    { hasSignIn: () => agyHasSignIn(persistent), reportSignedOut: (reason) => reportSignedOut(reason, persistent) },
+  );
+}
+
+async function agyAttempt(i: AgyCallInput, bin: string, planned: { id: string; level: string }, persistent: string, budgetMs: number): Promise<AgyCallResult> {
+  i.signal?.throwIfAborted();
+  const model = planned.id;
   const started = Date.now();
   let result: AgyCallResult;
   let work = "", tmp = "", home = "", aborted = false;
@@ -241,7 +271,7 @@ export async function agyCall(i: AgyCallInput): Promise<AgyCallResult> {
     const names = scratchNames(files);
     // A clone on APFS is instant and shares blocks; across volumes it is a plain copy.
     files.forEach((f, n) => copyFileSync(f, join(work, names[n]!), constants.COPYFILE_FICLONE));
-    const argv = ["--model", model, "--output-format", "json", "--print-timeout", "0", "--settings", AGY_CALL_SETTINGS, "--disable-slash-commands"];
+    const argv = ["--model", model, "--output-format", "json", "--print-timeout", "0", "--settings", agyCallSettings(files.length > 0), "--disable-slash-commands"];
     // agy's structured output takes an object at the top, so a list schema rides inside one and is unwrapped below.
     const listSchema = !!i.schema && String((i.schema as { type?: unknown }).type ?? "").toLowerCase() === "array";
     const schema = i.schema ? (listSchema ? { type: "object", properties: { items: toJsonSchema(i.schema) }, required: ["items"] } : toJsonSchema(i.schema)) : null;
@@ -264,7 +294,7 @@ export async function agyCall(i: AgyCallInput): Promise<AgyCallResult> {
     child.stdout!.on("data", (b: Buffer) => { out.push(b); });
     child.stderr!.on("data", (b: Buffer) => { const t = b.toString(); if (/sandbox_apply|sandbox-exec:/.test(t)) sandboxRefused = true; errText = (errText + t).slice(-65_536); });
     let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; kill("SIGTERM"); setTimeout(() => kill("SIGKILL"), 5000).unref(); }, i.timeoutMs ?? 30 * 60_000);
+    const timer = setTimeout(() => { timedOut = true; kill("SIGTERM"); setTimeout(() => kill("SIGKILL"), 5000).unref(); }, Math.max(1, budgetMs - (Date.now() - started)));
     const onAbort = () => { aborted = true; kill("SIGTERM"); setTimeout(() => kill("SIGKILL"), 5000).unref(); };
     i.signal?.addEventListener("abort", onAbort, { once: true });
     const code: number | null = await new Promise((res) => { child.once("close", (c: number | null) => res(c)); child.once("error", () => res(null)); });
@@ -274,21 +304,20 @@ export async function agyCall(i: AgyCallInput): Promise<AgyCallResult> {
     const outText = Buffer.concat(out).toString("utf8");
     const parsed = parseAgyJson(outText);
     const unavailable = agyNotServed(parsed, outText, errText);
-    reportSignedOut(unavailable);
     const durationMs = Date.now() - started;
     const refusal = agyCallRefusal({ parsed, code, timedOut, sandboxRefused, unavailable, seconds: Math.round(durationMs / 1000) });
-    if (refusal) result = { served: false, reason: refusal };
+    if (refusal) result = { served: false, ...refusal };
     else {
       const json = i.schema ? schemaAnswer(parsed, schema) : null;
       const shaped = json === null ? null : unwrapList(json, listSchema);
-      if (i.schema && shaped === null) result = { served: false, reason: "agy's answer carried no JSON in the schema's shape" };
-      else result = { served: true, text: i.schema ? shaped! : parsed.message.trim(), model, tokens: parsed.tokens, durationMs };
+      if (i.schema && shaped === null) result = { served: false, code: "schema-mismatch", reason: "agy's answer carried no JSON in the schema's shape" };
+      else result = { served: true, text: shaped ?? (parsed.message.trim() || JSON.stringify(parsed.structured)), model, tokens: parsed.tokens, durationMs };
     }
-    recordWorkerRun({ agent: i.caller, runner: "agy", model: i.model, observed_model: model, effort: planned.level, sandbox: "read-only", slug: `plan-${i.caller.toLowerCase()}`, verdict: result.served ? "success" : "error", exit_code: timedOut ? null : code, duration_ms: durationMs, tokens: parsed.tokens });
+    noteUnrecorded(recordWorkerRun({ agent: i.caller, runner: "agy", model: i.model, observed_model: model, effort: planned.level, sandbox: "read-only", slug: `plan-${i.caller.toLowerCase()}`, verdict: result.served ? "success" : result.code === "timeout" ? "timeout" : "error", exit_code: timedOut ? null : code, duration_ms: durationMs, tokens: parsed.tokens, ...(result.served ? {} : { reason: result.code }) }));
   } catch (e) {
-    if (aborted || (e as Error)?.name === "AbortError") throw e;
+    if (aborted || e instanceof InvariantViolation || (e as Error)?.name === "AbortError") throw e;
     // A setup step that failed (a scratch dir, a file clone, the cache dir lookup) is the plan unable to serve, not an error.
-    result = { served: false, reason: `agy could not start (${(e as Error).message.split("\n")[0]})` };
+    result = { served: false, code: "setup-failed", reason: `agy could not start (${(e as Error).message.split("\n")[0]})` };
   } finally {
     for (const d of [work, tmp]) if (d) { try { rmSync(d, { recursive: true, force: true }); } catch { /* the OS clears it */ } }
     if (home) { try { closeRunHome(home, persistent); } catch (e) { console.error(`AgyCall: run home not closed: ${String(e).slice(0, 200)}`); } }
@@ -296,9 +325,19 @@ export async function agyCall(i: AgyCallInput): Promise<AgyCallResult> {
   return result;
 }
 
+/** A worker-run row the record did not take is said on stderr, so a plan or key row never goes missing in silence. */
+export function noteUnrecorded(recorded: string, say: (line: string) => void = console.error): void {
+  if (recorded !== "recorded" && !recorded.startsWith("skipped")) say(`AgyCall: worker-run row ${recorded}`);
+}
+
+/** The row for a call that went to the API key: runner `gemini`, verdict `key`, and why it left the plan as a code (Router R449). Pure. */
+export function keyCallRun(caller: string, model: string, code: ReasonCode, durationMs: number, tokens: Tokens | null): WorkerRun {
+  return { agent: caller, runner: "gemini", model, observed_model: model, slug: `key-${caller.toLowerCase()}`, verdict: "key", duration_ms: durationMs, tokens, reason: code };
+}
+
 /** The record of a call that went to the API key, with why, so key spend is never silent. */
-export function noteKeyCall(caller: string, model: string, reason: string, durationMs = 0, tokens: Tokens | null = null): void {
+export function noteKeyCall(caller: string, model: string, code: ReasonCode, reason: string, durationMs: number, tokens: Tokens | null): void {
   if (process.env.NODE_ENV === "test") return;
-  recordWorkerRun({ agent: caller, runner: "gemini", model, observed_model: model, slug: `key-${caller.toLowerCase()}`, verdict: "key", duration_ms: durationMs, tokens });
+  noteUnrecorded(recordWorkerRun(keyCallRun(caller, model, code, durationMs, tokens)));
   console.error(`${caller}: on the Google API key, because ${reason}`);
 }

@@ -194,11 +194,25 @@ const IMAGE_LINE = /^!\[([^\]]*)\]\(([^)\s]+)\)$/;
 const POST_LINE = /^https?:\/\/(?:x|twitter)\.com\/[^/\s]+\/status\/(\d+)(?:\?\S*)?$/;
 const RULE_LINE = /^(?:-{3,}|_{3,}|\*{3,})$/;
 
+/**
+ * X reads range offsets as Unicode code points, while JavaScript string offsets are UTF-16 units. An emoji is one code
+ * point and two units, so every bold or link after one landed a character late until ranges were converted here.
+ */
+function toCodePoints<R extends { offset: number; length: number }>(text: string, range: R): R {
+  const count = (s: string) => [...s].length;
+  return {
+    ...range,
+    offset: count(text.slice(0, range.offset)),
+    length: count(text.slice(range.offset, range.offset + range.length)),
+  };
+}
+
 function textBlock(raw: string, type: BlockType, entities: Entity[]): Block {
   const inline = parseInline(raw, entities);
   const block: Block = { text: inline.text, type };
-  if (inline.inline_style_ranges.length) block.inline_style_ranges = inline.inline_style_ranges;
-  if (inline.entity_ranges.length) block.entity_ranges = inline.entity_ranges;
+  const points = <R extends { offset: number; length: number }>(r: R): R => toCodePoints(inline.text, r);
+  if (inline.inline_style_ranges.length) block.inline_style_ranges = inline.inline_style_ranges.map(points);
+  if (inline.entity_ranges.length) block.entity_ranges = inline.entity_ranges.map(points);
   return block;
 }
 

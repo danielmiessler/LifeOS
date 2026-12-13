@@ -79,7 +79,7 @@ bun -e 'import { firstSecretShape } from "./hooks/lib/egress-shapes"; for (const
 # Save each answer with the result's executed model under <dir>/redteam/.
 
 # Council: one seat per lab, same brief, full depth. Write <dir>/council/verdict.md from the run, then check.
-bun skills/Council/Tools/Council.ts run --question @<dir>/question.md --context <dir>/evidence.md --context <dir>/redteam.md --depth full --out <dir>/council
+bun skills/Council/Tools/Council.ts run --question @<dir>/question.md --context <dir>/evidence.md --context <dir>/redteam.md --depth full --members anthropic,openai,google --out <dir>/council
 bun skills/Council/Tools/Council.ts check <dir>/council/council.json --verdict <dir>/council/verdict.md
 
 # Registers

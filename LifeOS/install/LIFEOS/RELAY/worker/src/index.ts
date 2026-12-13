@@ -11,7 +11,7 @@ import { safeEqual, verifyStandardWebhook, verifyTwilio } from "./sig";
 import { classify } from "./classify";
 import { anthropicStream } from "./anthropic";
 import { AUTH_FAIL, AUTH_OK, AUTH_RETRY, CallSession, FILLER, greeting, LISTEN_NUDGE, RECOVERY, TIME_UP } from "./call-core";
-import { namesFrom } from "./names";
+import { namesFrom, talkHeaders } from "./names";
 import { callsEnabled } from "./calls";
 import type { Names } from "./names";
 import {
@@ -20,6 +20,13 @@ import {
 	renderCallLine, type Render, sayLink, splitPassphraseCheck, verifyCallToken, verifySayLink, type VoiceCacheTier,
 } from "./voice";
 import { invariant } from "../../../TOOLS/Invariant";
+import { TALK_CALL_ID, talkCallId, type EnrolledKey } from "./talk-auth";
+import { type DoorStore, keyCache, LiveTalks, minuteGate, type PairResult, silentBy, TalkDoor, talkRoute } from "./talk-door";
+import type { TalkContext } from "./talk-core";
+import { sqlWaitingStore, WaitingAnswers } from "./talk-door";
+import { Talk } from "./talk";
+
+export { Talk };
 
 export interface Env {
 	INBOX: DurableObjectNamespace<Inbox>;
@@ -53,6 +60,9 @@ export interface Env {
 	/** The assistant's name and the principal's first name, pushed by deploy.ts from the install's identity; absent means plain wording (names.ts). */
 	DA_NAME?: string;
 	PRINCIPAL_NAME?: string;
+	/** F54: one Talk object per app conversation, and the Workers AI binding its transcriber runs on. */
+	TALK: DurableObjectNamespace<Talk>;
+	AI: Ai;
 }
 
 const LINQ_API = "https://api.linqapp.com/api/partner/v3";
@@ -96,7 +106,9 @@ export default {
 			return inbox().fetch(request);
 		}
 		// F45: a texting-only Worker holds the published value "off" in every call secret, so no /voice/ route answers.
-		if (url.pathname.startsWith("/voice/") && !callsEnabled(env)) { await audit(env, "call_route_off", { route: url.pathname }); return new Response("not found", { status: 404 }); }
+		// The audit is a rejection like any other, so the per-minute cap holds back a flood while the bridge is offline;
+		// it records only the path's length, never the path, which a stranger chooses and could fill with anything.
+		if (url.pathname.startsWith("/voice/") && !callsEnabled(env)) { await audit(env, "call_route_off_rejected", { route_chars: url.pathname.length }); return new Response("not found", { status: 404 }); }
 		if (url.pathname === "/voice/incoming" && request.method === "POST") {
 			const params = Object.fromEntries([...(await request.formData()).entries()].map(([k, v]) => [k, String(v)]));
 			if (!(await verifyTwilio(env.TWILIO_AUTH_TOKEN, request.url, params, request.headers.get("X-Twilio-Signature")))) { await audit(env, "twilio_signature_rejected"); return new Response("forbidden", { status: 403 }); }
@@ -130,11 +142,49 @@ export default {
 			if (!CALL_SID.test(call) || request.headers.get("Upgrade") !== "websocket") { await audit(env, "call_relay_rejected"); return new Response("bad request", { status: 400 }); }
 			return env.CALL.get(env.CALL.idFromName(call)).fetch(request);
 		}
+		// F54: the Mac's own app-door routes, each behind the bridge token: open pairing, approve a code, shut the door.
+		if (url.pathname.startsWith("/bridge/talk-") && request.method === "POST") {
+			const route = url.pathname.slice("/bridge/".length);
+			const auth = request.headers.get("Authorization") ?? "";
+			if (!env.BRIDGE_TOKEN || !safeEqual(auth, `Bearer ${env.BRIDGE_TOKEN}`)) { await audit(env, "bridge_auth_rejected", { route: "talk" }); return new Response("unauthorized", { status: 401 }); }
+			const noStore = { headers: { "Cache-Control": "no-store" } };
+			if (route === "talk-pair-open") return Response.json({ open_for: Math.round((await inbox().talkPairOpen() - Date.now()) / 1000) }, noStore);
+			if (route === "talk-approve") {
+				const body = await request.json().catch(() => null) as { code?: unknown } | null;
+				const r = typeof body?.code === "string" ? await inbox().talkApprove(body.code) : { ok: false as const };
+				// F54 ISC-1377: the approval key goes to the Mac in this answer, the one place he approved it.
+				return Response.json({ ok: r.ok, ...(r.ok && r.approveKey ? { approve_key: r.approveKey } : {}) }, { status: r.ok ? 200 : 404, ...noStore });
+			}
+			if (route === "talk-revoke") return Response.json(await inbox().talkRevoke(), noStore);
+			return new Response("not found", { status: 404 });
+		}
+		// F54: the app door. A connection that does not carry the enrolled phone's signature gets 401 and nothing else.
+		if (url.pathname.startsWith("/talk/")) {
+			return talkRoute(request, url, {
+				now: Date.now,
+				key: keyId => enrolledKey(() => inbox().talkKey(), keyId),
+				// Strangers asking to pair are counted here, in this isolate, before the Inbox is asked anything.
+				pair: async (body): Promise<PairResult> => pairGate(Date.now()) ? inbox().talkPair(body) : { ok: false, why: "busy" },
+				open: (sid, _time, _keyId, req) => env.TALK.get(env.TALK.idFromName(talkCallId(sid))).fetch(req),
+				// Refusals are written to the record only up to a cap a minute, counted in this isolate.
+				audit: (event, data) => { if (!/_rejected$/.test(event) || rejectGate(Date.now())) return audit(env, event, data); },
+				headers: talkHeaders(env),
+			});
+		}
 		// ISC-470: nothing public says whether the bridge is up, what is held, or whether the line is locked.
 		if (url.pathname === "/health") return Response.json({ ok: true });
 		return new Response("not found", { status: 404 });
 	},
 };
+
+const rejectGate = minuteGate(30);
+/** Sheds a flood of pairing requests before the Inbox is asked. The Inbox keeps the real limit, on new keys only. */
+const pairGate = minuteGate(240);
+let cachedKey: ReturnType<typeof keyCache> | undefined;
+/** The enrolled key through this isolate's short cache (talk-door.ts keyCache). */
+function enrolledKey(read: () => Promise<EnrolledKey | null>, keyId: string | null): Promise<EnrolledKey | null> {
+	return (cachedKey ??= keyCache(read))(keyId, Date.now());
+}
 
 /** ISC-468: rendered fixed lines kept in the Inbox's storage, newest first; this many survive a prune. */
 export const VOICE_CACHE_KEEP = 64;
@@ -142,6 +192,13 @@ export const VOICE_CACHE_KEEP = 64;
 export class Inbox extends DurableObject<Env> {
 	private readonly core: InboxCore;
 	private readonly lock: CallLock;
+	private readonly door: TalkDoor;
+	private readonly waiting: WaitingAnswers;
+	private readonly live: LiveTalks;
+	/** When this object last told a conversation it was on the open list; unknown after a restart. */
+	private lastGrant?: number;
+	/** When this instance came to be: any yes it does not remember was given before this. */
+	private readonly bornAt = Date.now();
 
 	constructor(ctx: DurableObjectState, env: Env) {
 		super(ctx, env);
@@ -153,6 +210,59 @@ export class Inbox extends DurableObject<Env> {
 		// F44: calls that ended without the passphrase (ISC-470), and rendered fixed lines (ISC-468).
 		sql.exec("CREATE TABLE IF NOT EXISTS call_fails (at INTEGER NOT NULL)");
 		sql.exec("CREATE TABLE IF NOT EXISTS voice_cache (k TEXT PRIMARY KEY, wav BLOB NOT NULL, at INTEGER NOT NULL)");
+		// F54: the one enrolled phone key, keys waiting to be paired, the open conversations, and the latest picture from the Mac.
+		sql.exec("CREATE TABLE IF NOT EXISTS talk_key (id INTEGER PRIMARY KEY CHECK (id = 1), key_id TEXT NOT NULL, public_key TEXT NOT NULL, enrolled_at INTEGER NOT NULL)");
+		sql.exec("CREATE TABLE IF NOT EXISTS talk_pending (key_id TEXT PRIMARY KEY, public_key TEXT NOT NULL, code TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)");
+		// F54 ISC-1377: the approval key a waiting phone sent, carried to the Mac when he approves its code.
+		try { sql.exec("ALTER TABLE talk_pending ADD COLUMN approve_key TEXT"); } catch { /* already there */ }
+		sql.exec("CREATE TABLE IF NOT EXISTS talk_window (id INTEGER PRIMARY KEY CHECK (id = 1), until INTEGER NOT NULL)");
+		sql.exec("CREATE TABLE IF NOT EXISTS talk_pack (id INTEGER PRIMARY KEY CHECK (id = 1), text TEXT NOT NULL, at INTEGER NOT NULL, tz TEXT)");
+		sql.exec("CREATE TABLE IF NOT EXISTS talk_live (call_id TEXT PRIMARY KEY, gen INTEGER NOT NULL, at INTEGER NOT NULL)");
+		sql.exec("CREATE TABLE IF NOT EXISTS talk_gen (id INTEGER PRIMARY KEY CHECK (id = 1), gen INTEGER NOT NULL)");
+		// F54 ISC-583: the Mac's answers to app requests, each kept until the phone reports it shown.
+		sql.exec("CREATE TABLE IF NOT EXISTS talk_waiting (id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL, at INTEGER NOT NULL, gen INTEGER NOT NULL)");
+		// What each app conversation's build can do and the enrollment it ran under, so its answer is routed by the
+		// conversation that asked and never reaches a phone enrolled later.
+		sql.exec("CREATE TABLE IF NOT EXISTS talk_caps (call_id TEXT PRIMARY KEY, answer INTEGER NOT NULL, gen INTEGER NOT NULL, at INTEGER NOT NULL)");
+		this.waiting = new WaitingAnswers(sqlWaitingStore((q, ...p) => sql.exec(q, ...p)));
+		// Which enrollment each conversation id began under, kept past the conversation so the id is never reused across one.
+		sql.exec("CREATE TABLE IF NOT EXISTS talk_bound (call_id TEXT PRIMARY KEY, gen INTEGER NOT NULL, at INTEGER NOT NULL)");
+		const doorStore: DoorStore = {
+			pending: now => sql.exec("SELECT key_id, public_key, code, created_at, expires_at, approve_key FROM talk_pending WHERE expires_at > ? ORDER BY created_at", now).toArray()
+				.map((r: any) => ({ keyId: r.key_id as string, publicKey: r.public_key as string, code: r.code as string, createdAt: r.created_at as number, expiresAt: r.expires_at as number, ...(typeof r.approve_key === "string" ? { approveKey: r.approve_key as string } : {}) })),
+			putPending: p => {
+				invariant(/^[0-9a-f]{64}$/.test(p.keyId) && /^\d{8}$/.test(p.code), "talk pending: only a verified key under an issued code waits");
+				sql.exec("INSERT INTO talk_pending (key_id, public_key, code, created_at, expires_at, approve_key) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(key_id) DO UPDATE SET public_key = excluded.public_key, code = excluded.code, created_at = excluded.created_at, expires_at = excluded.expires_at, approve_key = excluded.approve_key", p.keyId, p.publicKey, p.code, p.createdAt, p.expiresAt, p.approveKey ?? null);
+			},
+			dropPendingBefore: now => { sql.exec("DELETE FROM talk_pending WHERE expires_at <= ?", now); },
+			dropAllPending: () => { sql.exec("DELETE FROM talk_pending"); },
+			window: () => ((sql.exec("SELECT until FROM talk_window WHERE id = 1").toArray()[0] as { until?: number } | undefined)?.until ?? 0),
+			setWindow: until => { sql.exec("INSERT INTO talk_window (id, until) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET until = excluded.until", until); },
+			clearKey: () => { sql.exec("DELETE FROM talk_key"); },
+			gen: () => ((sql.exec("SELECT gen FROM talk_gen WHERE id = 1").toArray()[0] as { gen?: number } | undefined)?.gen ?? 0),
+			setGen: gen => {
+				invariant(Number.isInteger(gen) && gen > ((sql.exec("SELECT gen FROM talk_gen WHERE id = 1").toArray()[0] as { gen?: number } | undefined)?.gen ?? 0), "talk generation only ever goes up");
+				sql.exec("INSERT INTO talk_gen (id, gen) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET gen = excluded.gen", gen);
+			},
+			key: () => { const r = sql.exec("SELECT key_id, public_key FROM talk_key WHERE id = 1").toArray()[0] as { key_id?: string; public_key?: string } | undefined; return r?.key_id && r.public_key ? { keyId: r.key_id, publicKey: r.public_key } : null; },
+			setKey: (k, at) => {
+				invariant(/^[0-9a-f]{64}$/.test(k.keyId) && k.publicKey.length > 0, "talk key: only a verified key and its hash are ever enrolled");
+				sql.exec("INSERT INTO talk_key (id, key_id, public_key, enrolled_at) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET key_id = excluded.key_id, public_key = excluded.public_key, enrolled_at = excluded.enrolled_at", k.keyId, k.publicKey, at);
+			},
+		};
+		this.door = new TalkDoor(doorStore);
+		this.live = new LiveTalks({
+			live: () => sql.exec("SELECT call_id, gen FROM talk_live ORDER BY at").toArray().map((r: any) => ({ callId: r.call_id as string, gen: r.gen as number })),
+			add: (callId, gen, at) => { sql.exec("INSERT INTO talk_live (call_id, gen, at) VALUES (?, ?, ?) ON CONFLICT(call_id) DO UPDATE SET gen = excluded.gen, at = excluded.at", callId, gen, at); },
+			remove: callId => { sql.exec("DELETE FROM talk_live WHERE call_id = ?", callId); },
+			clear: () => { sql.exec("DELETE FROM talk_live"); },
+			bound: callId => (sql.exec("SELECT gen FROM talk_bound WHERE call_id = ?", callId).toArray()[0] as { gen?: number } | undefined)?.gen,
+			bind: (callId, gen, at) => {
+				sql.exec("INSERT INTO talk_bound (call_id, gen, at) VALUES (?, ?, ?) ON CONFLICT(call_id) DO UPDATE SET at = excluded.at", callId, gen, at);
+				// A conversation lasts an hour at most; its id is remembered for a week.
+				sql.exec("DELETE FROM talk_bound WHERE at < ?", at - 7 * 24 * 3_600_000);
+			},
+		}, () => { const k = this.door.key(); return k ? { keyId: k.keyId, gen: this.door.gen() } : null; });
 		ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
 		const meta = (k: string) => (sql.exec("SELECT v FROM meta WHERE k = ?", k).toArray()[0] as any)?.v as number | undefined;
 		const store: InboxStore = {
@@ -229,10 +339,157 @@ export class Inbox extends DurableObject<Env> {
 	}
 
 	/** F29: a request spoken on a call, or a finished call's transcript, for the bridge. Held like any text. */
-	callEvent(type: "call.turn" | "call.ended", data: Record<string, unknown>): "queued" | "offline" {
-		const eventId = crypto.randomUUID();
+	/** The event is stored before this answers; "queued" and "offline" both mean the Inbox holds it. An `eventId` the
+	 *  caller chooses makes a second offer of the same thing a no-op (the inbox takes each id once). */
+	callEvent(type: "call.turn" | "call.ended" | "talk.started" | "talk.confirm", data: Record<string, unknown>, eventId: string = crypto.randomUUID()): "queued" | "offline" {
 		this.core.enqueue({ eventId, body: JSON.stringify({ event_id: eventId, event_type: type, data }), principal: false, chatId: null });
 		return this.core.status().bridge ? "queued" : "offline";
+	}
+
+	/** F54: a spoken request or a conversation's start from the app, for the bridge. Only a conversation on the open
+	 *  list reaches the Mac, so one whose key was replaced or revoked hands off nothing even if its socket lingers. */
+	talkEvent(type: "call.turn" | "talk.started" | "talk.confirm", callId: string, gen: number, data: Record<string, unknown>): "queued" | "offline" | "failed" {
+		if (!TALK_CALL_ID.test(callId) || !this.live.has(callId, gen)) { this.auditEvent("talk_event_refused", { type }); return "failed"; }
+		// Relay F54 ISC-1369: the bridge reads door "app" as a turn spoken through the {{DA_NAME}} app, which never approves by voice.
+		return this.callEvent(type, { ...data, call_id: callId, door: "app" });
+	}
+
+	/** F54 ISC-570: the Mac opens pairing; until when. Reached only with the bridge token. */
+	talkPairOpen(): number {
+		this.auditEvent("talk_pair_opened", {});
+		return this.door.openWindow(Date.now());
+	}
+
+	/** F54 ISC-570: a phone asks to be paired. Public, so it stores a key only while pairing is open. */
+	talkPair(body: unknown): Promise<PairResult> { return this.door.request(body, Date.now); }
+
+	/** F54 ISC-570, ISC-573: the Mac approves the code he read out. The key it names becomes the one enrolled key. */
+	async talkApprove(code: string): Promise<{ ok: false } | { ok: true; approveKey?: string }> {
+		const r = this.door.approve(code, Date.now());
+		if (!r.ok) { this.auditEvent("talk_approve_rejected", {}); return { ok: false }; }
+		this.auditEvent("talk_key_enrolled", { approve_key: !!r.approveKey });
+		// ISC-573, ISC-594: nothing of the earlier enrollment outlives it. Its conversations are off the open list as of
+		// the key change, their requests not yet taken by the Mac are dropped, and this returns only once none can send.
+		this.dropTalkEvents();
+		const old = this.live.all();
+		// He is told every time a phone is set up, so a pairing he did not make is seen at once. The text is in the
+		// outbox before anything is waited for.
+		await this.core.queueText("📱 **{{DA_NAME}} app** Your phone is set up to talk to me. If that wasn't you, tell me and I'll shut it off.").catch(() => {});
+		await this.silence(old, "unauthorized");
+		return { ok: true, ...(r.approveKey ? { approveKey: r.approveKey } : {}) };
+	}
+
+	talkKey(): EnrolledKey | null { return this.door.key(); }
+
+	/** Tells conversations that are already off the open list to stop. This is only the fast path: it makes them fall
+	 *  silent at once when the message arrives. Nothing is concluded from it. */
+	private async tellToStop(ids: string[], reason: string): Promise<void> {
+		const told = await Promise.all(ids.map(async id => {
+			for (let attempt = 0; attempt < 2; attempt++) {
+				try { await this.env.TALK.get(this.env.TALK.idFromName(id)).revoke(reason); return true; } catch { /* told once more; the lease ends it regardless */ }
+			}
+			return false;
+		}));
+		if (!told.every(Boolean)) this.auditEvent("talk_revoke_undelivered", { n: told.filter(ok => !ok).length });
+	}
+
+	/** Resolves only when no conversation this object ever said yes to can still send: after every lease it gave has
+	 *  run out, counted from the last yes (or, when that is not remembered, from when this instance began). It does not
+	 *  depend on which conversations are known, were replaced, answered or were lost, and a second call made while the
+	 *  first waits waits out the same moment. The caller has already emptied the open list, so no yes follows. */
+	private async silence(ids: string[], reason: string): Promise<void> {
+		const quietAt = silentBy(this.lastGrant ?? this.bornAt, Date.now());
+		await this.tellToStop(ids, reason);
+		const wait = quietAt - Date.now();
+		if (wait > 0) await new Promise<void>(r => { setTimeout(r, wait); });
+	}
+
+	/** Requests from app conversations still held here are dropped when the key changes, so nothing a phone asked for
+	 *  under the old enrollment is handed to the Mac afterwards. A request is past recall once this object has written
+	 *  it to the Mac's socket; its answer is read to no conversation of the old enrollment and goes to him by text. */
+	private dropTalkEvents(): void {
+		// F54 ISC-583: answers stored for an enrollment that has ended go to him by text, never to another phone.
+		this.textStrays();
+		for (const row of this.ctx.storage.sql.exec("SELECT event_id, body FROM events").toArray() as { event_id: string; body: string }[]) {
+			let e: { event_type?: unknown; data?: { call_id?: unknown } } | null;
+			try { e = JSON.parse(row.body); } catch { continue; }
+			if ((e?.event_type === "call.turn" || e?.event_type === "talk.started" || e?.event_type === "talk.confirm") && typeof e.data?.call_id === "string" && TALK_CALL_ID.test(e.data.call_id)) this.core.ack(row.event_id);
+		}
+	}
+
+	/** ISC-594: a conversation asks whether it may go on sending. Yes only while it is on the open list under the
+	 *  enrollment it holds; each yes is good for LEASE_MS on the conversation's own clock, counted from when it asked. */
+	talkLease(callId: string, gen: number): boolean {
+		const ok = this.live.has(callId, gen);
+		if (ok) this.lastGrant = Date.now();
+		return ok;
+	}
+
+	/** F54: a conversation opens only under the key that is enrolled right now, and under the one enrollment its id is
+	 *  bound to. It replaces any other open one. The generation it is admitted under, or 0. */
+	talkOpen(callId: string, keyId: string, owned: number | null): number {
+		const r = this.live.open(callId, keyId, owned, Date.now());
+		if (!r.ok) { this.auditEvent("talk_auth_rejected", { why: "key-changed" }); return 0; }
+		if (r.replace.length) this.ctx.waitUntil(this.tellToStop(r.replace, "replaced"));
+		return r.gen;
+	}
+
+	talkClosed(callId: string): void { this.live.closed(callId); }
+
+	/** The enrollment in force now; it moves on at every pairing and revocation. */
+	private enrollment(): number {
+		return (this.ctx.storage.sql.exec("SELECT gen FROM talk_gen WHERE id = 1").toArray()[0] as { gen?: number } | undefined)?.gen ?? 0;
+	}
+
+	/** F54 ISC-583: whether the conversation that asked said its app shows answers itself, and ran under the enrollment
+	 *  still in force. An answer for a phone since replaced takes the texted path, as its in-flight requests do. */
+	private answerCap(callId: string, gen: number): boolean {
+		const row = this.ctx.storage.sql.exec("SELECT answer, gen FROM talk_caps WHERE call_id = ?", callId).toArray()[0] as { answer?: number; gen?: number } | undefined;
+		return row?.answer === 1 && row.gen === gen;
+	}
+
+	talkCaps(callId: string, gen: number, answer: boolean): void {
+		if (!TALK_CALL_ID.test(callId) || !this.live.has(callId, gen)) return;
+		this.ctx.storage.sql.exec("INSERT INTO talk_caps (call_id, answer, gen, at) VALUES (?, ?, ?, ?) ON CONFLICT(call_id) DO UPDATE SET answer = excluded.answer, gen = excluded.gen, at = excluded.at", callId, answer ? 1 : 0, gen, Date.now());
+	}
+
+	/** F54 ISC-583: answers stored under an enrollment no longer in force are shown to no phone. Each is texted to him,
+	 *  and leaves the store only once that text is queued. */
+	private textStrays(): void {
+		for (const w of this.waiting.strays(this.enrollment())) this.ctx.waitUntil(this.core.queueText(`📞 ${w.text}`).then(() => { this.waiting.shown([w.id]); }, () => {}));
+	}
+
+	/** The stored answers a conversation open under the current enrollment should show. Nothing leaves the store here. */
+	talkWaitingOpen(callId: string, gen: number): { id: number; text: string }[] {
+		if (!TALK_CALL_ID.test(callId) || !this.live.has(callId, gen)) return [];
+		this.textStrays();
+		const rows = this.waiting.open(gen);
+		if (rows.length) this.auditEvent("talk_waiting_given", { count: rows.length });
+		return rows;
+	}
+
+	talkAnswersShown(callId: string, gen: number, ids: number[]): void {
+		if (!TALK_CALL_ID.test(callId) || !this.live.has(callId, gen)) return;
+		const n = this.waiting.shown(ids);
+		if (n) this.auditEvent("talk_answers_shown", { count: n });
+	}
+
+	/** F54: forget the enrolled key and end every open conversation; how many. Returns only once none of them can send. */
+	async talkRevoke(): Promise<{ ended: number }> {
+		this.door.revoke();
+		const ids = this.live.all();
+		this.dropTalkEvents();
+		await this.silence(ids, "unauthorized");
+		this.auditEvent("talk_key_revoked", { ended: ids.length });
+		return { ended: ids.length };
+	}
+
+	/** F54 ISC-580: the latest picture the Mac sent, for a conversation's first turn. Given only to a conversation on
+	 *  the open list under the current enrollment. */
+	talkPack(callId: string, gen: number): TalkContext | null {
+		if (!this.live.has(callId, gen)) return null;
+		const r = this.ctx.storage.sql.exec("SELECT text, at, tz FROM talk_pack WHERE id = 1").toArray()[0] as { text?: string; at?: number; tz?: string | null } | undefined;
+		return r?.text && typeof r.at === "number" ? { text: r.text, at: r.at, ...(r.tz ? { tz: r.tz } : {}) } : null;
 	}
 
 	/** ISC-470: whether the phone line is locked. Answered only to the Worker itself, never on a public route. */
@@ -287,8 +544,40 @@ export class Inbox extends DurableObject<Env> {
 		// F29: the Mac's answer to a spoken request is read on the call when it is live, and always texted to {{PRINCIPAL_NAME}}, so
 		// no answer depends on whether he heard it before hanging up.
 		if (f?.type === "call_result" && typeof f.call_id === "string" && typeof f.text === "string" && f.text.trim()) {
-			await this.env.CALL.get(this.env.CALL.idFromName(f.call_id)).deliver(f.text).catch(() => false);
-			await this.core.queueText(`📞 ${f.text}`);
+			const live = TALK_CALL_ID.test(f.call_id) && this.live.has(f.call_id);
+			const gen = this.enrollment();
+			if (TALK_CALL_ID.test(f.call_id) && this.answerCap(f.call_id, gen)) {
+				// F54 ISC-583: what is asked in the app is answered in the app, never by
+				// text. The answer is stored first, then shown and read by the open conversation; with none open it is
+				// shown and read at his next one. It leaves the store only when the phone reports it on its screen.
+				const stored = this.waiting.put(f.text, Date.now(), gen);
+				if (live) await this.env.TALK.get(this.env.TALK.idFromName(f.call_id)).deliver(f.text, stored).catch(() => false);
+				this.auditEvent("talk_answer", { to: live ? "conversation" : "waiting" });
+			} else {
+				// The phone line (F29), and an app build that cannot show answers: read when live, and always texted.
+				if (!TALK_CALL_ID.test(f.call_id)) await this.env.CALL.get(this.env.CALL.idFromName(f.call_id)).deliver(f.text).catch(() => false);
+				else if (live) await this.env.TALK.get(this.env.TALK.idFromName(f.call_id)).deliver(f.text).catch(() => false);
+				await this.core.queueText(`📞 ${f.text}`);
+			}
+		}
+		// F54 ISC-580: the Mac's picture of the day. Kept for the next conversation and given to the live one it was built for.
+		// A picture dated ahead of this clock is refused: it would shut out every later one and never look old.
+		if (f?.type === "talk_pack" && typeof f.text === "string" && f.text.trim() && f.text.length <= 40_000 && typeof f.at === "number" && f.at <= Date.now() + 60_000) {
+			const tz = typeof f.tz === "string" && /^(UTC|[A-Za-z_]+(\/[A-Za-z0-9_+-]+){1,2})$/.test(f.tz) ? f.tz : null;
+			// A picture that arrives late never replaces a newer one.
+			this.ctx.storage.sql.exec("INSERT INTO talk_pack (id, text, at, tz) VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET text = excluded.text, at = excluded.at, tz = excluded.tz WHERE excluded.at >= talk_pack.at", f.text, f.at, tz);
+			// F55 ISC-1382: a picture sent for one conversation goes to it; one the Mac sends on its own (a refresh after
+			// something happened) goes to every conversation open now, so a live one hears of it from its next turn.
+			const targets = typeof f.call_id === "string"
+				? (TALK_CALL_ID.test(f.call_id) && this.live.has(f.call_id) ? [f.call_id] : [])
+				: (this.ctx.storage.sql.exec("SELECT call_id FROM talk_live").toArray() as { call_id: string }[]).map(r => r.call_id).filter(id => TALK_CALL_ID.test(id));
+			for (const id of targets) await this.env.TALK.get(this.env.TALK.idFromName(id)).setPack({ text: f.text, at: f.at, ...(tz ? { tz } : {}) }).catch(() => {});
+		}
+		// F54 ISC-1368: the Mac's guard is waiting on his tap on Approve; the card goes to the open conversation, or comes down.
+		if ((f?.type === "talk_confirm" || f?.type === "talk_confirm_clear") && typeof f.call_id === "string" && TALK_CALL_ID.test(f.call_id) && this.live.has(f.call_id)) {
+			const talk = this.env.TALK.get(this.env.TALK.idFromName(f.call_id));
+			if (f.type === "talk_confirm") await talk.confirm({ hold: f.hold, title: f.title, text: f.text, expires_at: f.expires_at }).catch(() => false);
+			else await talk.confirmClear(f.hold).catch(() => {});
 		}
 		// ISC-470: only the bridge (this socket is bearer-authenticated at /bridge) reopens a locked line.
 		if (f?.type === "call_unlock") this.unlockCall();
@@ -389,6 +678,8 @@ export class Call extends DurableObject<Env> {
 		const eleven = parseCallVoice(this.env.CALL_VOICE) !== null;
 		const pair = new WebSocketPair();
 		const [client, server] = [pair[0], pair[1]];
+		// ISC-1366: every socket this Worker accepts says how it wants binary frames, never the runtime's default.
+		(server as unknown as { binaryType: string }).binaryType = "arraybuffer";
 		server.accept();
 		const inbox = () => this.env.INBOX.get(this.env.INBOX.idFromName("main"));
 		/** The session this socket owns, once its token proved the call. */

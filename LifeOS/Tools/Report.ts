@@ -232,10 +232,22 @@ function scrubDiagnostic(text: string, ctx: IdentityContext): string {
   return scrubbed;
 }
 
+/**
+ * Why a probe cannot run here, or null when it can. A probe is a POSIX sh command line, so it needs an sh on PATH.
+ * Windows has none outside Git Bash, and the old spawn failed with an empty receipt instead of saying so (public issue #3266).
+ */
+export function probeShellProblem(platform: NodeJS.Platform = process.platform, which: (bin: string) => string | null = (bin) => Bun.which(bin)): string | null {
+  if (which("sh")) return null;
+  if (platform === "win32") return "probe and verify run your command with sh, and Windows has no sh outside Git Bash. Open Git Bash (it comes with Git for Windows) and run this command again from there.";
+  return "probe and verify run your command with sh, and no sh was found on PATH. Put sh on PATH and run this command again.";
+}
+
 /** Runs the user's own command on the user's own machine and keeps the receipt. */
 export function runProbe(cmd: string, expect: string | null, cwd = configRoot(), previous?: Expectation): ProbeRecord {
   const denied = probeDenied(cmd);
   if (denied) throw new Error(`A probe may not read ${denied}: its output goes into a public post. Probe the behaviour, not the data.`);
+  const shellProblem = probeShellProblem();
+  if (shellProblem) throw new Error(shellProblem);
   const ctx = identityContext(cwd);
   const env = Object.fromEntries(["PATH", "HOME", "USERPROFILE", "LANG", "LC_ALL", "TMPDIR", "TEMP", "SystemRoot"]
     .flatMap((name) => process.env[name] === undefined ? [] : [[name, process.env[name]]]));
@@ -443,9 +455,14 @@ function issueAttachmentProblem(report: string, hasDiff: boolean, ctx: IdentityC
   return null;
 }
 
+/** The body without its leading marker, which is the tool's own literal and never user text to scan. */
+function withoutMarker(body: string): string {
+  return body.startsWith(REPORT_MARKER) ? body.slice(REPORT_MARKER.length) : body;
+}
+
 function safeToPublish(title: string, body: string, ctx: IdentityContext): void {
   if (body.length > BODY_CAP) die("The prepared body exceeds the GitHub limit.", 2);
-  if (leaks(title + "\n\n" + body, ctx).length) die("Redaction self-check failed on the prepared post.", 3);
+  if (leaks(title + "\n\n" + withoutMarker(body), ctx).length) die("Redaction self-check failed on the prepared post.", 3);
 }
 
 export function buildReport(
@@ -491,9 +508,12 @@ export function buildReport(
   } else {
     raw = renderDiscussion(input, collected);
   }
-  const redacted = redact(raw, ctx);
+  // The marker is the tool's own first line, not the user's text: a DA named "LifeOS" would have redact() rewrite it
+  // and `file` would refuse the report as not built (public issue #3232). It is set aside and put back unchanged.
+  invariant(raw.startsWith(REPORT_MARKER), "a rendered report starts with its marker");
+  const redacted = redact(raw.slice(REPORT_MARKER.length), ctx);
   const counts = redacted.counts;
-  let text = redacted.text;
+  let text = REPORT_MARKER + redacted.text;
   if (patch !== null) {
     const halves = text.split(DIFF_SLOT);
     if (halves.length !== 2) return { ok: false, code: 3, message: "The report text itself carries the diff placeholder, so the patch cannot be placed; not writing the report." };
@@ -504,7 +524,7 @@ export function buildReport(
   }
   const issueProblem = input.kind === "issue" ? issueAttachmentProblem(text, patch !== null, ctx) : null;
   if (issueProblem) return { ok: false, code: 2, message: issueProblem };
-  const left = leaks(text, ctx);
+  const left = leaks(withoutMarker(text), ctx);
   if (left.length) return { ok: false, code: 3, message: "Redaction self-check failed; not writing the report.", leaks: left };
   if (text.length > BODY_CAP) return { ok: false, code: 2, message: `Report is ${text.length} chars; the cap is ${BODY_CAP}. Trim the captured output or the diff.` };
   return { ok: true, report: text, counts };

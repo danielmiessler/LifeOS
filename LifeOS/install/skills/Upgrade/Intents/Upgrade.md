@@ -59,20 +59,18 @@ bun ~/.claude/LIFEOS/TOOLS/UpdateModels.ts --cross-vendor --sync   # network: ea
 
 ### Dependency Freshness (mandatory deterministic leg)
 
-Fast commands, no fan-out, feed the **Dependency Freshness** report section:
+One fast command, no fan-out, feeds the **Dependency Freshness** report section:
 
 ```bash
 # Skill Tools packages with real deps: bun outdated in each dir that has dependencies
 for f in ~/.claude/skills/*/Tools/package.json; do
   rg -q '"dependencies": \{.+\}|"dependencies": \{$' "$f" && (cd "$(dirname "$f")" && echo "== $f" && bun outdated)
 done
-# Frameworks skills orchestrate (registry below): pinned version vs npm latest
-rg -o 'HYPERFRAMES_VERSION = "[^"]+"' ~/.claude/LIFEOS/TOOLS/HyperFrames/constants.ts
-bunx npm view hyperframes version
 ```
 
-- **Framework registry** (frameworks a skill drives but does not install as a `Tools/` dependency): **hyperframes**, pinned once for every video skill as `HYPERFRAMES_VERSION` in `LIFEOS/TOOLS/HyperFrames/constants.ts` and run through `bun x hyperframes@<pin>`. Add a row here when a new skill takes on an external framework.
-- **Propose-not-auto, same as models.** A newer npm version is availability, not approval — surface stale installs as 🟡 MEDIUM (🟠 HIGH if a breaking major or a security release), with the exact bump command per project. A bump is verified by rendering or running that project's own probe after the principal accepts.
+- **The registry is data, and the check also runs every day.** The version is never written there; the tool reads it from the code. Add an entry when a skill takes on an outside tool; a test fails when a tool pinned as a `name@x.y.z` constant is missing from it.
+- **The candidate is the newest release past its waiting period, never `latest`.** A release younger than the entry's `min_age_hours` (24 by default, the same as bun's minimum-release-age guard) is listed as waiting.
+- **Propose-not-auto, same as models.** A newer version is availability, not approval: surface a tool that is behind as 🟡 MEDIUM (🟠 HIGH if a breaking major or a security release). The scheduled check never moves a pin. An entry with no `verify` command is moved by hand as its owner describes.
 - Everything already at head goes in Skipped Content as proof the check ran.
 
 ### Persist to the Upgrades Store (mandatory)

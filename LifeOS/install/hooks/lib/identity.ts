@@ -1,5 +1,5 @@
 /**
- * @version 1.0.7.24
+ * @version 1.0.7.26
  * Central Identity Loader — the one module hooks and tools import for DA
  * (Digital Assistant) and Principal identity.
  *
@@ -73,7 +73,8 @@ const DEFAULT_PRINCIPAL = {
 export const SCAFFOLD_SENTINELS: ReadonlySet<string> = new Set([
   'Your Name',              // [principal] name
   'Aria',                   // [da] name
-  '21m00Tcm4TlvDq8ikWAM',   // [da.voices.main] voice_id (the shipped scaffold's placeholder)
+  'EXAVITQu4vr4xnSDxMaL',   // [da.voices.main] voice_id (the shipped scaffold's placeholder, a premade voice: #3288)
+  '21m00Tcm4TlvDq8ikWAM',   // [da.voices.main] voice_id (the earlier scaffold placeholder, still in configs written before #3288)
 ]);
 
 /** True when a config value is still the shipped scaffold placeholder. */
@@ -352,21 +353,6 @@ export function clearCache(): void {
 
 export function getDAName(): string {
   return getIdentity().name;
-}
-
-/**
- * Startup catchphrase. Reads settings.daidentity.startupCatchphrase first (canonical),
- * falls back to DA_IDENTITY.md frontmatter core.startup_catchphrase (authoring source).
- * Substitutes `{name}` with the DA name.
- */
-export function getStartupCatchphrase(): string {
-  const settings = loadSettings();
-  const fromSettings = (settings.daidentity as any)?.startupCatchphrase as string | undefined;
-  const fm = loadDaFrontmatter();
-  const fromFm = fm.core?.startup_catchphrase as string | undefined;
-  const name = getDAName();
-  const template = (fromSettings && fromSettings.trim()) || (fromFm && fromFm.trim()) || '{name} here, ready to go.';
-  return template.replace(/\{name\}/gi, name);
 }
 
 export function getPrincipalName(): string {

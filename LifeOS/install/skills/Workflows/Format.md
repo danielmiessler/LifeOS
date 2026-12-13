@@ -34,7 +34,7 @@ Every step has `kind`. Steps run in dependency order, set by `needs: [stepId, ..
 |------|-----------------|-------|
 | `command` | `argv` (list of strings), `side_effects` | No shell. Receives the `with` object as JSON on stdin and must print exactly one JSON value on stdout every run (empty or plain-text stdout fails the step). `output` is the JSON Schema for that value: optional to validate, but declare it so the printed value is checked, and it is needed when a later step or the workflow `result` reads a field. `side_effects` is required: `[none]` when it touches nothing. |
 | `action` | `uses` (registered action id) | Typed action with its own contract. Only ids that exist in the actions directories validate (system: `LIFEOS/WORKFLOWS/v1/Actions/`, personal: `USER/CUSTOMIZATIONS/WORKFLOWS/ACTIONS/`); never invent one such as `send-message` or `sms.send`. With no matching action, write a `command` step (sending, notifying, fetching) with its `side_effects`. |
-| `model` | `lane`, `prompt`, `output` | `lane` is one of `openaiLow`, `openaiMedium`, `sol`, `astra`. |
+| `model` | `lane`, `prompt`, `output` | `lane` is one of `openaiLow`, `openaiMedium`, `openaiHigh`, `astra`; `openaiHigh` and `astra` are both Astra, at high and max. An agent step may also name `sol`; a model step cannot. |
 | `agent` | `lane`, `prompt`, `output` | Same lanes as `model`. Tool-using. |
 | `judgment` | `question`, `output` | A typed judgment-layer question. |
 | `human` | `prompt` | Default output is `{approved, note}`. The run parks on disk and texts a 👍/👎 approval; it resumes when answered. |

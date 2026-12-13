@@ -563,7 +563,7 @@ export const SOURCES: readonly SampleSource[] = [
         summary: {
           step: "set up",
           label: "Set up explanations",
-          prompt: "Help me set up the plain-language explanations on Pulse's Algorithm page: write an algorithm-tab-summary workflow in my workflows folder whose step runs bun LIFEOS/PULSE/modules/algorithm-tab.ts regenerate, then run it once.",
+          prompt: "Help me set up the plain-language explanations on Pulse's Algorithm page: switch on the algorithm-tab-summary workflow in my workflows folder (or write one whose step runs bun LIFEOS/PULSE/modules/algorithm-tab.ts regenerate if it is missing), then run it once.",
           fields: ["summary"],
         },
       },
@@ -1059,7 +1059,6 @@ export const ACTIONS: Readonly<Record<string, string>> = {
   "/api/workflows/runs-on": "POST: moves a workflow to another machine.",
   "/api/workflows/schedule": "POST: changes a workflow's schedule.",
   "/api/workflows/step": "POST: edits one step of a workflow definition.",
-  "/api/workflows/stop": "POST: stops a running workflow.",
 };
 
 /**
@@ -1070,6 +1069,7 @@ export const ACTIONS: Readonly<Record<string, string>> = {
  * or the dashboard has started to read.
  */
 export const DAEMON_ONLY: Readonly<Record<string, string>> = {
+  "/api/workflows/stop": "POST: stops a running workflow; the workflow CLI calls it, and no dashboard page has since /assay was retired (Pulse ISA ISC-1483).",
   "/api/*/status": "The example module's template health route, copied by anyone writing a module; never drawn by a page.",
   "/api/agents": "Subagent events from the JSONL logs, for callers outside the dashboard; the Agents page reads /api/events/recent.",
   "/api/ask/thread/*": "One Ask conversation thread by its id, for callers outside the dashboard.",

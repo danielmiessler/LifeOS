@@ -14,14 +14,15 @@
  *
  * Callers: DerivedSync.ts (runs mirrorAll before hashing), IntegrityCheck.ts (header-mirror).
  *
- * @version 1.0.0.5
+ * @version 1.0.0.6
  */
 
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { getClaudeDir } from "./Paths";
 import { invariant } from "./Invariant";
 import { STARTUP_FILES } from "./StartupContext";
+import { readTextLf } from "./lib/Eol"; // public issue #3246, @chris-wickes
 
 export const BOOKKEEPING_KEYS = new Set([
   "last_updated",
@@ -101,7 +102,7 @@ export function importedFiles(claudeDir: string = getClaudeDir()): string[] {
 
 export function staleFiles(files: string[] = importedFiles()): string[] {
   return files.filter((f) => {
-    const text = readFileSync(f, "utf-8");
+    const text = readTextLf(f);
     return renderMirror(text) !== text;
   });
 }
@@ -110,7 +111,7 @@ export function staleFiles(files: string[] = importedFiles()): string[] {
 export function mirrorAll(files: string[] = importedFiles()): string[] {
   const written: string[] = [];
   for (const f of files) {
-    const text = readFileSync(f, "utf-8");
+    const text = readTextLf(f);
     const next = renderMirror(text);
     if (next === text) continue;
     const before = splitFrontmatter(text);

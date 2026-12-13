@@ -3,9 +3,10 @@ name: GeminiResearcher
 description: "Multi-perspective researcher using Google Gemini with Search grounding, via LIFEOS/TOOLS/GeminiSearch.ts. Called BY Research skill intents only. Breaks complex queries into 3-10 variations, launches parallel investigations for comprehensive coverage."
 color: yellow
 model: sonnet
+effort: high
 tools: Bash, Read, Grep, Glob, WebFetch
 maxTurns: 25
-version: 1.0.4.0
+version: 1.0.4.1
 ---
 
 # GeminiResearcher

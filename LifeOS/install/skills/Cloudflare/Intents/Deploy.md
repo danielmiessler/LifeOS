@@ -83,6 +83,14 @@ bun ~/.claude/LIFEOS/TOOLS/Airlock.ts queues create --help
 # `organizations list` / `identity-providers list`; gateway, tunnels and devices stay out.
 bun ~/.claude/LIFEOS/TOOLS/Airlock.ts zero-trust organizations list
 bun ~/.claude/LIFEOS/TOOLS/Airlock.ts zero-trust access applications create --help
+
+# Single Redirect rules (www → apex and the like). Airlock admits rulesets ONLY as
+# `account-rulesets phases get|update http_request_dynamic_redirect` with -z <zone> on the call;
+# WAF, transform, cache, single-rule edits and account-level rulesets stay out. `update` replaces
+# every rule in the phase, so read first and send the whole list; `get` answers 404 code 10003 while
+# the zone has none. --validate-only checks an update against the API without saving it.
+bun ~/.claude/LIFEOS/TOOLS/Airlock.ts rulesets account-rulesets phases get http_request_dynamic_redirect -z <zone>
+bun ~/.claude/LIFEOS/TOOLS/Airlock.ts rulesets account-rulesets phases update http_request_dynamic_redirect -z <zone> --rules @rules.json --validate-only
 ```
 
 Check exact flags with `cf schema <command>` or `cf cli search "<task>"`; cf is beta and flags move. Never run `--help` on a delete command: the ask rules match it and it costs the user a prompt. Destructive commands (`… delete`) take `--dry-run` first, and Airlock adds `--force` itself where it only skips cf's own confirmation.

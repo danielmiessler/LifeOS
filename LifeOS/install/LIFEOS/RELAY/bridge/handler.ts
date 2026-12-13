@@ -1,5 +1,5 @@
 import { ConversationStore, RECOVERED_LEAD, recordSend } from "./conversation.ts";
-import { isStopCommand, ProgressReporter, type AgentEvent } from "./progress.ts";
+import { isStopCommand, ProgressReporter, type AgentEvent, type StatusWriter } from "./progress.ts";
 import { join } from "node:path";
 import { ACK_TAPBACK, asksQuestion, isPureAck, latestAnswerable, NO_TAPBACK, sameMessage, tapbackIntent } from "./tapback.ts";
 import { asksForVoice, isAudio, SPOKEN_INSTRUCTION, splitSpoken } from "./voice.ts";
@@ -16,6 +16,8 @@ import { alertText, ASK_TEXT, emailAlert, LOCK_PROMPT, MISS_PROMPT, screenOffTex
 export interface IncomingMessage {
   id: string;
   sender?: { id: string; service?: string };
+  /** Relay F54: the conversation a spoken turn came from (set by call-turns.ts only). */
+  call?: string;
   direction: "inbound" | "outbound";
   timestamp: Date;
   content: any;
@@ -46,7 +48,7 @@ export interface HandlerDependencies {
   chatFrom?: string[];
   /** hold: how this text relates to the guard's held action (heldLineRelation). */
   admit: (sender: string, body: string, opts?: { hold?: HoldRelation }) => { prompt: string } | { reply: string };
-  ask: (sender: string, prompt: string, context: { thread: string; messageId: string; replyTo?: string; onInterim?: () => void; onEvent?: (e: AgentEvent) => void; onLine?: (line: string) => void; signal?: AbortSignal; /** Tex F22: the session hands back a writer for mid-turn texts, then undefined when it closes. */ steer?: (write: ((text: string) => boolean) | undefined) => void }) => Promise<{ text: string; cancelled?: boolean; failure?: string; error?: string; /** Tex F22 ISC-329: the second-look line for a held send to someone else. */ secondLook?: string; /** Tex F22 ISC-343: codes the turn read from mail; what is logged or recorded of this turn has them masked. */ seenCodes?: readonly string[] }>;
+  ask: (sender: string, prompt: string, context: { thread: string; messageId: string; replyTo?: string; /** Relay F54 ISC-1372 */ lane?: "app"; call?: string; onInterim?: () => void; onEvent?: (e: AgentEvent) => void; onLine?: (line: string) => void; signal?: AbortSignal; /** Tex F22: the session hands back a writer for mid-turn texts, then undefined when it closes. */ steer?: (write: ((text: string) => boolean) | undefined) => void }) => Promise<{ text: string; cancelled?: boolean; failure?: string; error?: string; /** Tex F22 ISC-329: the second-look line for a held send to someone else. */ secondLook?: string; /** Tex F22 ISC-343: codes the turn read from mail; what is logged or recorded of this turn has them masked. */ seenCodes?: readonly string[] }>;
   /** Relay ISA F12: a text that asks for herdr is also mirrored live into a herdr workspace on the Mac. */
   herdr?: { route: (text: string) => { herdr: boolean; prompt: string }; open: (thread: string, prompt: string) => Promise<HerdrRun> };
   /** Visible receipt (👀 reaction + read receipt) the moment a principal text arrives; resolves to an undo. */
@@ -55,7 +57,10 @@ export interface HandlerDependencies {
   react?: (message: IncomingMessage, emoji: string) => Promise<unknown>;
   sendVoice?: (text: string) => Promise<{ id: string; timestamp?: Date } | undefined>;
   /** Progress cadence override (tests). */
-  progress?: { firstAfterMs?: number; everyMs?: number; max?: number };
+  progress?: { firstAfterMs?: number; everyMs?: number; max?: number; writeTimeoutMs?: number };
+  /** Relay F8 ISC-1387: writes the status line for a running turn from his request and the live work. Absent, a status
+   *  is the plain fallback phrase. */
+  statusLine?: StatusWriter;
   /** `who` is the sender resolved to a person (Relay ISC-423, ISC-426); the persona sees the name, never the handle. */
   chat?: (sender: string, history: string, body: string, who: Speaker) => Promise<{ text: string }>;
   attachment: (sender: string, content: any) => Promise<{ prompt: string; voice?: boolean }>;
@@ -193,6 +198,18 @@ export async function fileHeadsUpMiss(text: string, opts: { env?: Record<string,
 
 /** The sender service of a request {{PRINCIPAL_NAME}} spoke on a phone call (Relay F29). */
 export const CALL_SERVICE = "tex-call";
+/** Relay F54 (ISC-1369, ISC-1372): a turn spoken through the {{DA_NAME}} app. Set only by the bridge from the Worker's own talk
+ *  session (call-turns.ts), never from a Linq event, so a text can never carry it. */
+export const APP_CALL_SERVICE = "tex-app";
+/** A turn spoken on a call or through the app: its own lane, never the text line's (Relay F54 ISC-1370, ISC-1371). */
+/** The words of a spoken turn without the bridge's call prefix (call-turns.ts CALL_PREFIX). */
+export function unspoken(text: unknown): string {
+  return typeof text === "string" ? text.replace(/^\[Spoken on a phone call with {{DA_NAME}}\]\s*/, "") : "";
+}
+export function isSpokenTurn(message: IncomingMessage): boolean {
+  const s = message.sender?.service;
+  return s === CALL_SERVICE || s === APP_CALL_SERVICE;
+}
 
 /** An allowlisted number is the principal only over iMessage, or on a call the bridge itself marked. Every other
  *  service is refused before the agent sees the text: SMS and RCS, and equally a missing or unrecognized marker,
@@ -203,7 +220,7 @@ export function principalTier(message: IncomingMessage, allowFrom: string[]): bo
   const service = message.sender.service;
   // CALL_SERVICE is set only by the bridge, for a request spoken on a call the Worker admitted after the passphrase
   // (Relay F29); the Linq mapping drops any service it does not know, so a text can never carry it.
-  return service === "iMessage" || service === CALL_SERVICE;
+  return service === "iMessage" || service === CALL_SERVICE || service === APP_CALL_SERVICE;
 }
 
 /** Terminal escape sequences, plus the colour fragments left when iMessage drops the ESC byte ("[38;2;59;130;246m",
@@ -231,7 +248,7 @@ export function withOutboundRedaction(d: HandlerDependencies): HandlerDependenci
  *  "early": he sent the text while the turn that asked was still running, before the question existed, so it neither
  *  approves nor cancels. "other": anything else (a newer alert, a reply to another message), which cancels the hold,
  *  so an old action is never re-attached to an unrelated reply and approved there. */
-export type HoldRelation = "answer" | "early" | "other";
+export type HoldRelation = "answer" | "early" | "other" | "voice";
 export function heldLineRelation(messages: ConversationMessage[], held: string | undefined, sentAt: Date, replyTo?: string): HoldRelation {
   if (!held) return "other";
   // The voice note that follows a reply in voice mode is the same answer spoken, so it never hides the question.
@@ -456,17 +473,21 @@ async function handleTurn(space: MessageSpace, message: IncomingMessage, deps: H
   d.sweep?.();
   // "stop" cancels the running task now instead of waiting behind it (ISC-80).
   const running = tasks.get(key);
-  if (principalDirect && running && isStopCommand(textOf(message.content))) {
+  // Relay F54 ISC-1376: a spoken "stop" stops the task like a typed one; the call prefix never hides it.
+  if (principalDirect && running && isStopCommand(unspoken(textOf(message.content)))) {
     try { await stopTask(space, message, d, running); } finally { d.sweep?.(); await release(); }
     return;
   }
   // Relay F46: a locked line takes only the passphrase; an open one screens every principal text before it can steer or queue.
-  if (principalDirect && d.lock && await lockGate(space, message, d)) { d.sweep?.(); await release(); return; }
+  // Relay F54 ISC-1370: a spoken turn has its own door's proof and never touches the text line's lock.
+  const spoken = isSpokenTurn(message);
+  if (principalDirect && !spoken && d.lock && await lockGate(space, message, d)) { d.sweep?.(); await release(); return; }
   // Tex F22 steering: a principal text that arrives while a task runs joins that task at its next tool boundary,
   // after the same admission and service checks as any text. Tapbacks, attachments, acks, held-action answers and
   // anything the countersign check catches never steer; they take the queue below.
   let claimed = false;
-  const steerBody = principalDirect && running?.steer ? steerableText(message, d, sender) : undefined;
+  // Relay F54 ISC-1371: a spoken turn never steers a task a text started; it takes the queue.
+  const steerBody = principalDirect && !spoken && running?.steer ? steerableText(message, d, sender) : undefined;
   if (steerBody !== undefined) {
     const steered = await steerTask(space, message, d, key, running!, steerBody);
     if (steered.done) { d.sweep?.(); await release(); return; }
@@ -483,7 +504,7 @@ async function handleTurn(space: MessageSpace, message: IncomingMessage, deps: H
 const active = new Map<string, Promise<void>>();
 /** The task running on a thread: its stop switch, the writer that steers it while it can take a text (F22), and how
  *  it ended, which a text steered into it reports as its own outcome. */
-interface TaskSlot { controller: AbortController; steer?: (text: string) => boolean; replied?: boolean; cancelled?: boolean; failure?: string }
+interface TaskSlot { controller: AbortController; steer?: (text: string) => boolean; /** ISC-1388: a steered text joins the request the status writer sees. */ noteRequest?: (text: string) => void; replied?: boolean; cancelled?: boolean; failure?: string }
 const tasks = new Map<string, TaskSlot>();
 
 /** The recent thread lines the screen reads as context (Relay F46). */
@@ -602,6 +623,7 @@ async function steerTask(space: MessageSpace, message: IncomingMessage, d: Handl
   const outer = message.content;
   const replyTo = outer?.type === "reply" && outer.target?.space?.id === space.id && typeof outer.target.id === "string" ? outer.target.id : undefined;
   if (!(slot.steer?.(gate.prompt + STEER_NOTE) ?? false)) { d.log("steer_missed"); return { done: false, claimed: true }; }
+  slot.noteRequest?.(body);
   d.store.record(sender, space.id, { id: message.id, timestamp: message.timestamp.toISOString(), direction: "inbound", text: body, source: "principal", replyTo });
   d.store.prune(sender, space.id);
   d.store.finishReply(sender, space.id, message.id);
@@ -737,14 +759,16 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
       }
     }
   }
-  const nudged = d.nudge?.(sender, space.id, content, replyTo);
+  // Relay F54 ISC-1375: a spoken turn never sets off the bridge's own shortcuts; only the guarded session acts on it.
+  const spokenTurn = isSpokenTurn(message);
+  const nudged = spokenTurn ? undefined : d.nudge?.(sender, space.id, content, replyTo);
   if (nudged?.handled) {
     d.log("nudge", nudged.log);
     if (content?.type !== "reaction") d.store.record(sender, space.id, { id: message.id, timestamp: message.timestamp.toISOString(), direction: "inbound", text: body, source: "principal", replyTo });
     d.store.finishReply(sender, space.id, message.id);
     return;
   }
-  const workflow = content?.type === "reaction" && d.workflowTapback ? d.workflowTapback(sender, space.id, content) : undefined;
+  const workflow = content?.type === "reaction" && !spokenTurn && d.workflowTapback ? d.workflowTapback(sender, space.id, content) : undefined;
   if (workflow?.handled) { d.log("workflow_tapback", workflow.log); if (workflow.reply) await send(workflow.reply, false, "status"); d.store.finishReply(sender, space.id, message.id); return; }
   if (content?.type === "reaction") {
     const latest = latestAnswerable(d.store.messages(sender, space.id));
@@ -782,11 +806,15 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
   }
   if (typeof body !== "string" || !body.trim()) { d.log("drop_non_text", { contentType: content?.type }); return; }
   d.log("inbound", { sender, chars: body.length, attachment: content?.type === "attachment", ring: 0 });
-  const gate = d.admit(sender, body, { hold: heldLineRelation(d.store.messages(sender, space.id), d.heldAction?.(sender), message.timestamp, replyTo) });
+  // Relay F54 ISC-1369: a turn spoken through the app never answers a held action; only the card on the phone does.
+  const hold: HoldRelation = message.sender?.service === APP_CALL_SERVICE ? "voice" : heldLineRelation(d.store.messages(sender, space.id), d.heldAction?.(sender), message.timestamp, replyTo);
+  const gate = d.admit(sender, body, { hold });
   // Admission consumes authentication phrases. Never persist raw input before it.
   if ("reply" in gate) { await send(gate.reply); d.store.finishReply(sender, space.id, message.id); d.log("replied", { sender, ring: 0, chars: gate.reply.length, gated: true }); return; }
+  // A text that ended an open confirm without a yes: say so before answering it, never drop the hold silently (public discussion #2670).
+  if (gate.notice) { await send(gate.notice, false, "status"); d.log("confirm_notice", { sender, chars: gate.notice.length }); }
   // Work ISA F6/F4: "put this on the board: ..." and replies to board notices, from the principal's own thread only.
-  if (principal && d.workCard && (content?.type === "text" || content?.type === "markdown") && gate.prompt === body) {
+  if (principal && !spokenTurn && d.workCard && (content?.type === "text" || content?.type === "markdown") && gate.prompt === body) {
     let card: { reply: string } | null = null;
     try { card = await d.workCard(sender, space.id, body, { swipeReply: !!replyTo }); } catch (e) { d.log("work_card_failed", { error: String(e).slice(0, 160) }); }
     if (card) {
@@ -819,14 +847,24 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
   await d.typing("start").catch(() => {});
   // iMessage drops the typing bubble after about a minute, so it is refreshed while the task runs.
   const typingRefresh = setInterval(() => { void d.typing("start").catch(() => {}); }, 50_000);
+  // Relay F8 ISC-1387: the status is written for this turn from the recorded request (never an authentication phrase)
+  // and the live work; ISC-1391: the log says whether each one was written or the fallback, and why.
   const progress = new ProgressReporter({
     ...d.progress,
-    send: (text) => { d.log("progress_sent", { n: progress.count }); void send(text, false, "status").catch(() => d.log("progress_send_failed")); },
+    request: historyText,
+    scrub: redactSecrets,
+    ...(d.statusLine ? { write: d.statusLine } : {}),
+    send: (text, meta) => {
+      d.log("progress_sent", { n: progress.count, written: meta.written, ...(meta.reason ? { reason: meta.reason } : {}) });
+      return send(text, false, "status").catch(() => d.log("progress_send_failed"));
+    },
   }).start();
   const controller = new AbortController();
-  const slot: TaskSlot = { controller };
+  const slot: TaskSlot = { controller, noteRequest: (text) => progress.addRequest(text) };
   tasks.set(key, slot);
-  const route = content?.type !== "reaction" && d.herdr ? d.herdr.route(gate.prompt) : undefined;
+  const route = content?.type !== "reaction" && !spokenTurn && d.herdr ? d.herdr.route(gate.prompt) : undefined;
+  // Relay F54 ISC-1372: an app turn's session runs in the app lane, so the guard holds for the card on the phone.
+  const appLane = message.sender?.service === APP_CALL_SERVICE && typeof message.call === "string" ? { lane: "app" as const, call: message.call } : {};
   let mirror: HerdrRun | undefined;
   if (route?.herdr) {
     gate.prompt = route.prompt;
@@ -842,8 +880,10 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
       onEvent: (e) => progress.note(e), signal: controller.signal,
       steer: (write) => { slot.steer = write; },
       ...(mirror?.ok ? { onLine: (l: string) => mirror!.line(l) } : {}),
+      ...appLane,
     });
-    progress.stop();
+    // ISC-1390: a status still being written is dropped, and one already on its way lands before the answer.
+    await progress.stop();
     seenCodes = r.seenCodes ?? [];
     if (r.failure) { slot.failure = r.failure; d.log("ask_failed", { failure: r.failure, reason: String(r.error ?? "").slice(0, 160) }); }
     if (r.cancelled) slot.cancelled = true;
@@ -852,7 +892,8 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
     const split = splitSpoken(r.text);
     const body = mirror ? `${split.text}\n\n${mirror.note}` : split.text;
     // The model writes the question; the bridge names what a yes would actually release (Relay F20 ISC-258).
-    const held = d.heldAction?.(sender);
+    // Relay F54 ISC-1369: a reply spoken in the app never carries a yes-to-approve line; approval is the phone's card.
+    const held = message.sender?.service === APP_CALL_SERVICE ? undefined : d.heldAction?.(sender);
     // Tex F22 ISC-329: the second look sits just above the question, which stays last so a 👍 still reads as its answer.
     const look = held && r.secondLook ? `${r.secondLook.replace(/\s+/g, " ").trim().slice(0, 240)}\n` : "";
     const shown = held ? `${body}\n\n${look}${heldActionLine(held)}` : body;
@@ -869,8 +910,8 @@ async function processMessage(space: MessageSpace, message: IncomingMessage, d: 
       } catch { d.log("voice_reply_failed"); }
     }
   } finally {
-    progress.stop(); clearInterval(typingRefresh); mirror?.finish();
-    slot.steer = undefined;
+    void progress.stop(); clearInterval(typingRefresh); mirror?.finish();
+    slot.steer = undefined; slot.noteRequest = undefined;
     if (tasks.get(key) === slot) tasks.delete(key);
     await d.typing("stop").catch(() => {});
   }

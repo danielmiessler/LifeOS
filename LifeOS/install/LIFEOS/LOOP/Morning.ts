@@ -28,14 +28,15 @@ export function morningText(i: MorningInput): { text: string; moved: number; unc
   if (moved.length) parts.push(`Moved since yesterday: ${list(moved.slice(0, 3))}${moved.length > 3 ? ` and ${moved.length - 3} more` : ""}.`);
   if (unchanged) parts.push(`${unchanged} move${unchanged === 1 ? "" : "s"} I checked did not move ${unchanged === 1 ? "its" : "their"} goal${unchanged === 1 ? "" : "s"}.`);
   if (!moved.length && !unchanged) parts.push("Nothing was due to be re-measured since yesterday.");
-  const broken: string[] = []; let brokenCount = 0;
+  const broken: string[] = []; let brokenCount = 0, seen = 0;
   for (const lane of i.lanes.lanes) {
     const failed = lane.workflows.filter((w) => w.status === "failed").length, never = lane.workflows.filter((w) => !w.status).length;
     if (failed) broken.push(`${failed} ${LANE_WORDS[lane.id]} job${failed === 1 ? "" : "s"} failed`);
     if (never) broken.push(`${never} ${LANE_WORDS[lane.id]} job${never === 1 ? " has" : "s have"} never run`);
-    brokenCount += failed + never;
+    brokenCount += failed + never; seen += lane.workflows.length;
   }
-  parts.push(broken.length ? `${list(broken).replace(/^./, (c) => c.toUpperCase())}.` : "Every lane ran.");
+  // A report with no lane jobs in it proves nothing ran, so it never reads as "Every lane ran" (public issue #3297).
+  parts.push(broken.length ? `${list(broken).replace(/^./, (c) => c.toUpperCase())}.` : seen ? "Every lane ran." : "No lane job could be read, so I cannot say the lanes ran.");
   return { text: parts.join(" "), moved: moved.length, unchanged, broken: brokenCount };
 }
 

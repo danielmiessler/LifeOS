@@ -814,6 +814,16 @@ const AGENT_TAIL_BYTES = 256 * 1024;
  * named teammate sitting idle). Anything else, an unreadable record included, reads as still
  * working. Pure.
  */
+/** True when an assistant message's tool calls approve the agent's own shutdown. Pure. */
+export function approvedShutdown(content: unknown): boolean {
+  if (!Array.isArray(content)) return false;
+  return content.some((p: any) => {
+    if (p?.type !== 'tool_use') return false;
+    const text = typeof p.input === 'string' ? p.input : JSON.stringify(p.input ?? '');
+    return /shutdown_response/.test(text) && /\bapprove\b\W{0,4}true\b/.test(text);
+  });
+}
+
 export function agentIsIdle(meta: { finished?: unknown } | null, metaMtimeMs: number, transcriptMtimeMs: number, transcriptTail: string): boolean {
   if (meta?.finished === true && transcriptMtimeMs <= metaMtimeMs + 2000) return true;
   const lines = transcriptTail.split('\n');
@@ -823,6 +833,9 @@ export function agentIsIdle(meta: { finished?: unknown } | null, metaMtimeMs: nu
     if (row?.type === 'user') return false;
     if (row?.type === 'assistant') {
       const stop = row.message?.stop_reason;
+      // A teammate's last act is approving its own shutdown: the harness ends it right after that
+      // call, so no tool result ever follows and the record would read as working forever.
+      if (stop === 'tool_use' && approvedShutdown(row.message?.content)) return true;
       return typeof stop === 'string' && stop !== 'tool_use' && stop !== 'pause_turn';
     }
   }

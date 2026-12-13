@@ -31,10 +31,11 @@ import { existsSync, readFileSync, writeFileSync, renameSync, readdirSync, statS
 import { homedir } from "node:os";
 import { pricingFor, currentModel, type Pricing } from "../../TOOLS/models"
 import { invariant } from "../../TOOLS/Invariant"
+import { claudeDirFor } from "../../TOOLS/Paths"
 
 const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
-const LIFEOS_DIR = join(HOME, ".claude", "LIFEOS")
-const PROJECTS_DIR = join(HOME, ".claude", "projects")
+const LIFEOS_DIR = join(claudeDirFor(process.env, HOME), "LIFEOS")
+const PROJECTS_DIR = join(claudeDirFor(process.env, HOME), "projects")
 const OUTPUT_FILE = join(LIFEOS_DIR, "MEMORY", "OBSERVABILITY", "session-costs.jsonl")
 const STATE_FILE = join(LIFEOS_DIR, "PULSE", "Performance", "aggregator-state.json")
 

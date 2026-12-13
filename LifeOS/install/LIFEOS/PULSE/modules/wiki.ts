@@ -35,6 +35,8 @@ import {
 import MiniSearch from "minisearch"
 import { homedir } from "node:os";
 import { invariant } from "../../TOOLS/Invariant.ts"
+import { claudeDirFor } from "../../TOOLS/Paths.ts"
+import { disabledSkills } from "../../TOOLS/SkillOverrides.ts"
 import { isLoopbackPeer } from "../lib/host-guard.ts"
 import { callerRefusedResponse, moduleCallerRefusal } from "../lib/module-caller.ts"
 import { isObservedRequest } from "../lib/observer-project.ts"
@@ -43,13 +45,16 @@ import { isPublicDoc, isPublicHookCommand, isPublicHookFile, isPublicSkillDir, p
 // Path Construction
 
 const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
-const LIFEOS_DIR = join(HOME, ".claude", "LIFEOS")
+// The install root (CLAUDE_PLUGIN_ROOT, CLAUDE_CONFIG_DIR or LIFEOS_SKILLS_DIR), $HOME/.claude on a default install (public PR #3156, @photomohsen).
+// Resolved against the HOME read above, not os.homedir(), which Bun fixes at process start.
+const CLAUDE_DIR = claudeDirFor(process.env, HOME)
+const LIFEOS_DIR = join(CLAUDE_DIR, "LIFEOS")
 const DOCUMENTATION_DIR = join(LIFEOS_DIR, "DOCUMENTATION")
 const KNOWLEDGE_DIR = join(LIFEOS_DIR, "MEMORY", "KNOWLEDGE")
 const ALGORITHM_DIR = join(LIFEOS_DIR, "ALGORITHM")
-const SKILLS_DIR = join(HOME, ".claude", "skills")
-const HOOKS_DIR = join(HOME, ".claude", "hooks")
-const SETTINGS_PATH = join(HOME, ".claude", "settings.json")
+const SKILLS_DIR = join(CLAUDE_DIR, "skills")
+const HOOKS_DIR = join(CLAUDE_DIR, "hooks")
+const SETTINGS_PATH = join(CLAUDE_DIR, "settings.json")
 const WORKERS_DIR = join(LIFEOS_DIR, "USER", "CUSTOMIZATIONS", "WORKFLOWS", "Workers")
 
 const SYSTEM_PROMPT_PATH = join(LIFEOS_DIR, "CONSTITUTION.md")
@@ -1473,6 +1478,8 @@ interface SkillMeta {
   description: string
   effort: string
   hasIntents: boolean
+  /** False when Claude Code's skillOverrides turns the skill off. Set per request, never cached with the list. */
+  enabled?: boolean
   lastModified: string
 }
 
@@ -1497,7 +1504,9 @@ function handleSkillsList(observed = false): Response {
   if (!existsSync(SKILLS_DIR)) return Response.json({ skills: [], total: 0 })
   const sig = skillsListSignature()
   if (skillsListCache?.sig !== sig) skillsListCache = { sig, skills: readSkillsList() }
-  const skills = observed ? publicSkills(skillsListCache.skills) : skillsListCache.skills
+  const off = disabledSkills(CLAUDE_DIR)
+  const listed = skillsListCache.skills.map((s) => ({ ...s, enabled: !off.has(s.dir) }))
+  const skills = observed ? publicSkills(listed) : listed
   const answer = { skills, total: skills.length }
   return Response.json(observed ? withRowsWithheld(answer, [rowsEntry("skills", skillsListCache.skills.length - skills.length)]) : answer)
 }
@@ -1538,8 +1547,22 @@ function readSkillsList(): SkillMeta[] {
   return skills
 }
 
+/**
+ * The SKILL.md a skill route names. The list answers each skill by its frontmatter name and its folder (`dir`); a skill
+ * whose folder differs from its name (every private _ALLCAPS skill) is opened by either. A folder wins over a name.
+ */
+function skillMdFor(name: string): string | null {
+  const byFolder = containedPath(SKILLS_DIR, name, "SKILL.md")
+  if (byFolder && existsSync(byFolder)) return byFolder
+  if (!existsSync(SKILLS_DIR)) return null
+  const sig = skillsListSignature()
+  if (skillsListCache?.sig !== sig) skillsListCache = { sig, skills: readSkillsList() }
+  const hit = skillsListCache.skills.find((s) => s.name === name)
+  return hit ? containedPath(SKILLS_DIR, hit.dir, "SKILL.md") : null
+}
+
 function handleSkillDetail(name: string, observed = false): Response {
-  const skillMd = containedPath(SKILLS_DIR, name, "SKILL.md")
+  const skillMd = skillMdFor(name)
   if (!skillMd || !existsSync(skillMd) || (observed && !isPublicSkillDir(basename(dirname(skillMd))))) {
     return Response.json({ error: "Skill not found" }, { status: 404 })
   }
@@ -1550,6 +1573,7 @@ function handleSkillDetail(name: string, observed = false): Response {
 
   return Response.json({
     name: String(fm.title || fm.name || name),
+    dir: basename(dirname(skillMd)),
     description: observed ? publicSkillDescription(String(fm.description || "")) : String(fm.description || ""),
     effort: String(fm.effort || "standard"),
     content,
@@ -1560,7 +1584,7 @@ function handleSkillDetail(name: string, observed = false): Response {
 }
 
 async function handleSkillUpdate(name: string, req: Request): Promise<Response> {
-  const skillMd = containedPath(SKILLS_DIR, name, "SKILL.md")
+  const skillMd = skillMdFor(name)
   if (!skillMd || !existsSync(skillMd)) {
     return Response.json({ error: "Skill not found" }, { status: 404 })
   }

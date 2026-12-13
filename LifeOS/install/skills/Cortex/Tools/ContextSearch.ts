@@ -12,9 +12,10 @@ import { textRequest } from "../../../LIFEOS/TOOLS/DeliveredContext";
 import { classifyTranscript, isCompaction } from "../../../LIFEOS/RELAY/bridge/transcriptClass.ts";
 import { isWithin } from "../../../hooks/lib/portable-path";
 import { redactSecretValues } from "../../../hooks/lib/egress-shapes";
+import { claudeDirFor } from "../../../LIFEOS/TOOLS/Paths";
 
 const HOME = homedir();
-const LIFEOS_DIR = join(HOME, ".claude");
+const LIFEOS_DIR = claudeDirFor(process.env, HOME);
 const STATE_DIR = join(LIFEOS_DIR, "LIFEOS", "MEMORY", "STATE");
 const WORK_DIR = join(LIFEOS_DIR, "LIFEOS", "MEMORY", "WORK");
 // Claude Code writes one transcript dir per working directory under
@@ -270,6 +271,7 @@ function tokenize(text: string): string[] {
   // ("accessibilità" → "accessibilit") for every diacritic language
   // (public issue #1755, @xmasyx).
   return text
+    .normalize("NFC") // decomposed text would split at the combining mark (public discussion #3107)
     .toLowerCase()
     .split(/[^\p{L}\p{N}]+/u)
     .filter((t) => t.length > 0 && !STOPWORDS.has(t));

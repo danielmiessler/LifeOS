@@ -2,7 +2,7 @@
 /**
  * CorrectionReadback — the consumption leg for captured corrections.
  *
- * @version 1.0.0.5
+ * @version 1.0.0.6
  *
  * Replay captured correction lessons so later turns can avoid repeating the same mistake.
  *
@@ -29,6 +29,12 @@ const CACHE_FILE = pathResolve(CLAUDE_ROOT, "LIFEOS/MEMORY/STATE/correction-read
 export const DEFAULT_DAYS = 30;
 export const DEFAULT_MAX_LINES = 10;
 export const DEFAULT_MAX_CHARS = 900;
+/** Lines allowed to open with the same words, so one kind of correction cannot fill the block (public issue #3282). */
+export const MAX_PER_PREFIX = 2;
+/** Words in the opening that count as one kind of correction. */
+const PREFIX_WORDS = 2;
+/** FailureCapture builds a description slug from the first eight words of the correction (fallbackDescription), so a slug this long was cut short. */
+export const SLUG_WORD_CAP = 8;
 
 export interface CorrectionEntry {
   date: string;        // YYYY-MM-DD
@@ -78,6 +84,7 @@ export function collectCorrections(
 
   const cutoff = now.getTime() - days * 86400000;
   const seen = new Set<string>();
+  const perPrefix = new Map<string, number>();
   const out: CorrectionEntry[] = [];
 
   for (const month of recentMonthDirs(now)) {
@@ -102,8 +109,12 @@ export function collectCorrections(
       if (!slug) continue;
       const description = slug.replace(/-/g, " ").trim();
       if (!description || seen.has(description)) continue;
+      const prefix = description.toLowerCase().split(/\s+/).slice(0, PREFIX_WORDS).join(" ");
+      if ((perPrefix.get(prefix) ?? 0) >= MAX_PER_PREFIX) continue;
       seen.add(description);
-      out.push({ date, description, dirName });
+      perPrefix.set(prefix, (perPrefix.get(prefix) ?? 0) + 1);
+      // A slug at the capture's word cap ends wherever the cap fell, often mid-sentence; the ellipsis says so.
+      out.push({ date, description: description.split(/\s+/).length >= SLUG_WORD_CAP ? `${description}…` : description, dirName });
       if (out.length >= maxLines) return out;
     }
   }

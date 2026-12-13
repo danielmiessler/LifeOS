@@ -35,7 +35,7 @@ The interview asks for:
   library or use a custom voice if you have one trained.
 - **Personality traits** — twelve sliders (enthusiasm, warmth, precision,
   etc.) that shape how the DA writes and speaks.
-- **Catchphrase** — the phrase the DA says at session start.
+- **Catchphrase** — the line shown under the DA's name in the startup banner.
 
 Output lands in `<your-da-name>/`:
 

@@ -30,6 +30,7 @@ import { cloudSecretCheck, type CloudCheckOptions } from "../cloud/secret-check.
 import { DEFINITION_SUFFIX, definitionsDir, ledgerPath, NAME_RE, pathForName, renameAliasPath } from "./paths.ts";
 import { emitToVigil, type VigilEvent } from "./vigil-emit.ts";
 import { definitionResolver, resolveActions } from "./runner.ts";
+import { compileSchema } from "./v1.ts";
 import { renderTemplate, type TemplateKind } from "./templates.ts";
 
 /* ── Confinement ────────────────────────────────────────────────────────── */
@@ -178,6 +179,7 @@ export async function checkText(text: string, source: string, home: string = def
     }
   }
   issues.push(...quotedScriptArgs(def));
+  issues.push(...timeTriggerInput(def));
   if (issues.length === 0) issues.push(...workflowCycles(def, definitionResolver(home)));
   const warnings = [...verdict.warnings];
   // ISC-33 (cloud half): a cloud workflow's declared secret names must be on its runner Worker. Names only.
@@ -207,6 +209,20 @@ export function quotedScriptArgs(def: DefinitionV2): { path: string; code: strin
     }
   }
   return out;
+}
+
+/**
+ * A time trigger (schedule, interval, once) starts a run with no input, so the runner checks `{}` against the
+ * workflow's input schema. A schema that requires a field refuses every such run at fire time ("refused: input"),
+ * so it is refused here, with the runner's own validator, where `validate` and `schedule` can say so.
+ */
+export function timeTriggerInput(def: DefinitionV2): Issue[] {
+  if (def.input === undefined) return [];
+  const timed = def.triggers.filter(t => (t.type === "schedule" || t.type === "interval" || t.type === "once") && t.enabled !== false);
+  if (!timed.length) return [];
+  const check = compileSchema(def.input)({});
+  if (check.valid) return [];
+  return [{ path: "input", code: "time-trigger-input", message: `A ${timed[0]!.type} trigger starts ${def.name} with no input, but its input schema refuses {} (${check.errors?.join("; ") ?? "invalid"}), so every scheduled run would be refused. Give the required fields defaults, drop them from required, or start from \`workflow new <name> --template scheduled\`.` }];
 }
 
 /**

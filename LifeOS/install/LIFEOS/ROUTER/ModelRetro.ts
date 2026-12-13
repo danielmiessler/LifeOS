@@ -28,6 +28,7 @@ import { detectExplicitCorrection, frustrationRead, normalize, NEGATIVE_SIGNAL, 
 import { readAll } from "../TOOLS/TurnOutcomes";
 import { rolloutRoots as codexRolloutRoots } from "../TOOLS/CodexUsage";
 import { CROSS_VENDOR, WORK_LADDER } from "../TOOLS/models";
+import { AGENT_MODEL_MOVES, hasMoved, modelOn } from "../TOOLS/lib/AgentModelMoves";
 import { getClaudeDir } from "../TOOLS/Paths";
 import { typedPrompt } from "../ERRATA/Exchanges";
 
@@ -78,6 +79,8 @@ const WORKER_DISPATCH = /\bWorker\.ts\s+(luna|terra|sol|astra|neon|carbon|argon)
 /** Agent types that ran their work in a codex child; Terra and Luna stay for the same reason. */
 const CODEX_TYPES = new Set(["Astra", "Sol", "Terra", "Luna", "Pentest", "CodexResearcher", "Gemini", "Grok", "GeminiResearcher"]);
 
+/** What a rollout's model reads when its file names none. */
+const NO_MODEL = "?";
 export interface Rollout { start: number; model: string; tokens: number }
 
 /** Every session transcript under a projects dir, newest first; sidechain projects and stub files are skipped. */
@@ -122,7 +125,7 @@ export function readRollouts(roots: string[]): Rollout[] {
       if (!e.startsWith("rollout-") || !e.endsWith(".jsonl")) continue;
       const txt = readFileSync(p, "utf8");
       const ts = txt.slice(0, 2000).match(/"timestamp":"([^"]+)"/)?.[1];
-      const model = txt.match(/"model":"([^"]+)"/)?.[1] ?? "?";
+      const model = txt.match(/"model":"([^"]+)"/)?.[1] ?? NO_MODEL;
       const idx = txt.lastIndexOf('"total_token_usage"');
       const tokens = idx >= 0 ? Number(txt.slice(idx).match(/"total_tokens":(\d+)/)?.[1] ?? 0) : 0;
       rolls.push({ start: ts ? Date.parse(ts) : st.mtimeMs, model, tokens });
@@ -132,11 +135,15 @@ export function readRollouts(roots: string[]): Rollout[] {
   return rolls;
 }
 
+/** The registry model an agent's slot names today: the agent's subagent type with a lower-cased first letter. */
+const registryModel = (agent: string): string | null => CROSS_VENDOR[agent[0]!.toLowerCase() + agent.slice(1)] ?? null;
 const modelAgents = new Map<string, Set<string>>();
 for (const agent of new Set([...Object.values(WORK_LADDER).flat(), ...CODEX_TYPES])) {
-  const model = CROSS_VENDOR[agent[0].toLowerCase() + agent.slice(1)];
+  const model = registryModel(agent);
   if (model) modelAgents.set(model, (modelAgents.get(model) ?? new Set<string>()).add(agent));
 }
+// A slot that moved still owns the rollouts of the model it held before, so a turn from before the move reads as it ran (Router R468).
+for (const move of AGENT_MODEL_MOVES) modelAgents.set(move.model, (modelAgents.get(move.model) ?? new Set<string>()).add(move.agent));
 /**
  * Lane words a model id carries, so a rollout from before a registry bump (an older `-sol` id after the sol lane moved on) still finds its lane.
  * Derived from the registry: a lane has a word when its own CROSS_VENDOR id ends in `-<lane>`.
@@ -269,13 +276,28 @@ export function creditSubagents(turns: Turn[], subDir: string): void {
   }
 }
 
-/** Credit each codex rollout to the latest-starting turn that dispatched a matching agent and whose window holds its start. */
+/** The lane word a model id carries (`-sol`, `-astra`), or null. */
+const laneOf = (model: string): string | null => LANE_WORDS.find(([re]) => re.test(model))?.[1] ?? null;
+/** Whether the agent's slot held this model, or one of its lane, when the turn began (a moved slot is read by date). */
+function ranThen(agent: string, model: string, atMs: number): boolean {
+  const held = modelOn(agent, registryModel(agent), atMs);
+  if (!held) return false;
+  const lane = laneOf(model);
+  return held === model || (lane !== null && lane === laneOf(held));
+}
+
+/**
+ * Credit each codex rollout to the latest-starting turn that dispatched a matching agent and whose window, with five minutes
+ * of slop, holds its start. A rollout that names its model is read as it says; one that names none matches no agent and is
+ * credited to nobody. An agent whose registry slot moved owns a model's rollouts only on turns that began while its slot held
+ * that model or one of its lane (Router R468), so after a move it never takes its old model's rollout from the agent that ran it.
+ */
 export function creditRollouts(turns: Turn[], rollouts: Rollout[]): void {
   for (const roll of rollouts) {
-    const agents = agentsForModel(roll.model);
+    const agents = [...agentsForModel(roll.model)];
     let owner: Turn | null = null;
     for (const t of turns) {
-      if (![...agents].some((a) => t.dispatches.has(a))) continue;
+      if (!agents.some((a) => t.dispatches.has(a) && (!hasMoved(a) || ranThen(a, roll.model, t.startMs)))) continue;
       if (roll.start < t.startMs - SLOP_MS || roll.start > t.endMs + SLOP_MS) continue;
       if (!owner || t.startMs > owner.startMs) owner = t;
     }

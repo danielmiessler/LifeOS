@@ -4,7 +4,7 @@
  * the job loop and the local lane read the state and stop using it at once (ISC-7).
  */
 import { installStatus } from "./manifest";
-import { checkMachine, deriveCapabilities, LOAD_PROBE, parseLoad } from "./probe";
+import { checkMachine, deriveCapabilities, LOAD_PROBE, parseLoad, selfLoad } from "./probe";
 import { loadRoster, loadState, runOn, saveState, transportFor } from "./roster";
 import type { Sink } from "./sink";
 import type { FleetState, Load, MachineState, Transport } from "./types";
@@ -85,7 +85,8 @@ function keepNewerAnswer(now: MachineState, stored: MachineState | undefined): M
 export async function readLoads(o: { transport?: Transport; roster?: string } = {}): Promise<Record<string, Load>> {
   const got = await Promise.all(loadRoster(o.roster).machines.map(async (m) => {
     const r = await runOn(o.transport ?? transportFor(m), m, LOAD_PROBE, 10_000).catch(() => ({ code: 255, out: "", err: "" }));
-    const load = r.code === 0 ? parseLoad(r.out) : undefined;
+    // The desk machine's CPU figure is the shared machine reading's (ISC-1133).
+    const load = r.code === 0 ? (m.self ? selfLoad(parseLoad(r.out)) : parseLoad(r.out)) : undefined;
     return load ? ([m.name, load] as const) : null;
   }));
   return Object.fromEntries(got.filter((x): x is readonly [string, Load] => x !== null));

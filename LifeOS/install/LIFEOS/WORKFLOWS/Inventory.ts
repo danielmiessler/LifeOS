@@ -9,7 +9,7 @@ import { collectPulse } from "./sources/pulse.ts";
 import { collectCloud } from "./sources/cloud.ts";
 import { collectProjects, collectSkills, collectSops } from "./sources/other.ts";
 import { collectV2 } from "./sources/v2.ts";
-import { card } from "./sources/shared.ts";
+import { card, lateSeverity } from "./sources/shared.ts";
 import { workflowStats } from "./sources/stats.ts";
 import { invariant } from "../TOOLS/Invariant.ts";
 import { getClaudeDir } from "../TOOLS/Paths.ts";
@@ -183,10 +183,8 @@ export function buildInventory(opts: Partial<Sources> = {}): Inventory {
     // public issue #2677, @gjaworski86: the Workflows clock is a launchd job by necessity, never an orphan.
     if (r.runtime === "launchd" && !r.declared && r.id !== WORKFLOWS_CLOCK_ID && (r.installed === "loaded" || r.installed === "on-disk"))
       add("orphan", "medium", [r.id], `${r.title} is installed without a declaration.`);
-    if (r.trigger.kind === "schedule" && r.enabled && r.evidence.lastRunAt && r.trigger.periodMinutes) {
-      const periods = (s.now.getTime() - Date.parse(r.evidence.lastRunAt)) / (r.trigger.periodMinutes * 60_000);
-      if (periods > 2 + 15 / r.trigger.periodMinutes) add("late", periods > 6 ? "high" : "medium", [r.id], `${r.title} has not run on time.`);
-    }
+    const late = r.trigger.kind === "schedule" && r.enabled ? lateSeverity(r.trigger.periodMinutes, r.evidence.lastRunAt, s.now) : null;
+    if (late) add("late", late, [r.id], `${r.title} has not run on time.`);
     if (r.enabled && r.evidence.lastStatus === "error") add("failing", "high", [r.id], `${r.title} last reported a failure.`);
   }
   for (const d of drifted) add("drift", "medium", [d.id], `${d.title} is installed from an older definition than the file on disk; recompile its schedule.`);

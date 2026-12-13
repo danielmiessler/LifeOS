@@ -240,3 +240,10 @@
 (deny file-write*
     (regex #"^@HOME@/\.cache/lifeos-gemini-homes/[^/]+/\.gemini/")
 )
+
+;; No run under this profile starts a GUI app. An app's main program registers with launch services, which this profile
+;; does not reach, so it aborts at start and macOS puts a crash dialog on the screen. The exec is refused instead, so
+;; the run sees "Operation not permitted" and nothing starts. Programs inside a framework (the system Python) still
+;; run. Kept last so no rule after it re-opens it; the same line as GUI_APP_EXEC_DENY in Sandbox.ts
+;; (Sandbox.guiapp.test.ts holds the two together).
+(deny process-exec* (require-all (regex #"\.app/Contents/MacOS/") (require-not (regex #"\.framework/"))))

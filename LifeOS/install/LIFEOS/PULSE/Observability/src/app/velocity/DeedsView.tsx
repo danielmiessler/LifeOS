@@ -10,7 +10,7 @@ import { PageShell, PageHeader } from "@/components/ui/chrome";
 import { FeedFailed } from "@/app/today/sections";
 import { fmtDateTime } from "@/lib/time";
 import { DeedsBars, KIND_COLOR } from "./DeedsCharts";
-import { fmt, fmtRange, RangeBar, SampleRow, useRange, ViewSwitch } from "./shared";
+import { commitsCounted, commitsHref, fmt, fmtRange, RangeBar, SampleRow, useRange, ViewSwitch } from "./shared";
 import { own, sampleOf } from "@/lib/samples";
 import { Breakable, Capsule, Columns, HeaderPips, More, Pips, Quietly, Region, RingKey, SegmentBar, TimeRings, VIEW_ACCENT, VelocitySampled, markColor, tint, w0 } from "./velocityMarks";
 
@@ -274,8 +274,11 @@ export default function DeedsView() {
   );
   // A sampled view draws inside the calm-sample scope (data-sampled), and each region says Sample in its header.
   const sampled = !!sampleOf(data);
+  // Only while Deeds is a sample: are the reader's own commits counted, so the setup note can point to Commits (#3306)?
+  const { data: meta } = useApi<{ available?: boolean }>(sampled ? "/api/velocity/meta" : null);
+  const commitsReady = sampled && commitsCounted(meta);
   const shell = (body: React.ReactNode) => (
-    <PageShell><VelocitySampled.Provider value={sampled}><div data-view="deeds" data-range={range} data-sampled={sampled ? "true" : undefined}>{header}<ViewSwitch view="deeds" range={range} /><SampleRow sample={sampleOf(data)} />{body}</div></VelocitySampled.Provider></PageShell>
+    <PageShell><VelocitySampled.Provider value={sampled}><div data-view="deeds" data-range={range} data-sampled={sampled ? "true" : undefined}>{header}<ViewSwitch view="deeds" range={range} /><SampleRow sample={sampleOf(data)} commitsHref={commitsReady ? commitsHref(range) : undefined} />{body}</div></VelocitySampled.Provider></PageShell>
   );
 
   if (failed && !data) return shell(<div className="mt-8"><FeedFailed feed="The deeds counts" still="The other Velocity views read their own numbers and may still load." /></div>);

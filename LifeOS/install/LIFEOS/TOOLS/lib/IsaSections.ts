@@ -9,15 +9,15 @@
  *   isaSections(text)            the ISA's H1-H3 sections, with fences and frontmatter handled once
  *   findSections(sections, kind) the sections whose heading is one of that kind's names
  *
- * The readers that scan sections on their own (IsaLadder.h2Sections, Review.isaSections, parseEvalsText,
+ * IsaLadder's one H2 reader (isaH2Sections) is built on isaSections(). The readers that scan sections on their own (Review.isaSections, parseEvalsText,
  * parseTestStrategyText, isa-utils.extractCriteriaSection, IsaMerge.countCriteria, parseIsaClaimsText,
  * IsaFrontier.countCheckboxLines) keep their own boundary rules for now. IsaSections.test.ts pins what each of them
  * sees on IsaSections.fixture.md, so moving one onto isaSections() is a single change whose boundary difference
  * shows in that test.
  *
  * This module imports nothing. IsaClaims and IsaFrontier copied the criteria regex rather than pull in isa-utils and
- * its hook graph; a leaf module ends the copies without that cost. hooks/lib/isa-utils.ts still holds its own
- * literal of CRITERIA_HEADING_RE, pinned byte-equal to this one by IsaSections.test.ts until it imports it.
+ * its hook graph; a leaf module ends the copies without that cost. hooks/lib/isa-utils.ts imports CRITERIA_HEADING_RE
+ * from here too (public discussion #3087). IsaMerge keeps a literal because git runs it as a standalone merge driver.
  */
 
 type Alias = { level: 2 | 3; pattern: string };

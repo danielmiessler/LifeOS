@@ -14,11 +14,11 @@
  * principal-specific lives here; all paths resolve under the install home.
  */
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { VERSION_SRC } from "../../TOOLS/Version"; // four-level Major.Minor.Feature.Patch; legacy three-level still reads
+import { getClaudeDir } from "../../TOOLS/Paths";
 
-const HOME = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+const HOME = getClaudeDir();
 const LIFEOS_DIR = join(HOME, "LIFEOS");
 const SYSTEMUPDATES = join(LIFEOS_DIR, "MEMORY", "SYSTEMUPDATES");
 const STATE_DIR = join(LIFEOS_DIR, "MEMORY", "STATE");

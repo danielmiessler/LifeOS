@@ -15,7 +15,7 @@
  * and `status` reads them from there. The team is composed per ask by the lead from the ISA: each builder holds
  * named criteria and a prover runs the ISA's evals. Library: lib/TeamRecord.ts. ISA: LIFEOS/AGENTS/ISA.md (maintainer-side; not in the public release).
  *
- * @version 1.1.0.1
+ * @version 1.1.0.2
  */
 import { TeamError, parseMemberSpec, answerDecision, askDecision, brief, endRun, latestRunId, listRuns, openRoom, startRun, viewRun, type TeamOpts } from "./lib/TeamRecord";
 import { NON_CLAUDE_AGENTS, attachArm, cleanRace, listRaces, scoreRace, startRace, viewRace } from "./lib/TeamRace";
@@ -24,7 +24,7 @@ import type { TeamView } from "./lib/TeamTypes";
 export const COMMANDS = ["start", "list", "status", "brief", "room", "ask", "answer", "end", "race", "help"] as const;
 
 interface Parsed { pos: string[]; flags: Map<string, string[]>; bool: Set<string> }
-const BOOLEAN_FLAGS = new Set(["json", "latest", "other", "help"]);
+const BOOLEAN_FLAGS = new Set(["json", "latest", "other", "help", "force"]);
 
 function parse(argv: string[]): Parsed {
   const p: Parsed = { pos: [], flags: new Map(), bool: new Set() };
@@ -193,7 +193,10 @@ export function cli(argv: string[], opts: TeamOpts = {}, env: Record<string, str
           if (p.bool.has("json")) return ok(JSON.stringify(rs, null, 2) + "\n");
           return ok(rs.length ? rs.map((r) => `${r.id}  ${r.scored ? "scored" : "open  "}  ${r.ask.slice(0, 60)}`).join("\n") + "\n" : "no races yet; start one with: Team.ts race start --ask ... --isa <path>\n");
         }
-        if (sub === "clean") return ok(cleanRace(p.pos[1] ?? "", opts).map((w) => `removed ${w}`).join("\n") + "\n");
+        if (sub === "clean") {
+          const c = cleanRace(p.pos[1] ?? "", opts, { force: p.bool.has("force") });
+          return ok([...c.removed.map((w) => `removed ${w}`), ...c.held.map((w) => `held ${w}: it has unsaved work; commit it, or run race clean <id> --force to throw it away`)].join("\n") + "\n");
+        }
         throw new TeamError("usage: race start|attach|score|status|list|clean");
       }
       case "end": {

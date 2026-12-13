@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0.1
+ * @version 1.0.0.2
  * SessionTitle.hook.ts — Claude Code's own session title follows ours.
  *
  * UserPromptSubmit, synchronous. The harness keeps its title in memory and
@@ -15,12 +15,14 @@
  * set the title. Fails open.
  */
 import { readFileSync } from 'node:fs';
-import { getCustomTitle, reconcileHarnessTitle } from './lib/session-identity';
+import { applyHeldRename, getCustomTitle, reconcileHarnessTitle } from './lib/session-identity';
 
 /** The hook's stdout for one input, or null when the harness already agrees. */
 export function run(input: { session_id?: string; session_title?: string }): string | null {
   const sid = input.session_id ?? '';
   if (!sid) return null;
+  // A rename the last turn end decided lands now, the one moment this title can change with it (F17).
+  try { applyHeldRename(sid); } catch (err) { console.error(`[SessionTitle] held rename failed: ${err}`); }
   const harness = input.session_title ?? getCustomTitle(sid);
   const canonical = reconcileHarnessTitle(sid, harness);
   if (!canonical || canonical === harness) return null;

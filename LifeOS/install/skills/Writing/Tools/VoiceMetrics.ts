@@ -9,6 +9,10 @@
  * Everything here is countable on purpose. Whatever needs a reader instead of a
  * counter belongs to the judge, not to this file.
  *
+ * Language: English only. Words count in any script, but every lexicon below (person,
+ * hedges, intensifiers, conjunctions, subordinators, finite verbs, banned patterns) is
+ * English and none is chosen per language. Setup.md § Language says so (public issue #3085).
+ *
  * Usage:
  *   bun VoiceMetrics.ts <file>              # JSON vector for one file
  *   bun VoiceMetrics.ts --text "..."        # JSON vector for inline text

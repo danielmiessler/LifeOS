@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.9.13
+ * @version 1.0.9.14
  * ============================================================================
  * INFERENCE - Unified inference tool with four run levels
  * ============================================================================
@@ -53,7 +53,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync,
 import { join, resolve as resolvePath, win32 as winPath } from "path";
 import { homedir, tmpdir } from "os";
 import { randomUUID } from "crypto";
-import { modelForEffort, pinnedModelForEffort, parseClaudeId, resolveCarrierId, EFFORT_MODEL, UNIFORM_HARNESS_EFFORT, CROSS_VENDOR, STRONGEST, OPENAI_LANE_EFFORT, anthropicApiLane, type EffortLevel, type HarnessEffort } from './models';
+import { modelForEffort, pinnedModelForEffort, parseClaudeId, resolveCarrierId, EFFORT_MODEL, UNIFORM_HARNESS_EFFORT, CROSS_VENDOR, GOOGLE_LANE_LEVEL, OPENAI_LANE_EFFORT, anthropicApiLane, type EffortLevel, type HarnessEffort } from './models';
 import { DEFAULT_MAX_TOKENS, KEY_NAME, emptyUsage, addUsage, loadAnthropicApiKey, postMessages, recordAnthropicUsage, refusalError, textOf } from './AnthropicApi';
 import { recordModelUse } from "./lib/ModelUse";
 import { claudeChildEnv } from "./lib/ClaudeChildEnv";
@@ -71,10 +71,8 @@ import { readFileSync } from "fs";
  * `anthropic` is the claude CLI on the subscription, unchanged. `anthropic-api` (1.9.0, 2026-10-07, HAI-5) is
  * the Anthropic Messages API, pay per token on ANTHROPIC_API_KEY_LIFEOS: low → CURRENT.haiku, medium →
  * CURRENT.sonnet (models.ts anthropicApiLane); high and max fail. It never falls back to the subscription,
- * whatever the config's `fallback` says. `google` (2026-11-15) is the Gemini API on GOOGLE_API_KEY through
- * GeminiSearch.ts's transport with search grounding off: high and max → the registry's strongest Google model
- * (models.ts STRONGEST.google), low and medium → CROSS_VENDOR.gemini. Pay per token, so it never falls back and
- * nothing falls back onto it; it is the third lineage for callers that need answers from separate labs (Council).
+ * whatever the config's `fallback` says. `google` runs on Antigravity through GeminiSearch.ts with search grounding
+ * off: high and max use Carbon, low and medium use Hydrogen. GeminiSearch owns the Google API key fallback.
  * Resolution order:
  * options.vendor / --vendor → LIFEOS_INFERENCE_VENDOR → LIFEOS/USER/CONFIG/inference-vendor.json
  * `default` → anthropic. That file's `fallback` names the vendor tried when the default fails.
@@ -983,16 +981,21 @@ async function claudeCliAttempt(options: InferenceOptions, modelOverride?: strin
  * callers expecting an array (the lifelog idea sweep) failed on any one-idea day.
  */
 function jsonCandidates(output: string): string[] {
-  const obj = output.match(/\{[\s\S]*\}/);
-  const arr = output.match(/\[[\s\S]*\]/);
-  return [obj, arr]
-    .filter((m): m is RegExpMatchArray => m !== null)
-    .sort((x, y) => (x.index ?? 0) - (y.index ?? 0))
-    .map((m) => m[0]);
+  // The span from the first opener to the last closer, as the greedy patterns `{…}` and `[…]` matched it, found by
+  // position: on a reply of many openers and no closer the patterns backtracked in quadratic time and held the
+  // event loop for seconds (Astra's audit of the Council's xAI seat, 2026-12-13, Router R511).
+  const span = (open: string, close: string): { index: number; text: string } | null => {
+    const a = output.indexOf(open), b = output.lastIndexOf(close);
+    return a >= 0 && b > a ? { index: a, text: output.slice(a, b + 1) } : null;
+  };
+  return [span("{", "}"), span("[", "]")]
+    .filter((m): m is { index: number; text: string } => m !== null)
+    .sort((x, y) => x.index - y.index)
+    .map((m) => m.text);
 }
 
 /** Extract the JSON object/array a model wrapped in prose; null when neither parses. */
-function parseLooseJson(output: string): unknown {
+export function parseLooseJson(output: string): unknown {
   for (const candidate of jsonCandidates(output)) {
     if (!candidate) continue;
     try { return JSON.parse(candidate); } catch { /* try next */ }
@@ -1062,6 +1065,26 @@ export function codexStreamOutputTokens(text: string): number {
   return total;
 }
 
+/** How long a codex run gets between SIGTERM and SIGKILL, and again between SIGKILL and giving up on its exit. */
+export const CODEX_KILL_GRACE_MS = 3_000;
+
+/** The last `max` characters of a stream, read to its end so the writer never blocks on a full pipe. Never rejects. */
+export async function readTail(stream: ReadableStream<Uint8Array>, max: number): Promise<string> {
+  const decoder = new TextDecoder();
+  let tail = "";
+  try {
+    for await (const chunk of stream) tail = (tail + decoder.decode(chunk, { stream: true })).slice(-max);
+  } catch { /* a stream that dies mid-read keeps what it had */ }
+  return tail;
+}
+
+/** `p`'s value, or `fallback` when it has not settled within `ms`. */
+export async function settleWithin<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
+  let t: ReturnType<typeof setTimeout> | undefined;
+  try { return await Promise.race([p, new Promise<T>((res) => { t = setTimeout(() => res(fallback), ms); })]); }
+  finally { clearTimeout(t); }
+}
+
 export async function runCodexOnSubscription(prompt: string, model: string, timeoutMs: number, images: string[] = [], effort?: string, signal?: AbortSignal): Promise<{ ok: true; output: string; observedModel?: string } | { ok: false; error: string }> {
   return withModelSlot(`codex ${model}`, () => codexSubscriptionRun(prompt, model, timeoutMs, images, effort, signal));
 }
@@ -1087,23 +1110,38 @@ async function codexSubscriptionRun(prompt: string, model: string, timeoutMs: nu
     // An allowlist, not a copy of the parent: codex's shell can read what it inherits (GHSA-c8vr-g5rg-3g85, @Steffen025).
     // The subscription login is required above, so the OpenAI key variables never pass.
     const env = codexChildEnv(process.env, { home, authConfigured: true });
-    const proc = Bun.spawn(codexInferenceArgv(codex, model, finalFile, work, images.map((i) => resolvePath(i)), effort), { stdin: new Blob([prompt]), stdout: "pipe", stderr: "pipe", env });
+    // Its own process group, so a deadline reaches the native child a Node wrapper leaves behind (public issue #3168).
+    const proc = Bun.spawn(codexInferenceArgv(codex, model, finalFile, work, images.map((i) => resolvePath(i)), effort), { stdin: new Blob([prompt]), stdout: "pipe", stderr: "pipe", env, detached: process.platform !== "win32" });
     const events = new Response(proc.stdout).text(); // drained alongside the run so a full pipe never stalls codex
+    const stderrTail = readTail(proc.stderr, 300); // drained from the start: an unread stderr pipe fills and stalls codex
+    const killTree = (sig: NodeJS.Signals) => {
+      try { process.kill(-proc.pid, sig); } catch { try { proc.kill(sig); } catch { /* already gone */ } }
+    };
+    let escalation: ReturnType<typeof setTimeout> | undefined;
+    const stop = () => { killTree("SIGTERM"); escalation ??= setTimeout(() => killTree("SIGKILL"), CODEX_KILL_GRACE_MS); };
     // A timer kill is reported as the timeout it is, never as the provider exit 143 (Gauntlet, 2026-11-13).
     let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; proc.kill(); }, timeoutMs);
-    const onAbort = () => proc.kill();
+    const timer = setTimeout(() => { timedOut = true; stop(); }, timeoutMs);
+    const onAbort = () => stop();
     signal?.addEventListener("abort", onAbort, { once: true });
-    const code = await proc.exited;
+    // The exit wait has its own ceiling: the deadline, the SIGTERM grace and the SIGKILL grace. Past it the run is given up on.
+    let ceiling: ReturnType<typeof setTimeout> | undefined;
+    const giveUp = new Promise<"gave-up">((res) => { ceiling = setTimeout(() => res("gave-up"), timeoutMs + 2 * CODEX_KILL_GRACE_MS); });
+    const exit = await Promise.race([proc.exited, giveUp]);
     clearTimeout(timer);
+    clearTimeout(escalation);
+    clearTimeout(ceiling);
     signal?.removeEventListener("abort", onAbort);
+    const code = exit === "gave-up" ? null : exit;
+    if (code === null) { timedOut = !signal?.aborted; killTree("SIGKILL"); }
     if (signal?.aborted) return { ok: false, error: ABORTED };
     const output = existsSync(finalFile) ? readFileSync(finalFile, "utf8").trim() : "";
     // The ladder lights this model with the effort it ran at; until 2026-11-01 this path recorded nothing (R202).
-    const eventText = await events.catch(() => "");
+    // A descendant that survived can hold the pipe open, so the read after exit is bounded too.
+    const eventText = await settleWithin(events.catch(() => ""), CODEX_KILL_GRACE_MS, "");
     recordModelUse(model, codexStreamOutputTokens(eventText), process.env, effort);
     if (timedOut) return { ok: false, error: `Timeout after ${timeoutMs}ms` };
-    if (code !== 0 || !output) return { ok: false, error: code !== 0 ? `exit ${code}: ${(await new Response(proc.stderr).text()).trim().slice(-300)}` : "empty answer" };
+    if (code !== 0 || !output) return { ok: false, error: code !== 0 ? `exit ${code}: ${(await settleWithin(stderrTail, CODEX_KILL_GRACE_MS, "")).trim()}` : "empty answer" };
     // The model codex itself logged for this thread (Router R422); read before the home is removed, never the id asked for.
     const threadId = threadIdFromText(eventText);
     const rollout = threadId ? findRollout(home, threadId) : null;
@@ -1237,11 +1275,10 @@ async function anthropicApiAttempt(options: InferenceOptions): Promise<Inference
   return { success: true, output, latencyMs, level, vendor: 'anthropic-api', executedModel };
 }
 
-/** The Google model a level runs on: the registry's strongest Google model at high and max, the standard Gemini pin below. */
+/** The Google plan model from the registry for this level. */
 export function googleModelForLevel(level: EffortLevel): string {
-  const key = level === 'high' || level === 'max' ? STRONGEST.google : 'gemini';
-  const id = CROSS_VENDOR[key];
-  if (!id) throw new Error(`[Inference] models.ts CROSS_VENDOR.${key} missing`);
+  const id = GOOGLE_LANE_LEVEL[level];
+  if (!id) throw new Error(`[Inference] models.ts GOOGLE_LANE_LEVEL.${level} missing`);
   return id;
 }
 const GOOGLE_DEFAULT_TIMEOUT_MS: Record<EffortLevel, number> = { low: 60_000, medium: 90_000, high: 300_000, max: 600_000 };
@@ -1264,11 +1301,13 @@ export async function googleAttempt(options: InferenceOptions, deps: { fetch?: t
     // Loaded on first use: the other lanes never pay for the Google client or its key read.
     const { geminiText } = await import('./GeminiSearch');
     r = await geminiText({
+      caller: 'Inference',
       model,
       system: `${options.systemPrompt}${options.expectJson ? '\n\nRespond with JSON only — no prose, no code fences.' : ''}`,
       user: options.userPrompt,
-      // Google has one top model for both high and max; both ask it to think at its highest setting.
-      ...(level === 'high' || level === 'max' ? { thinkingLevel: 'high' } : {}),
+      // Every level names its thinking level, so the plan never thinks at its high default for a low or medium call
+      // (Router R459); Google's top setting is high, so max asks for high too.
+      thinkingLevel: level === 'max' ? 'high' : level,
       timeoutMs: options.timeout ?? GOOGLE_DEFAULT_TIMEOUT_MS[level],
       signal: options.signal,
       fetch: deps.fetch,

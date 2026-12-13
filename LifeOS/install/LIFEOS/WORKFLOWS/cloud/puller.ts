@@ -10,6 +10,7 @@
 import { existsSync } from "node:fs";
 import { appendRecord, assertRecord, readLedger, type LedgerRecord } from "../engine/ledger.ts";
 import { definitionsDir, ledgerPath, NAME_RE, pathForName } from "../engine/paths.ts";
+import { failureReason } from "../engine/failure-reason.ts";
 import type { FetchLike } from "./preflight.ts";
 import type { CloudLedgerRecord } from "./outbox.ts";
 
@@ -25,6 +26,20 @@ export interface PullResult {
   skipped: number;
   acked: number;
   malformed: number;
+}
+
+const NEEDS_REASON: ReadonlySet<string> = new Set(["failed", "timed_out", "abandoned"]);
+
+/**
+ * A cloud run's row as the local ledger keeps it (ISC-362). A runner writes `error` and no `failure_reason`, so the
+ * 12 cloud failures of 2026-12-10 (a database that was overloaded, actions answering HTTP 500) had no reason for the
+ * streak alert, `workflow list` or `workflow runs` to show. The reason is made here, from the row's own error through
+ * the same redactor and classes as a local run's, so it needs no runner deploy and reaches rows from runners already live.
+ */
+export function withFailureReason(record: LedgerRecord): LedgerRecord {
+  if (!NEEDS_REASON.has(record.status as string) || record.failure_reason) return record;
+  const stepError = Object.values(record.steps ?? {}).find(s => s.status === "failed" && s.error)?.error;
+  return { ...record, failure_reason: failureReason({ error: stepError ?? record.error, timedOut: (record.status as string) === "timed_out" }) };
 }
 
 export async function pullOnce(input: PullInput): Promise<PullResult> {
@@ -49,7 +64,7 @@ export async function pullOnce(input: PullInput): Promise<PullResult> {
     }
     if (held.has(record.run_id)) skipped++;
     else {
-      appendRecord(input.ledger, record);
+      appendRecord(input.ledger, withFailureReason(record));
       held.add(record.run_id);
       appended++;
     }
@@ -70,6 +85,21 @@ export async function drain(input: PullInput, maxPasses = 20): Promise<PullResul
     if (r.acked === 0) break;
   }
   return total;
+}
+
+/**
+ * Drain one runner, trying once more after a short wait when the first try throws (ISC-363). One runner answering
+ * one bad response (its database busy for a few seconds, a dropped connection) failed the whole pull twice on
+ * 2026-12-10, though the same pull succeeded by hand a minute later. A pull is safe to repeat: a run id the ledger
+ * holds is skipped and acked. A runner that fails twice still fails the pull.
+ */
+export async function drainWithRetry(input: PullInput, waitMs = 3_000, pause: (ms: number) => Promise<void> = ms => new Promise(r => setTimeout(r, ms))): Promise<PullResult> {
+  try {
+    return await drain(input);
+  } catch {
+    await pause(waitMs);
+    return await drain(input);
+  }
 }
 
 /** The fleet's workers.dev subdomain and shared bearer, from the Workflows CLI config. Never printed. */
@@ -135,7 +165,7 @@ if (import.meta.main) {
   for (const name of targets) {
     const runner = deploys.get(name)?.runner ?? `wf-${name}`;
     try {
-      results.push({ name, ...(await drain({ base: runnerBase(runner, auth.subdomain), token: auth.token, ledger })) });
+      results.push({ name, ...(await drainWithRetry({ base: runnerBase(runner, auth.subdomain), token: auth.token, ledger })) });
     } catch (e) {
       results.push({ name, error: e instanceof Error ? e.message : String(e) });
     }
@@ -146,7 +176,7 @@ if (import.meta.main) {
   const { emitFailureStreaks } = await import("../engine/vigil-emit.ts");
   const alerts = emitFailureStreaks(liveRecords(readLedger(ledger).records, n => definitionExists(n))).map(e => e.meta?.workflow as string);
   if (!json) for (const w of alerts) console.log(`alert: ${w} keeps failing (sent to Vigil)`);
-  if (json) console.log(JSON.stringify({ runners: results.length, appended: results.reduce((n, r) => n + ("appended" in r ? r.appended : 0), 0), failed: results.filter(r => "error" in r).map(r => r.name), skipped, alerts, results }));
+  if (json) console.log(JSON.stringify({ runners: results.length, appended: results.reduce((n, r) => n + ("appended" in r ? r.appended : 0), 0), failed: results.filter(r => "error" in r).map(r => r.name), errors: results.flatMap(r => ("error" in r ? [`${r.name}: ${r.error}`] : [])), skipped, alerts, results }));
   else {
     for (const name of skipped) console.log(`${name}: skipped, deployed but no definition in the definitions home`);
     for (const r of results) console.log("error" in r ? `${r.name}: FAILED ${r.error}` : `${r.name}: ${r.appended} appended, ${r.skipped} already held, ${r.malformed} malformed`);

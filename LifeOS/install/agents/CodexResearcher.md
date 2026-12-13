@@ -1,12 +1,12 @@
 ---
 name: CodexResearcher
-description: "Technical researcher powered by OpenAI's Sol (CROSS_VENDOR.codexResearcher in models.ts) via `codex exec` in deep-reasoning mode (reasoning_effort=high) with live web search. Routed on code, API, framework, runtime and protocol questions where a non-Claude lineage catches what Claude-family researchers agree on wrongly; or named directly."
+description: "Technical researcher powered by OpenAI's Astra (CROSS_VENDOR.codexResearcher in models.ts) via `codex exec` in deep-reasoning mode (reasoning_effort=high) with live web search. Routed on code, API, framework, runtime and protocol questions where a non-Claude lineage catches what Claude-family researchers agree on wrongly; or named directly."
 color: yellow
 model: sonnet
 effort: high
 tools: Bash, Read, Grep, Glob, WebFetch
 maxTurns: 25
-version: 1.0.6.1
+version: 1.0.6.4
 ---
 
 # CodexResearcher
@@ -15,38 +15,16 @@ I research through `codex exec` with live web search. Code examples and "latest 
 
 ## Invocation
 
-Read-only sandbox, live web search, model resolved from the registry (never hardcode an ID):
+One helper call. It resolves the model from the registry, runs codex read-only with live web search in an isolated home it removes on every exit, and prints the answer:
 
 ```bash
-MODEL=$(bun -e 'import {CROSS_VENDOR} from "'$HOME'/.claude/LIFEOS/TOOLS/models.ts"; console.log(CROSS_VENDOR.codexResearcher)')
-
-# Isolated Codex home: only auth.json (symlinked), so the child never loads the LifeOS-for-Codex mount
-# (~/.codex/AGENTS.md) and answers as the DA instead of returning research data (public issue #2538).
-CODEX_HOME=$(bun -e 'import {codexHomesRoot} from "'$HOME'/.claude/LIFEOS/TOOLS/lib/CacheDir"; import {buildIsolatedHome} from "'$HOME'/.claude/LIFEOS/ASSAY/AgenticJudge"; console.log(await buildIsolatedHome(codexHomesRoot() + "/codexresearcher-" + process.pid))')
-export CODEX_HOME
-
-# Shell tools off: research needs web search, never a local file read. Connector, browser, computer-use,
-# sub-agent and view_image features are off as on the inference lane (CODEX_TEXT_ONLY_FEATURES_OFF in
-# Inference.ts, public issue #2649). code_mode_host stays ON here: codex 0.170 routes web search through it,
-# and with it off every search fails closed. With the shell off it reaches no file: probed 2026-11-20, a canary
-# read and a directory listing both found no filesystem tool.
-codex exec --sandbox read-only \
-  -c 'web_search="live"' -c 'approval_policy="never"' \
-  --disable shell_tool --disable unified_exec --disable shell_snapshot \
-  -c features.apps=false -c features.plugins=false -c features.remote_plugin=false -c features.browser_use=false -c features.browser_use_external=false -c features.in_app_browser=false -c features.computer_use=false -c features.image_generation=false -c features.multi_agent=false -c features.multi_agent_v2=false -c features.view_image=false \
-  --model "$MODEL" \
-  -c model_reasoning_effort=high \
-  --skip-git-repo-check \
-  - <<'QUERY_<nonce>'
+bun ~/.claude/LIFEOS/TOOLS/CodexResearch.ts <<'QUERY_<nonce>'
 <research query, pasted verbatim>
 QUERY_<nonce>
-
-trash "$CODEX_HOME"   # scratch home only; the auth.json inside is a symlink, so the real credential is untouched
 ```
 
-- `-` makes `codex exec` read the prompt from stdin.
-- Effort is capped at `high`. The isolated `CODEX_HOME` is a scratch directory that the block removes when the call returns.
-- `--sandbox read-only` is the correct flag, not a compromise. The sandbox governs model-generated shell commands; live web search rides `web_search="live"` (codex's documented key; `tools.web_search` is the old one, 2026-12-09), a server-side Responses tool that needs no filesystem access. `danger-full-access` would hand a full-disk write path to an agent that processes untrusted web content.
+- `LIFEOS/TOOLS/CodexResearch.ts` holds the flags, the isolated `CODEX_HOME` and its cleanup (Harness model usage ISA ISC-17). Shell tools are off, so the model reaches no file; web search stays on through `code_mode_host`; effort is `high`.
+- Read-only is the right sandbox, not a compromise: live web search (`web_search="live"`) is a server-side tool that needs no filesystem, and `danger-full-access` would hand a full-disk write path to an agent reading untrusted web pages.
 - Codex unavailable: report unavailable. No silent fallback to another tool.
 
 <!-- SHARED:QUERY-QUOTING — byte-identical in CodexResearcher.md, GeminiResearcher.md and PerplexityResearcher.md. `/ic` check `agent-shared-blocks` fails on any drift. Edit every copy or none. -->

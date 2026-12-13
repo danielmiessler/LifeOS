@@ -41,6 +41,11 @@ export function contextFor(row: InboxRow, threads: Threads, me: string = princip
   return lines.map((m) => `${m.fromMe ? me : m.from}: ${oneLine(m.text).slice(0, CONTEXT_CHARS)}`).join(" | ").replace(/"/g, "'");
 }
 
+/** True when the principal sent a line in this conversation after this message. */
+export function answered(row: InboxRow, threads: Threads): boolean {
+  return (row.chatId ? threads[row.chatId]?.messages ?? [] : []).some((m) => m.fromMe && m.rowid > row.rowid);
+}
+
 export function readInbox(path = INBOX_PATH()): InboxRow[] {
   if (!existsSync(path)) return [];
   return readFileSync(path, "utf8").split("\n").filter(Boolean).flatMap((l) => { try { return [JSON.parse(l) as InboxRow]; } catch { return []; } });
@@ -65,7 +70,8 @@ export function imessageFindings(rows: InboxRow[], cursor: number, threads: Thre
   if (cursor < 0) return { findings: [], ledger: [], cursor: Math.max(top, 0) };
   const fresh = rows.filter((r) => r.rowid > cursor).sort((a, b) => a.rowid - b.rowid);
   return {
-    findings: fresh.map((r) =>
+    // A text the principal already answered is not news: drop it when his own line follows it in the thread.
+    findings: fresh.filter((r) => !answered(r, threads)).map((r) =>
       `IMESSAGE: from=${wrap ? wrap(r.from) : r.from} · ${r.group ? `group=${q(r.chat)}` : "direct"} · at=${hhmm(r.at)}` +
       ` · text=${q(r.text)}${r.attachments ? " · +attachment" : ""}` +
       ((c) => c ? ` · earlier=${q(c)}` : "")(contextFor(r, threads))),

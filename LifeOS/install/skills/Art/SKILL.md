@@ -4,7 +4,7 @@ metadata:
   short-description: "Creates static images, diagrams, infographics, comics, and icons with image models, plus technical diagrams that animate as looping GIFs."
 evals:
   suites: [art-diagrams, art-essay-images, art-meaning-recovery]
-version: 1.0.10.0
+version: 1.0.10.1
 description: Static visual content in 20+ formats (diagrams, infographics, comics, icons, wallpaper) via Nano Banana by default, Nano Banana Pro, and Flux, technical diagrams and essay illustrations that draw themselves as looping GIFs, and every operation on an existing image (cut-outs, region edits, upscales, layer splits, masks, depth and normal maps). USE WHEN art, illustration, diagram, flowchart, animated diagram, diagram GIF, animated essay image, animated header, infographic, header image, blog social thumbnail, generate image, mermaid, comic, icon, blog art, framework diagram, D3 chart, wallpaper, remove background, cut out, transparent PNG, edit this image, change only this part, upscale, split into layers, mask, depth map, normal map, relight, nano banana. NOT FOR any request that says visualize (Visualize owns every "visualize X" and may embed Art output), YouTube/video thumbnails (the video skill), other video or animation (HyperFrames), web UI design (Webdesign).
 ---
 
@@ -84,7 +84,7 @@ Every generated image, in every intent, is rendered first into a working directo
 
 ### Quality loop
 
-Nothing this skill produces reaches the principal as a first draft. The artifact goes through `Skill("ArtDirection")`: a direction council before new or large work, then the cross-vendor critique panel (`skills/ArtDirection/Tools/Critique.ts`) scores it against the rubric and names defects, then this skill iterates on those defects until the bar or reports the shortfall. For still images, one round is one command: `Tools/EvalRound.ts` runs the asserts, blind describer and meaning ladder, cross-vendor critique, and flipped tournament in parallel, picks the winner in code, and takes 2 minutes or less (contract: `Tools/EvalRound.help.md`). Hand-over is `skills/ArtDirection/Tools/Deliver.ts`, which refuses without a passing critique. Record the principal's verdict with `skills/ArtDirection/Tools/Calibrate.ts`.
+Nothing this skill produces reaches the principal as a first draft. The artifact goes through the quality loop, which is `Skill("ArtDirection")`'s, and this skill iterates on the defects it names. For still images, one round is one command: `Tools/EvalRound.ts` runs the asserts, blind describer and meaning ladder, cross-vendor critique, and flipped tournament in parallel, picks the winner in code, and takes 2 minutes or less (contract: `Tools/EvalRound.help.md`). Hand-over is `skills/ArtDirection/Tools/Deliver.ts`, which refuses without a passing critique.
 
 ### Vendors
 

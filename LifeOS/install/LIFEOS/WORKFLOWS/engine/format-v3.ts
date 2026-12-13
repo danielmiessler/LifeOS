@@ -213,6 +213,7 @@ function parseNode(id: string, value: unknown, stateFields: Set<string>): NodeV3
     case "model":
     case "agent": {
       node.lane = oneOf(n.lane, LANES as readonly string[], `${label} lane`, `${path}.lane`);
+      if (by === "model" && node.lane === "sol") fail(`${label} is a model node and cannot name sol: no Inference rung runs Sol since 2026-12-13. Name openaiHigh or astra.`, `${path}.lane`);
       promptOf(node, n, label, path);
       if (by === "agent") {
         if (n.tools !== undefined) node.tools = stringList(n.tools, `${label} tools`, `${path}.tools`);

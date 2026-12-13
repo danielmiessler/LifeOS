@@ -28,7 +28,8 @@
  * Migrate runs the USER-tree migrations newer than the install's from-version (installer ISA ISC-28), so Doctor, which the
  * Update intent runs after this command, always sees a migrated tree.
  * Core services are the Services.ts registry rows with optIn:false, installed with `Services.ts install --yes`, minus any
- * the user declined now or earlier (`_declined` in services.json). Each one must be loaded afterwards; Pulse must answer.
+ * the user declined now or earlier (`_declined` in services.json). Each one must be loaded afterwards, or, for a row whose
+ * work runs as a Workflow definition on macOS (status's `workflow`), have that definition switched on; Pulse must answer.
  *
  * It is the same chain the release boot runs, so the gate tests the path a user takes. Every child is a sibling tool
  * that is idempotent on its own, so a second run changes nothing. It stops at the first failing step. RenderIdentity fills
@@ -328,8 +329,10 @@ export interface StepReport {
   durationMs?: number;
 }
 
-/** platformUnavailable: Services.ts has no installer for this platform for the row (public issues #2993, #3030). */
-export interface ServiceRow { label: string; optIn: boolean; loaded: boolean; available: boolean; platformUnavailable?: boolean }
+/** platformUnavailable: Services.ts has no installer for this platform for the row (public issues #2993, #3030).
+ *  workflow: the row's work runs as that Workflow definition here (macOS), so installing it switches the definition on
+ *  and loads no launchd job; enabled says whether it is on now. */
+export interface ServiceRow { label: string; optIn: boolean; loaded: boolean; available: boolean; platformUnavailable?: boolean; workflow?: { name: string; enabled: boolean } }
 
 export interface ServicesReport {
   core: string[];
@@ -338,6 +341,8 @@ export interface ServicesReport {
   /** Targets whose installer is not present in this install (Services.ts skips them). */
   skippedInstallers: string[];
   loaded: string[];
+  /** Targets that run as a Workflow definition and were switched on (they load no launchd job of their own). */
+  workflows: string[];
   notLoaded: string[];
   /** Targets with no unit for this platform (e.g. the macOS menu-bar app on Linux). */
   unavailable: string[];
@@ -467,7 +472,12 @@ export function parseServiceRows(out: string): ServiceRow[] {
   if (!Array.isArray(v)) throw new Error("Services.ts status --json did not print an array");
   return v.map((r: any) => {
     if (typeof r?.label !== "string" || (r?.optIn !== undefined && typeof r.optIn !== "boolean")) throw new Error(`malformed Services.ts row: ${JSON.stringify(r)}`);
-    return { label: r.label, optIn: r.optIn !== false, loaded: r.loaded === true, available: r.available === true, ...(r.platformUnavailable === true ? { platformUnavailable: true } : {}) };
+    if (r.workflow !== undefined && (typeof r.workflow?.name !== "string" || typeof r.workflow?.enabled !== "boolean")) throw new Error(`malformed Services.ts row: ${JSON.stringify(r)}`);
+    return {
+      label: r.label, optIn: r.optIn !== false, loaded: r.loaded === true, available: r.available === true,
+      ...(r.platformUnavailable === true ? { platformUnavailable: true } : {}),
+      ...(r.workflow !== undefined ? { workflow: { name: r.workflow.name, enabled: r.workflow.enabled } } : {}),
+    };
   });
 }
 
@@ -824,7 +834,7 @@ function runInstallSteps(o: InstallOpts, deps: Deps): InstallReport {
     if (unknownDecline.length) throw new Error(`--decline-services names no core service: ${unknownDecline.join(", ")} (core: ${core.map(shortName).join(", ")})`);
     const declined = [...new Set([...readDeclined(servicesJson), ...declinedNow])].filter((l) => core.includes(l)).sort();
     const targets = core.filter((l) => !declined.includes(l));
-    const svc: ServicesReport = { core, declined, targets, skippedInstallers: [], loaded: [], notLoaded: [], unavailable: [], pulseHealthy: null };
+    const svc: ServicesReport = { core, declined, targets, skippedInstallers: [], loaded: [], workflows: [], notLoaded: [], unavailable: [], pulseHealthy: null };
     report.services = svc;
     const tool = servicesTool(o.configRoot, o.skillRoot)!;
     // Services.ts exits 1 on a row named with --only that has no installer for this platform (the menu-bar app on
@@ -864,7 +874,9 @@ function runInstallSteps(o: InstallOpts, deps: Deps): InstallReport {
     for (const label of targets) {
       if (svc.skippedInstallers.includes(label)) continue;
       const row = after.find((x) => x.label === label);
-      if (row?.platformUnavailable === true) svc.unavailable.push(label); // any platform (public issues #2993, #3030)
+      // A row that runs as a workflow is proven by its definition being switched on, not by a launchd job (Services.ts retires that).
+      if (row?.workflow) (row.workflow.enabled ? svc.workflows : svc.notLoaded).push(label);
+      else if (row?.platformUnavailable === true) svc.unavailable.push(label); // any platform (public issues #2993, #3030)
       else if (row?.loaded) svc.loaded.push(label);
       else if (!platformFlagged && o.platform === "linux" && row && !row.available) svc.unavailable.push(label);
       else svc.notLoaded.push(label);
@@ -873,9 +885,10 @@ function runInstallSteps(o: InstallOpts, deps: Deps): InstallReport {
     report.timings = { preflightMs: report.timings?.preflightMs ?? 0, serviceCheckMs: since(checkStart), totalMs: 0 };
     // Only what the user said no to is recorded as declined; a service never offered is never "declined".
     const asLaunchd = rows.map((x) => ({ label: x.label, component: shortName(x.label), optIn: x.optIn }));
-    svc.recordedDeclined = recordDeclinedServices(servicesJson, asLaunchd, targets, declinedNow, (l) => svc.loaded.includes(l));
+    svc.recordedDeclined = recordDeclinedServices(servicesJson, asLaunchd, targets, declinedNow, (l) => svc.loaded.includes(l) || svc.workflows.includes(l));
 
-    if (svc.notLoaded.length) report.error = `core service(s) not loaded after install: ${svc.notLoaded.join(", ")}`;
+    const notOn = (l: string) => { const wf = after.find((x) => x.label === l)?.workflow; return wf ? `${l} (its ${wf.name} workflow is still paused)` : l; };
+    if (svc.notLoaded.length) report.error = `core service(s) not loaded after install: ${svc.notLoaded.map(notOn).join(", ")}`;
     else if (svc.pulseHealthy === false) report.error = `Pulse is loaded but ${PULSE_HEALTH_URL} does not answer 200`;
     report.ok = !report.error;
     if (report.ok && mode === "fresh")
@@ -954,6 +967,7 @@ export function human(r: InstallReport): string {
   if (overlay?.skills?.added?.length) lines.push(`  skills added: ${overlay.skills.added.join(", ")}`);
   if (r.services && !r.dryRun) {
     lines.push(`  core services loaded: ${r.services.loaded.map(shortName).join(", ") || "none"}`);
+    if (r.services.workflows.length) lines.push(`  running as workflows: ${r.services.workflows.map(shortName).join(", ")}`);
     if (r.services.declined.length) lines.push(`  declined: ${r.services.declined.map(shortName).join(", ")}`);
     if (r.services.notLoaded.length) lines.push(`  NOT loaded: ${r.services.notLoaded.join(", ")}`);
     if (r.services.unavailable.length) lines.push(`  not available on this platform: ${r.services.unavailable.map(shortName).join(", ")}`); // public issues #2993, #3030

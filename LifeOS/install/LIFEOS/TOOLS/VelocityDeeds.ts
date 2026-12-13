@@ -121,11 +121,11 @@ export function windowStart(since: string, now: Date = new Date()): Date {
   return new Date(t);
 }
 
-interface GhRepo { name: string; isPrivate: boolean; isFork: boolean; isArchived: boolean; pushedAt: string; defaultBranchRef?: { name: string } | null }
+interface GhRepo { name: string; isPrivate: boolean; isFork: boolean; isArchived: boolean; isEmpty?: boolean; pushedAt: string; defaultBranchRef?: { name: string } | null }
 
-/** The owner's repos with a push inside the window, minus forks and the exclusion list. */
+/** The owner's repos with a push inside the window, minus forks, archived and empty repos, and the exclusion list. */
 export function discoverTargets(cfg: DeedsConfig, ghBin: string, now: Date = new Date()): RepoTarget[] {
-  const r = Bun.spawnSync([ghBin, "repo", "list", cfg.owner, "--limit", String(cfg.limit), "--json", "name,isPrivate,isFork,isArchived,pushedAt,defaultBranchRef"], { timeout: 120_000 });
+  const r = Bun.spawnSync([ghBin, "repo", "list", cfg.owner, "--limit", String(cfg.limit), "--json", "name,isPrivate,isFork,isArchived,isEmpty,pushedAt,defaultBranchRef"], { timeout: 120_000 });
   if (r.exitCode !== 0) throw new TypedError("gh_failed", `gh repo list failed: ${r.stderr.toString().split("\n", 1)[0]}`);
   let list: GhRepo[];
   try { list = JSON.parse(r.stdout.toString()); } catch { throw new TypedError("gh_failed", "gh repo list returned unreadable output"); }
@@ -135,7 +135,9 @@ export function discoverTargets(cfg: DeedsConfig, ghBin: string, now: Date = new
   const privateRepos = new Set((cfg.allowPrivate ?? []).map((name) => name.toLowerCase()));
   return list
     .filter((g) => g.isPrivate === false || (g.isPrivate === true && privateRepos.has(g.name.toLowerCase())))
-    .filter((g) => !g.isFork && !g.isArchived && Date.parse(g.pushedAt) >= from && !exclude.some((re) => re.test(g.name)))
+    // An empty repo (no commits yet, or an issues-only tracker) has no branch to fetch and no deeds: leaving it out is
+    // not a failure. Counted, it failed every run and turned the exit code into 2. public PR #3159 (item 3), @photomohsen
+    .filter((g) => !g.isFork && !g.isArchived && g.isEmpty !== true && Date.parse(g.pushedAt) >= from && !exclude.some((re) => re.test(g.name)))
     .map((g) => ({ owner: cfg.owner, name: g.name, public: !g.isPrivate, defaultBranch: g.defaultBranchRef?.name ?? "main" }))
     .sort((a, b) => a.name.localeCompare(b.name));
 }
@@ -249,6 +251,8 @@ function defaultPrepare(cfg: DeedsConfig, ghBin: string) {
 // ---------- deeds ----------
 
 const DEEDS_TIMEOUT_MS = 30 * 60_000;
+/** Failure codes a second try cannot change; every other failure is tried once more in the same run. */
+const FINAL_FAILURES = new Set(["cache_mismatch", "cache_dirty", "bad_output", "deadline", "timeout"]);
 const firstLine = (s: string) => s.trim().split("\n", 1)[0]!.slice(0, 300);
 const isNum = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n);
 
@@ -302,23 +306,23 @@ export function collectDeeds(opts: CollectOptions): DeedsFile {
   const targets = discoverTargets(config, opts.ghBin); // throws on a gh failure: the previous deeds.json stays
   const prepare = opts.prepare ?? defaultPrepare(config, opts.ghBin);
   const started = Date.now();
-  const repos: Entry[] = [];
-  for (const t of targets) {
-    let entry: Entry;
-    if (opts.maxMs !== undefined && Date.now() - started > opts.maxMs) {
-      entry = { repo: t.name, target: `github.com/${t.owner}/${t.name}`, ok: false, error: { code: "deadline", message: "run budget spent before this repo was reached" } };
-    } else {
-      try {
-        entry = runDeeds(opts.deedsBin, t.name, prepare(t), config.since);
-      } catch (error) {
-        if (error instanceof Error && error.name === "InvariantViolation") throw error;
-        const code = error instanceof TypedError ? error.code : "prepare_failed";
-        entry = { repo: t.name, target: `github.com/${t.owner}/${t.name}`, ok: false, error: { code, message: firstLine(String((error as Error)?.message ?? error)) } };
-      }
+  const spent = () => opts.maxMs !== undefined && Date.now() - started > opts.maxMs;
+  const attempt = (t: RepoTarget): Entry => {
+    if (spent()) return { repo: t.name, target: `github.com/${t.owner}/${t.name}`, ok: false, error: { code: "deadline", message: "run budget spent before this repo was reached" } };
+    try {
+      return runDeeds(opts.deedsBin, t.name, prepare(t), config.since);
+    } catch (error) {
+      if (error instanceof Error && error.name === "InvariantViolation") throw error;
+      const code = error instanceof TypedError ? error.code : "prepare_failed";
+      return { repo: t.name, target: `github.com/${t.owner}/${t.name}`, ok: false, error: { code, message: firstLine(String((error as Error)?.message ?? error)) } };
     }
-    repos.push(entry);
-    opts.onEntry?.(entry);
-  }
+  };
+  const repos: Entry[] = targets.map(attempt);
+  // One transient miss (a fetch the network dropped, a deeds run that died) used to fail the whole hourly run. A repo
+  // that failed for a reason that can pass on its own is tried once more after the others, so the network has had a
+  // moment; a refusal that will not change (a foreign or dirty cache clone, bad output, the budget) is final.
+  repos.forEach((e, i) => { if (!e.ok && !FINAL_FAILURES.has(e.error.code) && !spent()) repos[i] = attempt(targets[i]!); });
+  for (const e of repos) opts.onEntry?.(e);
   const doc: DeedsFile = { generated: new Date().toISOString(), since: config.since, owner: config.owner, repos };
   writeDeedsFile(stateDir, doc, config.exclude.map((s) => new RegExp(s)));
   return doc;
@@ -358,7 +362,8 @@ if (import.meta.main) {
     const config = loadDeedsConfig(configPath, ghBin);
     const doc = collectDeeds({
       config, stateDir, ghBin, deedsBin: resolveDeedsBin(), maxMs: 120 * 60_000,
-      onEntry: (e) => { if (verbose) console.log(e.ok ? `  ${e.repo}: ${e.totals.cap} caps ${e.totals.fix} fixes ${e.totals.tend} tends (${e.cached}/${e.judged} cached)` : `  ${e.repo}: FAILED ${e.error.code}`); },
+      // A failed repo is always named on stderr, TTY or not, so a scheduled run's record says which repo and why.
+      onEntry: (e) => { if (!e.ok) console.error(`[VelocityDeeds] ${e.repo}: FAILED ${e.error.code}: ${e.error.message}`); else if (verbose) console.log(`  ${e.repo}: ${e.totals.cap} caps ${e.totals.fix} fixes ${e.totals.tend} tends (${e.cached}/${e.judged} cached)`); },
     });
     const failed = doc.repos.filter((e) => !e.ok).length;
     console.log(`[VelocityDeeds] ${doc.repos.length} repos (${failed} failed) · ${Date.now() - t0} ms → ${tilde(join(stateDir, "deeds.json"))}`);

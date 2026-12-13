@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.6.12
+ * @version 1.0.6.13
  * ISASync.hook.ts — ISA → work.json sync via PostToolUse
  *
  * TRIGGER: PostToolUse (Write, Edit, MultiEdit, Read)
@@ -140,14 +140,28 @@ export async function testStrategyEcho(input: any): Promise<string | null> {
   if (basename(filePath) !== ARTIFACT_FILENAME || !existsSync(filePath)) return null;
   const { parseTestStrategyText, orphanRows, splitRow } = await import('../LIFEOS/TOOLS/lib/IsaTestStrategy');
   const source = readFileSync(filePath, 'utf8');
-  const { dropped, repaired = [] } = parseTestStrategyText(source, filePath);
+  const { dropped, repaired = [], warnings: tableWarnings = [] } = parseTestStrategyText(source, filePath);
   // A row whose ISC cell names no criterion (`1–5`, `6`, `ISC-1, ISC-2`) parses clean and covers nothing (public issue #2473).
   const orphans = orphanRows(filePath);
-  if (!dropped.length && !repaired.length && !orphans.length) return null;
+  // A criterion or a Test Strategy table under a heading the parsers do not read (`## Feature: export`) is never counted
+  // or run. ISAGate lists both as advisories at close; naming them here lets the author move them in the same turn
+  // (public discussion #3110, @Phrozyn). Warnings only: the echo is context, never a refusal. Only the line and a fixed
+  // reason are echoed, never the ISA's own heading text.
+  const { parseIsaClaimsText } = await import('../LIFEOS/TOOLS/lib/IsaClaims');
+  const unread = [
+    ...parseIsaClaimsText(source).warnings.filter((w) => w.code === 'criterion-outside-read-section')
+      .map((w) => ({ line: w.line, text: 'CRITERION_OUTSIDE_READ_SECTION (a criterion under a heading the criteria parser does not read, so it is never counted). Move it under ## Criteria, or a ### F<n> block under ## Features.' })),
+    ...tableWarnings.map((w) => ({ line: w.line, text: 'TABLE_OUTSIDE_TEST_STRATEGY (Test Strategy rows under another heading, so they run nowhere). Move the rows under ## Test Strategy.' })),
+  ].sort((a, b) => a.line - b.line);
+  const rowProblems = dropped.length + repaired.length + orphans.length > 0;
+  if (!rowProblems && !unread.length) return null;
   const MAX = 8;
   const sourceLines = source.split('\n').map((line) => line.trim());
   const heading = sourceLines.findIndex((line) => /^##\s+Test Strategy\s*$/i.test(line));
   const location = (line: number) => line >= 0 ? `${ARTIFACT_FILENAME}:${line + 1}` : ARTIFACT_FILENAME;
+  const unreadLines = unread.slice(0, MAX).map((w) => `  ! ${location(w.line - 1)} — ${w.text}`);
+  if (unread.length > MAX) unreadLines.push(`  … ${unread.length - MAX} more in sections the parsers do not read`);
+  if (!rowProblems) return [`${unread.length} warning(s) in ${ARTIFACT_FILENAME}: content under a heading the ISA parsers do not read (nothing fails).`, ...unreadLines].join('\n');
   const lines = [`Test Strategy in ${location(heading)}: ${dropped.length} row(s) dropped (never run, never counted), ${repaired.length} read differently from how they are written${orphans.length ? `, ${orphans.length} name no criterion (they cover nothing)` : ''}.`];
   for (const d of dropped.slice(0, MAX)) {
     const line = sourceLines.indexOf(d.raw, Math.max(0, heading));
@@ -166,6 +180,7 @@ export async function testStrategyEcho(input: any): Promise<string | null> {
   }
   if (orphans.length > MAX) lines.push(`  … ${orphans.length - MAX} more name no criterion`);
   lines.push('Fix these rows in the ISA so the table says what actually runs.');
+  if (unreadLines.length) lines.push(`${unread.length} warning(s): content under a heading the ISA parsers do not read (nothing fails).`, ...unreadLines);
   return lines.join('\n');
 }
 

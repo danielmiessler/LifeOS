@@ -5,6 +5,7 @@
  * Extracted from Monitor's proven code, stripped to essentials.
  */
 
+import "../TOOLS/LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { parse } from "smol-toml"
 import { join } from "path"
 import { existsSync } from "fs"
@@ -575,14 +576,21 @@ export function isSentinel(output: string): boolean {
 // macOS natively and on every mainstream Linux distro.
 // On native Windows, System32\bash.exe is WSL's launcher and sits first on PATH;
 // prefer Git for Windows' bash. public issue #2225, @aveneri
+// NixOS has no /bin/bash: its bash lives under /run/current-system/sw/bin (public issue #3231).
+export const BASH_FALLBACKS = ["/run/current-system/sw/bin/bash", "/usr/bin/bash", "/bin/bash"]
+
+/** The bash to spawn: the one found on PATH, else the first fallback that exists, else /bin/bash. */
+export function resolveBashPath(found: string | null | undefined, exists: (path: string) => boolean): string {
+  return found || BASH_FALLBACKS.find(exists) || "/bin/bash"
+}
+
 const BASH_PATH =
   (process.platform === "win32"
     ? ["bin", "usr\\bin"]
         .map((d) => join(process.env.ProgramFiles ?? "C:\\Program Files", "Git", d, "bash.exe"))
         .find((p) => existsSync(p))
     : undefined) ??
-  Bun.which("bash") ??
-  "/bin/bash"
+  resolveBashPath(Bun.which("bash"), existsSync)
 
 // Drain a child's pipes and await exit under an awake-time deadline (public issue
 // #1546, @jacobo-ortiz). A bare `await new Response(proc.stdout).text()` after

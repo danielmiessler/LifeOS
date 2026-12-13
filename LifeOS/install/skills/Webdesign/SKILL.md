@@ -6,7 +6,7 @@ evals:
     falsifier: "the reviewer finds a required state unusable, visually incoherent, inaccessible, or absent from the rendered interface"
 metadata:
   short-description: "Design and implement web UI, prototypes, artboard variants, and design-system sync. Use Art for illustrations and HyperFrames for video."
-version: 1.0.3.9
+version: 1.0.3.10
 description: Designs and integrates web interfaces via DirectDesign (inline, Anthropic frontend-design philosophy, the default) or NativeDesign (/design artboards plus /design-sync design-system sync). USE WHEN web design, UI design, artboards, design variants, create prototype, design system, design sync, redesign site, mockup, landing page, dashboard design, design-to-code, frontend design, polish UI, design audit, brutalist/editorial/retro UI. NOT FOR illustrations/logos (Art), video (HyperFrames).
 license: Complete terms in LICENSE.txt
 ---
@@ -54,9 +54,8 @@ Verification and the quality loop:
 
 - Browser evidence uses Interceptor's `verify` bundle, including all its isolation and safety requirements. An unavailable verifier leaves the result explicitly unverified.
 - Capture the rendered page with `Tools/VerifyDesign.ts` or `skills/Interceptor/Tools/Capture.sh`.
-- `Skill("ArtDirection")` runs a direction council before new or large work; then the cross-vendor critique panel (`skills/ArtDirection/Tools/Critique.ts`) scores the capture against the rubric and names defects, and this skill iterates on those defects until the bar or reports the shortfall.
+- The quality loop is `Skill("ArtDirection")`'s, run on the capture; this skill iterates on the defects it names.
 - A file handed over through Downloads goes through `skills/ArtDirection/Tools/Deliver.ts`, which refuses without a passing, fresh critique and a Proof receipt.
-- Record the principal's verdict with `skills/ArtDirection/Tools/Calibrate.ts`.
 - Public-site builds and launch completion also load `References/SiteLaunch.md`; component edits and standalone mockups do not require registration.
 
 ## Data & Config

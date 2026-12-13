@@ -26,9 +26,12 @@
  *   bun AchillesSync.ts [--dry-run] [--json]      (also: bun Achilles.ts sync-scanner)
  *
  * Config: ~/.config/workflows/config.yaml (subdomain, auth_token, security_worker),
- * the same file the Pulse bunker module reads. Doctrine: LIFEOS/ACHILLES/ISA.md (maintainer-side state of record, not in the release).
+ * the same file the Pulse bunker module reads. With no scanner Worker configured, an install
+ * can bring its own scanner: it writes its findings, in the ScannerFinding shape below, to
+ * USER/SECURITY/ACHILLES/scanner-findings.json (ACHILLES_SCANNER_FINDINGS overrides), and
+ * this leg reads that file instead. A configured Worker always wins (#3099). Doctrine: LIFEOS/ACHILLES/ISA.md (maintainer-side state of record, not in the release).
  *
- * @version 1.0.1.12
+ * @version 1.0.1.13
  */
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -170,6 +173,36 @@ export function isScannerOrigin(url: string): boolean {
   } catch { return false; }
 }
 
+/** An install's own findings file, read when no scanner Worker is configured (#3099). */
+export const LOCAL_FINDINGS_PATH = process.env.ACHILLES_SCANNER_FINDINGS || lifeosPath("USER", "SECURITY", "ACHILLES", "scanner-findings.json");
+const RESOLVED_REASONS = new Set(["pass", "not-applicable", "retired", "tombstoned"]);
+
+/** Shape-checks findings from outside this process: `{ findings: [...] }` or a bare array. Throws naming the first bad field. */
+export function parseScannerFindings(raw: unknown, origin: string): ScannerFinding[] {
+  const list = Array.isArray(raw) ? raw : (raw as { findings?: unknown } | null)?.findings;
+  if (!Array.isArray(list)) throw new Error(`${origin}: expected { "findings": [...] } or an array of findings`);
+  return list.map((f, i) => {
+    const bad = (field: string) => new Error(`${origin}: finding ${i} has no valid ${field}`);
+    if (!f || typeof f !== "object" || Array.isArray(f)) throw bad("object");
+    const o = f as Record<string, unknown>;
+    for (const k of ["key", "target", "category", "check", "severity", "evidence", "first_seen", "last_seen"]) if (typeof o[k] !== "string" || !o[k]) throw bad(k);
+    for (const k of ["first_seen", "last_seen"]) if (Number.isNaN(Date.parse(o[k] as string))) throw bad(k);
+    if (!Number.isInteger(o.seen_count) || (o.seen_count as number) < 0) throw bad("seen_count");
+    if (o.resolved_at !== null && (typeof o.resolved_at !== "string" || Number.isNaN(Date.parse(o.resolved_at)))) throw bad("resolved_at");
+    if (o.resolved_reason !== undefined && !RESOLVED_REASONS.has(o.resolved_reason as string)) throw bad("resolved_reason");
+    if (o.resolved_note !== undefined && typeof o.resolved_note !== "string") throw bad("resolved_note");
+    if (o.key !== `${o.target}|${o.category}|${o.check}`) throw bad("key (target|category|check)");
+    return o as unknown as ScannerFinding;
+  });
+}
+
+/** Where this run's findings come from: the configured Worker, else the install's own findings file, else nowhere. */
+export type FindingsSource = { kind: "worker"; cfg: ScannerConfig } | { kind: "file"; path: string } | { kind: "none" };
+export function findingsSource(cfg: ScannerConfig | null, localPath: string = LOCAL_FINDINGS_PATH): FindingsSource {
+  if (cfg) return { kind: "worker", cfg };
+  return existsSync(localPath) ? { kind: "file", path: localPath } : { kind: "none" };
+}
+
 export async function fetchFindings(cfg: ScannerConfig): Promise<ScannerFinding[]> {
   invariant(isScannerOrigin(cfg.url), `scanner origin refused: ${cfg.url}`);
   // redirect: "error" — the bearer token must never follow a redirect to another host.
@@ -198,11 +231,11 @@ function achilles(args: string[]): { code: number; out: string; err: string } {
   return { code: p.exitCode ?? 1, out: p.stdout.toString(), err: p.stderr.toString() };
 }
 
-export function addArgv(f: ScannerFinding, ref: string, reportUrl: string): string[] {
+export function addArgv(f: ScannerFinding, ref: string, reportUrl: string | null, scanner = "Workflows infra-security scanner"): string[] {
   return [
     "add",
     "--title", `${f.check} on ${f.target}`,
-    "--description", `Workflows infra-security scanner: ${f.category}/${f.check} failing on ${f.target} for ${f.seen_count} consecutive hourly runs since ${f.first_seen}.`,
+    "--description", `${scanner}: ${f.category}/${f.check} failing on ${f.target} for ${f.seen_count} consecutive hourly runs since ${f.first_seen}.`,
     "--category", "technical",
     "--severity", f.severity,
     "--source", "workflows-scanner",
@@ -210,7 +243,7 @@ export function addArgv(f: ScannerFinding, ref: string, reportUrl: string): stri
     "--affected", f.target,
     "--first-seen", f.first_seen,
     "--evidence", `scanner: ${f.evidence} (seen ${f.seen_count}× since ${f.first_seen})`,
-    "--link", reportUrl,
+    ...(reportUrl ? ["--link", reportUrl] : []),
   ];
 }
 
@@ -232,9 +265,13 @@ export async function runSync(opts: { dryRun?: boolean; json?: boolean } = {}): 
   // A closed entry whose ticket close never landed keeps showing as open work on Pulse; retry every hour.
   const tc = achilles(["close-tickets", ...(opts.dryRun ? ["--dry-run"] : [])]);
   if (tc.code !== 0) report.errors.push(`close-tickets: ${(tc.err || tc.out).slice(0, 160)}`);
-  const cfg = scannerConfig();
-  if (!cfg) { log("no scanner configured (~/.config/workflows/config.yaml) — nothing to sync"); console.log(JSON.stringify(report)); return report.errors.length ? 1 : 0; }
-  const findings = await fetchFindings(cfg);
+  const source = findingsSource(scannerConfig());
+  if (source.kind === "none") { log(`no scanner configured (~/.config/workflows/config.yaml) and no findings file at ${LOCAL_FINDINGS_PATH} — nothing to sync`); console.log(JSON.stringify(report)); return report.errors.length ? 1 : 0; }
+  const findings = source.kind === "worker"
+    ? await fetchFindings(source.cfg)
+    : parseScannerFindings(JSON.parse(readFileSync(source.path, "utf8")), source.path);
+  const reportUrl = source.kind === "worker" ? `${source.cfg.url}/findings` : null;
+  const scannerName = source.kind === "worker" ? undefined : "install scanner (local findings file)";
   const plan = planScannerSync(findings, loadRegistry());
   report.skipped = plan.skipped.length;
 
@@ -250,7 +287,7 @@ export async function runSync(opts: { dryRun?: boolean; json?: boolean } = {}): 
     try {
       switch (a.kind) {
         case "add": {
-          const r = achilles(addArgv(a.finding, a.ref, `${cfg.url}/findings`));
+          const r = achilles(addArgv(a.finding, a.ref, reportUrl, scannerName));
           const id = r.out.match(/"id":"(ACH-\d{4})"/)?.[1];
           if (r.code !== 0 || !id) { report.errors.push(`add ${a.finding.key}: ${(r.err || r.out).slice(0, 160)}`); break; }
           if (/"status":"added"/.test(r.out)) report.added.push(id);

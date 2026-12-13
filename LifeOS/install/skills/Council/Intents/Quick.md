@@ -1,11 +1,11 @@
 # Quick
 
-A fast council check: one blind round, so three independent positions on a question with no cross-examination.
+A fast council check: one blind round, so four independent positions on a question with no cross-examination.
 
 ## Ideal State
 
 - The deliverable opens with a call of Proceed, Reconsider or Need full debate, and the reason for it in a sentence.
-- The verdict carries the same fields as a full council (recommended path, where the members agree, where they split, the strongest objection standing, what would change it), each read from the three blind positions.
+- The verdict carries the same fields as a full council (recommended path, where the members agree, where they split, the strongest objection standing, what would change it), each read from the blind positions.
 - Every member's position came from one single parallel round in which no member saw another's answer, each named by the model that ran.
 - When options were given, agreement is stated from the choices the tool tallied; when none were, the verdict says agreement was read from the positions and not measured.
 - When the positions differ in substance, or a member's own weakest point is one the others did not answer, the call is Need full debate.
@@ -47,5 +47,5 @@ When the call is Need full debate, the answer ends with:
 
 ```
 This topic has enough complexity for a full council debate.
-Run: "Council: [topic]" for cross-examination across the three labs.
+Run: "Council: [topic]" for cross-examination across the labs.
 ```

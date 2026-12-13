@@ -18,7 +18,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { getClaudeDir } from "../TOOLS/Paths";
 import { invariant } from "../TOOLS/Invariant";
-import { readTelosRisks, liveResolvers, resolveLinks, type ParseResult, type StateWord, type TelosRisk, type Level } from "../TOOLS/TelosRisks";
+import { readTelosRisks, parseRisksMarkdown, liveResolvers, resolveLinks, type ParseResult, type StateWord, type TelosRisk, type Level } from "../TOOLS/TelosRisks";
 import { loadRegistry, isOpenEntry, SECRET_SHAPES, SOURCES as FINDERS, type AchillesEntry } from "../TOOLS/Achilles";
 import { estatePath, readEstate } from "./Estate";
 
@@ -506,6 +506,18 @@ export const REGISTER_LIBRARIES = ["LIFEOS/CASSANDRA/", "LIFEOS/TOOLS/TelosRisks
 
 /** A direct read: calling the TELOS section parser, or naming the estate file as a quoted filename or path. */
 const DIRECT_READ = /\breadTelosRisks\(|\bparseRisksMarkdown\(|["']risk-register\.json["']|\/risk-register\.json["']/;
+
+/**
+ * The life risks in a TELOS text as link ends: id, title, heading line, and the TELOS ids their links line names with
+ * a link word in front ("hurts:G2"). Pure, and all TelosLinks reads of a risk: it never sees a state word, so nothing
+ * outside Cassandra judges cover (ISC-5, ISC-44; LIFEOS/DOCUMENTATION/Telos/TelosLinks.md).
+ */
+export function riskEnds(md: string): Array<{ id: string; title: string; line: number; links: Array<{ word: string; to: string }> }> {
+  return parseRisksMarkdown(md).risks.map((r) => ({
+    id: r.id, title: r.title, line: r.line,
+    links: r.links.filter((l) => l.kind === "telos" && l.rel).map((l) => ({ word: l.rel as string, to: l.ref })),
+  }));
+}
 
 /** Every non-library, non-test file that reads the register around Cassandra, with the first offending line. */
 export function auditReaders(files: Array<{ path: string; text: string }>): Array<{ path: string; line: number; text: string }> {

@@ -347,10 +347,11 @@ export const MAX_QUEUE_SIZE = 10_000;
 
 /**
  * The lanes a model or agent step may name: the OpenAI API lanes whose model
- * IDs live in CROSS_VENDOR in models.ts. openaiLow, openaiMedium, Sol, and Astra represent low through
- * max effort. A lane appears here while models.ts carries it.
+ * IDs live in CROSS_VENDOR in models.ts. openaiLow, openaiMedium, openaiHigh and astra are low through max effort;
+ * openaiHigh and astra are both Astra since 2026-12-13 (Router ISA F48). sol stays for an agent step that names Sol; a
+ * model step cannot name it, since Inference has no Sol rung to run it on. A lane appears here while models.ts carries it.
  */
-export const LANES: readonly string[] = ["openaiLow", "openaiMedium", "sol", "astra"].filter(lane => typeof CROSS_VENDOR[lane] === "string" && CROSS_VENDOR[lane].length > 0);
+export const LANES: readonly string[] = ["openaiLow", "openaiMedium", "openaiHigh", "sol", "astra"].filter(lane => typeof CROSS_VENDOR[lane] === "string" && CROSS_VENDOR[lane].length > 0);
 
 /** What a `human` step returns when its definition does not say otherwise. */
 export const HUMAN_DECISION_SCHEMA = {
@@ -777,6 +778,7 @@ function parseStep(id: string, value: unknown, cwd: string): StepV2 {
     case "agent":
       if (s.lane === undefined) fail(`${label} is a ${kind} step and must name a lane (${LANES.join(", ")}).`);
       step.lane = oneOf(s.lane, LANES, `${label} lane`);
+      if (kind === "model" && step.lane === "sol") fail(`${label} is a model step and cannot name sol: no Inference rung runs Sol since 2026-12-13. Name openaiHigh or astra.`);
       parsePrompt(step, s, label);
       if (kind === "agent") {
         if (s.tools !== undefined) step.tools = stringList(s.tools, `${label} tools`, `${where}.tools`);
@@ -895,6 +897,7 @@ function parseEvaluate(value: unknown): EvaluateConfig {
   const bad = promptFileShape(criteria);
   if (bad) fail(`Workflow evaluate criteria "${criteria}" ${bad}.`, "evaluate.criteria", "invalid-prompt-file");
   const lane = oneOf(e.lane, LANES, "Workflow evaluate lane", "evaluate.lane");
+  if (lane === "sol") fail("Workflow evaluate lane cannot name sol: no Inference rung runs Sol since 2026-12-13. Name openaiHigh or astra.", "evaluate.lane");
   const rate = e.sample_rate;
   if (typeof rate !== "number" || !Number.isFinite(rate) || rate < 0 || rate > 1) fail("Workflow evaluate sample_rate must be a number from 0 to 1.", "evaluate.sample_rate", "out-of-range");
   const min = e.min_runs === undefined ? {} : { min_runs: wholeNumber(e.min_runs, 1, 1_000_000, "Workflow evaluate min_runs", "evaluate.min_runs") };

@@ -1,5 +1,5 @@
 ---
-version: 1.0.0.3
+version: 1.0.0.4
 ---
 
 # Inference and routing
@@ -22,7 +22,7 @@ All files live in `LIFEOS/USER/CONFIG/`.
 | `vision-judge.json` | Which vendor judges images, per eval suite. `{"version": 1, "suites": {}}` keeps the default (Google). To route one suite to OpenAI, add `"<suite-name>": {"provider": "openai", "level": "medium", "fallback": "google"}`. |
 | `coach-review.json` | The daily coaching review that turns your corrections of the assistant into upgrade suggestions. Fields: `lookback_hours`, `rating_threshold` (ratings at or below this count as corrections), `min_confidence`, `max_new_per_day`. The shipped values are the defaults. |
 
-The vendors mean: `anthropic` is the `claude` command on your subscription. `openai` is the `codex` command on your ChatGPT subscription; it never uses an API key. `anthropic-api` is the Anthropic API, paid per token, and covers `low` and `medium` only; it never falls back to the subscription. `google` is the Gemini API on `GOOGLE_API_KEY`, paid per token: `high` and `max` run Google's strongest model in the registry, `low` and `medium` its standard one, and it never falls back to another vendor. For one command you can override the file with `--vendor`, and for a whole shell with the `LIFEOS_INFERENCE_VENDOR` environment variable.
+The vendors mean: `anthropic` is the `claude` command on your subscription. `openai` is the `codex` command on your ChatGPT subscription; it never uses an API key. `anthropic-api` is the Anthropic API, paid per token, and covers `low` and `medium` only; it never falls back to the subscription. `google` is Gemini on the Antigravity plan through the signed-in `agy` command: `low` and `medium` run Hydrogen and `high` and `max` run Carbon (`GOOGLE_LANE_LEVEL` in `models.ts`), each at its own thinking level. `GOOGLE_API_KEY`, paid per token, is used only for a model the plan does not serve; a plan refusal retries once on the plan and then stops. It never falls back to another vendor. For one command you can override the file with `--vendor`, and for a whole shell with the `LIFEOS_INFERENCE_VENDOR` environment variable.
 
 ## Accounts and secrets
 

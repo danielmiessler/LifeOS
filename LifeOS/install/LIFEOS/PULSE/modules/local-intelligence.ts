@@ -23,22 +23,23 @@ import { existsSync } from "node:fs"
 import { PRIVATE_SKILL_NAMES } from "../../TOOLS/CodeDataBoundary.ts"
 import { dayKey } from "../../TOOLS/lib/Timezone"
 import { callerRefusedResponse, moduleCallerRefusal } from "../lib/module-caller.ts"
+import { claudeDirFor } from "../../TOOLS/Paths"
 
 const HOME = process.env.HOME ?? homedir()
 const MODULE_NAME = "local-intelligence"
 
 // Primary path: user-scoped customizations directory (PREFERENCES § Model selection).
 // Fallback path: legacy MEMORY/DATA path (used when customizations file absent).
-const LEGACY_DATA_DIR = join(HOME, ".claude", "LIFEOS", "MEMORY", "DATA", "LocalIntelligence")
+const LEGACY_DATA_DIR = join(claudeDirFor(process.env, HOME), "LIFEOS", "MEMORY", "DATA", "LocalIntelligence")
 // With no skill in the local-intelligence role (USER/CONFIG/private-skills.json), the digest is read from the legacy
 // path only and nothing can refresh it.
 const SKILL = PRIVATE_SKILL_NAMES.localintelligence
-const CUSTOMIZATIONS_DIR = SKILL ? join(HOME, ".claude", "LIFEOS", "USER", "CUSTOMIZATIONS", "SKILLS", SKILL) : LEGACY_DATA_DIR
+const CUSTOMIZATIONS_DIR = SKILL ? join(claudeDirFor(process.env, HOME), "LIFEOS", "USER", "CUSTOMIZATIONS", "SKILLS", SKILL) : LEGACY_DATA_DIR
 const LATEST_PATH = join(CUSTOMIZATIONS_DIR, "latest.json")
 const LEGACY_LATEST_PATH = join(LEGACY_DATA_DIR, "latest.json")
 const DATA_DIR = CUSTOMIZATIONS_DIR  // alias for existing references in this file
 const RUNS_DIR = join(CUSTOMIZATIONS_DIR, "runs")
-const REFRESH_SCRIPT = SKILL ? join(HOME, ".claude", "skills", SKILL, "Tools", "Refresh.ts") : null
+const REFRESH_SCRIPT = SKILL ? join(claudeDirFor(process.env, HOME), "skills", SKILL, "Tools", "Refresh.ts") : null
 
 const NO_SKILL_REASON = "Local intelligence is not set up on this machine: it needs the local-intelligence skill and your town in its settings, so there is nothing to refresh yet."
 const FIRST_DIGEST_REASON = "No local digest has been made yet. Refresh now to make the first one."

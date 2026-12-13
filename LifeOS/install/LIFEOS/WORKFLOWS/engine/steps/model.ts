@@ -116,8 +116,8 @@ export async function executeModelStep(call: ModelStepCall, client: ModelClient)
 
 /* ── Live client: Inference.ts on the subscriptions ─────────────────────── */
 
-/** The Inference level each lane a step may name runs at (format.ts LANES): the openai rungs, and sol and astra at high and max. */
-const LANE_LEVEL: Readonly<Record<string, EffortLevel>> = { openaiLow: "low", openaiMedium: "medium", openaiHigh: "high", openaiMax: "max", sol: "high", astra: "max" };
+/** The Inference level each lane a model step may name runs at (format.ts LANES): the openai rungs, and astra at max. sol has no level: no rung runs Sol since 2026-12-13 (Router ISA F48), so it throws below instead of running on Astra. */
+const LANE_LEVEL: Readonly<Record<string, EffortLevel>> = { openaiLow: "low", openaiMedium: "medium", openaiHigh: "high", openaiMax: "max", astra: "max" };
 
 /** The Inference level a lane runs at. A lane with no level throws: it must never run silently on another model. */
 export function laneLevel(lane: string): EffortLevel {
@@ -128,7 +128,7 @@ export function laneLevel(lane: string): EffortLevel {
 
 /**
  * The production client. Runs the step through Inference.ts, so it lands on the subscriptions: Haiku or Sonnet
- * on the Claude plan for low and medium, Sol or Astra through codex on the ChatGPT plan for high and max, never
+ * on the Claude plan for low and medium, Astra through codex on the ChatGPT plan for high and max, never
  * an API key (2026-10-12). The schema rides in the instructions and the executor validates the reply.
  * The step's signal reaches the child process, so a stop or a step timeout kills the call. The reply names the
  * model Inference saw answer, or says it was not reported; it never names the lane's OpenAI model unless that

@@ -319,7 +319,13 @@ function writeWorkstreams(contextDir: string, list: Workstream[], at: string): b
   try { current = readFileSync(path, "utf8"); } catch { /* first write */ }
   if (current.slice(current.indexOf("\n") + 1) === body) return false;
   for (const w of list) invariant(w.cites.length > 0 && w.title.length > 0, "every workstream has a title and a cited message");
-  invariant(scrubForFold(body) === body, "workstreams.md must hold no secret, password or one-time code");
+  // Each text field must already be scrubbed, judged one field at a time as cleanWorkstreams scrubbed it. Scrubbing the
+  // whole file instead let one ordinary "verify" in any status make every thread cite id read as a one-time code
+  // (textus-fold, 2026-12-07 to 2026-12-10). Cites are integer ids, checked here as such.
+  for (const w of list) {
+    invariant(w.cites.every(isId), "workstream cites are message ids");
+    invariant([w.title, w.status, w.next ?? ""].every(t => scrubForFold(t) === t), "workstreams.md must hold no secret, password or one-time code");
+  }
   atomicWrite(path, `<!-- ${GENERATED_MARK} (LIFEOS/RELAY/context/Fold.ts) at ${at}. Derived file: the next fold rewrites it. -->\n${body}`, { mode: 0o600 });
   return true;
 }
@@ -380,6 +386,17 @@ export async function runFold(options: FoldOptions): Promise<FoldResult> {
     let workstreams = readWorkstreams(contextDir);
     let wsChanged = false;
     let offset = 0;
+    /** The last message id whose batch the in-memory workstreams hold. */
+    let folded: number | null = null;
+    let failure: string | undefined;
+    // Workstreams first, then the cursor. The cursor never passes a message whose batch is not on disk, so a write that
+    // fails or a check that refuses it leaves the cursor where it was and the next fold reads those messages again.
+    const commit = (): void => {
+      if (options.dryRun || folded === null) return;
+      if (wsChanged) result.workstreams_changed = writeWorkstreams(contextDir, workstreams, at);
+      writeFoldCursor(contextDir, dir, folded, at, cursor === null ? skippedThrough : undefined);
+      result.cursor = folded;
+    };
     while (offset < pending.length && result.batches < MAX_BATCHES) {
       const batch: FoldMessage[] = [];
       const taint = new Set<string>();
@@ -398,17 +415,19 @@ export async function runFold(options: FoldOptions): Promise<FoldResult> {
       result.batches++;
       if (batch.length > 0) {
         const request = buildRequest(batch, workstreams);
-        const answer = parseJson(await options.model(request));
-        if (!answer) throw new Error("the model's answer was not a JSON object");
+        let answer: Record<string, unknown> | null;
+        try { answer = parseJson(await options.model(request)); }
+        catch (error) { failure = String((error as Error)?.message ?? error); break; }
+        if (!answer) { failure = "the model's answer was not a JSON object"; break; }
         const nextWs = cleanWorkstreams(answer.workstreams, lastId, dir, taint);
         if (nextWs !== null) { wsChanged = wsChanged || JSON.stringify(nextWs) !== JSON.stringify(workstreams); workstreams = nextWs; }
       }
       result.read += consumed - offset;
-      if (!options.dryRun) { writeFoldCursor(contextDir, dir, lastId, at, cursor === null && offset === 0 ? skippedThrough : undefined); result.cursor = lastId; }
+      folded = lastId;
       offset = consumed;
     }
-    if (wsChanged && !options.dryRun) result.workstreams_changed = writeWorkstreams(contextDir, workstreams, at);
-    return finish(result);
+    commit();
+    return finish(failure === undefined ? result : { ...result, ok: false, error: failure });
   } catch (error) {
     if ((error as Error)?.name === "InvariantViolation") throw error;
     return finish({ ...result, ok: false, error: String((error as Error)?.message ?? error) });

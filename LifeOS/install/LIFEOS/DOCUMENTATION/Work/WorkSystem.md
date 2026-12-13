@@ -2,7 +2,7 @@
 last_updated: 2026-10-20T00:00:00Z
 last_updated_by: <da-name>
 convention: lifeos-freshness-v1
-version: 1.0.4.3
+version: 1.0.4.4
 ---
 
 # Work System
@@ -60,7 +60,7 @@ Runs every 60 minutes via `~/Library/LaunchAgents/com.lifeos.worksweep.plist` on
 |-----------|---------|--------|
 | **Session catch-up** | ISA modified in last 24h, no `github_issue:` writeback, no existing repo issue matching slug, meets meaningful-work threshold | `[Sweep]` or `[Native]` issue with `auto-sweep`/`auto-native` source label; a completed session is closed on creation as a record with zero board weight |
 | **Stale flagging** | Open issue with `Status:in-progress` not touched in 7d | Adds `stale` label |
-| **Work digest** | Every apply run (skipped on `--dry-run`) | Writes `MEMORY/STATE/work-digest.md` and its structured twin `work-attention.json`: top priorities, overdue reminders, P1 issues idle 7d+, and an Attention panel (goals with no open work, projects with no commit in 14d, BLE subtraction cadence). The Pulse Work tab and session start read them |
+| **Work digest** | Every apply run (skipped on `--dry-run`) | Writes `MEMORY/STATE/work-digest.md` and its structured twin `work-attention.json`: top priorities, overdue reminders, P1 issues idle 7d+, and an Attention panel (goals with no open work, the TELOS links focus line once links are written, projects with no commit in 14d, BLE subtraction cadence). The Pulse Work tab and session start read them |
 | **Retired generators** | `[Goal]`, `[Project-Check]`, `[BLE]` issues | Gone since 2026-08-15: recurring state renders in the digest and Pulse, never as work items |
 
 Sweep is cheap (no LLM, just `gh` + ripgrep + filesystem reads), finishes in seconds, exits non-zero when a run fails (1 for a failed gh write or a fatal error, 2 for a failed issue lookup) and logs one JSON line to `MEMORY/OBSERVABILITY/worksweep.jsonl`. After the session sweep, the stale pass and the digest it runs the TASKLIST regenerator named by the top-level `tasklist_regenerator` key in `USER/WORK/config.yaml` (a path relative to `~/.claude`, or absolute) with `--commit-push`, so TASKLIST.md stays fresh. With the key absent or the file missing, the step is skipped silently and TASKLIST.md is not regenerated.
@@ -224,7 +224,7 @@ A fifth kind, `request`, starts a session on a job the principal sent from one o
 - The first prompt names the request id alone, like every other kind.
 - Each intake sets its own caps and age limit, and pausing its workflow stops every start from that app.
 
-Most starts run on the desk, because their work touches the private install. An Achilles entry an agent can fix (`fix_class: agent`) whose target names a project repo runs on the fleet instead (Work ISA ISC-140): the desk tab runs `Worker.ts sonnet --host auto --mode build` on a fresh git worktree of that repo, under `~/.local/state/lifeos/work-start/` so no private tree travels, and Fleet's placement picks the machine (FleetSystem § Worker lanes). The entry reaches the worker only as fenced data in its brief file. Pulse shows the machine while it runs and the branch the changes came back on when it ends; a finished fleet run can be run again. The fix waits on that branch for review, and nothing is committed, pushed or deployed. Today a fleet copy has no installed packages, so the worker cannot run the project's tests (ISC-142).
+Most starts run on the desk, because their work touches the private install. An Achilles entry an agent can fix (`fix_class: agent`) whose target names a project repo runs on the fleet instead (Work ISA ISC-140): the desk tab runs `Worker.ts sonnet --host auto --mode build` on a fresh git worktree of that repo, under `~/.local/state/lifeos/work-start/` so no private tree travels, and Fleet's placement picks the machine (FleetSystem § How a worker lane runs remotely). The entry reaches the worker only as fenced data in its brief file. Pulse shows the machine while it runs and the branch the changes came back on when it ends; a finished fleet run can be run again. The fix waits on that branch for review, and nothing is committed, pushed or deployed. Today a fleet copy has no installed packages, so the worker cannot run the project's tests (ISC-142).
 
 ## Open loops
 
@@ -239,9 +239,9 @@ An open loop is one thing somebody is waiting for. `LIFEOS/WORK/OpenLoops.ts col
 | card | A top-priority card nobody has touched in a week | It is worked, re-prioritized or closed |
 | workflow | A workflow that failed three or more times in a day | It stops failing or is paused |
 | paused | A paused workflow with no pause note, one waiting on a condition or on a date that has arrived (never one off "by design"), one with every trigger switched off, or one switched on that still carries a pause note; the digest names each | It is resumed or retired, its triggers or stale note are fixed, or it is closed with a reason |
-| queue | An Upgrades source over its budget | Its open records are decided or expired |
+| queue | An Upgrades source full against its budget (a paused source, budget 0, is never one) | Its open records are decided or expired |
 
-The collector runs no model and sends nothing; its one outward step is a Vigil event a day. A source that cannot be read is listed as a loop of its own. `OpenLoops.ts close <id> --note "<why>"` closes a loop that will never close by itself (a thank-you that needs no reply), appending one line to `USER/WORK/open-loops-closed.jsonl`. Mailboxes and addresses live in `USER/WORK/open-loops.json`; without that file the mail sources are off and the list says so. The `open-loops` workflow runs it four times a day. The worker that moves each loop without being asked is Work ISA ISC-116, not built yet.
+The collector runs no model and sends nothing; its one outward step is a Vigil event a day. A source that cannot be read is listed as a loop of its own. `OpenLoops.ts close <id> --note "<why>"` closes a loop that will never close by itself (a thank-you that needs no reply), appending one line to `USER/WORK/open-loops-closed.jsonl`. Mailboxes and addresses live in `USER/WORK/open-loops.json`; without that file the mail sources are off and the list says so. The worker that moves each loop without being asked is Work ISA ISC-116, not built yet.
 
 ## System / data / template separation
 

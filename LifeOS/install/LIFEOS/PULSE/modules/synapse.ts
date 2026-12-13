@@ -1,3 +1,4 @@
+import "../../TOOLS/LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { PRIVATE_SKILL_NAMES } from "../../TOOLS/CodeDataBoundary.ts";
 /**
  * Synapse Pulse module — read-only surface over the Synapse input router (the capture/grade/route loop).
@@ -23,12 +24,12 @@ import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { workflowsConfigPath } from "../../TOOLS/WorkflowsConfig";
-import { lifeosPath } from "../../TOOLS/Paths.ts";
+import { getClaudeDir, lifeosPath } from "../../TOOLS/Paths.ts";
 
 const MODULE_NAME = "synapse";
 // Every path is resolved when it is used, never when the module loads, so a test (or an install that moves its config
 // root) points the module at another tree by setting the environment.
-const claudeHome = (): string => process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+const claudeHome = (): string => getClaudeDir();
 const knowledgeDir = (): string => join(claudeHome(), "LIFEOS", "MEMORY", "KNOWLEDGE");
 /** The social-platform skill's state directory; null when no skill fills the social role on this install. */
 const xStateDir = (): string | null => (PRIVATE_SKILL_NAMES.social ? join(claudeHome(), "skills", PRIVATE_SKILL_NAMES.social, "State") : null);

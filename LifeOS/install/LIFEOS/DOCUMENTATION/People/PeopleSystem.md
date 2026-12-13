@@ -1,5 +1,5 @@
 ---
-version: 1.0.2.3
+version: 1.0.2.4
 ---
 
 # People — the one local people system
@@ -109,7 +109,10 @@ answer people other than the principal.
 `tick`, `sync apple` and `add` reach Apple Contacts through a Swift adapter whose source ships in
 `LIFEOS/PEOPLE/ContactsCli.swift` (macOS only; `swiftc` compiles it on first use). Without the macOS
 Contacts permission, or off macOS, `sync apple` and `add` fail; `tick` still runs every other source and
-records the Apple source as `blocked` (no permission) or `failed`. Services.ts lists the hourly service only
+records the Apple source as `blocked` (no permission) or `failed`. The permission is granted to the terminal app a
+command runs from; the hourly launchd job cannot be granted it (macOS refuses a windowless job without asking), so under
+launchd the Apple row stays `blocked` and Contacts is refreshed by running `sync apple` from the terminal
+(`LIFEOS/DOCUMENTATION/Setup/People.md`, Granting Contacts; public discussion #3083). Services.ts lists the hourly service only
 where the contacts-photos skill's copy of the adapter exists; elsewhere run `tick` by hand or install it with
 `InstallPeople.ts`.
 
@@ -245,7 +248,6 @@ with no id or address in it, that is valid while the store, the ring files and t
 names no one is answered from that file without loading People at all; a prompt that does name someone, or a stale
 file, loads the card code, which rewrites the index. Deleting the file costs one slower prompt.
 
-The `people-profiles` workflow runs `people profiles refresh --limit 40` once a day, most-exchanged people first.
 The model calls run outside the store lock and their results are applied by id under it, to `summary` and
 `summary_updated` only. A stored profile is cleaned in code first: one line, at most 240 characters, no address in any
 spelling, number, domain, link or markup, and an answer that is a refusal, a preamble or an instruction is not

@@ -15,21 +15,21 @@
  *                HyperFrames' lint looks for `window.__timelines`
  *   vendor/      pinned GSAP from stageGsap()
  *
- * A clone run's credit is the text-only Theme VOICE_CREDIT; it needs no logo files.
+ * A clone run's badge carries no credit line (PagePresence creditContent) and needs no logo files.
  *
  * Code beats are tokenised here with shiki, so the page never highlights at render time.
  */
-import { copyFileSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { codeToTokens } from "shiki";
-import { audioBands, audioBandsScript, embedFonts, injectFonts, registerAfterFonts, render as hfRender, snapshot as hfSnapshot, stageGsap, type RenderResult } from "../../../LIFEOS/TOOLS/HyperFrames/HyperFrames.ts";
+import { audioBands, audioBandsScript, autoWorkers, embedFonts, injectFonts, registerAfterFonts, render as hfRender, snapshot as hfSnapshot, stageGsap, type RenderResult } from "../../../LIFEOS/TOOLS/HyperFrames/HyperFrames.ts";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
 import { recordRenderOf, type RecordRenderResult } from "../../../LIFEOS/TOOLS/lib/RenderProvenance.ts";
 import type { EssayProps } from "./CompositionTypes.ts";
-import { ENCODE_CRF, FPS, HEIGHT, OUTPUT_SCALE, WIDTH, argValue, configuredFaces, publicDir, resolveRunDir } from "./Lib.ts";
+import { ENCODE_CRF, FPS, HEIGHT, OUTPUT_SCALE, WIDTH, argValue, configuredFaces, publicDir, resolveRunDir, sha256 } from "./Lib.ts";
 import { durationInFrames, type PageProps } from "./Page.ts";
 import type { CodeToken } from "./PageVisuals.ts";
-import { DEFAULT_PALETTE, FACES } from "./Theme.ts";
+import { CORNER_LOGO_OPACITY, CORNER_LOGO_RECT, DEFAULT_PALETTE, FACES, FRAME } from "./Theme.ts";
 
 export const COMPOSITION_ID = "essay";
 /**
@@ -40,12 +40,48 @@ export function essayFonts() {
   return embedFonts(configuredFaces().map((f) => ({ family: f.family, path: f.path, weight: f.weight, style: f.style })));
 }
 
-/** Bundle Page.ts for the browser into `<dir>/essay.js`. */
-export async function bundlePage(): Promise<string> {
-  const out = await Bun.build({ entrypoints: [join(import.meta.dir, "Page.ts")], target: "browser", format: "iife", minify: false });
+/** The one import a scene module may make (type-only); the bundler resolves it to SceneContract.ts. */
+export const SCENE_SPECIFIER = "videoessay:scene";
+const SCENE_CONTRACT = join(import.meta.dir, "SceneContract.ts");
+
+/** The scene beats of a script, in order: the ids Compose must register. */
+export const sceneBeatIds = (script: EssayProps["script"]): string[] => script.beats.filter((b) => b.visual.type === "scene").map((b) => b.id);
+
+/**
+ * Bundle Page.ts and the run's staged scenes for the browser into one iife (the body of `essay.js`). Writes two entries
+ * into the stage dir: `scenes.entry.ts` imports each staged `scenes/<id>.scene.ts` and registers them by beat id
+ * (SceneContract.registerScenes), and `essay.entry.ts` imports that, then Page.ts, so every scene is registered before
+ * the page mounts. The staged ids must be exactly the script's scene beats, and each staged file must still hash to
+ * `props.scenes`: a scene missing from the bundle would throw in mount and the page would never register its timeline.
+ */
+export async function bundlePage(props: Pick<EssayProps, "script" | "scenes">, stageDir: string, o: { bench?: boolean } = {}): Promise<string> {
+  const ids = sceneBeatIds(props.script);
+  const staged = Object.keys(props.scenes ?? {});
+  invariant(ids.length === staged.length && ids.every((id) => staged.includes(id)), `staged scenes [${staged.join(", ")}] must equal the script's scene beats [${ids.join(", ")}]`);
+  for (const id of ids) {
+    const f = join(stageDir, "scenes", `${id}.scene.ts`);
+    invariant(existsSync(f), `${f}: scene not staged`);
+    invariant(sha256(readFileSync(f)) === props.scenes![id], `${f}: staged scene changed after staging (sha256 differs from props.scenes)`);
+  }
+  const scenesEntry = ids.length
+    ? [`import { registerScenes } from ${JSON.stringify(SCENE_CONTRACT)};`, ...ids.map((id, k) => `import scene${k} from ${JSON.stringify(`./scenes/${id}.scene.ts`)};`), `registerScenes({ ${ids.map((id, k) => `${JSON.stringify(id)}: scene${k}`).join(", ")} });`, ""].join("\n")
+    : "export {};\n";
+  writeFileSync(join(stageDir, "scenes.entry.ts"), scenesEntry);
+  const entry = join(stageDir, "essay.entry.ts");
+  // The bench (SceneCheck.ts) also reads back the mounted scene and the page's own ink measure; a render never carries it.
+  const bench = o.bench ? `import { mountedScene } from ${JSON.stringify(SCENE_CONTRACT)};\nimport { inkRects, keepOut } from ${JSON.stringify(join(import.meta.dir, "PageVisuals.ts"))};\n(window as unknown as Record<string, unknown>).__veSceneBench = { mountedScene, inkRects, keepOut };\n` : "";
+  writeFileSync(entry, `import "./scenes.entry.ts";\nimport ${JSON.stringify(join(import.meta.dir, "Page.ts"))};\n${bench}`);
+  const out = await Bun.build({
+    entrypoints: [entry], target: "browser", format: "iife", minify: false,
+    plugins: [{ name: SCENE_SPECIFIER, setup(build) { build.onResolve({ filter: /^videoessay:scene$/ }, () => ({ path: SCENE_CONTRACT })); } }],
+  });
   if (!out.success) throw new Error(`Page.ts bundle failed:\n${out.logs.map(String).join("\n")}`);
   invariant(out.outputs.length === 1, `Page.ts bundle produced ${out.outputs.length} files, expected 1`);
-  return out.outputs[0].text();
+  const js = await out.outputs[0].text();
+  // Bun prints an identifier-safe key bare and the rest quoted: read both.
+  const registered = [...js.matchAll(/registerScenes\(\{([\s\S]*?)\}\)/g)].flatMap((m) => [...m[1].matchAll(/(?:"([a-z][a-z0-9-]*)"|\b([a-z][a-z0-9]*))\s*:/g)].map((x) => x[1] ?? x[2]));
+  invariant(registered.length === ids.length && ids.every((id) => registered.includes(id)), `the bundle registers [${registered.join(", ")}], expected [${ids.join(", ")}]`);
+  return js;
 }
 
 async function highlight(props: EssayProps): Promise<Record<string, CodeToken[][]>> {
@@ -66,12 +102,21 @@ async function highlight(props: EssayProps): Promise<Record<string, CodeToken[][
 
 const b64 = (s: string) => Buffer.from(s, "utf8").toString("base64");
 
+/**
+ * The page's Content-Security-Policy. Nothing loads from anywhere but the staged project (fonts and images may also be
+ * data: URIs), no script runs from a string (no 'unsafe-eval': eval and Function() throw), and no frame, object, worker,
+ * form or base element can load or navigate. GSAP and the HyperFrames runtime need none of what it refuses: a staged
+ * voice project under it passes HyperFrames check and snapshots with no CSP violation (2026-12-09).
+ */
+export const PAGE_CSP = "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; media-src 'self'; connect-src 'none'; frame-src 'none'; worker-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'";
+
 function page(body: string, head = ""): string {
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=${WIDTH}, height=${HEIGHT}" />
+<meta http-equiv="Content-Security-Policy" content="${PAGE_CSP}" />
 <script src="./vendor/gsap.min.js"></script>
 <style>
 html, body { margin: 0; padding: 0; background: #000; }
@@ -90,7 +135,10 @@ ${body}
  * The channel mark, bottom-left, mirroring the badge's 32 px inset on the right; faint like a YouTube watermark. It
  * replaces the channel's own YouTube watermark, which YouTube can only draw bottom-right, on top of the badge.
  */
-const CORNER_LOGO = `<img id="corner-logo" src="corner-logo.png" alt="" style="position: absolute; left: 32px; bottom: 32px; height: 72px; width: auto; opacity: 0.6; z-index: 5; pointer-events: none" />`;
+const CORNER_LOGO = (() => {
+  const r = CORNER_LOGO_RECT;
+  return `<img id="corner-logo" src="corner-logo.png" alt="" style="position: absolute; left: ${r.x}px; bottom: ${FRAME.h - r.y - r.h}px; height: ${r.h}px; width: auto; max-width: ${r.w}px; object-fit: contain; object-position: left bottom; opacity: ${CORNER_LOGO_OPACITY}; z-index: 5; pointer-events: none" />`;
+})();
 
 /** Write the HyperFrames project for a staged essay or voice run into its stage directory. */
 export async function composeEssay(dir: string, props: EssayProps): Promise<{ durationSec: number }> {
@@ -108,7 +156,7 @@ export async function composeEssay(dir: string, props: EssayProps): Promise<{ du
   const script = [
     audioBandsScript(bands, "__ESSAY_BANDS"),
     `window.__ESSAY_PROPS = "${b64(JSON.stringify(pageProps))}";`,
-    await bundlePage(),
+    await bundlePage(props, dir),
   ].join("\n");
   writeFileSync(join(dir, "essay.js"), script);
   const audio = [`<audio id="narration" src="narration.wav" data-start="0" data-duration="${durationSec}" data-volume="1"></audio>`];
@@ -129,9 +177,26 @@ window.__essayReady.then(function () { var tl = window.__essayTimeline; ${regist
   return { durationSec };
 }
 
-/** Render a composed project to a validated mp4 with its audio. */
-export async function renderEssay(dir: string, out: string, opts: { workers?: number; logPath?: string } = {}): Promise<RenderResult> {
-  return hfRender({ projectDir: dir, out, fps: FPS, workers: opts.workers ?? 1, quality: "high", crf: ENCODE_CRF, scale: OUTPUT_SCALE, expectAudio: true, logPath: opts.logPath, timeoutMs: 4 * 60 * 60 * 1000 });
+/**
+ * Chrome workers for an essay render: HyperFrames' own autoWorkers (one for a short render, else a third of the cores,
+ * at most 8), capped at RENDER_WORKERS_MAX. The cap is measured, not guessed: the 45.3 s smoke render at scale 2 and
+ * CRF 10 on the 24-core reference Mac under load ~73 captured in 61.8 s on 1 worker, 22.9 s on 4 and 26.6 s on 8
+ * (2026-12-09), so past 4 the workers only contend. Workers split the frames inside one HyperFrames process and stream
+ * them to the encoder (HF_CAPTURE_PARALLEL_STREAM), so there is no raw-frame spool to fill the disk.
+ */
+export const RENDER_WORKERS_MAX = 4;
+export function renderWorkers(durationSec: number, cores?: number): number {
+  return Math.min(RENDER_WORKERS_MAX, autoWorkers(durationSec, cores));
+}
+
+/**
+ * Render a composed project to a validated mp4 with its audio; `workers` absent means renderWorkers(). The render's
+ * wall-clock limit is the seam's own (120 s plus 3 s per second of video), so a stalled render fails in minutes.
+ */
+export async function renderEssay(dir: string, out: string, opts: { workers?: number; logPath?: string; durationSec?: number } = {}): Promise<RenderResult & { workers: number }> {
+  const workers = opts.workers ?? renderWorkers(opts.durationSec ?? 0);
+  const r = await hfRender({ projectDir: dir, out, fps: FPS, workers, quality: "high", crf: ENCODE_CRF, scale: OUTPUT_SCALE, expectAudio: true, logPath: opts.logPath });
+  return { ...r, workers };
 }
 
 /**
@@ -142,6 +207,31 @@ export async function renderEssay(dir: string, out: string, opts: { workers?: nu
  */
 export function recordEssayRender(video: string, intent: string | null): RecordRenderResult {
   return recordRenderOf(video, { pipeline: "VideoEssay", intent });
+}
+
+/**
+ * A bench project for one scene beat (SceneCheck.ts): the same page, props and bundle path as the render, with no
+ * audio. The presence signal rides a zero spectrum, so the badge sits at rest; fonts are embedded and GSAP staged as
+ * for a render. `dir` holds avatar.png (and corner-logo.png when the run wears one) and `scenes/<id>.scene.ts`.
+ */
+export async function composeBench(dir: string, props: EssayProps): Promise<{ entry: string; durationSec: number }> {
+  invariant(existsSync(join(dir, "avatar.png")), `${dir}: avatar.png not staged`);
+  const fps = props.timeline.fps;
+  invariant(fps === FPS, `timeline fps ${fps} ≠ ${FPS}`);
+  const frames = durationInFrames(props.timeline.total, fps);
+  const durationSec = frames / fps;
+  await stageGsap(dir);
+  const zero = { spectrum: { values: Array.from({ length: frames }, () => new Array(32).fill(0)) } };
+  const pageProps: PageProps = { ...props, codeTokens: await highlight(props) };
+  writeFileSync(join(dir, "essay.js"), [`window.__ESSAY_BANDS = ${JSON.stringify(zero)};`, `window.__ESSAY_PROPS = "${b64(JSON.stringify(pageProps))}";`, await bundlePage(props, dir, { bench: true })].join("\n"));
+  const body = `<div id="root" data-composition-id="${COMPOSITION_ID}" data-start="0" data-duration="${durationSec}" data-width="${WIDTH}" data-height="${HEIGHT}" data-fps="${fps}">
+<div id="stage"></div>
+${existsSync(join(dir, "corner-logo.png")) ? CORNER_LOGO : ""}
+</div>
+<script src="essay.js"></script>`;
+  const entry = join(dir, "index.html");
+  writeFileSync(entry, injectFonts(page(body), essayFonts()));
+  return { entry, durationSec };
 }
 
 /** Stills of a composed project at the given times (seconds), copied to `outDir/t<time>.png`. */

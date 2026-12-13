@@ -130,6 +130,12 @@ function status(now: Date): Record<string, unknown> {
     shipJobs.push({ machine, kind, label, family, startedAt: iso(at - hoursAgo * HOUR), lastSeen: iso(at - hoursAgo * HOUR + minutes * MIN), live: false, ...(gpu ? { gpu: true as const } : {}) });
   }
 
+  // Runs Fleet placed and still has out (ISC-1555): a worker's label is slug/lane, any other run is its program's name.
+  const placed = [
+    { host: "studio-north", kind: "worker", label: "docs-site/lane-b", startedAt: iso(at - 9 * MIN) },
+    { host: "tower-east", kind: "job", label: "render", startedAt: iso(at - 4 * MIN) },
+  ];
+
   const runs = RUNS.map(([machine, skiff, label, minutesAgo, seconds, exit]) => ({ at: iso(at - minutesAgo * MIN), machine, skiff, exit, seconds, label })).reverse();
   const day = runs.filter((r) => at - Date.parse(r.at) <= DAY);
   const cpuOf = (k: "ship" | "skiff" | "other") => SHIPS.reduce((n, s) => n + ((work[s.name] as Record<string, number>)[k] ?? 0) * s.cores, 0) / SHIPS.reduce((n, s) => n + s.cores, 0);
@@ -143,6 +149,7 @@ function status(now: Date): Record<string, unknown> {
     skiffs,
     runs,
     active,
+    placed,
     work,
     trail,
     shipJobs,

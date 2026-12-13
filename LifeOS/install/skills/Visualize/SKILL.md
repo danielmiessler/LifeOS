@@ -2,7 +2,7 @@
 name: Visualize
 metadata:
   short-description: "Visualizes anything as a short console summary plus a designed HTML page, with every fact labelled by where it came from."
-version: 1.0.2.8
+version: 1.0.2.9
 evals:
   deterministic:
     - command: "bun LIFEOS/TOOLS/SkillHygieneGate.ts --skill Visualize"

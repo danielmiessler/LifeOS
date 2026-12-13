@@ -38,10 +38,16 @@ export default defineConfig({
 			// The assistant's name and the principal's first name for every spoken and texted line (set by deploy.ts from the install's identity).
 			DA_NAME: bindings.secret(),
 			PRINCIPAL_NAME: bindings.secret(),
+			// F44 ISC-466: "mp3" switches call audio back from mu-law WAV (set by `deploy.ts audio`; "wav" when absent).
+			CALL_AUDIO: bindings.secret(),
+			// F54: the app door. One Talk object per conversation; Flux (transcription and end of turn) on Workers AI.
+			TALK: bindings.durableObject({ worker: "lifeos-tex", exportName: "Talk" }),
+			AI: bindings.ai({}),
 		},
 		exports: {
 			Inbox: exports.durableObject({ storage: "sqlite" }),
 			Call: exports.durableObject({ storage: "sqlite" }),
+			Talk: exports.durableObject({ storage: "sqlite" }),
 		},
 	},
 });

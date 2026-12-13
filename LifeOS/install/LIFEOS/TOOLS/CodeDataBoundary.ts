@@ -44,6 +44,7 @@ import { homedir } from "node:os";
 import { getClaudeDir, lifeosPath, snapshotOf } from "./Paths.ts";
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from "node:path";
 import { confinedPath } from "./lib/Boundary";
+import { isOutOfScope } from "./lib/CheckScope";
 import { PATTERN_ALLOWLIST_FILES } from "../../hooks/lib/containment-zones";
 
 /**
@@ -106,7 +107,12 @@ export type Unreadable = { path: string; reason: string };
 
 /** Code roots: everything the release ships from. USER and MEMORY are data by definition. */
 export const CODE_ROOTS = ["skills", "hooks", "agents", "commands", "LIFEOS"] as const;
-const SKIP_UNDER_LIFEOS = new Set(["USER", "MEMORY", "LIFEOS_RELEASES"]);
+/** Directories directly under a code root that are not the install's own code. The installer payload, synced and trash trees
+ *  (Claude Code's trash folder under skills/ holds a retired synced skill, public issue #3220) come from the shared /ic scope list, lib/CheckScope.ts
+ *  (public issue #3298); a stray `.trash` deeper down is still data this gate should see. */
+const SKIP_UNDER_ROOT: Readonly<Record<string, ReadonlySet<string>>> = {
+  LIFEOS: new Set(["USER", "MEMORY", "LIFEOS_RELEASES"]),
+};
 
 /** Build/cache output a tool regenerates. Classes, not paths. */
 const ARTIFACT_DIRS = new Set(["node_modules", "dist", "out", "build", "release", "stage", ".next", ".cache", ".cursor", "__pycache__", "coverage", ".wrangler", ".cloudflare", ".venv", "synced"]);  // synced: harness-synced payloads (claude.ai sync), vendor-owned
@@ -152,11 +158,13 @@ function inPlace(p: string, mirror: Mirror): "dir" | "file" | null {
   } catch { return null; }
 }
 
-function walk(dir: string, out: string[], gaps: Unreadable[], links: string[] = [], mirror: Mirror = null): string[] {
+/** `scopeRoot`: the root the shared /ic scope list is relative to; a path on it is neither walked nor inventoried. */
+function walk(dir: string, out: string[], gaps: Unreadable[], links: string[] = [], mirror: Mirror = null, scopeRoot: string | null = null): string[] {
   let entries: import("node:fs").Dirent[];
   try { entries = readdirSync(dir, { withFileTypes: true }); } catch (e) { gaps.push({ path: dir, reason: reasonOf(e) }); return out; }
   for (const e of entries) {
     const p = join(dir, e.name);
+    if (scopeRoot !== null && isOutOfScope(relative(scopeRoot, p))) continue;
     // A symlink is never followed (its content is not scanned here) but never skipped silently either: every one is
     // inventoried so run() can validate where it points, artifact-named ones included. The artifact exclusion only
     // stops the walk descending into a real build directory; a link named node_modules can point anywhere.
@@ -164,7 +172,7 @@ function walk(dir: string, out: string[], gaps: Unreadable[], links: string[] = 
     if (e.isSymbolicLink() && !kind) { links.push(p); continue; }
     // A Cargo crate's target/ is its build output, the same as dist/ for a bundle; so is an Xcode project that
     // xcodegen builds from a project.yml beside it (LIFEOS/LOCATION/ios, RC 9.3.199.0 re-cut).
-    if (kind === "dir") { if (!ARTIFACT_DIRS.has(e.name) && e.name !== ".git" && !(e.name === "target" && existsSync(join(dir, "Cargo.toml"))) && !(e.name.endsWith(".xcodeproj") && existsSync(join(dir, "project.yml")))) walk(p, out, gaps, links, mirror); }
+    if (kind === "dir") { if (!ARTIFACT_DIRS.has(e.name) && e.name !== ".git" && !(e.name === "target" && existsSync(join(dir, "Cargo.toml"))) && !(e.name.endsWith(".xcodeproj") && existsSync(join(dir, "project.yml")))) walk(p, out, gaps, links, mirror, scopeRoot); }
     else if (kind === "file") out.push(p);
   }
   return out;
@@ -225,15 +233,16 @@ function codeFiles(root: string, gaps: Unreadable[], symlinks: string[] = []): s
     try { st = lstatSync(dir); } catch (e) { if ((e as NodeJS.ErrnoException)?.code === "ENOENT") continue; dirGaps.push({ path: dir, reason: reasonOf(e) }); continue; }
     if (st.isSymbolicLink()) { links.push(dir); continue; }
     if (!st.isDirectory()) { dirGaps.push({ path: dir, reason: "code root is not a directory" }); continue; }
-    if (r === "LIFEOS") {
+    const skipUnder = SKIP_UNDER_ROOT[r];
+    if (skipUnder) {
       for (const e of readdirSync(dir, { withFileTypes: true })) {
-        if (SKIP_UNDER_LIFEOS.has(e.name)) continue;
+        if (skipUnder.has(e.name)) continue;
         const p = join(dir, e.name);
         const kind = e.isSymbolicLink() ? inPlace(p, mirror) : e.isDirectory() ? "dir" : e.isFile() ? "file" : null;
         if (e.isSymbolicLink() && !kind) { links.push(p); continue; }
-        if (kind === "dir") walk(p, files, dirGaps, links, mirror); else if (kind === "file") files.push(p);
+        if (kind === "dir") walk(p, files, dirGaps, links, mirror, root); else if (kind === "file") files.push(p);
       }
-    } else walk(dir, files, dirGaps, links, mirror);
+    } else walk(dir, files, dirGaps, links, mirror, root);
   }
   for (const g of dirGaps) gaps.push({ path: relative(root, g.path), reason: g.reason });
   for (const l of links) symlinks.push(relative(root, l));

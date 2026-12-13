@@ -275,6 +275,15 @@ function indexOlderOccurrences(ledger: string, size: number): number {
   return lineStart;
 }
 
+/**
+ * Brings the occurrence index up to the tail `readLedger` reads and returns the line boundary it covers. Rotation calls
+ * it first, so every occurrence it archives is already in the index and is still refused after the line leaves the file.
+ */
+export function indexOccurrencesBeforeTail(ledger: string): number {
+  if (!existsSync(ledger)) return 0;
+  return indexOlderOccurrences(ledger, statSync(ledger).size);
+}
+
 /** Resolves a directory through symlinks and confirms `child` sits inside it (the write guard). */
 export function ensureInside(dir: string, child: string, label: string): void {
   mkdirSync(dir, { recursive: true });
@@ -670,9 +679,33 @@ interface EvidenceIndex {
   bytes: number;
   malformed: number;
   by: Record<string, WorkflowEvidence>;
+  /** ledgerTail(ledger, bytes) when the index was written; a mismatch means the ledger was rewritten under it. */
+  tail?: string;
 }
 
 const INDEX_CHUNK_BYTES = 64 * 1024 * 1024;
+const TAIL_BYTES = 64;
+
+/**
+ * A fingerprint of the ledger bytes just before `bytes`: the hex of the last (up to) 64 of them, so the evidence index
+ * can tell an appended ledger from a rewritten one. A repair that removes bytes in the middle (null bytes left by a power
+ * cut, say) can leave the file at or above the old offset, and a size check alone kept the stale counts and resumed
+ * reading mid-line. Rotation (ISC-1408) shifts the offset by exactly the bytes it removed and keeps the rest byte for
+ * byte, so the fingerprint still matches after it. Not a security hash; it only has to notice a rewrite.
+ * public PR #3159 (item 9), @photomohsen
+ */
+export function ledgerTail(path: string, bytes: number): string {
+  if (bytes <= 0) return "";
+  const start = Math.max(0, bytes - TAIL_BYTES);
+  const buf = Buffer.alloc(bytes - start);
+  const fd = openSync(path, "r");
+  try {
+    readSync(fd, buf, 0, buf.length, start);
+  } finally {
+    closeSync(fd);
+  }
+  return buf.toString("hex");
+}
 const NEEDLE_WORKFLOW = Buffer.from('"workflow":"');
 const NEEDLE_FINISHED = Buffer.from('"finished_at":"');
 const STATUS_TAIL = Buffer.from(',"status":"');
@@ -763,7 +796,10 @@ export function evidenceIndexPath(ledger: string): string {
  * Per-workflow run count, last finish time and last status over the WHOLE
  * ledger, however long. An index beside the ledger remembers how far it has
  * read, so each call scans only the lines appended since the last call; with no
- * index (or a ledger that shrank) it scans everything once and writes one.
+ * index (or a ledger that shrank or was rewritten under it: see ledgerTail) it
+ * scans everything once and writes one. An index written before the fingerprint
+ * existed is adopted as it stands and stamped: a rescan would drop the counts of
+ * rows rotation has already archived.
  * Read-only with respect to the ledger.
  */
 export function ledgerEvidence(ledger: string): { by: Map<string, WorkflowEvidence>; malformed: number } {
@@ -774,14 +810,16 @@ export function ledgerEvidence(ledger: string): { by: Map<string, WorkflowEviden
   if (existsSync(indexPath)) {
     try {
       const saved = JSON.parse(readFileSync(indexPath, "utf8")) as EvidenceIndex;
-      if (saved.version === 1 && Number.isInteger(saved.bytes) && saved.bytes >= 0 && saved.bytes <= size && saved.by && typeof saved.by === "object") index = saved;
+      if (saved.version === 1 && Number.isInteger(saved.bytes) && saved.bytes >= 0 && saved.bytes <= size && saved.by && typeof saved.by === "object"
+        && (saved.tail === undefined || saved.tail === ledgerTail(ledger, saved.bytes))) index = saved;
     } catch {
       /* a damaged index is rebuilt from the ledger */
     }
   }
-  if (index.bytes < size) {
+  if (index.bytes < size || index.tail === undefined) {
     index.bytes = foldRange(ledger, index, index.bytes, size);
     invariant(index.bytes <= size && index.bytes >= 0, "Evidence index offset left the ledger");
+    index.tail = ledgerTail(ledger, index.bytes);
     try {
       writeFileAtomic(indexPath, JSON.stringify(index));
     } catch {

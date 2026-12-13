@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.7.1
+ * @version 1.0.7.2
  */
 // SkillHygieneGate.ts — deterministic code/data-separation gate for the skills tree.
 //
@@ -45,6 +45,7 @@ import { join, relative, resolve, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { PATTERN_ALLOWLIST_FILES } from "../../hooks/lib/containment-zones";
 import { confinedPath } from "./lib/Boundary";
+import { isOutOfScope, outOfScopeRgGlobs } from "./lib/CheckScope";
 import { getClaudeDir, lifeosPath } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 
 /** The directory git should run in for a skills directory: its real parent, following a slot's symlink. */
@@ -184,6 +185,9 @@ function scanSetArgs(only: string | null): string[] {
   const a = ["--hidden", "--no-ignore"];
   if (only) a.push("-g", `${only}/**`);
   for (const g of EXCLUDE_GLOBS) a.push("-g", g);
+  // The shared /ic scope list (lib/CheckScope.ts): synced and trash trees are not this install's skills (public issue #3298).
+  // The installer payload stays in: it ships, so the deny-list and name-literal scans keep covering it (#2686).
+  for (const g of outOfScopeRgGlobs("skills")) if (!g.includes("LifeOS/install")) a.push("-g", g);
   // Vendor-owned skill dirs (gitignored, in no repo, never shipped) are their owner's; the gate holds our skills.
   for (const d of VENDOR_SKILLS) a.push("-g", `!/${d}/**`);
   return a;
@@ -263,7 +267,7 @@ function trackedVendoredDeps(): string[] {
     const dirs = new Set<string>();
     for (const f of out.split("\n")) {
       const i = f.indexOf("/node_modules/");
-      if (i > 0) dirs.add(f.slice(0, i + "/node_modules".length));
+      if (i > 0 && !isOutOfScope(f)) dirs.add(f.slice(0, i + "/node_modules".length));
     }
     return [...dirs];
   }
@@ -291,10 +295,11 @@ function trackedSymlinkPaths(): Set<string> | null {
 }
 
 // The installer payload under skills/LifeOS/install/ mirrors the whole tree, so its worker configs and migrations are
-// LIFEOS/ code, not a skill's backend. Only this class skips it; the deny-list, name-literal and symlink scans still
-// cover the payload. public issue #2686, @glitchking1337
+// LIFEOS/ code, not a skill's backend (public issue #2686, @glitchking1337). It and the other trees on the shared /ic
+// scope list are left out of this class (public issue #3298); the deny-list, name-literal and symlink scans still cover
+// the payload, because it ships.
 export function shippedBackendFiles(tracked: readonly string[]): string[] {
-  return backendPackageFiles(tracked.filter(p => !p.startsWith("skills/LifeOS/install/")));
+  return backendPackageFiles(tracked.filter(p => !isOutOfScope(p)));
 }
 
 function shippedBackendViolations(): Violation[] {
@@ -352,6 +357,8 @@ export function unscannedSymlinks(dirArg: string, only: string | null, tracked: 
   const walk = (dir: string): void => {
     for (const e of readdirSync(dir, { withFileTypes: true })) {
       const full = join(dir, e.name);
+      const rel = `skills/${relative(skillsDir, full)}`;
+      if (isOutOfScope(rel) && !rel.startsWith("skills/LifeOS/install")) continue; // never scanned, so never walked for links (#3298); the shipped payload still is (#2686)
       if (e.isSymbolicLink()) {
         const why = unscannedBecause(full);
         if (why !== null && (tracked === null || tracked.has(relative(skillsDir, full)))) out.push({ file: relative(skillsDir, full), line: 1, pattern: "symlink-unscanned", excerpt: why });
@@ -490,7 +497,7 @@ export function skillFrontmatterProblems(text: string): FrontmatterProblem[] {
 
 /** Frontmatter problems across the skills in scope, as gate violations (file relative to skills/). */
 function frontmatterViolations(): Violation[] {
-  const dirs = skillFilter ? [skillFilter] : readdirSync(SKILLS_DIR).filter((d) => !VENDOR_SKILLS.includes(d));
+  const dirs = skillFilter ? [skillFilter] : readdirSync(SKILLS_DIR).filter((d) => !VENDOR_SKILLS.includes(d) && !isOutOfScope(`skills/${d}`));
   const out: Violation[] = [];
   for (const dir of dirs) {
     const skillMd = join(SKILLS_DIR, dir, "SKILL.md");

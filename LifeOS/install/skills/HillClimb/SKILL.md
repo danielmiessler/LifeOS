@@ -2,7 +2,7 @@
 name: HillClimb
 metadata:
   short-description: "Improves a LifeOS target by experiment: varied proposers, keep-or-revert on held-out measurement until plateau, each catch landed as a standing check."
-version: 1.0.4.9
+version: 1.0.4.10
 description: "Improves anything in LifeOS (skill, workflow, eval, ISA, prompt, rule, code metric) by experiment, the innovation engine: finds real misses in Errata, Assay and the ISA, dreams changes from varied proposers fed outside ideas (Cortex, people, conversations, untested upgrades, other climbs), keeps only what held-out measurement supports, dreams overnight in sleep mode, lands each catch as a standing check. No target: climbs the steepest hill. USE WHEN hill climb, hc, improve X, make X better, optimize, experiment, run experiments on, iterate, evolve ideas, ideate, dream, daydream, sleep on it, autoresearch, innovation engine, steal ideas, mix ideas, this keeps failing fix it for good, what should we improve, turn this miss into a check, did that fix work, iterate with me. NOT FOR filing a complaint (Errata), one eval suite (Assay), editing an ISA (ISA), skill description tuning (CreateSkill), mining outside content (Upgrade), one-pass brainstorming (BeCreative), diagnosis without an experiment (Science)."
 evals:
   deterministic:

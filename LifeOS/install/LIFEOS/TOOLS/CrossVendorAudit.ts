@@ -1,10 +1,10 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.6.6
- * CrossVendorAudit.ts — Sol audit-mode tool (cross-vendor audit; formerly Astra's audit mode, before that the Forge agent's, before that Cato) (public issue #2725, @drpaulobernardy)
+ * @version 1.0.6.7
+ * CrossVendorAudit.ts — Astra audit-mode tool (cross-vendor audit; Sol's from 2026-10-12 to 2026-12-13, Router F48; before that Astra's audit mode, before that the Forge agent's, before that Cato) (public issue #2725, @drpaulobernardy)
  *
  * Bundles ISA + artifacts + tool-activity tail, pipes to
- * Assay's agentic judge (LIFEOS/ASSAY/AgenticJudge.ts: CROSS_VENDOR.sol from models.ts since 2026-10-12, read-only,
+ * Assay's agentic judge (LIFEOS/ASSAY/AgenticJudge.ts: CROSS_VENDOR.astra from models.ts since 2026-10-12, read-only,
  * ephemeral), with the verdict JSON schema-enforced by the CLI (strict: additionalProperties:false,
  * all props required). Runs the judge's doctor preflight. Parses the JSON
  * response, appends to MEMORY/VERIFICATION/cato-findings.jsonl (filename kept for
@@ -81,7 +81,7 @@ function installExitCleanup(home: string): () => void {
 const BUNDLE_TOKEN_CAP = 120_000;
 const CHARS_PER_TOKEN = 4; // rough estimate for bundle sizing
 const BUNDLE_CHAR_CAP = BUNDLE_TOKEN_CAP * CHARS_PER_TOKEN;
-const CODEX_TIMEOUT_MS = 300_000;
+const CODEX_TIMEOUT_MS = 900_000; // high thinks longer than low did; fifteen minutes, as Astra's audits take (Router R522)
 const TOOL_ACTIVITY_TAIL_LINES = 200;
 const ARTIFACT_PER_FILE_CAP = 30_000 * CHARS_PER_TOKEN;
 const VERDICT_SCHEMA_PATH = join(LIFEOS_DIR, "MEMORY", "VERIFICATION", "audit-verdict.schema.json");
@@ -129,7 +129,7 @@ Signal over noise. If there is nothing to flag, say so explicitly with "findings
 
 Output ONLY this JSON on one line, no markdown, no prose, no preamble:
 
-{"verdict":"pass|concerns|fail","criticality":"high|medium|low","findings":[{"severity":"critical|warning|info","isc_ref":"ISC-N or null","issue":"...","evidence":"..."}],"blind_spots_surfaced":["..."],"model_used":"${CROSS_VENDOR.sol}","tokens_used":0}`;
+{"verdict":"pass|concerns|fail","criticality":"high|medium|low","findings":[{"severity":"critical|warning|info","isc_ref":"ISC-N or null","issue":"...","evidence":"..."}],"blind_spots_surfaced":["..."],"model_used":"${CROSS_VENDOR.astra}","tokens_used":0}`;
 
 export const RELEASE_AUDIT_PROMPT = `You are an independent cross-vendor auditor for a public software release. The Claude-family executor, a full set of deterministic security gates, and a Claude-family reviewer have already signed off. Your job is to find what THEY missed — Anthropic-family blind spots they share.
 
@@ -571,18 +571,18 @@ export function assembleBundle(isa: string, artifacts: string, toolTail: string)
 // The isolated home carries no config.toml, so codex fell back to reasoning effort
 // "none" and the audit ran as a no-reasoning call. Pin the Astra lane's documented
 // effort on the command line instead. public issue #2276, @christauff
-export const AUDIT_REASONING_EFFORT = "low";
+export const AUDIT_REASONING_EFFORT = "high"; // every agent runs its model at high (PREFERENCES § Routing; Router R336, R522)
 
 /** The judge CLI argv for one audit run (Assay's agentic transport, this lane's model and effort). */
 export function codexExecArgs(schemaPath: string, readDir: string): string[] {
-  return agenticArgs({ schemaPath, model: CROSS_VENDOR.sol, reasoningEffort: AUDIT_REASONING_EFFORT, readDir });
+  return agenticArgs({ schemaPath, model: CROSS_VENDOR.astra, reasoningEffort: AUDIT_REASONING_EFFORT, readDir });
 }
 
 // The model run is Assay's AgenticJudge (read-only sandbox, ephemeral, private home, env scrub, schema enforced,
 // kill timer). This keeps only the audit's own shape: the bundle goes in, a stdout/stderr/code triple comes out.
 async function invokeCodex(bundle: string, schemaPath: string, auditHome: string): Promise<{ stdout: string; stderr: string; code: number | null; needsConsent?: true }> {
   const r = await agenticJudge({
-    prompt: bundle, schemaPath, home: auditHome, bin: CODEX_BIN, model: "sol",
+    prompt: bundle, schemaPath, home: auditHome, bin: CODEX_BIN, model: "astra",
     reasoningEffort: AUDIT_REASONING_EFFORT, timeoutMs: CODEX_TIMEOUT_MS,
   });
   if (r.needsConsent) return r;

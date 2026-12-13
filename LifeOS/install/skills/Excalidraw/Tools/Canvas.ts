@@ -7,10 +7,17 @@
  * see References/Cheatsheet.md for the command list.
  *
  * Usage: bun Canvas.ts <command> [...args]
+ * Exit:  the package's own exit code, or 2 for a refused command.
  */
 
-const PKG = "mcp-excalidraw-server@2.0.0";
+const PKG = "mcp-excalidraw-server@2.2.0";
 const PORT = process.env.EXCALIDRAW_PORT ?? "3579";
+
+// install-skill writes the package's bundled skill into agent config; the skill is ours (skills/Excalidraw).
+if (process.argv[2] === "install-skill") {
+  console.error("Canvas.ts: refusing 'install-skill' (writes into agent config). skills/Excalidraw is the skill.");
+  process.exit(2);
+}
 
 const proc = Bun.spawn(["bunx", PKG, ...process.argv.slice(2)], {
   env: {

@@ -1,6 +1,6 @@
 # Method
 
-**Contents:** Why the observations are kept apart · What is measured · The meter tests · The scoring table · What each rating cannot show · Tells and what they are worth · Validation record
+**Contents:** Why the observations are kept apart · What is measured · The meter tests · The scoring table · What each rating cannot show · Tells and what they are worth · Validation record · Example validation cases
 
 How `Tools/DjSet.ts` and `Tools/Score.ts` turn a video into ratings, and how far each rating can be trusted.
 

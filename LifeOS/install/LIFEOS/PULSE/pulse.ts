@@ -12,8 +12,10 @@
  * One process. One port. One launchd plist. One log file.
  */
 
+import "../TOOLS/LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { join } from "path"
 import { readFileSync, existsSync } from "fs"
+import { dashboardHealthAt, type DashboardHealth } from "./lib/dashboard-health"
 import { loadLifeosConfig } from "../TOOLS/LifeosConfig"
 import { principalTimezone } from "../TOOLS/lib/Timezone"
 import { parseEnv } from "../TOOLS/Env"
@@ -83,7 +85,7 @@ import {
   isOversizeLanBody,
 } from "./lib"
 
-import { mappedModule } from "./lib/modules"
+import { mappedModule, moduleOffReasons } from "./lib/modules"
 import { startHooks, handleHooksRequestAsync, hooksHealth } from "./modules/hooks"
 import { homedir } from "node:os";
 import { heapStats } from "bun:jsc"
@@ -141,6 +143,8 @@ let vigilModule: any = null
 let relayModule: any = null
 let corpusModule: any = null
 let gauntletModule: any = null
+// Modules whose start threw and that Pulse then switched off, so /api/config/modules can say why (public issue #3303).
+const moduleStartupFailed = new Set<string>()
 let veraModule: any = null
 let usageModule: any = null
 let routerModule: any = null
@@ -436,7 +440,9 @@ async function loadModules(config: PulseConfig) {
         const probe = process.env.PULSE_OBSERVER_PROBE === "0" ? null : live.leakProbe({
           cli: join(LIFEOS_DIR, "WORKFLOWS", "workflow.ts"),
           cwd: join(LIFEOS_DIR, ".."),
-          onResult: (r) => log(r.code === 0 ? "info" : "warn", "Observer leak probe finished", { ...r }),
+          onResult: (r) => r.skipped
+            ? log("info", "Observer leak probe not started", { ...r })
+            : log(r.code === 0 ? "info" : "warn", "Observer leak probe finished", { ...r }),
         })
         live.watchBuild(dashboardDir(config), live.hub, 5_000, (id) => { probe?.trigger(id) })
         if (live.hub.build) probe?.trigger(live.hub.build)
@@ -611,6 +617,7 @@ async function loadModules(config: PulseConfig) {
     } catch (err) {
       // Private on public installs: switch the flag off so the nav drops the tab instead of opening a dead page.
       config.modules.gauntlet = false
+      moduleStartupFailed.add("gauntlet")
       log("warn", "Gauntlet module not available", { error: String(err) })
     }
   }
@@ -686,6 +693,8 @@ interface PulseConfig {
    * ported from public PR #1748, @elhoim
    */
   modules: Record<string, boolean>
+  /** The map the config tiers produced before backend availability, kept so an off surface can say why (#3303). */
+  configuredModules: Record<string, boolean>
   tls?: { enabled: boolean; cert: string; key: string } // unused — TLS removed
   voice?: { enabled: boolean; [key: string]: unknown }
   observability?: { enabled: boolean; dashboard_dir?: string; [key: string]: unknown }
@@ -743,9 +752,11 @@ async function loadPulseConfig(): Promise<PulseConfig> {
   const systemSyslog = (parsed.syslog as PulseConfig["syslog"]) ?? { enabled: false, port: 5514 }
   const userSyslog = userParsed?.syslog as PulseConfig["syslog"] | undefined
 
+  const configuredModules = { workflows: true, ...resolveModules(parsed, userParsed) }
   return {
     port: (parsed.port as number) ?? parseInt(process.env.PULSE_PORT || "31337", 10),
-    modules: withBackendAvailability({ workflows: true, ...resolveModules(parsed, userParsed) }, PULSE_DIR),
+    modules: withBackendAvailability(configuredModules, PULSE_DIR),
+    configuredModules,
     tls: (parsed.tls as PulseConfig["tls"]) ?? undefined,
     voice: (parsed.voice as PulseConfig["voice"]) ?? { enabled: true },
     observability: (parsed.observability as PulseConfig["observability"]) ?? { enabled: true },
@@ -806,9 +817,9 @@ function dashboardDir(config: PulseConfig): string {
   return dir.startsWith("/") ? dir : join(PULSE_DIR, dir)
 }
 
-function dashboardHealth(config: PulseConfig): { status: "ok" | "missing"; indexPath: string } {
-  const indexPath = join(dashboardDir(config), "index.html")
-  return { status: existsSync(indexPath) ? "ok" : "missing", indexPath }
+function dashboardHealth(config: PulseConfig): DashboardHealth {
+  // The static server lives in the Observability module, so the dashboard is servable only when it loaded.
+  return dashboardHealthAt(dashboardDir(config), observabilityModule !== null, config.observability?.enabled === false)
 }
 
 function buildHealthResponse(state: DaemonState, config: PulseConfig, req: Request, peerAddress?: string | null): Response {
@@ -869,6 +880,8 @@ function buildHealthResponse(state: DaemonState, config: PulseConfig, req: Reque
   const reasons: string[] = []
   if (dash.status === "missing") {
     reasons.push(`dashboard build missing: ${dash.indexPath} — run: cd ${PULSE_DIR}/Observability && bun install && bun run build`)
+  } else if (dash.status === "unservable") {
+    reasons.push(`dashboard unservable: ${dash.reason}`)
   }
   // Only enabled jobs count toward degraded — a disabled job's stale failure
   // counter would otherwise pin healthz at "degraded" forever.
@@ -880,10 +893,10 @@ function buildHealthResponse(state: DaemonState, config: PulseConfig, req: Reque
   const status = reasons.length === 0 ? "ok" : "degraded"
 
   // HTTP 503 ONLY for genuinely unservable conditions (missing dashboard
-  // build). Job failures are routine/transient — they report as degraded in
+  // build, serving module not loaded, assets missing; ISC-2.1). Job failures are routine/transient — they report as degraded in
   // the BODY but stay HTTP 200, so monitors keying on the status code don't
   // alarm-fatigue or restart-loop a healthy server over a flaky cron job.
-  const httpStatus = dash.status === "missing" ? 503 : 200
+  const httpStatus = dash.status === "ok" || dash.status === "off" ? 200 : 503
 
   return Response.json({
     status,
@@ -1264,8 +1277,10 @@ async function main() {
       // rendering a tab whose backend was never loaded — without it, disabling a
       // module leaves a nav entry that opens an empty page.
       // ported from public PR #1748, @elhoim
+      // `reasons` says why each off surface is off (config, backend-missing, startup-error) beside the unchanged
+      // boolean map, which Desktop parses strictly (public issue #3303, @gjaworski86).
       if (req.method === "GET" && pathname === "/api/config/modules") {
-        return Response.json({ modules: config.modules })
+        return Response.json({ modules: config.modules, reasons: moduleOffReasons(config.configuredModules, config.modules, moduleStartupFailed) })
       }
 
       // The principal's current zone (a fresh location fix, else config). Every dashboard clock reads it

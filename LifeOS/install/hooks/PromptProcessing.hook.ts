@@ -8,7 +8,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 }
 
 /**
- * @version 1.0.11.4
+ * @version 1.0.11.5
  * PromptProcessing.hook.ts - Tab Title + Session Naming
  *
  * PURPOSE:
@@ -68,7 +68,7 @@ import { upsertSession, releaseIsaSessionName, restoreIsaSessionName } from './l
 // The ONE writer for a session's name + tab label (2026-09-11). Every store —
 // session-names.json, session-labels.json, the work.json row, the harness
 // JSONL custom-title — moves together, so the tab and the status line agree.
-import { setSessionName, readSessionNames, readSessionLabels, repaintTab, recalibrationDue, claimRecalibration, markRenamed, polishSpent, readNameHistory, readRetiredNames, recordReplacedName, type RenameKind, type SessionNames } from './lib/session-identity';
+import { setSessionName, readSessionNames, readSessionLabels, repaintTab, recalibrationDue, claimRecalibration, markRenamed, polishSpent, readNameHistory, readRetiredNames, recordReplacedName, openTurn, closeTurn, holdRename, type RenameKind, type SessionNames } from './lib/session-identity';
 import { STOP_WORDS, fitName } from './lib/fit-name';
 import { MAX_ROW_COLS } from './lib/rex-status';
 
@@ -92,6 +92,17 @@ import { textRequest } from '../LIFEOS/TOOLS/DeliveredContext';
 import { observeSignals, type SignalPaths, type SignalVerdicts } from './lib/glance-signals';
 import { appendPrivateLine } from './lib/event-capture';
 import { redactLabelled, redactThenCut } from './lib/label-redact';
+import { loadLifeosConfig } from '../LIFEOS/TOOLS/LifeosConfig';
+
+/**
+ * `[prompt_processing] followup_model` in LIFEOS_CONFIG.toml: false stops the model request a follow-up prompt plans,
+ * while the deterministic tab title and the telemetry row stay (public issue #3283). True when unset, and when the
+ * config cannot be read, so an install that sets nothing keeps the request (ISA F8). The hook and the plugin path
+ * (HookBridge) both run plan(), so both read it here.
+ */
+export function followupModelEnabled(load: () => { promptProcessing?: { followupModel?: boolean } } = loadLifeosConfig): boolean {
+  try { return load().promptProcessing?.followupModel !== false; } catch { return true; }
+}
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
 for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -1426,7 +1437,10 @@ const TURN_END_REPLY_CHARS = 500;
  */
 export function planTurnEnd(data: TurnEndInput, now: number = Date.now()): PPPlan | null {
   const sessionId = data.session_id ?? '';
-  if (!sessionId || data.stop_hook_active === true) return null;
+  if (!sessionId) return null;
+  // The turn is over, so the next prompt starts one rather than joining it (F17).
+  closeTurn(sessionId);
+  if (data.stop_hook_active === true) return null;
   const currentName = readSessionNames()[sessionId];
   if (!currentName) return planTurnEndFirstName(data, sessionId, now);
   if (!recalibrationDue(sessionId, now)) return null;
@@ -1568,6 +1582,8 @@ export async function plan(data: HookInput): Promise<PPPlan | null> {
   const prompt = promptText(data);
   const sessionId = data.session_id;
   if (!prompt || !sessionId) return null;
+  // Every prompt opens the turn; one sent while a turn already runs is read as part of it (F17).
+  const midTurn = openTurn(sessionId);
   observePromptSignals(prompt, sessionId);
 
   // ── Determine session state ──
@@ -1673,6 +1689,15 @@ export async function plan(data: HookInput): Promise<PPPlan | null> {
   const algoIteration = !!priorAscent && !['idle', 'cairn', 'traverse'].includes(priorAscent);
   const stampWorkingTab = stampWorkingTabFor({ sessionId, priorAscent, algoIteration });
 
+  // ── A message sent while a turn is running (ISA F17, 2026-12-10) ──
+  // It rides into the work in flight, so it neither replaces the task on the tab nor asks about
+  // the name. An aside queued mid-turn once set the task line for a
+  // whole turn of unrelated work, and the next recheck renamed the session after it.
+  if (!isFirstPrompt && midTurn) {
+    console.error('[PromptProcessing] Message sent mid-turn: the task and the name stay with the turn');
+    return null;
+  }
+
   // ── DETERMINISTIC TAB TITLE (immediate) ──
   // Follow-ups keep the session's identity on the tab; the raw prompt is
   // only a title source on the first prompt, before a session name exists.
@@ -1705,6 +1730,9 @@ export async function plan(data: HookInput): Promise<PPPlan | null> {
       latency_ms: 0,
     });
 
+    // The install turned the follow-up request off: the title and telemetry above are the whole follow-up (#3283).
+    if (!followupModelEnabled()) return null;
+
     // A follow-up always has a stored name (that is what makes it a follow-up);
     // this guards the type, not a reachable state.
     const currentName = existingNames[sessionId];
@@ -1729,20 +1757,11 @@ export async function plan(data: HookInput): Promise<PPPlan | null> {
       };
     }
 
-    // The slot is taken BEFORE the request goes out, so a prompt that lands
-    // while this one's model call is still in flight does not ask again.
+    // The name is never rechecked on a prompt (ISA F17, 2026-12-10). A prompt says what the
+    // principal wants next, not what the session has done: read as a move, a complaint about the
+    // name renamed the session after the topic it complained about. The turn end judges the name
+    // from finished work (planTurnEnd), and the next prompt shows it everywhere at once.
     const now = Date.now();
-    if (claimRecalibration(sessionId, now)) {
-      console.error(`[PromptProcessing] Planning name recalibration + current task for "${currentName}"`);
-      return {
-        // Low: one keep-or-rename judgment, cheap enough to run every four minutes.
-        request: recheckRequest(sessionId, currentName, data.transcript_path, `CURRENT MESSAGE:\n${cleanFollowup}`),
-        continuation: {
-          sessionId, isFirstPrompt, pendingFallbackName: null, deterministicTitle, cleanPrompt: cleanFollowup, sanitizedPrompt,
-          priorAscent, algoIteration, inferenceStart: now, recalibrate: true, currentTask: true, currentName,
-        },
-      };
-    }
 
     // ── Current task only ──
     // Low: a 2-4 word read of the recent turns, made on every follow-up.
@@ -1905,6 +1924,14 @@ export function finishRecalibration(c: PPContinuation, result: { success: boolea
     const why = stale ? 'name changed since planning' : reply.rename ? 'proposal rejected' : 'same subject';
     console.error(`[PromptProcessing] Name kept: "${storedNow ?? currentName}" (${why})`);
     appendPromptProcessingTelemetry({ ...base, source: 'name-recalibration-kept', trigger, kind: modelKind, refused, session_name: storedNow ?? currentName, proposed: typeof reply.session_name === 'string' ? reply.session_name : null, why, reason, current_task: task });
+    return;
+  }
+  // A turn end holds the rename for the next prompt, when Claude Code's own title can change with
+  // the tab and the status line; SessionTitle.hook.ts lands it through applyHeldRename (F17).
+  if (c.turnEnd) {
+    holdRename(sessionId, { name: accepted.name, judged: currentName, kind: accepted.kind, modelKind, at: Date.now() });
+    console.error(`[PromptProcessing] Rename held for the next prompt: "${currentName}" → "${accepted.name}" (${accepted.kind}: ${reason || 'no reason given'})`);
+    appendPromptProcessingTelemetry({ ...base, source: 'name-recalibration', trigger, kind: accepted.kind, previous_name: currentName, session_name: accepted.name, held: true, reason, current_task: null });
     return;
   }
   // The write checks, under the lock, that the name is still the one this reply judged, so a

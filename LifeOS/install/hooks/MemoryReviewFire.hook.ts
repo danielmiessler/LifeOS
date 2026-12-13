@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 2.0.4.3
+ * @version 2.0.4.4
  *
  * Save before spawn (public PR #2369, @0ut5ider): the reviewer used to start before the cadence state was
  * written, so a killed hook or a save that threw started a reviewer that no stamp recorded, and the next Stop
@@ -425,7 +425,7 @@ function reviewThread(env: Record<string, string | undefined>, threadRoot?: stri
  * reviewer gets no Tex variables, so the argv and the child both treat it as the terminal session it was, even when
  * the Stop that found it is a Tex one.
  */
-function spawnReviewer(turnsReviewed: number, transcriptPath: string | null, otherSession = false): { spawned: boolean; reason: string } {
+export function spawnReviewer(turnsReviewed: number, transcriptPath: string | null, otherSession = false, bin = "bun"): { spawned: boolean; reason: string } {
   if (!existsSync(REVIEWER_PATH)) {
     return { spawned: false, reason: "reviewer-not-found" };
   }
@@ -435,12 +435,18 @@ function spawnReviewer(turnsReviewed: number, transcriptPath: string | null, oth
       delete env.LIFEOS_TEXTING_SESSION;
       delete env.LIFEOS_TEXTING_THREAD;
     }
-    const proc = spawn("bun", reviewerArgs(turnsReviewed, transcriptPath, env), {
+    const proc = spawn(bin, reviewerArgs(turnsReviewed, transcriptPath, env), {
       env,
       stdio: "ignore",
       detached: true,
     });
+    // A start that fails (ENOENT, EACCES, EAGAIN) does not throw here in Bun: the child comes back with no pid and an
+    // "error" event on a later tick. Unhandled, that event crashed the hook after it had logged the fire as spawned
+    // with pid=undefined. The pid check below logs it as a failed start instead; the window it was given comes back
+    // through the lost-window compensation, which reads a spawn with no run row as lost. public PR #3159 (item 15), @photomohsen
+    proc.on("error", () => {});
     proc.unref();
+    if (proc.pid === undefined) return { spawned: false, reason: "spawn-failed: no pid" };
     return { spawned: true, reason: `pid=${proc.pid}` };
   } catch (e) {
     return { spawned: false, reason: `spawn-failed: ${(e as Error)?.message || String(e)}` };

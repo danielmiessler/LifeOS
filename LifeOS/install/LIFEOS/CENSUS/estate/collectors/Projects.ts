@@ -5,10 +5,11 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { homedir } from "node:os";
 import type { AssetObs, CollectResult, Collector, EdgeObs } from "../Store";
+import { getClaudeDir } from "../../../TOOLS/Paths";
+import { uniKey } from "../../../TOOLS/lib/UnicodeKey";
 
-const PROJECTS_PATH = join(homedir(), ".claude/LIFEOS/USER/PROJECTS.md");
+const PROJECTS_PATH = join(getClaudeDir(), "LIFEOS/USER/PROJECTS.md");
 
 const strip = (s: string) => s.replace(/\*\*/g, "").replace(/[🟡🟢🎯🚨⚠️]/gu, "").trim();
 
@@ -56,7 +57,7 @@ export const projects: Collector = {
       if (cells.length < 4) continue;
       const name = strip(cells[0].split("(")[0]).replace(/\s+WIP.*$/, "").trim();
       if (!name) continue;
-      const key = `project:${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
+      const key = `project:${uniKey(name, { max: Number.MAX_SAFE_INTEGER, fallback: "-" })}`;
       assets.push({ kind: "project", key, name, attrs: { path: strip(cells[1]).slice(0, 200), deploy: strip(cells[3]).slice(0, 120) } });
 
       // URL column → served domains (skip localhost, ssh hosts, parenthetical notes).

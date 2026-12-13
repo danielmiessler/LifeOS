@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
   "name": "LifeOS",
-  "version": "0.3.43",
+  "version": "0.3.44",
   "description": "LifeOS in-process function hooks: pins the ascent strip, guards subagent briefs, can wrap subagent Bash in the git sandbox (opt-in)",
   "author": {
     "name": "LifeOS"

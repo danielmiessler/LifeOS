@@ -34,7 +34,9 @@ export type Source = "work" | "capture" | "knowledge" | "telos" | "risk" | "reso
 export type Priority = "now" | "soon" | "later";
 
 export interface Item {
-  ref: string;          // short key the model cites, unique within a run
+  ref: string;          // short key the model cites, unique within a run; C, K, S and L refs are positions, so they name a different record next run
+  identity: string;     // what the item is, the same on every run (`work:1305`, `capture:<id>`, `knowledge:<slug>`): how a previous card's evidence is recognised
+
   source: Source;
   label: string;        // sanitized one-line title
   meta: string;         // compact context for the model
@@ -69,7 +71,21 @@ export function labelOf(v: unknown, title: string): string {
   return out && out.length <= 48 ? out : title;
 }
 
-export interface Evidence { ref: string; source: Source; label: string; url?: string }
+/** `identity` is absent on evidence an earlier release wrote; `sameItem` then falls back to source and label. */
+export interface Evidence { ref: string; identity?: string; source: Source; label: string; url?: string }
+
+/** True when the evidence is the same item as `it`: by identity when the evidence carries one, else by source and label. */
+export function sameItem(e: Evidence, it: Item): boolean {
+  return e.identity !== undefined ? e.identity === it.identity : e.source === it.source && e.label === it.label;
+}
+
+/**
+ * The previous recommendations still worth showing the model as continuity: those whose every cited item is still an
+ * input. Items are matched by identity, never by ref, because C, K, S and L refs are positions in one run.
+ */
+export function livePrevious(previous: Recommendation[], items: Item[]): Recommendation[] {
+  return previous.filter((r) => (r.evidence ?? []).length > 0 && r.evidence.every((e) => items.some((it) => sameItem(e, it))));
+}
 
 export interface Recommendation {
   id: string;
@@ -205,6 +221,7 @@ export function achillesItems(json: string, now = Date.now()): Item[] {
     const days = e.first_seen ? Math.max(0, Math.round((now - Date.parse(e.first_seen)) / 86400000)) : null;
     return {
       ref: `A-${e.id}`,
+      identity: `achilles:${e.id}`,
       source: "work" as const,
       label: clean(`[Achilles ${e.severity}] ${e.title}`, 140),
       meta: [`achilles ${e.status}`, days == null ? "" : `open ${days}d`, e.fix_class ? `fix:${e.fix_class}` : "", (e.work_issue ?? e.ul_issue) ? `issue #${e.work_issue ?? e.ul_issue}` : "", Array.isArray(e.cves) ? e.cves.filter((c: unknown) => typeof c === "string").join(",") : ""].filter(Boolean).join(" · "),
@@ -244,6 +261,7 @@ export function resolvedItems(json: string, now = Date.now()): Item[] {
       const cves = Array.isArray(e.cves) ? e.cves.filter((c: unknown) => typeof c === "string").join(",") : "";
       return {
         ref: `R-${e.id}`,
+        identity: `resolved:${e.id}`,
         source: "resolved" as const,
         label: clean(`[Achilles ${e.severity}] ${e.title}`, 140),
         meta: [e.status, `closed ${days}d`, cves].filter(Boolean).join(" · "),
@@ -274,6 +292,7 @@ export function riskItems(json: string, now = Date.now()): Item[] {
       const pdr = ["prevent", "detect", "respond"].map((k) => `${k} ${r[k]?.state ?? "?"}`).join(", ");
       return {
         ref: `RISK-${r.id}`,
+        identity: `risk:${r.id}`,
         source: "risk" as const,
         label: clean(`[Risk ${r.level ?? "?"}] ${r.title}`, 140),
         meta: [r.domain, r.score != null ? `score ${r.score}` : "", pdr, r.review_by ? `review by ${r.review_by}${overdue ? " OVERDUE" : ""}` : "no review date"].filter(Boolean).join(" · "),
@@ -301,6 +320,7 @@ const loadIssues: Loader = async (cfg, warn) => {
     const kind = ((i.labels || []).find((x: string) => x.startsWith("Type:")) || "").slice(5);
     return {
       ref: `W${i.number}`,
+      identity: `work:${i.number}`,
       source: "work" as const,
       label: clean(i.title, 140),
       meta: [prio(i), i.column, kind, goals.length ? `goals ${goals.join(",")}` : "", `updated ${ageLabel(i.updatedAt)}`].filter(Boolean).join(" · "),
@@ -325,6 +345,7 @@ export const loadCaptures: Loader = async (cfg, warn) => {
   rows.sort((a: any, b: any) => (b.score ?? 3) - (a.score ?? 3) || String(b.captured_at).localeCompare(String(a.captured_at)));
   return rows.slice(0, cfg.limits.captures).map((r: any, n: number) => ({
     ref: `C${n + 1}`,
+    identity: `capture:${r.id}`,
     source: "capture" as const,
     label: clean(r.title, 140),
     meta: [r.source, r.score != null ? `score ${r.score}` : "ungraded", Array.isArray(r.routed_actions) ? clean(r.routed_actions.join(","), 80) : "", r.alert ? "ALERT" : "", ageLabel(r.captured_at)].filter(Boolean).join(" · "),
@@ -347,6 +368,7 @@ export const loadKnowledge: Loader = async (cfg) => {
   live.sort((a, b) => (b.quality ?? 0) - (a.quality ?? 0) || String(b.created).localeCompare(String(a.created)));
   return live.slice(0, cfg.limits.knowledge).map((n, i) => ({
     ref: `K${i + 1}`,
+    identity: `knowledge:${n.slug}`,
     source: "knowledge" as const,
     label: clean(n.title, 140),
     meta: [n.type, `quality ${n.quality}`, n.status, (n.tags || []).filter((t: string) => t !== "untagged").slice(0, 4).join(","), ageLabel(n.created)].filter(Boolean).join(" · "),
@@ -365,16 +387,16 @@ export const loadTelos: Loader = async () => {
   } catch { /* attention file optional */ }
   const goals = parseActiveGoalsFrom(readFileSync(join(LIFEOS, "USER", "TELOS", "PRINCIPAL_TELOS.md"), "utf-8"));
   for (const g of goals) {
-    items.push({ ref: g.id, source: "telos", label: clean(g.text, 160), meta: noWork.has(g.id) ? "goal · no open work" : "goal", fp: `${g.id}:${g.text}` });
+    items.push({ ref: g.id, identity: `telos:goal:${g.id}`, source: "telos", label: clean(g.text, 160), meta: noWork.has(g.id) ? "goal · no open work" : "goal", fp: `${g.id}:${g.text}` });
   }
   const fresh = readTelosFreshness(join(LIFEOS, "USER", "TELOS", "TELOS.md"));
   fresh.staleSections.slice(0, 8).forEach((s, i) => {
-    items.push({ ref: `S${i + 1}`, source: "telos", label: clean(`TELOS section: ${s.name}`, 100), meta: s.ageDays == null ? "stale · no update marker" : `stale · ${s.ageDays}d old (threshold ${s.thresholdDays}d)`, fp: `${s.slug}:${s.updated?.toISOString() ?? "none"}` });
+    items.push({ ref: `S${i + 1}`, identity: `telos:section:${s.slug}`, source: "telos", label: clean(`TELOS section: ${s.name}`, 100), meta: s.ageDays == null ? "stale · no update marker" : `stale · ${s.ageDays}d old (threshold ${s.thresholdDays}d)`, fp: `${s.slug}:${s.updated?.toISOString() ?? "none"}` });
   });
   try {
     const st = JSON.parse(readFileSync(join(LIFEOS, "USER", "TELOS", "LIFEOS_STATE.json"), "utf-8"));
     for (const [k, v] of Object.entries<any>(st.dimensions || {})) {
-      items.push({ ref: `D-${k}`, source: "telos", label: clean(`Dimension ${k}: ${v.pct === null || v.pct === undefined ? "not measured" : `${v.pct}%`}`, 60), meta: `${v.tbd_count ?? 0} TBD · updated ${v.last_updated ?? "?"}`, fp: `${k}:${v.pct}:${v.last_updated}` });
+      items.push({ ref: `D-${k}`, identity: `telos:dimension:${k}`, source: "telos", label: clean(`Dimension ${k}: ${v.pct === null || v.pct === undefined ? "not measured" : `${v.pct}%`}`, 60), meta: `${v.tbd_count ?? 0} TBD · updated ${v.last_updated ?? "?"}`, fp: `${k}:${v.pct}:${v.last_updated}` });
     }
   } catch { /* state file optional */ }
   return items;
@@ -396,7 +418,7 @@ export function stateItems(revenueJson: string | null, loopsJson: string | null)
       const by = typeof r.target?.by === "string" && /^\d{4}-\d{2}-\d{2}$/.test(r.target.by) ? r.target.by : "";
       const failed = Number(r.failed_renewals) || 0, cancelled = Number(r.cancellations_7d) || 0;
       const meta = [typeof r.pace === "string" ? `pace ${clean(r.pace, 20)}` : "", failed > 0 ? `${failed} failed renewals not recovered` : "", cancelled > 0 ? `${cancelled} cancellations in 7 days` : ""].filter(Boolean).join(" · ");
-      items.push({ ref: "M1", source: "state", label: `Recurring revenue is ${usd(mrr)} a month against a target of ${usd(target)}${by ? ` by ${by}` : ""}`, meta, fp: `M1:${Math.round(mrr / 100)}:${target}:${by}:${r.pace}:${Math.round(failed / 10)}` });
+      items.push({ ref: "M1", identity: "state:revenue", source: "state", label: `Recurring revenue is ${usd(mrr)} a month against a target of ${usd(target)}${by ? ` by ${by}` : ""}`, meta, fp: `M1:${Math.round(mrr / 100)}:${target}:${by}:${r.pace}:${Math.round(failed / 10)}` });
     }
   }
   if (loopsJson) {
@@ -411,7 +433,7 @@ export function stateItems(revenueJson: string | null, loopsJson: string | null)
     let n = 0;
     for (const [kind, label] of Object.entries(LOOP_LABEL)) {
       const k = byKind.get(kind);
-      if (k) items.push({ ref: `L${++n}`, source: "state", label: `${label}: ${k.n}`, meta: `oldest ${k.oldest}d`, fp: `L:${kind}:${k.n}:${Math.floor(k.oldest / 7)}` });
+      if (k) items.push({ ref: `L${++n}`, identity: `state:loop:${kind}`, source: "state", label: `${label}: ${k.n}`, meta: `oldest ${k.oldest}d`, fp: `L:${kind}:${k.n}:${Math.floor(k.oldest / 7)}` });
     }
   }
   return items;
@@ -524,7 +546,7 @@ How to rank (highest first):
 Focus:
 - The principal already sees their work queue. A recommendation earns its place by naming a move that changes an outcome the context above or a TELOS goal names, never by being new.
 - "now" is for a move the principal makes himself. Work an agent or a scheduled loop already carries is "soon" at most, unless it is waiting on a decision that is his.
-- "label" is the move in two to five plain words, verb first, the way he would write it on a sticky note ("Record the solo video", "Email failed renewals"), never a cut-off title.
+- "label" is the move in two to five plain words, verb first, the way he would write it on a sticky note ("Call the plumber", "Send the invoice"), never a cut-off title.
 - "actor" says who makes the move. "principal" when he does it himself: he writes, records, calls, meets, pays, or decides on the substance. "assistant" when an agent or a scheduled loop does the work and his part is only to start it or okay it (a code or config change, a security fix, a sweep, a migration, a report).
 - Up to ${cfg.maxRecommendations} recommendations, fewer when the inputs support fewer. At most 5 in "work".
 
@@ -619,9 +641,13 @@ export function validate(raw: unknown, ctx: ValidateCtx): { summary: string; rec
     if (!cats.has(category) || !title) { dropped++; continue; }
     const refs: string[] = Array.isArray(r.evidence) ? r.evidence.map((e: unknown) => (typeof e === "string" ? e.trim().replace(/^\[|\]$/g, "") : "")) : [];
     const evidence: Evidence[] = [];
+    const cited: Item[] = [];
     for (const ref of refs) {
       const it = byRef.get(ref);
-      if (it && it.source !== "resolved" && !evidence.some((e) => e.ref === ref)) evidence.push({ ref, source: it.source, label: it.label, ...(it.url ? { url: it.url } : {}) });
+      if (it && it.source !== "resolved" && !evidence.some((e) => e.ref === ref)) {
+        evidence.push({ ref, identity: it.identity, source: it.source, label: it.label, ...(it.url ? { url: it.url } : {}) });
+        cited.push(it);
+      }
     }
     if (!evidence.length) { dropped++; continue; }
     const text: string[] = `${title} ${r.why ?? ""} ${r.next_action ?? ""}`.match(CVE_RE) ?? [];
@@ -629,8 +655,11 @@ export function validate(raw: unknown, ctx: ValidateCtx): { summary: string; rec
     const reused = typeof r.id === "string" && ID_RE.test(r.id) && prevById.has(r.id) ? r.id : null;
     const id = reused ?? stableId(category, title);
     if (ctx.dismissed.has(id) || ids.has(id)) { dropped++; continue; }
-    ids.add(id);
+    // A card a previous run carried under this id (reused, or the same title) stays only while it still rests on one of its
+    // own items: a card whose evidence left must not come back by citing a loosely related item (public issue #3213).
     const prev = prevById.get(id);
+    if (prev && !cited.some((it) => (prev.evidence ?? []).some((pe) => sameItem(pe, it)))) { dropped++; continue; }
+    ids.add(id);
     const conf = Math.round(Number(r.confidence));
     out.push({
       id,
@@ -755,8 +784,9 @@ export async function runOnce(deps: RunDeps, opts: { force?: boolean; dryRun?: b
   // A previous recommendation is offered for continuity only while everything it cited is still an input.
   // Once any of its items closed, its wording describes work that is done, so the model must write it fresh
   // (Pulse ISC-662: "Triage the security incidents" survived the incidents' closing).
-  const liveRefs = new Set(items.map((i) => i.ref));
-  const previous = (previousLatest?.recommendations ?? []).filter((r) => !dismissed.has(r.id) && (r.evidence ?? []).every((e) => liveRefs.has(e.ref)));
+  // Items are recognised by identity, not ref: C, K, S and L refs are positions, so yesterday's C2 can be another record today.
+  const carried = (previousLatest?.recommendations ?? []).filter((r) => !dismissed.has(r.id));
+  const previous = livePrevious(carried, items);
   const dismissedTitles = Object.values(dismissedMap).map((d) => d.title).filter((t): t is string => !!t).slice(-40);
   const prompts = buildPrompts(deps.cfg, text, previous, dismissedTitles, now);
   const res = await deps.infer(buildInferenceOptions(deps.cfg, prompts));
@@ -766,7 +796,7 @@ export async function runOnce(deps: RunDeps, opts: { force?: boolean; dryRun?: b
     return { kind: "error", error };
   }
 
-  const v = validate(res.parsed, { cfg: deps.cfg, kept, resolved: items.filter((i) => i.source === "resolved"), previous, dismissed, now: nowIso });
+  const v = validate(res.parsed, { cfg: deps.cfg, kept, resolved: items.filter((i) => i.source === "resolved"), previous: carried, dismissed, now: nowIso });
   if (!v.recommendations.length) {
     const error = `model output had no grounded recommendations (dropped ${v.dropped})`;
     writeStatus(deps.dir, { ...status, last_check_at: nowIso, last_error: error, last_skip_reason: null, runs: status.runs + 1 });

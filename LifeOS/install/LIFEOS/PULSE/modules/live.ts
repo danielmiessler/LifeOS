@@ -14,6 +14,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync, watch, type FSWatcher } from "node:fs";
 import { join, relative } from "node:path";
 import { invariant } from "../../TOOLS/Invariant";
+import { pathForName } from "../../WORKFLOWS/engine/paths";
 
 /** The sources a page can be told about. Today maps each to the cache entry it drops (modules/today.ts). */
 export type LiveSource =
@@ -188,8 +189,14 @@ export function watchObserver(read: () => boolean, h: Hub = hub, checkMs = OBSER
 export const LEAK_WORKFLOW = "pulse-observer-leak";
 /** How long after a build is seen the probe starts, so the export has settled and the pages load. */
 export const LEAK_DELAY_MS = 20_000;
-/** A probe run still going after this long is stopped. */
-export const LEAK_TIMEOUT_MS = 20 * 60_000;
+/**
+ * A probe run still going after this long is stopped. It must outlast every step timeout the workflow declares put
+ * together (wire 10 min + browser 60 min): the engine stops a timed-out step by killing that step's whole process
+ * group, but stopping the `workflow run` process from here leaves the running step's group alive (a SIGTERM skips the
+ * runner's exit hook). With 20 minutes here, every probe whose browser step ran long was cut loose and kept running as
+ * an orphan while the next build started another (ISC-1485). The test reads the definition, so the two cannot drift.
+ */
+export const LEAK_TIMEOUT_MS = 80 * 60_000;
 /** A build id as the export names its folder; anything else is never put on a command line. */
 const BUILD_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -208,22 +215,43 @@ export function leakProbeArgv(cli: string, build: string): string[] {
   return [process.execPath, cli, "run", LEAK_WORKFLOW, "--trigger", "event", "--occurrence", `observer-leak-${build}`];
 }
 
-export interface LeakProbeResult { build: string; code: number | null; timedOut: boolean; error?: string }
+export interface LeakProbeResult { build: string; code: number | null; timedOut: boolean; error?: string; skipped?: string }
+
+/**
+ * Why Pulse starts no leak probe run on this install, or null when it may (ISC-1562). The probe runs the install's own
+ * `pulse-observer-leak` definition, so it follows that definition's switch the way its schedule does: a definition that
+ * is absent, or marked `enabled: false` (as the release ships it until the reader resumes it), starts no run. Without
+ * this, every first install recorded a failed run of a probe it never switched on within 20 seconds of Pulse starting,
+ * which made Workflows and Replay read as set up before the reader had done anything. A definition that does not parse
+ * is left to the run, whose engine names the error in the ledger.
+ */
+export function leakProbeOff(definition: string): string | null {
+  if (!existsSync(definition)) return `no ${LEAK_WORKFLOW} definition on this install`;
+  let def: unknown;
+  try { def = Bun.YAML.parse(readFileSync(definition, "utf8")); } catch { return null; }
+  const off = typeof def === "object" && def !== null && (def as { enabled?: unknown }).enabled === false;
+  return off ? `the ${LEAK_WORKFLOW} definition is switched off (enabled: false); workflow resume ${LEAK_WORKFLOW} switches it on` : null;
+}
 
 /**
  * Starts the leak probe after a dashboard build lands (ISC-1460), without blocking the caller: `trigger` returns at once,
  * the run waits `delayMs`, at most one runs at a time, and a build seen while one runs is probed once after it. Only
- * the newest build seen is probed. Each run's outcome goes to `onResult`.
+ * the newest build seen is probed. Each run's outcome goes to `onResult`. When the run is due, `definition` (the
+ * install's own `pulse-observer-leak` definition by default) is read, and a switched-off one starts no run: its build is
+ * reported with `skipped` and the reason (ISC-1562).
  */
 export function leakProbe(o: {
-  cli: string; cwd: string; spawn?: Spawn; delayMs?: number; timeoutMs?: number; onResult?: (r: LeakProbeResult) => void;
+  cli: string; cwd: string; spawn?: Spawn; delayMs?: number; timeoutMs?: number; definition?: string; onResult?: (r: LeakProbeResult) => void;
 }): { trigger(build: string): boolean; stop(): void } {
   const spawn = o.spawn ?? spawnChild;
+  const definition = o.definition ?? pathForName(LEAK_WORKFLOW);
   let pending: string | null = null;
   const runner = new Runner(async () => {
     const build = pending;
     pending = null;
     if (build === null) return;
+    const off = leakProbeOff(definition);
+    if (off !== null) { o.onResult?.({ build, code: null, timedOut: false, skipped: off }); return; }
     let timedOut = false;
     let killer: ReturnType<typeof setTimeout> | null = null;
     try {

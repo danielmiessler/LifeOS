@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.3.3
+ * @version 1.0.3.4
  * Replay ISA F22: every tool call, success or
  *   failure, main session or subagent, also writes one `tool-call` row through LIFEOS/REPLAY/lib/timeline.ts: the tool,
  *   the harness's duration_ms, ok/error/interrupted, whether it went to the background and its task id (Bash
@@ -67,6 +67,7 @@
 
 import {
   mkdirSync,
+  readFileSync,
   renameSync,
   statSync,
   writeFileSync,
@@ -77,7 +78,7 @@ import { existsSync } from 'fs';
 import { join } from 'path';
 import { spawn } from 'child_process';
 import { lifeosPath, getSettingsPath, getSkillsDir } from './lib/paths';
-import { redactLabelled } from './lib/label-redact';
+import { redactCaptured } from './lib/event-capture';
 import { appendPrivateLine, appendPrivateRecord, capture, captureGroundTruth, diffSettings, previewJson } from './lib/event-capture';
 import { resolveBun } from './lib/resolve-bin';
 import { getISOTimestamp, getPSTDate, getYearMonth } from './lib/time';
@@ -138,6 +139,48 @@ interface ToolUseInput {
 
 const OBS_DIR = lifeosPath('MEMORY', 'OBSERVABILITY');
 const ACTIVITY_FILE = join(OBS_DIR, 'tool-activity.jsonl');
+
+// ── One logical read, one row ────────────────────────────────────────────────
+// The REPL reads a file through the Read tool one page at a time: a file(path).text() of a 3 MB file is about 50 Read
+// calls in the same second, and a spill file read back is read again and again (2026-12-10: 86k Read rows in 24 h, 72k of
+// them the same session, agent and path as the row before; tool-activity grew 45 MiB against its 10 MiB budget). Each page
+// fires PostToolUse, so each became a full row. A Read of the same path by the same session and agent within
+// REPEAT_READ_MS of that pair's last Read is the same read and is not appended again; every repeat slides the window, so
+// a long paged read stays one row. The heartbeat and reconcile below still run for every call.
+export const REPEAT_READ_MS = 5_000;
+const READ_WINDOW_FILE = lifeosPath('MEMORY', 'STATE', 'tool-activity-read-window.json');
+type ReadWindow = Record<string, { path: string; at: number }>;
+
+/** Pure: is this Read a page of the read already logged for the same session and agent? */
+export function isRepeatRead(prev: { path: string; at: number } | undefined, path: string, at: number): boolean {
+  return prev !== undefined && prev.path === path && at >= prev.at && at - prev.at <= REPEAT_READ_MS;
+}
+
+/** Records this Read in the window file and says whether it repeats the last one. Concurrent writers can lose an entry;
+ *  a lost entry only costs one extra row, never a dropped first read. */
+function repeatRead(data: ToolUseInput, path: string, at: number): boolean {
+  const who = `${typeof data.session_id === 'string' ? data.session_id : ''}|${typeof data.agent_id === 'string' ? data.agent_id : ''}`;
+  let window: ReadWindow = {};
+  try {
+    const raw = JSON.parse(readFileSync(READ_WINDOW_FILE, 'utf8'));
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) window = raw as ReadWindow;
+  } catch { /* no window yet, or a torn write: start empty */ }
+  const prev = window[who];
+  const repeat = isRepeatRead(prev && typeof prev.path === 'string' && Number.isFinite(prev.at) ? prev : undefined, path, at);
+  const next: ReadWindow = {};
+  for (const [k, v] of Object.entries(window)) {
+    if (v && typeof v.path === 'string' && Number.isFinite(v.at) && at - v.at <= REPEAT_READ_MS) next[k] = v;
+  }
+  next[who] = { path, at };
+  invariant(who.length > 1 && path.length > 0 && Number.isFinite(at), 'a read-window entry names its caller, path and time');
+  try {
+    mkdirSync(lifeosPath('MEMORY', 'STATE'), { recursive: true });
+    const tmp = `${READ_WINDOW_FILE}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(next), { mode: 0o600 });
+    renameSync(tmp, READ_WINDOW_FILE);
+  } catch { /* the window is best effort; the row decision above stands */ }
+  return repeat;
+}
 
 const SKILLS_DIR = lifeosPath('MEMORY', 'SKILLS');
 const EXECUTION_FILE = join(SKILLS_DIR, 'execution.jsonl');
@@ -284,7 +327,8 @@ function handlePostToolUse(raw: string, endedAt: string): ReplayWork | null {
       ...(typeof data.agent_type === 'string' ? { agent_type: data.agent_type } : {}),
     };
 
-    appendPrivateLine(ACTIVITY_FILE, event);
+    const readPath = toolName === 'Read' && typeof data.tool_input?.file_path === 'string' && data.tool_input.file_path.length > 0 ? data.tool_input.file_path : null;
+    if (!(readPath && repeatRead(data, readPath, Date.now()))) appendPrivateLine(ACTIVITY_FILE, event);
 
     // Heartbeat (2026-07-15 reversal of the narrow-bump design): EVERY tool
     // call bumps the session's row (30s debounce inside). The old rule bumped
@@ -593,7 +637,7 @@ function handlePostToolUseFailure(raw: string, endedAt: string): ReplayWork | nu
 
     // Redact, then truncate, tool input for storage
     const inputPreview = data.tool_input ? previewJson(data.tool_input, 500) : '';
-    const cleanError = redactLabelled(error.slice(0, 1000 + 4096));
+    const cleanError = redactCaptured(error.slice(0, 1000 + 4096));
 
     const event: ToolFailureEvent = {
       timestamp: getISOTimestamp(),

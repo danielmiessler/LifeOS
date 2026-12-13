@@ -1,0 +1,33 @@
+# lifelogideasweep: the com.lifeos.lifelogideasweep launchd job as a workflow, same command and cadence (public discussion #3116, @glitchking1337:
+# a stock install could not clear "runs outside Workflows" for the shipped scheduled jobs).
+# Ships paused, so nothing you have not chosen runs, and an install that still has the launchd job never runs the work twice.
+# Switch it on: bun LIFEOS/TOOLS/Services.ts install --only lifelogideasweep --yes (resumes this workflow, registers it with the
+# dispatcher and retires the com.lifeos.lifelogideasweep launchd job). Validate: bun LIFEOS/WORKFLOWS/workflow.ts validate lifelogideasweep
+version: 2
+name: lifelogideasweep
+description: "Daily at 07:15, read yesterday's wearable recordings for blog-worthy ideas and email them over. Moved from the com.lifeos.lifelogideasweep launchd job."
+runs_on: local
+destination: "email to you through your configured mail channel"
+enabled: false
+paused:
+  since: "2026-12-12T00:00:00Z"
+  until: "by design: shipped off; Services.ts install --only lifelogideasweep --yes switches it on and retires the launchd job"
+triggers:
+  - type: manual
+  - type: schedule
+    cron: "15 7 * * *"
+    timezone: principal
+    missed_run: once
+steps:
+  run:
+    kind: command
+    description: "bun LIFEOS/TOOLS/LifelogIdeaSweep.ts run --days 1 --level medium, headless; the step reports {ok}."
+    side_effects: [ read, write, outbound ]
+    recipient: principal
+    timeout_ms: 3600000
+    env: [ VIGIL_STATE_DIR, LIFEOS_DIR, CLAUDE_CONFIG_DIR ]
+    # System directories come first so a binary planted in a user-writable bin directory cannot shadow a system tool (as in derivedsync).
+    argv: [ sh, -c, 'export LIFEOS_NOTIFICATION_CHANNEL=headless PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; root="${LIFEOS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS}"; cd "$root/.." && { bun "$root/TOOLS/LifelogIdeaSweep.ts" run --days 1 --level medium; } 1>&2 && echo ''{"ok":true}''' ]
+    output: { type: object, required: [ ok ], properties: { ok: { type: boolean } } }
+concurrency: 1
+result: { $ref: steps.run.output }

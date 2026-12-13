@@ -121,7 +121,7 @@ export function EditsRegion({ skills, now }: { skills: readonly SkillMeta[]; now
               const c = isPrivateSkill(s) ? ACCENT.priv : ACCENT.pub;
               return (
                 <li key={s.name} className="min-w-0">
-                  <Link href={"/skills?name=" + encodeURIComponent(s.name)} className="inline-flex items-center gap-1.5 max-w-full rounded-full px-2.5 py-[3px] text-[12.5px] text-bone hover:text-halo transition-colors"
+                  <Link href={"/skills?name=" + encodeURIComponent(s.dir ?? s.name)} className="inline-flex items-center gap-1.5 max-w-full rounded-full px-2.5 py-[3px] text-[12.5px] text-bone hover:text-halo transition-colors"
                     style={{ background: tint(c, 10), boxShadow: "inset 0 0 0 1px " + tint(c, 26) }}>
                     <Zap className="w-3 h-3 shrink-0" style={{ color: c }} strokeWidth={1.8} aria-hidden /><span className="min-w-0 [overflow-wrap:anywhere]">{s.name}</span>
                   </Link>
@@ -154,7 +154,7 @@ export function EditsRegion({ skills, now }: { skills: readonly SkillMeta[]; now
           <div data-edits-latest className="flex flex-col gap-0.5 mt-2 min-w-0">
             <Caption>Latest changes</Caption>
             {latest.slice(0, LATEST).map((s) => (
-              <Link key={s.name} href={"/skills?name=" + encodeURIComponent(s.name)} className="grid grid-cols-[10px_minmax(0,1fr)_auto] items-center gap-x-2 text-[13px] min-w-0 hover:text-halo">
+              <Link key={s.name} href={"/skills?name=" + encodeURIComponent(s.dir ?? s.name)} className="grid grid-cols-[10px_minmax(0,1fr)_auto] items-center gap-x-2 text-[13px] min-w-0 hover:text-halo">
                 <Swatch color={isPrivateSkill(s) ? ACCENT.priv : ACCENT.pub} round />
                 <span className="text-bone min-w-0 break-words">{s.name}</span>
                 <span className="font-mono text-[12px] whitespace-nowrap" style={{ color: AGE_COLOR[ageBand(s.lastModified, now)] }}>{agoWords(s.lastModified, now)}</span>
@@ -183,7 +183,7 @@ export function SkillCard({ skill, now, maxPhrases }: { skill: SkillMeta; now: D
   const age = ageBand(skill.lastModified, now);
   const summary = skillSummary(skill.description);
   return (
-    <Link href={"/skills?name=" + encodeURIComponent(skill.name)} data-skill-card={skill.name}
+    <Link href={"/skills?name=" + encodeURIComponent(skill.dir ?? skill.name)} data-skill-card={skill.name}
       className="group flex flex-col gap-2 min-w-0 rounded-lg px-3.5 py-3 transition-shadow"
       style={{ background: "linear-gradient(140deg, " + tint(accent, 9) + ", transparent 70%)", boxShadow: "inset 0 0 0 1px " + tint(accent, 20) }}>
       <div className="flex items-center gap-2 min-w-0">
@@ -191,7 +191,8 @@ export function SkillCard({ skill, now, maxPhrases }: { skill: SkillMeta; now: D
         {/* The name takes the free space beside it, so it is only ever cut when it truly runs out of room (a box sized to
             the word cut "Cortex" to "Cort…" in a page capture). */}
         <span className="flex-1 min-w-0 text-[15px] font-bold text-halo truncate" title={skill.name}>{skill.name}</span>
-        {skill.hasIntents && <span className="ml-auto shrink-0"><Capsule color={GOOD}>intents</Capsule></span>}
+        {skill.enabled === false && <span className="ml-auto shrink-0"><Capsule color="var(--ash)" title="Turned off in skillOverrides: the model never sees this skill">off</Capsule></span>}
+        {skill.hasIntents && <span className={skill.enabled === false ? "shrink-0" : "ml-auto shrink-0"}><Capsule color={GOOD}>intents</Capsule></span>}
       </div>
       {summary && (
         <p data-literal className="text-[13px] leading-snug text-ash group-hover:text-bone transition-colors">

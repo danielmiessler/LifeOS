@@ -96,13 +96,15 @@ export function sightRows(h: Horizons): SightRow[] {
  * Prioritize, the store that owns it; every item can be asked about. A card, a matter's dated step and a count are
  * closed where they live, so they offer Ask only. Pure but for the callbacks.
  */
-export function itemActions(i: HorizonItem, on: { done?: (i: HorizonItem) => void; ask?: (i: HorizonItem) => void }): RowAction[] {
+export function itemActions(i: HorizonItem, on: { done?: (i: HorizonItem, action?: "done" | "delete") => void; ask?: (i: HorizonItem) => void }): RowAction[] {
+  // A recommendation is dismissed in Prioritize; a to-do (ISC-1488) is closed like its row on the To do card.
+  const closable = i.key.startsWith("rec:") || i.key.startsWith("todo:");
   return [
-    ...(on.done && i.key.startsWith("rec:") ? [{ id: "done", label: "Mark done", run: () => on.done!(i) }, { id: "delete", label: "Delete", tone: "danger" as const, run: () => on.done!(i) }] : []),
+    ...(on.done && closable ? [{ id: "done", label: "Mark done", run: () => on.done!(i, "done") }, { id: "delete", label: "Delete", tone: "danger" as const, run: () => on.done!(i, "delete") }] : []),
     ...(on.ask ? [{ id: "ask", label: "Ask about this", run: () => on.ask!(i) }] : []),
   ];
 }
-interface RowHooks { done?: (i: HorizonItem) => void; ask?: (i: HorizonItem) => void }
+interface RowHooks { done?: (i: HorizonItem, action?: "done" | "delete") => void; ask?: (i: HorizonItem) => void }
 
 function GoalChip({ id, title, color }: { id: string; title?: string; color: string }) {
   return <Capsule color={color} mark="goal" title={title ? id + " · " + title : id} className="font-mono !px-1.5">{id}</Capsule>;
@@ -211,7 +213,7 @@ const addDays = (key: string, n: number): string => {
 
 export interface OnTaskProps {
   /** Marks a recommendation done or deleted (dismisses it in Prioritize); without it no row offers that. */
-  onDone?: (i: HorizonItem) => void;
+  onDone?: (i: HorizonItem, action?: "done" | "delete") => void;
   /** Opens with every item showing. */
   expanded?: boolean;
   horizons: Horizons | null | undefined;

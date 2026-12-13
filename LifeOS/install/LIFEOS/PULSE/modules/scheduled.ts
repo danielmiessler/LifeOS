@@ -26,9 +26,10 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { allServices, cadenceOf, findPlist, loadedLabels } from "../../TOOLS/Services.ts";
 import { cloudCronJobsAt } from "../../WORKFLOWS/sources/cloud.ts";
+import { claudeDirFor } from "../../TOOLS/Paths";
 
 const HOME = homedir();
-const CLOUD_WORKERS = join(HOME, ".claude/LIFEOS/USER/CUSTOMIZATIONS/WORKFLOWS/Workers");
+const CLOUD_WORKERS = join(claudeDirFor(process.env, HOME), "LIFEOS/USER/CUSTOMIZATIONS/WORKFLOWS/Workers");
 
 export type Executor = "local" | "workflows";
 export type JobState = "running" | "installed" | "available" | "unknown";

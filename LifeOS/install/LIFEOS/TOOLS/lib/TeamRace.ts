@@ -19,6 +19,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { invariant } from "../Invariant";
 import type { Race, RaceArm } from "./TeamTypes";
+import { WorktreeError, done as releaseWorktree, lease as leaseWorktree, refuseProtected } from "./Worktrees";
 import { TeamError, editedPath, iso, nowOf, readJsonl, readManifest, subagentFiles, teamsRoot, toolUses, tokens, viewRun, findTranscript, type TeamOpts } from "./TeamRecord";
 
 export const RACE_ID = /^rc_\d{8}-\d{4}-[a-z0-9][a-z0-9-]{0,60}$/;
@@ -143,7 +144,7 @@ export function viewRace(id: string, opts: TeamOpts = {}): RaceX {
 
 // ───────────────────────── start ─────────────────────────
 
-export interface RaceStartInput { ask: string; isa?: string; checks?: string; repo?: string; commit?: string; slug?: string }
+export interface RaceStartInput { ask: string; isa?: string; checks?: string; repo?: string; commit?: string; slug?: string; allowConfigRoot?: boolean }
 
 export function startRace(input: RaceStartInput, opts: RaceOpts = {}): RaceX {
   if (!input.ask?.trim()) throw new TeamError("race start needs the ask (--ask)");
@@ -156,6 +157,8 @@ export function startRace(input: RaceStartInput, opts: RaceOpts = {}): RaceX {
     repo = realpathSync(git(input.repo ?? process.cwd(), "rev-parse", "--show-toplevel"));
     commit = git(repo, "rev-parse", "--verify", `${input.commit ?? "HEAD"}^{commit}`);
   } catch (e) { throw new TeamError(`not a git repo or commit: ${(e as Error).message.split("\n")[0]}`); }
+  // ISC-1210: no race arms in the LifeOS trees unless the caller says so; both arms would share the live USER data.
+  try { refuseProtected(repo, input.allowConfigRoot); } catch (e) { throw new TeamError((e as Error).message); }
   // ISC-53: the ISA must be in the repo at the race commit, so both arms start from it.
   let isaRel: string | null = null, isaText: string | null = null;
   if (input.isa) {
@@ -170,7 +173,12 @@ export function startRace(input: RaceStartInput, opts: RaceOpts = {}): RaceX {
   const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}${String(now.getDate()).padStart(2, "0")}-${String(now.getHours()).padStart(2, "0")}${String(now.getMinutes()).padStart(2, "0")}`;
   const slug = (input.slug ?? input.ask).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40).replace(/-+$/, "") || "race";
   let id = `rc_${stamp}-${slug}`;
-  for (let n = 2; existsSync(join(racesRoot(opts), id)); n++) id = `rc_${stamp}-${slug}-${n}`;
+  mkdirSync(racesRoot(opts), { recursive: true });
+  // Reserve the id by making its folder, so two starts in the same minute never share one or roll back each other's arms.
+  for (let n = 2; ; n++) {
+    try { mkdirSync(join(racesRoot(opts), id)); break; }
+    catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; id = `rc_${stamp}-${slug}-${n}`; }
+  }
   const dir = raceDir(id, opts, false);
   mkdirSync(join(dir, "checks"), { recursive: true });
   const held = join(realpathSync(dir), "checks");
@@ -187,16 +195,24 @@ export function startRace(input: RaceStartInput, opts: RaceOpts = {}): RaceX {
 
   const wtRoot = join(opts.worktreeRoot ?? join(realpathSync(tmpdir()), "lifeos-races"), id);
   const trees = { native: join(wtRoot, "native"), team: join(wtRoot, "team") };
+  // Only arms this call made are rolled back: a path that already held someone's checkout is never touched.
+  const made: string[] = [];
   const cleanup = () => {
-    for (const w of Object.values(trees)) { try { git(repo, "worktree", "remove", "--force", w); } catch { /* not created */ } }
+    for (const w of made) {
+      try { releaseWorktree(w, { force: true }); continue; } catch { /* not leased yet */ }
+      try { git(repo, "worktree", "remove", "--force", w); } catch { /* not created */ }
+    }
     rmSync(dir, { recursive: true, force: true });
   };
   try {
     mkdirSync(wtRoot, { recursive: true });
-    for (const w of Object.values(trees)) git(repo, "worktree", "add", "--detach", w, commit);
+    for (const w of Object.values(trees)) { git(repo, "worktree", "add", "--detach", w, commit); made.push(w); }
     trees.native = realpathSync(trees.native);
     trees.team = realpathSync(trees.team);
+    made.splice(0, made.length, trees.native, trees.team);
     for (const w of Object.values(trees)) invariant(git(w, "rev-parse", "HEAD") === commit, "both worktrees sit at the one commit");
+    // ISC-1208: leased, so a race nobody cleans is swept once its three days are up (dirty arms are held, never deleted).
+    for (const w of Object.values(trees)) leaseWorktree({ path: w, run: id, hours: 72 });
     // ISC-31: no check may be reachable from inside an arm. The held copy sits in the teams folder, which is not under
     // either worktree, and no check's content may be tracked in the repo at this commit (it would be in the arm).
     const tracked = new Set(git(repo, "ls-tree", "-r", commit).split("\n").map((l) => l.split(/\s+/)[2]).filter(Boolean));
@@ -392,15 +408,27 @@ export function scoreRace(raceId: string, opts: RaceOpts = {}): RaceX {
   return viewRace(raceId, opts);
 }
 
-/** Remove both worktrees of a race. The record and the held checks stay. */
-export function cleanRace(raceId: string, opts: RaceOpts = {}): string[] {
+/**
+ * Remove both worktrees of a race. The record and the held checks stay. An arm holding unsaved work is left and named
+ * in `held` unless `force`, which the caller types (`race clean <id> --force`).
+ */
+export function cleanRace(raceId: string, opts: RaceOpts = {}, o: { force?: boolean } = {}): { removed: string[]; held: string[] } {
   const race = readRaceFile(raceId, opts);
-  const gone: string[] = [];
+  const out = { removed: [] as string[], held: [] as string[] };
   for (const a of race.arms) {
     if (!existsSync(a.worktree)) continue;
-    git(race.repo, "worktree", "remove", "--force", a.worktree);
-    gone.push(a.worktree);
+    try {
+      const r = releaseWorktree(a.worktree, { force: !!o.force });
+      (r.removed ? out.removed : out.held).push(a.worktree);
+    } catch (e) {
+      if (!(e instanceof WorktreeError)) throw e;
+      // No lease: a race from before leases, or a folder that now holds a worktree this race did not make. Only the
+      // caller's --force removes it, and only while git still lists it as a worktree of the race's repo.
+      if (!o.force) { out.held.push(a.worktree); continue; }
+      git(race.repo, "worktree", "remove", "--force", a.worktree);
+      out.removed.push(a.worktree);
+    }
   }
-  return gone;
+  return out;
 }
 

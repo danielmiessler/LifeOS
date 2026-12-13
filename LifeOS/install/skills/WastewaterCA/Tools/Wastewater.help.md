@@ -18,7 +18,7 @@ Run it from `~/.claude`.
 | Command | Source | Prints |
 |---|---|---|
 | `covid` | CDC NWSS Wastewater Viral Activity Level, `data.cdc.gov` dataset `atcp-73re`, weekly on Fridays | the latest reporting week, sites reporting, the median site WVAL, CDC's own category count per site (Very Low to Very High), the week-over-week direction and six weeks of median WVAL |
-| `panel` | CDPH sample-level data on the CHHS Open Data Portal, resource `2742b824-3736-4292-90a9-7fad98e94c06`, queried through `datastore_search_sql` | one row per `pcr_target` in the past year: latest sample date, two-week level with units, position in the 12-month range of weekly means (low, middle or top third), change against the two weeks before, sample count |
+| `panel` | CDPH sample-level data on the CHHS Open Data Portal, resource `2742b824-3736-4292-90a9-7fad98e94c06`, queried through `datastore_search_sql` | one row per `pcr_target` in the past year: latest sample date, two-week level with units (full weeks only: a week with under half the usual samples is left out), position in the 12-month range of weekly means (low, middle or top third), change against the two weeks before, sample count |
 | `config` | the Config.md this run resolves to | region name, source file, counties with FIPS codes; no network |
 
 `--pathogen` on `covid` picks SARS-CoV-2 (`covid`, the default), Influenza A (`flu`) or RSV (`rsv`), the three CDC computes WVAL for.

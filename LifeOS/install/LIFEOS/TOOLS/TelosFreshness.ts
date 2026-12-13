@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.5.5
+ * @version 1.0.5.6
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -32,10 +32,11 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  *   bun ~/.claude/LIFEOS/TOOLS/TelosFreshness.ts --bump <slug>   → mark a section fresh
  */
 
-import { readFileSync, writeFileSync, existsSync, statSync, readdirSync } from "fs";
+import { writeFileSync, existsSync, statSync, readdirSync } from "fs";
+import { readTextLf, toLf } from "./lib/Eol"; // public issue #3246, @chris-wickes
 import { getDAName } from "../../hooks/lib/identity"
 
-import { basename, join } from "path";
+import { basename, join, relative } from "path";
 import { homedir } from "node:os";
 import { getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { linesOutsideRegions } from "./TelosRegions";
@@ -228,6 +229,26 @@ export function stateFreshnessRegistry(): ContextFile[] {
     }
   }
   return entries;
+}
+
+/**
+ * A file's own review interval in days, for a reader that knows the file by its path under the LIFEOS dir (any install
+ * root): a CONTEXT_FRESHNESS_REGISTRY entry's threshold, else a CURRENT_STATE/IDEAL_STATE dimension file's
+ * `review_cadence` or its directory default. Null for a file with no interval of its own (public issue #3223).
+ */
+export function reviewIntervalDays(lifeosRelPath: string, absPath: string): number | null {
+  const entry = CONTEXT_FRESHNESS_REGISTRY.find((e) => relative(LIFEOS_DIR, e.path) === lifeosRelPath);
+  if (entry) return entry.threshold_days;
+  const dims: Array<[string, number]> = [
+    [relative(LIFEOS_DIR, CURRENT_STATE_DIR), CURRENT_STATE_DEFAULT_THRESHOLD_DAYS],
+    [relative(LIFEOS_DIR, IDEAL_STATE_DIR), IDEAL_STATE_DEFAULT_THRESHOLD_DAYS],
+  ];
+  for (const [dir, fallback] of dims) {
+    if (relative(dir, lifeosRelPath) !== basename(lifeosRelPath)) continue;
+    if (!lifeosRelPath.endsWith(".md") || STATE_DOC_FILES.has(basename(lifeosRelPath))) return null;
+    return reviewCadenceDays(absPath) ?? fallback;
+  }
+  return null;
 }
 
 /** A-F letter grade. F covers both "overdue" and "never reviewed". */
@@ -424,6 +445,7 @@ interface FrontmatterParseResult {
 }
 
 function parseFrontmatterCore(content: string): FrontmatterParseResult {
+  content = toLf(content);
   if (!content.startsWith("---\n")) return { fm: {}, rest: content, hasFrontmatter: false };
   const end = content.indexOf("\n---\n", 4);
   if (end === -1) return { fm: {}, rest: content, hasFrontmatter: false };
@@ -447,7 +469,7 @@ export function readFileFrontmatter(path: string): Record<string, string> | null
     throw new Error(`Cannot read frontmatter; file missing: ${path}`);
   }
 
-  const raw = readFileSync(path, "utf-8");
+  const raw = readTextLf(path);
   const parsed = parseFrontmatterCore(raw);
   return parsed.hasFrontmatter ? parsed.fm : null;
 }
@@ -471,7 +493,7 @@ function sourceThresholdDays(sourcePath: string, fallback: number): number {
 
 function fileFrontmatter(path: string): { fm: Record<string, string> | null; missing: boolean } {
   if (!existsSync(path)) return { fm: null, missing: true };
-  const raw = readFileSync(path, "utf-8");
+  const raw = readTextLf(path);
   const parsed = parseFrontmatterCore(raw);
   return { fm: parsed.hasFrontmatter ? parsed.fm : null, missing: false };
 }
@@ -485,6 +507,7 @@ function upsertFrontmatterLine(block: string, key: string, value: string): strin
 }
 
 function bumpFileFrontmatter(content: string, isoNow: string, by: string): string {
+  content = toLf(content);
   if (content.startsWith("---\n")) {
     const end = content.indexOf("\n---\n", 4);
     if (end === -1) {
@@ -523,7 +546,7 @@ export function readTelosFreshness(path: string = TELOS_PATH): TelosFreshness {
     };
   }
 
-  const raw = readFileSync(path, "utf-8");
+  const raw = readTextLf(path);
   const { fm } = parseFrontmatter(raw);
   let fileUpdated = parseDate(fm.last_updated);
   // Template TELOS.md with no frontmatter but real legacy per-topic files:
@@ -838,7 +861,7 @@ function bumpTelosTimestampLocked(
   const today = new Date().toISOString().slice(0, 10);
   const isoNow = new Date().toISOString();
   const updatedBy = by.replace(/[\r\n\u2028\u2029]+/g, " ");
-  let raw = readFileSync(path, "utf-8");
+  let raw = readTextLf(path);
 
   // ─── Bump frontmatter (always) ───
   if (raw.startsWith("---\n")) {
@@ -893,7 +916,7 @@ export function bumpContextTimestamp(filePath: string, by: string = getDAName())
   if (!existsSync(filePath)) return { changed: false };
 
   const changed = withTelosLock(filePath, (lock) => {
-    const raw = readFileSync(filePath, "utf-8");
+    const raw = readTextLf(filePath);
     const next = bumpFileFrontmatter(raw, new Date().toISOString(), by);
     if (next === raw) return false;
     invariant(lock.held(), `lock on ${filePath} was lost before the timestamp write`);
@@ -919,7 +942,7 @@ export function bumpReviewedTimestamp(filePath: string, by: string = "user"): { 
 }
 
 function bumpReviewedTimestampLocked(filePath: string, by: string, lock: TelosLockHandle): boolean {
-  const raw = readFileSync(filePath, "utf-8");
+  const raw = readTextLf(filePath);
   const isoNow = new Date().toISOString();
 
   let next = raw;
@@ -1000,7 +1023,7 @@ function stampContextWriteLocked(
   by: string,
   lock: TelosLockHandle,
 ): { changed: boolean; provenanceFlipped: boolean } {
-  const raw = readFileSync(filePath, "utf-8");
+  const raw = readTextLf(filePath);
   let next = bumpFileFrontmatter(raw, new Date().toISOString(), by);
 
   let provenanceFlipped = false;

@@ -40,6 +40,11 @@
  * (ProvenanceRefused). The badge stays a second, independent signal. --composition is accepted only when the render row
  * for these bytes names that project and its digest still matches.
  *
+ * The type decides what the set adds. A render is one type of the closed list (USER/BUSINESS/YouTubeVideoTypes.md):
+ * --type <ID>, or the one catalog row whose Route is the intent; the type's must-haves bind checks ([check: id]), those
+ * always run (an intent switching one off is refused, TypeRefused), the type-only checks in VideoTypeChecks.ts run only
+ * when bound, and the receipt's profile names the type (video-type:<ID>) for ProofReceipt's release rule.
+ *
  * Earned status is keyed by check id ({check_id}), the key the label join writes, and the receipt's profile lists every
  * check that made its own call as a bare id, so the join sees passes as well as failures.
  *
@@ -56,7 +61,88 @@ import { loadLifeosConfig } from "../../../LIFEOS/TOOLS/LifeosConfig.ts";
 import { CROSS_VENDOR } from "../../../LIFEOS/TOOLS/models.ts";
 import { ASSAY_RECEIPT_SCHEMA, deriveVerdict, sha256File, videoEvalCommand, writeReceipt, type AssayReceipt, type DestinationClass, type IdealStateRef, type ProofFinding, type ProofOptOut, type ProofTier } from "../../../LIFEOS/TOOLS/lib/ProofReceipt.ts";
 import { earnedStatus } from "../../../LIFEOS/TOOLS/lib/LabelStore.ts";
-import { compositionDigest, compositionFiles, compositionProblem, isCompositionPath, provenanceProblem, voiceRenders, type VoicesLookup } from "../../../LIFEOS/TOOLS/lib/RenderProvenance.ts";
+import { TYPE_PROFILE_PREFIX, loadTypeCatalog, resolveType, typeSuite } from "../../../LIFEOS/TOOLS/Conveyor/Catalog.ts";
+import * as TypeChecks from "./VideoTypeChecks.ts";
+import { parseStumbles } from "./AudioListen.ts";
+import { compositionDigest, compositionFiles, compositionProblem, isCompositionPath, provenanceProblem, renderOf, voiceRenders, type VoicesLookup } from "../../../LIFEOS/TOOLS/lib/RenderProvenance.ts";
+
+/**
+ * A house-engine render (the Slate house style, `LIFEOS/TOOLS/HyperFrames/House`): its render row names a composition
+ * whose index.html carries a ground layer and whose steps.json lists every step. The composition is the source of truth
+ * for what the house draws: where its watermark sits and when each step lands.
+ */
+export type HouseRender = { comp: string; lead: number; settles: number[]; duration: number; words: string[] | null; mark: { left: number; top: number; height: number; logo: string } | null };
+
+/**
+ * Every way a house composition's declared real sources (steps.json `sources`, written by House/Compile.ts) are not the
+ * bytes it declares: a malformed list or entry, a file that is gone, or one whose sha256 is not the declared one.
+ * `shaOf` returns a file's sha256, or null when nothing is there. A composition that declares no sources has none.
+ */
+export function houseSourceProblems(steps: unknown, shaOf: (path: string) => string | null): { problems: string[]; count: number } {
+  const declared = (steps as { sources?: unknown } | null)?.sources;
+  if (declared === undefined) return { problems: [], count: 0 };
+  if (!Array.isArray(declared)) return { problems: ["steps.json sources is not a list"], count: 0 };
+  const problems: string[] = [];
+  for (const [i, s] of declared.entries()) {
+    const src = s as { id?: unknown; file?: unknown; sha256?: unknown } | null;
+    const name = typeof src?.id === "string" && src.id ? src.id : `#${i}`;
+    if (typeof src?.file !== "string" || !src.file || typeof src.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(src.sha256)) { problems.push(`source ${name} declares no file or no sha256`); continue; }
+    const now = shaOf(src.file);
+    if (now === null) problems.push(`source ${name}: no file at ${src.file}`);
+    else if (now !== src.sha256) problems.push(`source ${name}: ${src.file} is sha256 ${now.slice(0, 12)}…, the composition declares ${src.sha256.slice(0, 12)}…`);
+  }
+  return { problems, count: declared.length };
+}
+
+/**
+ * The house-sources check on one render. `hit` is the render row for the bytes; `h` their house composition (houseRender).
+ * Bytes no house composition stands behind pass with nothing to hold, except a VideoEssay row that names a composition
+ * (only the house engine records one) whose composition is gone or incomplete: its sources cannot be checked, so it fails.
+ */
+export function houseSourcesResult(hit: { pipeline?: string; composition?: string } | null, h: HouseRender | null, shaOf: (path: string) => string | null = fileShaOrNull): CheckResult {
+  if (!h) {
+    if (hit?.pipeline === "VideoEssay" && hit.composition) return fail(`the house composition the render row names (${hit.composition}) has no index.html with its ground or no steps.json, so its declared sources cannot be checked`);
+    return pass("not a house render: no house composition declares sources for these bytes");
+  }
+  const stepsFile = join(h.comp, "steps.json");
+  let steps: unknown;
+  try { steps = JSON.parse(readFileSync(stepsFile, "utf8")); } catch (e) { return fail(`${stepsFile} could not be read: ${(e as Error).message}`); }
+  const r = houseSourceProblems(steps, shaOf);
+  if (r.problems.length) return fail(r.problems.join("; "), { sources: r.count, problems: r.problems.length });
+  return pass(r.count ? `all ${r.count} declared source(s) on disk with their declared sha256` : "the house composition declares no sources", { sources: r.count });
+}
+
+/** A file's sha256, or null when no file is there. */
+function fileShaOrNull(path: string): string | null {
+  try { return statSync(path).isFile() ? createHash("sha256").update(readFileSync(path)).digest("hex") : null; } catch { return null; }
+}
+
+/** The house composition behind these bytes, or null when the render row names none (any other pipeline). */
+export function houseRender(sha256: string, scratch: string, lookup: (s: string) => { composition?: string } | null = renderOf): HouseRender | null {
+  const comp = lookup(sha256)?.composition;
+  if (!comp) return null;
+  const html = join(comp, "index.html"), steps = join(comp, "steps.json");
+  if (!existsSync(html) || !existsSync(steps)) return null;
+  const page = readFileSync(html, "utf8");
+  if (!page.includes("// ground:")) return null;
+  const m = JSON.parse(readFileSync(steps, "utf8")) as { window?: { from: number } | null; duration: number; bumper?: { seconds: number } | null; steps: { settle: number }[] };
+  const nf = join(comp, "narration.json");
+  const words = existsSync(nf) ? (JSON.parse(readFileSync(nf, "utf8")) as { words: { w: string }[] }).words.map((x) => x.w) : null;
+  const off = m.window?.from ?? 0;
+  // a whole render opens on the channel bumper the composition names, so every composition time lands that much later in the file
+  const lead = m.window ? 0 : (m.bumper?.seconds ?? 0);
+  const settles = m.steps.map((s) => s.settle - off).filter((t) => t >= 0).map((t) => t + lead);
+  const css = /#pr-mark\{[^}]*left:(\d+(?:\.\d+)?)px;top:(\d+(?:\.\d+)?)px;height:(\d+(?:\.\d+)?)px/.exec(page);
+  const src = /<img id="pr-mark"[^>]*src="data:image\/png;base64,([^"]+)"/.exec(page);
+  let mark: HouseRender["mark"] = null;
+  if (css && src) {
+    mkdirSync(scratch, { recursive: true });
+    const logo = join(scratch, "house-mark.png");
+    writeFileSync(logo, Buffer.from(src[1], "base64"));
+    mark = { left: Number(css[1]), top: Number(css[2]), height: Number(css[3]), logo };
+  }
+  return { comp, lead, settles, duration: m.duration + lead, words, mark };
+}
 import { measureVoices, mixCandidates, type Attribution, type MixCandidate } from "../../../LIFEOS/TOOLS/lib/VoiceAttribution.ts";
 import { speakersFlagRefusal } from "../../../LIFEOS/TOOLS/lib/VideoRecheck.ts";
 import { LIP_SYNC, minSeconds as lipSyncMinSeconds, summarize as lipSyncSummary, type LipSyncReport } from "../../../LIFEOS/TOOLS/lib/LipSync.ts";
@@ -88,7 +174,9 @@ export type FillerCensusFn = (video: string, outDir: string, o: { model: string 
 export type VoicesMeasured = { attribution: Attribution | null; hostSha256: string | null; tried: MixCandidate[] };
 export type VoicesFn = (spans: readonly (readonly [number, number])[]) => Promise<VoicesMeasured>;
 /** Test seams for the voice-fillers check (an injected census, voice measurement, or render-row lookup) and for lip-sync (an injected report). */
-export type FillerHearing = { census?: FillerCensusFn; voices?: VoicesFn; lookup?: VoicesLookup; lipSync?: (video: string) => Promise<LipSyncReport> };
+export type FillerHearing = { census?: FillerCensusFn; voices?: VoicesFn; lookup?: VoicesLookup; lipSync?: (video: string) => Promise<LipSyncReport>;
+  /** Test seams for voice-stumbles: the listener's runner and canary (AudioListen) and the clip cutter. */
+  ears?: { runner?: import("./AudioListen.ts").ListenRunner; canary?: import("./AudioListen.ts").CanaryMaker; clip?: (src: string, start: number, end: number, out: string) => void; seconds?: number } };
 
 export const VIDEO_EVAL_VERSION = "1.2.0";
 export const MEMO_SCHEMA = "video-eval-memo/2";
@@ -117,6 +205,7 @@ const CODE = {
   narrate: join(HERE, "../../VideoEssay/Tools/Narrate.ts"), theme: join(HERE, "../../VideoEssay/Tools/Theme.ts"), probe: join(HERE, "../../../LIFEOS/TOOLS/HyperFrames/probe.ts"),
   fillers: join(HERE, "../../_VIDEO/Tools/FillerCut.ts"), fillersGpu: join(HERE, "../../_VIDEO/Tools/MlxWhisper.ts"), compose: join(HERE, "../../_VIDEO/Tools/Compose.ts"),
   voices: join(HERE, "../../../LIFEOS/TOOLS/lib/VoiceAttribution.ts"), lipSync: join(HERE, "../../../LIFEOS/TOOLS/lib/LipSync.ts"),
+  types: join(HERE, "VideoTypeChecks.ts"), faces: join(HERE, "../../../LIFEOS/TOOLS/FaceBox.swift"),
 };
 /** The judge transports: the vision panel, the shared vendor calls under it, and the video/audio judge. Part of every judged check's version. */
 export const JUDGE_CODE = [join(HERE, "VisionJudge.ts"), join(HERE, "../../../LIFEOS/ASSAY/JudgeCall.ts"), join(HERE, "../../../LIFEOS/ASSAY/VideoJudge.ts")];
@@ -236,6 +325,26 @@ export function declaredTypeProblems(roles: unknown, dir: string): string[] {
 /** A refusal to evaluate at all (exit 2): the video, the intent and the switch-offs do not belong together. No receipt is written. */
 export class EvalRefusal extends Error {}
 
+/** A declared type that is wrong for this render (exit 2, no receipt): not in the catalog, retired, another pipeline's, or its bound checks cannot run. */
+export class TypeRefused extends EvalRefusal {}
+
+/**
+ * The catalog type a render is evaluated as (USER/BUSINESS/YouTubeVideoTypes.md, through Conveyor/Catalog.ts). A
+ * declared type that is wrong refuses; with none declared, the one row whose Route is the intent, else untyped (the run
+ * goes on, and the gates refuse its receipt). A declared type on an install with no catalog refuses.
+ */
+export function videoTypeOf(type: string | null, intent: string | null, catalog = loadTypeCatalog()): { row: ReturnType<typeof resolveType>["row"]; how?: "declared" | "route"; why: string } {
+  if (!catalog) {
+    if (type) throw new TypeRefused(`--type ${type}: this install has no video type catalog (USER/BUSINESS/YouTubeVideoTypes.md) to read it from`);
+    return { row: null, why: "this install has no video type catalog" };
+  }
+  const rel = intent ? relative(getClaudeDir(), intent) : null;
+  const r = resolveType(catalog, { type, intentRel: rel && !rel.startsWith("..") ? rel : null });
+  if (r.row) return { row: r.row, how: r.how, why: "" };
+  if (r.refuse) throw new TypeRefused(r.why);
+  return { row: null, why: r.why };
+}
+
 /** A VideoEssay run's video evaluated against an intent that is not the run's own (exit 2): the laundering path. */
 export class IntentMismatch extends EvalRefusal {
   constructor(readonly given: string, readonly own: string, readonly runDir: string) {
@@ -279,6 +388,37 @@ export function isEssayOriginIntent(intent: string): boolean {
   return ESSAY_ORIGIN_INTENTS.some((p) => realOrResolved(p) === real);
 }
 
+
+// ---------- voice-stumbles: an independent pair of ears on the finished audio (Assay ISA F-listen, ISC-1492..1494) ----------
+/** The stretches the stumble listener hears: the whole audio up to 10 minutes, else six 90-second windows, one centred
+ *  in each sixth. Pure. */
+export function stumbleWindows(seconds: number): Array<[number, number]> {
+  if (!(seconds > 0)) return [];
+  if (seconds <= 600) return [[0, seconds]];
+  const sixth = seconds / 6;
+  return Array.from({ length: 6 }, (_, k) => { const s = k * sixth + (sixth - 90) / 2; return [+s.toFixed(2), +(s + 90).toFixed(2)] as [number, number]; });
+}
+const mmss = (t: number) => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
+/** The families whose videos carry a recorded human voice to stumble in. */
+export const STUMBLE_FAMILIES: readonly IntentFamily[] = ["camera", "essay-voice"];
+/** The check's answer from the listener's verdicts: a flag naming each stumble heard at its time in the video, else a
+ *  pass. Never a fail: the listener is advisory until a measured run earns it a vote. Pure. */
+export function stumblesResult(windows: Array<[number, number]>, verdicts: Array<{ id: string; verdict: string; note: string }>, canary: string): CheckResult {
+  const minutes = +(windows.reduce((s, [a, b]) => s + b - a, 0) / 60).toFixed(1);
+  const named: string[] = [];
+  windows.forEach(([a], k) => {
+    const v = verdicts.find((x) => x.id === "w" + (k + 1));
+    if (v?.verdict !== "stumble") return;
+    const parsed = parseStumbles(v.note);
+    const len = windows[k][1] - a, inside = parsed.filter((s) => s.at <= len + 1);   // a second past the clip names no real moment
+    if (inside.length) for (const s of inside) named.push(`${mmss(a + s.at)} “${s.quote}”`);
+    else named.push(`${mmss(a)}–${mmss(windows[k][1])}: ${v.note || "a stumble, unnamed"}`);
+  });
+  const metrics = { windows: windows.length, minutesHeard: minutes, stumbles: named.length, canary };
+  if (!named.length) return pass(`Astra heard ${minutes} min of the finished audio and no stumble (advisory)`, metrics);
+  return { status: "flag", detail: `Astra heard ${named.length} stumble(s) in ${minutes} min of the finished audio. Flagged, never blocking: ${named.join("; ")}`, metrics };
+}
+
 /** The pipeline an intent belongs to: its skill and file, only for an intent that really lives under skills/<Skill>/Intents/. */
 export type IntentFamily = "essay" | "essay-voice" | "essay-other" | "hyperframes" | "storyfilm" | "camera" | "other";
 export function intentFamily(intent: string): IntentFamily {
@@ -320,6 +460,11 @@ export const PROTECTED_CHECKS = [
   "watermark-brand", "watermark-badge", "watermark-zone", "type-rendered", "motion-share", "motion-max-still", "visual-cadence",
   "voice-fillers", "lip-sync",
 ] as const;
+/**
+ * Checks no intent may switch off, whatever its pipeline: house-sources holds a house render's real sources to the bytes
+ * its composition declares (house ISA ISC-42), so a switch-off cannot hide a missing or swapped capture.
+ */
+export const ALWAYS_ON_CHECKS = ["house-sources"] as const;
 const RUN_ONLY = ["duration", "voice-identity", "voice-wer", "voice-pace", "script-length", "visual-variety", "detail", "card-corners", "watermark-brand", "watermark-badge", "watermark-zone"];
 /** A HyperFrames or StoryFilm intent declares it carries no narration by switching off every narration check. */
 const NO_NARRATION = ["voice-loudness", "voice-dead-air", "voice-naturalness"];
@@ -327,12 +472,35 @@ const NO_NARRATION = ["voice-loudness", "voice-dead-air", "voice-naturalness"];
 /**
  * Switch-offs no intent writes because they follow from what is being evaluated: lip-sync holds a filmed mouth to the
  * sound, so it is off for every intent that is not camera footage, and for a video too short for the measure to tell
- * sync from chance. Each lands on the receipt with its reason, like a declared switch-off. Pure.
+ * sync from chance. A VideoEssay Voice run whose run.json `picture` is "page" holds the post page still while it is
+ * read (Voice.md), so motion-share and motion-max-still are off for it; a concept run (the voice default) keeps both.
+ * Each lands on the receipt with its reason, like a declared switch-off. Pure but for reading the run's run.json.
  */
-export function impliedDisables(intent: string, seconds: number): EvalDisable[] {
-  if (intentFamily(intent) !== "camera") return [{ id: "lip-sync", reason: "implied: this intent's video is not camera footage, so there is no filmed mouth to hold to the sound" }];
-  if (!(seconds >= lipSyncMinSeconds())) return [{ id: "lip-sync", reason: `implied: the video is ${Number.isFinite(seconds) ? seconds.toFixed(0) : "?"} s, under the ${lipSyncMinSeconds()} s the measure needs to tell sync from chance` }];
-  return [];
+export function impliedDisables(intent: string, seconds: number, runDir?: string | null, house = false): EvalDisable[] {
+  const out: EvalDisable[] = [];
+  if (house && intentFamily(intent) === "essay-voice") {
+    const reason = "implied: a house-style render holds each board still between steps by design (BOARD.md: motion has a cause), so its stills are the read, not a stalled picture; visual-cadence still holds a step landing at least every 8 s of narration";
+    out.push({ id: "motion-share", reason }, { id: "motion-max-still", reason });
+    out.push({ id: "script-length", reason: "implied: a house-style voice run reads the post verbatim, so its length is the post's and no script target exists" });
+    const cards = "implied: the house engine draws boards of marks and type, so there is no board image detail or card corner to measure; a real source (Source.ts) is checked by the source check at compile and in the eval";
+    out.push({ id: "detail", reason: cards }, { id: "card-corners", reason: cards });
+  }
+  if (intentFamily(intent) !== "camera") out.push({ id: "lip-sync", reason: "implied: this intent's video is not camera footage, so there is no filmed mouth to hold to the sound" });
+  else if (!(seconds >= lipSyncMinSeconds())) out.push({ id: "lip-sync", reason: `implied: the video is ${Number.isFinite(seconds) ? seconds.toFixed(0) : "?"} s, under the ${lipSyncMinSeconds()} s the measure needs to tell sync from chance` });
+  if (!STUMBLE_FAMILIES.includes(intentFamily(intent))) out.push({ id: "voice-stumbles", reason: "implied: this intent's video carries no recorded human voice (camera footage or his-voice post video), so there is no take to stumble in" });
+  if (!house && runDir && intentFamily(intent) === "essay-voice" && pagePictureRun(runDir)) {
+    const reason = "implied: a page-picture voice run (run.json picture \"page\") holds the post still while it is read, so its stills are the read, not a stalled picture";
+    out.push({ id: "motion-share", reason }, { id: "motion-max-still", reason });
+  }
+  return out;
+}
+
+/** Whether a run dir is a voice run that draws the post page (run.json mode "voice", picture "page"); concept is the voice default. */
+function pagePictureRun(runDir: string): boolean {
+  const meta = join(runDir, "run.json");
+  if (!existsSync(meta)) return false;
+  const m = JSON.parse(readFileSync(meta, "utf8")) as { mode?: unknown; picture?: unknown };
+  return m.mode === "voice" && m.picture === "page";
 }
 
 /**
@@ -347,7 +515,8 @@ export function switchOffProblems(intent: string, disabled: readonly EvalDisable
   const family = intentFamily(intent);
   const off = new Set(disabled.map((d) => d.id));
   const allowed = new Set<string>();
-  if (family === "essay-voice") for (const id of ["watermark-badge", "watermark-zone", "voice-identity", "voice-pace", "motion-share", "motion-max-still", "visual-variety"]) allowed.add(id);
+  // script-length, detail, card-corners and lip-sync: a voice run reads the post verbatim, draws no image cards and is not camera footage
+  if (family === "essay-voice") for (const id of ["watermark-badge", "watermark-zone", "voice-identity", "voice-pace", "motion-share", "motion-max-still", "visual-variety", "script-length", "detail", "card-corners", "lip-sync"]) allowed.add(id);
   if (family === "hyperframes" || family === "storyfilm") {
     for (const id of RUN_ONLY) allowed.add(id);
     if (NO_NARRATION.every((id) => off.has(id))) { allowed.add("script-intent"); allowed.add("voice-fillers"); }
@@ -356,7 +525,9 @@ export function switchOffProblems(intent: string, disabled: readonly EvalDisable
   // Camera footage is where fillers and filmed mouths live, so a camera intent keeps every switch-off but these two.
   if (family === "camera") for (const id of PROTECTED_CHECKS) if (id !== "voice-fillers" && id !== "lip-sync") allowed.add(id);
   const protectedIds = new Set<string>(PROTECTED_CHECKS);
-  return [...off].filter((id) => protectedIds.has(id) && !allowed.has(id)).map((id) => {
+  const alwaysOn = new Set<string>(ALWAYS_ON_CHECKS);
+  return [...off].filter((id) => alwaysOn.has(id) || (protectedIds.has(id) && !allowed.has(id))).map((id) => {
+    if (alwaysOn.has(id)) return `${id} (always on: no intent may switch it off)`;
     if (id === "type-rendered") return "type-rendered (a composition was given, so the type is read)";
     if (id === "script-intent" && (family === "hyperframes" || family === "storyfilm")) return `script-intent (only an intent with no narration, one that also switches off ${NO_NARRATION.join(", ")}, may)`;
     return `${id} (protected: a ${family} intent may not switch it off)`;
@@ -406,11 +577,13 @@ export type Status = "pass" | "fail" | "flag" | "unavailable";
 /** A judge's raw answer, as memoized: earning is applied on every read (judged()), never baked into the memo. */
 export type JudgeAnswer = { question: string; ok: boolean; detail: string; models: string[]; scores?: Record<string, unknown> };
 export type CheckResult = { status: Status; detail: string; metrics?: Record<string, unknown>; findings?: ProofFinding[]; passed?: number; models?: string[]; judge?: JudgeAnswer };
-export type InputName = "file" | "video-stream" | "audio-stream" | "script" | "timeline" | "essay" | "intent" | "logo" | "avatar" | "type-system" | "voice-config" | "voice-records" | "assets" | "narration-text" | "pronunciations" | "composition" | "judge-panel" | "voice-tracks";
+export type InputName = "file" | "video-stream" | "audio-stream" | "script" | "timeline" | "essay" | "intent" | "logo" | "avatar" | "type-system" | "voice-config" | "voice-records" | "assets" | "narration-text" | "pronunciations" | "composition" | "judge-panel" | "voice-tracks" | "house-sources";
 export type CheckDef = {
   id: string;
-  dimension: "format" | "watermark" | "voice" | "script" | "typography" | "animation quantity" | "animation quality" | "safety";
+  dimension: "format" | "watermark" | "voice" | "script" | "typography" | "animation quantity" | "animation quality" | "safety" | "type";
   tier: ProofTier;
+  /** Runs only when the render's video type binds it in the catalog (or --check names it): what one type must show. */
+  typeOnly?: boolean;
   /** The anchored pass bar, in words, as the receipt and `list` show it. */
   bar: string;
   inputs: InputName[];
@@ -422,6 +595,9 @@ export type CheckDef = {
   engines?: Record<string, () => string>;
   /** Needs a VideoEssay run dir (script, timeline, assets); on a bare video it is unavailable, never passed. */
   needsRun?: boolean;
+  /** On a house-engine render, bare or a run's, measures from its composition instead (see houseRender): the render row
+   *  for the bytes names the composition, and a VideoEssay concept run's build writes no Out/render.json. */
+  house?: (ctx: EvalContext, h: HouseRender) => Promise<CheckResult>;
   run: (ctx: EvalContext) => Promise<CheckResult>;
 };
 
@@ -489,18 +665,25 @@ export class EvalContext {
   script(): Script { invariant(this.runDir, "script needs a run dir"); return essayTools().Lib.loadScript(this.runDir); }
   timeline(): Timeline { invariant(this.runDir, "timeline needs a run dir"); return essayTools().Lib.loadTimeline(this.runDir); }
   mode(): RunMode { return this.runDir ? essayTools().Build.runMode(this.runDir) : "essay"; }
+  /** The house composition behind these bytes, or null (see houseRender). */
+  house(): Promise<HouseRender | null> { return this.once("house", async () => houseRender(await this.inputHash("file"), this.evalDir)); }
 
   probe(): Promise<{ streams: { codec_type: string; codec_name: string; width?: number; height?: number; r_frame_rate?: string }[]; format: { duration: string } }> {
     return this.once("probe", async () => JSON.parse((await sh(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name,width,height,r_frame_rate:format=duration", "-of", "json", this.video])).out));
   }
   async duration(): Promise<number> { return Number((await this.probe()).format.duration); }
-  /** Narration span: the first word's start to the last word's end, or the whole video with no timeline. */
+  /**
+   * Narration span in file seconds: the first word's start to the last word's end, or the whole video with no timeline.
+   * A house render opens on the channel bumper, so a run's timeline times land its lead later in the file.
+   */
   async narrationSpan(): Promise<[number, number]> {
     if (!this.runDir) return [0, await this.duration()];
-    const tl = this.timeline();
+    const tl = this.timeline(), lead = await this.lead();
     const words = tl.beats.flatMap((b) => b.words);
-    return words.length ? [words[0].s, words[words.length - 1].e] : [0, tl.total];
+    return words.length ? [words[0].s + lead, words[words.length - 1].e + lead] : [lead, tl.total + lead];
   }
+  /** Seconds the file runs before the run's timeline time 0: a house render's channel bumper (houseRender lead), else 0. */
+  async lead(): Promise<number> { return (await this.house())?.lead ?? 0; }
 
   /** sha256 of one input's bytes; "absent" when the input does not exist. */
   inputHash(name: InputName): Promise<string> {
@@ -555,12 +738,22 @@ export class EvalContext {
         }
         case "pronunciations": return this.runDir ? sha(JSON.stringify(essayTools().Narrate.loadPronunciations(this.runDir))) : "absent";
         case "composition": {
-          const c = this.composition();
+          const c = await this.builtComposition();
           if ("missing" in c) return "absent";
-          if (this.compositionDir) return compositionDigest(c.dir);
+          if (this.compositionDir || c.house) return compositionDigest(c.dir);
           return sha(JSON.stringify(["index.html", "essay.js", "props.json"].map((f) => fileSha(join(c.dir, f))).concat(fileSha(c.record))));
         }
         case "judge-panel": return sha(JSON.stringify(judgePanel()));
+        case "house-sources": {
+          // The declared sources and what sits at each declared path now: a deleted or swapped capture changes it.
+          const h = await this.house();
+          if (!h) { const hit = renderOf(await this.inputHash("file")); return sha(JSON.stringify({ house: null, pipeline: hit?.pipeline ?? null, composition: hit?.composition ?? null })); }
+          const stepsFile = join(h.comp, "steps.json");
+          let declared: unknown;
+          try { declared = (JSON.parse(readFileSync(stepsFile, "utf8")) as { sources?: unknown }).sources; } catch (e) { return `error:${sha((e as Error).message)}`; }
+          const files = Array.isArray(declared) ? declared.map((s) => { const f = (s as { file?: unknown } | null)?.file; return typeof f === "string" ? fileShaOrNull(f) ?? "absent" : "none"; }) : [];
+          return sha(JSON.stringify({ declared: declared ?? null, files }));
+        }
       }
     });
   }
@@ -638,6 +831,18 @@ export class EvalContext {
     if (!existsSync(index)) return { missing: `no built composition at ${index}` };
     if (statSync(index).mtimeMs > statSync(record).mtimeMs + 1000) return { missing: `the composition at ${dir} was rebuilt after this render (index.html is newer than Out/render.json)` };
     return { dir, record };
+  }
+
+  /**
+   * The built composition the checks read: --composition when named; else a house render's composition (the render row
+   * names it), held to having been built before these bytes were encoded; else composition() (the run's Out/render.json).
+   */
+  async builtComposition(): Promise<{ dir: string; record: string; house: boolean } | { missing: string }> {
+    const h = this.compositionDir ? null : await this.house();
+    if (!h) { const c = this.composition(); return "missing" in c ? c : { ...c, house: false }; }
+    const newest = Math.max(...compositionFiles(h.comp).map((f) => statSync(f).mtimeMs));
+    if (newest > statSync(this.video).mtimeMs + 1000) return { missing: `the house composition at ${h.comp} changed after this video was encoded (a composition file is newer than the video)` };
+    return { dir: h.comp, record: join(h.comp, "steps.json"), house: true };
   }
 
   /** Frames at 4 fps, 480x270 gray (MOTION), the whole video in one decode. */
@@ -907,13 +1112,30 @@ export const CHECKS: CheckDef[] = [
     const v = essayTools().Verify.encodeVerdict(essayTools().Verify.x264Settings(head));
     return verdict(v.ok, v.detail);
   } },
-  { id: "duration", dimension: "format", tier: "code", bar: "container duration = narration timeline ± 0.5 s", inputs: ["file", "timeline"], code: [CODE.runner], needsRun: true, run: async (ctx) => {
+  { id: "duration", dimension: "format", tier: "code", bar: "container duration = narration timeline ± 0.5 s; a house render: its composition's duration plus the channel bumper it opens on, both from steps.json, ± 0.5 s", inputs: ["file", "timeline"], code: [CODE.runner], needsRun: true,
+    house: async (ctx, h) => { const d = await ctx.duration(); return verdict(Math.abs(d - h.duration) <= 0.5, `rendered ${d.toFixed(2)} s vs house composition ${h.duration.toFixed(2)} s`, { duration: d, timeline: h.duration }); },
+    run: async (ctx) => {
     const d = await ctx.duration(), t = ctx.timeline().total;
     return verdict(Math.abs(d - t) <= 0.5, `rendered ${d.toFixed(2)} s vs timeline ${t.toFixed(2)} s`, { duration: d, timeline: t });
   } },
 
+  { id: "house-sources", dimension: "format", tier: "code", bar: "every real source a house composition declares (steps.json sources) is on disk with the sha256 it declares; always on", inputs: ["file", "house-sources"], code: [CODE.runner],
+    run: async (ctx) => houseSourcesResult(renderOf(await ctx.inputHash("file")), await ctx.house()) },
+
   // ----- watermark -----
   { id: "watermark-brand", dimension: "watermark", tier: "code", bar: `the Config.json cornerLogo bottom-left on every sampled frame (template NCC ≥ ${BARS.logoNcc})`, inputs: ["video-stream", "logo"], code: [CODE.runner, CODE.checks], run: async (ctx) => {
+    const house = await ctx.house();
+    if (house?.mark) {
+      // the house watermark: the mark the composition itself embeds, where it draws it (a faint mark keeps its shape, so NCC holds)
+      const hm = house.mark, hd = (await sh(["magick", "identify", "-format", "%w %h", hm.logo])).out.trim().split(" ").map(Number);
+      const hh = Math.round(hm.height), hw = Math.round((hh * hd[0]) / hd[1]);
+      const htpl = await gray(hm.logo, hw, hh, true);
+      // the opening bumper carries the channel's own mark, not the house corner mark, so its frames are not held to it
+      const hframes = (await ctx.sampleFrames()).filter((f) => f.t >= house.lead + 0.2);
+      const hs = hframes.map((f) => M.templateScore(f.g, htpl, { x: Math.round(hm.left), y: Math.round(hm.top) }, 4).score);
+      const hworst = Math.min(...hs), hat = hframes[hs.indexOf(hworst)].t;
+      return verdict(hworst >= BARS.logoNcc, `house watermark NCC ${hworst.toFixed(3)} at worst (${hat.toFixed(1)} s) over ${hframes.length} frames, bar ${BARS.logoNcc}`, { scores: hs });
+    }
     const logo = essayTools().Setup.cornerLogoPath();
     if (!logo || !existsSync(logo)) return unavailable("no cornerLogo configured in the VideoEssay Config.json, so there is no brand mark to look for");
     const dim = (await sh(["magick", "identify", "-format", "%w %h", logo])).out.trim().split(" ").map(Number);
@@ -945,7 +1167,15 @@ export const CHECKS: CheckDef[] = [
 
   // ----- voice -----
   { id: "voice-identity", dimension: "voice", tier: "code", bar: "every narration chunk spoken with [da.voices.main]: its .voice.json record names main's ElevenLabs voice_id, or (no record) its file hash is Narrate's chunk hash of the beat's spoken text in today's daVoice()", inputs: ["timeline", "voice-records", "voice-config", "script", "pronunciations"], code: [CODE.runner, CODE.checks, CODE.narrate], needsRun: true, run: (ctx) => voiceIdentity(ctx) },
-  { id: "voice-wer", dimension: "voice", tier: "code", bar: `whisper transcript of the rendered audio vs the script, WER ≤ ${BARS.werMax * 100}%`, inputs: ["audio-stream", "script"], code: [CODE.runner, CODE.verify], needsRun: true, run: async (ctx) => (await fromVerify(ctx, "speech")) ?? verifyOne(ctx, "speech") },
+  { id: "voice-wer", dimension: "voice", tier: "code", bar: `whisper transcript of the rendered audio vs the script, WER ≤ ${BARS.werMax * 100}%`, inputs: ["audio-stream", "script"], code: [CODE.runner, CODE.verify], needsRun: true,
+    house: async (ctx, h) => {
+      // In a run, Script.json holds the aligned words the composition was timed to, and Verify's speech check heard these bytes.
+      if (ctx.runDir) return (await fromVerify(ctx, "speech")) ?? verifyOne(ctx, "speech");
+      if (!h.words?.length) return unavailable("the house composition carries no narration.json to compare the transcript against");
+      const wer = essayTools().Verify.wordErrorRate(h.words.join(" "), await ctx.transcript());
+      return verdict(wer <= BARS.werMax, `WER ${(wer * 100).toFixed(1)}% against the composition's narration (${h.words.length} words; bar ≤ ${BARS.werMax * 100}%)`, { wer });
+    },
+    run: async (ctx) => (await fromVerify(ctx, "speech")) ?? verifyOne(ctx, "speech") },
   { id: "voice-loudness", dimension: "voice", tier: "code", bar: "integrated loudness on target: −16 ± 2 LUFS (essay), −14 ± 1 LUFS (voice)", inputs: ["audio-stream"], code: [CODE.runner, CODE.verify], run: async (ctx) => {
     const e = await ctx.ebur();
     if (!Number.isFinite(e.I)) return unavailable("ebur128 printed no integrated loudness");
@@ -1031,7 +1261,10 @@ export const CHECKS: CheckDef[] = [
     return verdict(long.length === 0, `${long.length} still stretch(es) over ${M.MOTION.stillMaxSec} s${l ? `; longest ${l.sec.toFixed(2)} s at ${l.start.toFixed(2)}–${l.end.toFixed(2)} s` : ""} (${m.stills.filter((s) => s.sec >= 3).length} of 3 s or more)`, { longest: l?.sec ?? 0, over: long.map((s) => [s.start, s.end]) });
   } },
   { id: "visual-cadence", dimension: "animation quantity", tier: "code", bar: `the picture changes at least every ${M.MOTION.cadenceMaxSec} s of narration: a change is a frame that differs from the last change frame by ≥ ${M.MOTION.changeMin} levels after that frame is aligned to it (or less than ${M.MOTION.coverMin * 100}% of it is still covered), so slow camera drift and global brightness changes never add up to a change`, inputs: ["video-stream", "timeline"], code: [CODE.runner, CODE.checks], run: async (ctx) => {
-    const changes = M.changeTimes(await ctx.motionStack(), M.MOTION.w, M.MOTION.h, M.MOTION.fps, M.MOTION.w * M.MOTION.badgeCut);
+    const pixel = M.changeTimes(await ctx.motionStack(), M.MOTION.w, M.MOTION.h, M.MOTION.fps, M.MOTION.w * M.MOTION.badgeCut);
+    // a house render also changes the picture at every step it lands (a box, connector, swap or badge), read from its composition
+    const house = await ctx.house();
+    const changes = [...pixel, ...(house?.settles ?? [])].sort((a, b) => a - b);
     const [s, e] = await ctx.narrationSpan();
     const g = M.longestUnchanged(changes, s, e);
     return verdict(g.sec <= M.MOTION.cadenceMaxSec, `longest stretch of narration with no picture change ${g.sec.toFixed(2)} s at ${g.start.toFixed(2)}–${g.end.toFixed(2)} s (bar ≤ ${M.MOTION.cadenceMaxSec} s; ${changes.length} changes)`, { longest: g.sec });
@@ -1047,6 +1280,33 @@ export const CHECKS: CheckDef[] = [
   { id: "card-corners", dimension: "animation quality", tier: "code", bar: `every visible corner of every image/screenshot card rounded ≥ ${BARS.cornerMin} px at 1080p, a card found on every capture beat`, inputs: ["video-stream", "script", "timeline"], code: [CODE.runner, CODE.checks], needsRun: true, run: (ctx) => cardCorners(ctx) },
 
   // ----- judged -----
+  // Hear the finished audio for stumbles a transcript reads as clean. Advisory: it flags, never fails (Assay ISA F-listen).
+  { id: "voice-stumbles", dimension: "voice", tier: "judge", bar: "Astra (AudioListen, codex subscription) hears the finished audio of a camera or his-voice video, the whole of it up to 10 min else six 90 s windows one from each sixth of the audio stream, for stumbles an editor would cut (false starts, doubled or clipped words, restarts); a stumble heard is a flag naming its time and words, never a fail; a listener that fails, misses its canary or gets a clip with no audio is a flag saying the audio was not heard, never a pass", inputs: ["audio-stream"], code: [CODE.runner, join(HERE, "AudioListen.ts")], run: async (ctx) => {
+    const family = ctx.intent ? intentFamily(ctx.intent) : null;
+    // the runner's CheckRun carries not-run; a check returns it only here, where nothing was heard by design
+    if (!family || !STUMBLE_FAMILIES.includes(family)) return { status: "not-run" as Status, detail: `not heard: ${family ? `a ${family} video` : "a video with no intent"} carries no recorded human voice this check knows of (camera footage or his-voice post video)` } as CheckResult;
+    const notHeard = (why: string): CheckResult => ({ status: "flag", detail: `Not heard, so no stumble was checked (advisory, never blocking): ${why}`, metrics: { heard: false } });
+    const seconds = (src: string) => Number(Bun.spawnSync(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", src]).stdout.toString().trim());
+    const tmp = mkdtempSync(join(tmpdir(), "videoeval-stumbles-"));
+    try {
+      const audio = await ctx.audioFile();   // inside the try: a video with no audio stream is not heard, never unavailable
+      const windows = stumbleWindows(ctx.hearing.ears?.seconds ?? seconds(audio));
+      if (!windows.length) return notHeard("the audio stream has no duration");
+      const { listen, STUMBLE_CONTEXT, stumbleAsk } = await import("./AudioListen.ts");
+      const clips = windows.map(([a, b], k) => {
+        const file = join(tmp, `w${k + 1}.mp3`);
+        if (ctx.hearing.ears?.clip) ctx.hearing.ears.clip(audio, a, b, file);
+        else {
+          Bun.spawnSync(["ffmpeg", "-v", "error", "-y", "-ss", String(a), "-to", String(b), "-i", audio, "-vn", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "64k", file]);
+          if (!(seconds(file) > Math.min(1, (b - a) / 2))) throw new Error(`the clip from ${mmss(a)} to ${mmss(b)} came out with no audio`);
+        }
+        return { id: `w${k + 1}`, file, ask: stumbleAsk(a, b - a) };
+      });
+      const heard = await listen(clips, ["clean", "stumble"], { context: STUMBLE_CONTEXT, runner: ctx.hearing.ears?.runner, canary: ctx.hearing.ears?.canary, slug: "videoeval-stumbles" });
+      return stumblesResult(windows, heard.verdicts, heard.canary);
+    } catch (e) { return notHeard(String((e as Error).message ?? e).slice(-240)); }
+    finally { rmSync(tmp, { recursive: true, force: true }); }
+  } },
   { id: "voice-naturalness", dimension: "voice", tier: "judge", bar: "audio judge: natural, unhurried narration with no glitches, clipped words or robotic prosody (score ≥ 4 of 5)", inputs: ["audio-stream", "judge-panel"], code: [CODE.runner, ...JUDGE_CODE], run: async (ctx) => {
     const audio = await ctx.audioFile();
     const r = await judgeVideo(audio, { prompt: NATURALNESS_PROMPT, schema: NATURALNESS_SCHEMA, mimeType: "audio/mp4", caller: "VideoEval.voice-naturalness", displayName: "narration.m4a" });
@@ -1060,7 +1320,9 @@ export const CHECKS: CheckDef[] = [
     inputs: ["video-stream", "script", "timeline", "judge-panel"], code: [CODE.runner, ...JUDGE_CODE],
     run: async (ctx) => {
       const boards = await evidenceBoards(ctx);
-      const r = await judgeImageRubric(boards[dim], RUBRICS[dim].rubric, RUBRICS[dim].anchors, { suite: `video-eval-${dim}`, threshold: 0.75 });
+      // a house render's only face is the author's own portrait on its presence card; both judge vendors are approved for it
+      const allowIdentity = (await ctx.house()) !== null;
+      const r = await judgeImageRubric(boards[dim], RUBRICS[dim].rubric, RUBRICS[dim].anchors, { suite: `video-eval-${dim}`, threshold: 0.75, allowIdentity });
       if (r.unavailable) return unavailable(r.reason);
       const panel = (r.judge as { panel?: { provider?: string; executed_model?: string; requested_model: string; score?: number; passed?: boolean }[] } | undefined)?.panel ?? [];
       const scores = Object.fromEntries(panel.map((s) => [s.provider ?? s.requested_model, { score: s.score, passed: s.passed }]));
@@ -1080,6 +1342,15 @@ export const CHECKS: CheckDef[] = [
     const via = report === fromVerifyReport ? " (Verify's gate run on these bytes)" : "";
     return findings.length ? { status: "flag", detail: `${findings.length} finding(s) for review in ${report}${via}: ${findings.slice(0, 3).map((f) => `${f.t ?? "?"} s ${f.what ?? ""}`).join("; ")}` } : pass(`no PII findings${via}`);
   } },
+  // What one video type must show beyond the set above: run only when the render's type binds them in the catalog
+  // (USER/BUSINESS/YouTubeVideoTypes.md), each bound there only after it passed a real past video of its type and
+  // failed a fixture missing its must-have (ISA 20261211-video-system-unify F5).
+  { id: "name-tags", dimension: "type", tier: "code", typeOnly: true, bar: `the host's name (NameTags.json) and one other name, on the other half from the host's and never the host's title, read in the lower band on ≥ ${TypeChecks.TYPE_BARS.nameTagShare * 100}% of 10 frames spread through the content`, inputs: ["video-stream"], code: [CODE.runner, CODE.types], run: (ctx) => TypeChecks.nameTags(ctx.video) },
+  { id: "two-up", dimension: "type", tier: "code", typeOnly: true, bar: `one face centred in each half of the frame (within ${TypeChecks.TYPE_BARS.twoUpTolerance * 100}% of the width), the frame split at its centre line (a step ≥ ${TypeChecks.TYPE_BARS.twoUpSeam}x its median column step), on ≥ ${TypeChecks.TYPE_BARS.twoUpShare * 100}% of 8 frames`, inputs: ["video-stream"], code: [CODE.runner, CODE.types, CODE.faces], run: (ctx) => TypeChecks.twoUp(ctx.video) },
+  { id: "vertical-short", dimension: "type", tier: "code", typeOnly: true, bar: "a portrait frame, no longer than 180 s", inputs: ["video-stream"], code: [CODE.runner, CODE.types], run: (ctx) => TypeChecks.verticalShort(ctx.video) },
+  { id: "captions-burned", dimension: "type", tier: "code", typeOnly: true, bar: `a centred line of burned-in words in the caption band on ≥ ${TypeChecks.TYPE_BARS.captionFramesMin} of 6 frames, in ≥ ${TypeChecks.TYPE_BARS.captionDistinctMin} different lines`, inputs: ["video-stream"], code: [CODE.runner, CODE.types], run: (ctx) => TypeChecks.captionsBurned(ctx.video) },
+  { id: "face-centered", dimension: "type", tier: "code", typeOnly: true, bar: `on frames with a speaker, the face within ${TypeChecks.TYPE_BARS.faceCenterTolerance * 100}% of the width from the middle on ≥ ${TypeChecks.TYPE_BARS.faceCenterShare * 100}% of them`, inputs: ["video-stream"], code: [CODE.runner, CODE.types, CODE.faces], run: (ctx) => TypeChecks.faceCentered(ctx.video) },
+  { id: "halo-card", dimension: "type", tier: "code", typeOnly: true, bar: `"100% written by me" read in the bottom-right corner on ≥ ${TypeChecks.TYPE_BARS.haloShare * 100}% of 8 frames`, inputs: ["video-stream"], code: [CODE.runner, CODE.types], run: (ctx) => TypeChecks.haloCard(ctx.video) },
 ];
 
 /** A judge's raw answer as a result: pass when it says yes, else a flag until judged() reads the question as earned. */
@@ -1274,7 +1545,8 @@ export function renderedTypeProblems(nodes: readonly RenderedText[], faces: read
       problems.add(`${snip(n.text)} in ${face.id} (house ${mine.map(([k]) => k).join("/")}) is not in ${want} case${slips}`);
     }
   }
-  for (const b of blocks.values()) if (!b.code && /\p{L}/u.test(b.text) && !/\p{Lu}/u.test(b.text)) problems.add(`${snip(b.text)} is all lowercase`);
+  // a line that opens on a numeral ("100% written by me") is sentence case by that numeral: its first word cannot be capitalised
+  for (const b of blocks.values()) if (!b.code && /\p{L}/u.test(b.text) && !/\p{Lu}/u.test(b.text) && !/^\s*\p{N}/u.test(b.text)) problems.add(`${snip(b.text)} is all lowercase`);
   return { problems: [...problems], checked: nodes.length, blocks: blocks.size };
 }
 
@@ -1348,7 +1620,7 @@ export async function renderedText(dir: string, budgetMs = 30_000): Promise<Rend
 }
 
 async function typeRendered(ctx: EvalContext): Promise<CheckResult> {
-  const c = ctx.composition();
+  const c = await ctx.builtComposition();
   if ("missing" in c) return unavailable(`no built composition to read the type from: ${c.missing}`);
   // The intent says which type system holds the film: the house one, or the film's own declaration (a product's faces).
   // A project that declares nothing is held to the house roles, so the declaration only ever names a system, never skips one.
@@ -1372,9 +1644,9 @@ async function typeRendered(ctx: EvalContext): Promise<CheckResult> {
     const bad = declaredTypeProblems(house, c.dir);
     if (bad.length) return verdict(false, `the film's ${PROJECT_TYPE_ROLES} cannot hold its type: ${bad.slice(0, 8).join("; ")}${bad.length > 8 ? "; …" : ""}`, { problems: bad.length, nodes: nodes.length });
   }
-  // A VideoEssay run sets its configured faces; any other composition is held to the faces it embeds itself.
-  // A declared system names its face files relative to the project, and the embedded bytes must hash to them.
-  const faces = ctx.runDir ? essayTools().Lib.configuredFaces() : compositionFaces(readFileSync(join(c.dir, "index.html"), "utf8"), house, own ? c.dir : undefined);
+  // A VideoEssay run's own build sets its configured faces; any other composition (a house render's included) is held to
+  // the faces it embeds itself. A declared system names its face files relative to the project, and the embedded bytes must hash to them.
+  const faces = ctx.runDir && !c.house ? essayTools().Lib.configuredFaces() : compositionFaces(readFileSync(join(c.dir, "index.html"), "utf8"), house, own ? c.dir : undefined);
   const r = renderedTypeProblems(nodes, faces, house);
   const shown = r.problems.slice(0, 12).join("; ");
   return verdict(r.problems.length === 0, r.problems.length ? `${r.problems.length} type problem(s) in ${r.checked} text nodes: ${shown}${r.problems.length > 12 ? "; …" : ""}` : `all ${r.checked} text nodes in ${r.blocks} blocks set in ${own ? "a face, weight and case the film's own TypeRoles.json declares" : "a house face, weight and case"}`, { problems: r.problems.length, nodes: r.checked });
@@ -1397,16 +1669,16 @@ export function evidenceBoards(ctx: EvalContext): Promise<Record<VisualDim, stri
     };
     let cropT: number[], fullT: number[], typeT: number[], strip: string[], sheet: string[];
     if (ctx.runDir) {
-      const s = ctx.script(), tl = ctx.timeline();
-      const mid = (id: string) => { const b = tl.beats.find((x) => x.id === id)!; return (b.start + b.end) / 2; };
+      const s = ctx.script(), tl = ctx.timeline(), lead = await ctx.lead();
+      const mid = (id: string) => { const b = tl.beats.find((x) => x.id === id)!; return (b.start + b.end) / 2 + lead; };
       const picks = (ids: string[], n: number) => (ids.length <= n ? ids : Array.from({ length: n }, (_, i) => ids[Math.floor((i * ids.length) / n)]));
       const type = (b: Script["beats"][number]) => (b.visual as { type?: string }).type ?? "";
       const captures = s.beats.filter((b) => CAPTURE_TYPES.includes(type(b))).map((b) => b.id);
       const texts = s.beats.filter((b) => !CAPTURE_TYPES.includes(type(b)) && type(b) !== "read").map((b) => b.id);
       cropT = fullT = picks(captures.length >= 4 ? captures : s.beats.map((b) => b.id), 4).map(mid);
       typeT = picks(texts.length >= 4 ? texts : s.beats.map((b) => b.id), 4).map(mid);
-      strip = tl.beats.flatMap((b) => Array.from({ length: 6 }, (_, i) => th.at(b.start + ((b.end + tl.gap - b.start) * (i + 0.5)) / 6)));
-      sheet = tl.beats.map((b) => th.at((b.start + b.end) / 2));
+      strip = tl.beats.flatMap((b) => Array.from({ length: 6 }, (_, i) => th.at(lead + b.start + ((b.end + tl.gap - b.start) * (i + 0.5)) / 6)));
+      sheet = tl.beats.map((b) => th.at(lead + (b.start + b.end) / 2));
     } else {
       // A bare video: four evenly spaced frames for the full-frame and crop judges, one frame every 4 s for the strip
       // and sheet (rows of six, so one row is 24 s), capped at 60 frames spread evenly.
@@ -1596,7 +1868,7 @@ export function writeMemo(dir: string, e: MemoEntry): void {
 
 export type CheckRun = { id: string; dimension: CheckDef["dimension"]; tier: ProofTier; bar: string; status: Status | "not-run"; detail: string; ms: number; memo: boolean; metrics?: Record<string, unknown>; findings?: ProofFinding[]; passed?: number; models?: string[]; judge?: JudgeAnswer; optOut?: "judges-off" };
 export type BadgeOrigin = { badge_ncc: number | null; badge_present: boolean | null };
-export type EvalReport = { video: string; sha256: string; runDir: string | null; intent: string | null; origin: BadgeOrigin; ranAt: string; ms: { code: number; judged: number; total: number }; verdict: string; checks: CheckRun[]; disabled: EvalDisable[]; optOuts: ProofOptOut[]; receipt: string | null; report: string };
+export type EvalReport = { video: string; sha256: string; runDir: string | null; intent: string | null; videoType: string | null; origin: BadgeOrigin; ranAt: string; ms: { code: number; judged: number; total: number }; verdict: string; checks: CheckRun[]; disabled: EvalDisable[]; optOuts: ProofOptOut[]; receipt: string | null; report: string };
 export type RunOptions = {
   video?: string; run?: string; only?: string[]; judges?: "auto" | "always" | "never"; intent?: string; narration?: string;
   /** The intent's switch-offs, when the caller parsed them; they must equal what the intent file declares. */
@@ -1606,6 +1878,8 @@ export type RunOptions = {
   fresh?: boolean;
   /** A HyperFrames project dir: the built composition type-rendered reads (the seam passes the project it rendered). */
   composition?: string;
+  /** The catalog type the render is (`--type`); without it, the one row whose Route is the intent, else untyped. */
+  type?: string;
   /** Whether a judged check (by its check id) has earned its right to block (default: LabelStore, keyed {check_id}). */
   earned?: (checkId: string) => boolean;
 };
@@ -1633,8 +1907,19 @@ export async function runVideoEval(o: RunOptions): Promise<EvalReport> {
     // Only a composition pipeline has a film of its own to declare type in; every other intent stays on the house system.
     if (intentTypeSystem(readFileSync(intent, "utf8")) === "composition" && intentFamily(intent) !== "hyperframes" && intentFamily(intent) !== "storyfilm") throw new EvalRefusal(`${intentLabel(intent)} declares type-system: composition, which only a HyperFrames or StoryFilm intent may`);
   }
+  // The type is known before anything is measured: declared (--type), or the one catalog row whose Route is the intent.
+  const typed = videoTypeOf(o.type ?? null, intent);
+  const suite = typed.row ? typeSuite(typed.row) : [];
+  const unknownBound = suite.filter((id) => !CHECKS.some((c) => c.id === id));
+  if (unknownBound.length) throw new TypeRefused(`the catalog binds ${unknownBound.join(", ")} to ${typed.row!.id}, which the video eval set does not define (bun skills/Assay/Tools/VideoEval.ts list)`);
+  if (typed.row) log(`▸ type ${typed.row.id} (${typed.how === "declared" ? "declared with --type" : `the row whose route is ${intentLabel(intent!)}`}) · its suite: ${suite.join(", ") || "none beyond the set"}`);
+  else log(`▸ untyped: ${typed.why}; the release gates refuse a video whose receipt names no type`);
   // What follows from the video itself joins the declared switch-offs after they are vetted, so it is logged and receipted the same way.
-  if (intent) disabled.push(...impliedDisables(intent, Number(Bun.spawnSync(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", video]).stdout.toString().trim())).filter((d) => !disabled.some((x) => x.id === d.id)));
+  const houseHit = intent ? houseRender(await sha256File(video), `${resolve(video)}.eval`) !== null : false;
+  if (intent) disabled.push(...impliedDisables(intent, Number(Bun.spawnSync(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", video]).stdout.toString().trim()), runDir, houseHit).filter((d) => !disabled.some((x) => x.id === d.id)));
+  // A check the type binds is what that type must have: no intent switches it off, declared or implied.
+  const boundOff = suite.filter((id) => disabled.some((d) => d.id === id));
+  if (boundOff.length) throw new TypeRefused(`${typed.row!.id} binds ${boundOff.join(", ")}, which ${intent ? intentLabel(intent) : "the run"} switches off (${disabled.filter((d) => boundOff.includes(d.id)).map((d) => `${d.id}: ${d.reason}`).join("; ")}); a type's checks always run, so change the catalog binding or the intent`);
   if (o.composition && !existsSync(join(resolve(o.composition), "index.html"))) throw new Error(`--composition ${o.composition}: no index.html there (name the HyperFrames project dir the video was rendered from)`);
   // Origin is read from the pixels before anything is measured, so badge-bearing bytes under another intent leave no receipt.
   const measured = await badgeOrigin(video).catch((e: Error) => ({ error: e.message }));
@@ -1656,7 +1941,8 @@ export async function runVideoEval(o: RunOptions): Promise<EvalReport> {
   invariant(unknown.length === 0, `unknown check id(s): ${unknown.join(", ")} (run \`VideoEval.ts list\`)`);
   const offAsked = (o.only ?? []).filter((id) => off.has(id));
   if (offAsked.length) throw new Error(`${offAsked.join(", ")}: switched off by ${basename(intent ?? "")}`);
-  const live = all.filter((c) => !off.has(c.id));
+  // A type-only check runs when the type binds it, or when --check names it for a report.
+  const live = all.filter((c) => !off.has(c.id) && (!c.typeOnly || suite.includes(c.id) || (o.only ?? []).includes(c.id)));
   const set = o.only?.length ? live.filter((c) => o.only!.includes(c.id)) : live;
   const versions: Record<string, string> = Object.fromEntries(set.map((c) => [c.id, checkVersion(c)]));
   const ctx = new EvalContext(video, runDir, intent, o.narration ?? null, { composition: o.composition, fresh: o.fresh });
@@ -1668,6 +1954,16 @@ export async function runVideoEval(o: RunOptions): Promise<EvalReport> {
 
   const runOne = async (def: CheckDef): Promise<CheckRun> => {
     const t = performance.now();
+    // A house render, bare or a run's, is measured from its composition by the checks that have a house reading.
+    let h: HouseRender | null = null;
+    if (def.house) {
+      try { h = await ctx.house(); }
+      catch (e) { return { ...base(def), status: "unavailable", detail: `could not read the house composition: ${(e as Error).message}`, ms: Math.round(performance.now() - t), memo: false }; }
+    }
+    if (h) {
+      try { return { ...base(def), ...judged(await def.house!(ctx, h), earned, def.id), ms: Math.round(performance.now() - t), memo: false }; }
+      catch (e) { return { ...base(def), status: "unavailable", detail: `could not measure: ${(e as Error).message}`, ms: Math.round(performance.now() - t), memo: false }; }
+    }
     if (def.needsRun && !runDir) return { ...base(def), status: "unavailable", detail: "needs a VideoEssay run dir (script, timeline, assets); this is a bare video", ms: 0, memo: false };
     try {
       const inputs = Object.fromEntries(await Promise.all(def.inputs.map(async (n) => [n, await ctx.inputHash(n)] as const)));
@@ -1677,7 +1973,7 @@ export async function runVideoEval(o: RunOptions): Promise<EvalReport> {
       const result = await def.run(ctx);
       // A code-tier flag is a measure taken in a degraded way (voice-fillers: a window heard on the CPU fallback), so it
       // is never memoized: the next run measures again rather than serve the degraded answer back.
-      if (useMemo && result.status !== "unavailable" && !(def.tier === "code" && result.status === "flag")) writeMemo(memoDir, { schema: MEMO_SCHEMA, key, check: def.id, at: new Date().toISOString(), result });
+      if (useMemo && result.status !== "unavailable" && result.metrics?.heard !== false && !(def.tier === "code" && result.status === "flag")) writeMemo(memoDir, { schema: MEMO_SCHEMA, key, check: def.id, at: new Date().toISOString(), result });
       return { ...base(def), ...judged(result, earned, def.id), ms: Math.round(performance.now() - t), memo: false };
     } catch (e) {
       return { ...base(def), status: "unavailable", detail: `could not measure: ${(e as Error).message}`, ms: Math.round(performance.now() - t), memo: false };
@@ -1713,11 +2009,11 @@ export async function runVideoEval(o: RunOptions): Promise<EvalReport> {
   let receiptPath: string | null = null;
   let verdictName = "partial (no receipt)";
   if (!o.only?.length) {
-    const r = buildReceipt({ video, sha256, checks, ctx, ranAt, durationMs: Math.round(performance.now() - t0), destination: o.destination ?? "handoff", judges, setVersion: checkSetVersion(all), checkVersions: versions, optOuts, origin, fresh: o.fresh === true });
+    const r = buildReceipt({ video, sha256, checks, ctx, ranAt, durationMs: Math.round(performance.now() - t0), destination: o.destination ?? "handoff", judges, setVersion: checkSetVersion(all), checkVersions: versions, optOuts, origin, fresh: o.fresh === true, videoType: typed.row?.id ?? null });
     receiptPath = writeReceipt(r);
     verdictName = r.verdict;
   }
-  const out: EvalReport = { video, sha256, runDir, intent, origin, ranAt, ms: { code: codeMs, judged: judgedMs, total: Math.round(performance.now() - t0) }, verdict: verdictName, checks, disabled, optOuts, receipt: receiptPath, report };
+  const out: EvalReport = { video, sha256, runDir, intent, videoType: typed.row?.id ?? null, origin, ranAt, ms: { code: codeMs, judged: judgedMs, total: Math.round(performance.now() - t0) }, verdict: verdictName, checks, disabled, optOuts, receipt: receiptPath, report };
   writeFileSync(report, JSON.stringify(out, null, 2));
   return out;
 }
@@ -1742,7 +2038,7 @@ export function intentSkill(intent: string): string {
   return basename(dirname(dirname(intent)));
 }
 
-export function buildReceipt(a: { video: string; sha256: string; checks: CheckRun[]; ctx: EvalContext; ranAt: string; durationMs: number; destination: DestinationClass; judges: string; setVersion: string; checkVersions?: Record<string, string>; optOuts?: ProofOptOut[]; origin?: BadgeOrigin; fresh?: boolean }): VideoEvalReceipt {
+export function buildReceipt(a: { video: string; sha256: string; checks: CheckRun[]; ctx: EvalContext; ranAt: string; durationMs: number; destination: DestinationClass; judges: string; setVersion: string; checkVersions?: Record<string, string>; optOuts?: ProofOptOut[]; origin?: BadgeOrigin; fresh?: boolean; videoType?: string | null }): VideoEvalReceipt {
   const findings: ProofFinding[] = [];
   let passed = 0;
   for (const c of a.checks) {
@@ -1766,7 +2062,7 @@ export function buildReceipt(a: { video: string; sha256: string; checks: CheckRu
   const r: VideoEvalReceipt = {
     schema: ASSAY_RECEIPT_SCHEMA, artifact: a.video, sha256: a.sha256, size: st.size, mtimeMs: st.mtimeMs, kind: "video", ran_at: a.ranAt, run_id: randomUUID(), duration_ms: a.durationMs,
     checks_file: null,
-    profile: [`video-eval@${VIDEO_EVAL_VERSION}`, `judges:${a.judges}`, ...(a.fresh ? ["mode:fresh"] : []), ...(intent ? [`intent:${intentSkill(intent)}/${basename(intent, ".md")}`] : []), `origin:${a.origin?.badge_present == null ? "unmeasured" : a.origin.badge_present ? "essay-badge" : "no-badge"}`, ...a.checks.map((c) => `${c.id}:${c.status}${c.memo ? "(memo)" : ""}`), ...optOuts.map((x) => `${x.selector}:off(${x.kind})`), ...profileRan(a.checks)],
+    profile: [`video-eval@${VIDEO_EVAL_VERSION}`, `judges:${a.judges}`, ...(a.fresh ? ["mode:fresh"] : []), ...(intent ? [`intent:${intentSkill(intent)}/${basename(intent, ".md")}`] : []), ...(a.videoType ? [`${TYPE_PROFILE_PREFIX}${a.videoType}`] : []), `origin:${a.origin?.badge_present == null ? "unmeasured" : a.origin.badge_present ? "essay-badge" : "no-badge"}`, ...a.checks.map((c) => `${c.id}:${c.status}${c.memo ? "(memo)" : ""}`), ...optOuts.map((x) => `${x.selector}:off(${x.kind})`), ...profileRan(a.checks)],
     verdict, counts, findings, opt_outs: optOuts,
     ideal_state: ideal,
     check_set: { version: a.setVersion, source: CODE.runner },
@@ -1819,12 +2115,12 @@ if (import.meta.main) {
   if (retired) { console.error(`VideoEval: ${retired}`); process.exit(64); }
   const judges = (arg(argv, "--judges") ?? "auto") as "auto" | "always" | "never";
   if (cmd !== "run" || (!arg(argv, "--run") && !arg(argv, "--video")) || !["auto", "always", "never"].includes(judges)) {
-    console.error("usage: VideoEval.ts run (--run <slug|dir> | --video <file>) [--check id,id] [--judges auto|always|never] [--intent <file>] [--narration <file>] [--composition <project dir>] [--destination handoff|send|publish|deploy|isa-close|none] [--no-memo] [--fresh] [--json]\n       VideoEval.ts list");
+    console.error("usage: VideoEval.ts run (--run <slug|dir> | --video <file>) [--check id,id] [--judges auto|always|never] [--intent <file>] [--narration <file>] [--composition <project dir>] [--type <catalog type id>] [--destination handoff|send|publish|deploy|isa-close|none] [--no-memo] [--fresh] [--json]\n       VideoEval.ts list");
     process.exit(64);
   }
   const json = argv.includes("--json");
   try {
-    const r = await runVideoEval({ run: arg(argv, "--run"), video: arg(argv, "--video"), only: arg(argv, "--check")?.split(",").filter(Boolean), judges, intent: arg(argv, "--intent"), narration: arg(argv, "--narration"), composition: arg(argv, "--composition"), fresh: argv.includes("--fresh"), destination: arg(argv, "--destination") as DestinationClass | undefined, memo: !argv.includes("--no-memo"), log: json ? noop : (s) => console.log(s) });
+    const r = await runVideoEval({ run: arg(argv, "--run"), video: arg(argv, "--video"), only: arg(argv, "--check")?.split(",").filter(Boolean), judges, intent: arg(argv, "--intent"), narration: arg(argv, "--narration"), composition: arg(argv, "--composition"), type: arg(argv, "--type"), fresh: argv.includes("--fresh"), destination: arg(argv, "--destination") as DestinationClass | undefined, memo: !argv.includes("--no-memo"), log: json ? noop : (s) => console.log(s) });
     if (json) console.log(JSON.stringify(r, null, 2));
     else console.log(`\n${r.verdict.toUpperCase()} · code tier ${(r.ms.code / 1000).toFixed(1)} s · judged ${(r.ms.judged / 1000).toFixed(1)} s · total ${(r.ms.total / 1000).toFixed(1)} s${r.optOuts.length ? ` · ${r.optOuts.length} opt-out(s) on the receipt` : ""}\nreceipt: ${r.receipt ?? "none (a --check run writes no receipt)"}\nreport:  ${r.report}`);
     process.exit(exitCode(r));

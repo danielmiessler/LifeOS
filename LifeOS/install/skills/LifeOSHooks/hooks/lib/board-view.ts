@@ -13,8 +13,8 @@ export interface Seg { text: string; color?: string; bg?: string; bold?: boolean
 export type Row = Seg[];
 
 /**
- * Tokyo Night Storm, a public terminal palette and this mod's built-in colours. Vendors keep a hue of their
- * own from the same palette: orange for Anthropic, teal for OpenAI.
+ * Tokyo Night Storm, a public terminal palette and this mod's built-in colours. Model makers wear their own brand
+ * colours instead (Router ISA R452): Claude clay for Anthropic, OpenAI's white, the Gemini blue for Google.
  */
 export const C = {
   accent: "#7aa2f7",
@@ -28,8 +28,9 @@ export const C = {
   warn: "#e0af68",
   bad: "#f7768e",
   deep: "#db4b4b",
-  anthropic: "#ff9e64",
-  openai: "#73daca",
+  anthropic: "#d97757",
+  openai: "#ffffff",
+  google: "#4796e3",
   violet: "#bb9af7",
   sky: "#b4f9f8",
 } as const;
@@ -86,8 +87,8 @@ export function heading(label: string, color: string, width: number, note?: stri
 /** Model label → its vendor colour on the Models tab. */
 export function modelColor(label: string): string {
   const l = label.toLowerCase();
-  if (["astra", "sol"].includes(l) || l.startsWith("gpt")) return C.openai;
-  if (l.startsWith("gemini")) return C.accent;
+  if (["astra", "sol"].includes(l) || l.startsWith("gpt") || l.startsWith("codex")) return C.openai;
+  if (/^(gemini|neon|carbon|argon)/.test(l)) return C.google;
   if (l.startsWith("grok")) return C.muted;
   return C.anthropic;
 }

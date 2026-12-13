@@ -64,14 +64,14 @@ Put the two portraits beside `Config.json`: `da-portrait.png` (the DA's square p
 | `possessive` | no | The author's possessive for the badge's read-by line on a DA-read run: `his`, `her` or `their` (case ignored, one short word). The badge reads `READ BY <READER> · THEIR AI` by default; set `his` for `· HIS AI`. A reader name too long for the badge band drops the tail. |
 | `presenter.avatar` | voice mode | The author's portrait for the corner badge, absolute or relative to this config's directory. Without it voice mode is unavailable. |
 | `presenter.label` | no | The author name on the badge. Default: the first word of `principal.name` in `LIFEOS_CONFIG.toml`, uppercased. |
-| `presenter.badge` | no | Badge design: `a`, `b`, `c`, `d`, `e` or `d-dark`. Default `a`. |
+| `presenter.badge` | no | Badge design: `byline` (the default: the portrait beside two lines, Style.md § Badge) or one of the card designs `a`, `b`, `c`, `d`, `e` and `d-dark`, which are opt-in. |
 | `narrators.da.avatar` / `label` / `reader` / `badge` | no | The corner of a run the DA reads aloud. `reader` defaults to the DA display name in `LIFEOS_CONFIG.toml`. |
 | `narrators.da.seed` / `takes` | no | Base seed (integer, default 1) and number of takes (default 3) for the best-of-N DA read. |
 | `fontFamilies.<face id>` | no | The family name that face's file must report (a prefix, or a list of them); `DesignAudit.ts --check config` fails a file that reports another family. Unset ids are only checked for being readable fonts. |
 | `colors` | no | Colour overrides, every key optional (§ Faces and colours). Each value is `#rrggbb`. |
-| `badge` | no | The words a voice badge prints: `header`, `andNot`, `struck`, `wordsLine` (must contain `{LABEL}`), each 1 to 24 characters. Defaults `VIDEO ESSAY`, `AND NOT`, `A SUMMARY`, `{LABEL}'S OWN WORDS`. |
-| `disclaimer.clone` | clone runs | The text of the disclaimer card a clone-read voice run opens on (Style.md § Disclaimer card), set as written on one line (surrounding whitespace trimmed, internal runs of whitespace collapsed to one space): 1 to 80 characters, and `{LABEL}` becomes the badge label. No default: a clone run without it is refused at ingest, before any take is synthesized, and again at build, naming this field; `Setup.ts --check` reports it missing whenever the clone voice (`[principal.voice]`) is configured. |
-| `disclaimer.da` / `disclaimer.recorded` | no | The same card for a DA-read or recorded run; unset means that run opens on the page with no card. |
+| `badge` | no | The words a voice badge prints: `header`, `andNot`, `struck`, `wordsLine` (must contain `{LABEL}`), each 1 to 24 characters. Defaults `VIDEO ESSAY` and `{LABEL}'S OWN WORDS`; `andNot` and `struck` are unset by default, so no design draws a struck claim unless they are set. `lines` (a list, or an object keyed by narrator) and `recordedLines` / `daLines` set the byline's lines, 1 to 2 lines of at most 24 characters; unset, the byline shows the generic Theme `DEFAULT_BADGE_LINES` for that narrator. |
+| `disclaimer.clone` | clone runs | The text of the disclaimer lower-third a clone-read voice run opens under (Style.md § Disclaimer lower-third: a plate at the bottom centre over the opening picture, gone by about 5.1 s), set as written on one line (surrounding whitespace trimmed, internal runs of whitespace collapsed to one space): 1 to 80 characters, and `{LABEL}` becomes the badge label. No default: a clone run without it is refused at ingest, before any take is synthesized, and again at build, naming this field; `Setup.ts --check` reports it missing whenever the clone voice (`[principal.voice]`) is configured. |
+| `disclaimer.da` / `disclaimer.recorded` | no | The same lower-third for a DA-read or recorded run; unset means that run opens with no lower-third. |
 | `skipParagraphs` | no | JavaScript regular expressions (strings, case-sensitive) for post paragraphs that are page metadata and never read aloud (§ Supported post format). |
 | `styleFile` | no | The essay writing rules file, beside this config. |
 
@@ -120,9 +120,9 @@ Voice mode reads a post from a local Markdown file (with `blogBaseUrl` set, or a
 
 A wrong decision for one block is overridden per run in `Source/narration-overrides.json` (see `Intents/Voice.md`).
 
-### The voice-clone credit
+### The badge credit
 
-Clone runs carry a voice-clone credit on the badge: the text label `AI CLONE · ELEVENLABS` from `Tools/Theme.ts` `VOICE_CREDIT`. It names ElevenLabs, the vendor that synthesizes the narration, and needs no logo files. The rest of `public/` is created by `Setup.ts`.
+Clone runs carry no credit line on the badge: the byline's own lines already say it is a cloned voice, and the badge names no voice vendor. No credit needs logo files. The rest of `public/` is created by `Setup.ts`.
 
 ### `LIFEOS_CONFIG.toml`
 

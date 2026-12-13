@@ -125,6 +125,41 @@ export function changedCriteria(diff: string): Set<string> {
   return ids;
 }
 
+const CRITERION_HEAD = /^([ \t]*)(?:[-*+]|\d+[.)])[ \t]+\[(?:[ xX~-]|DEFERRED-VERIFY)\][ \t]*([^\r\n]+)/;
+
+/** Each criterion's whole text by id: its line plus the wrapped lines indented under it, up to the next item, blank line or heading. */
+export function criterionBlocks(isa: string): Map<string, string> {
+  const blocks = new Map<string, string>();
+  const lines = isa.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const m = CRITERION_HEAD.exec(lines[i]!);
+    if (!m) continue;
+    const id = claimText(m[2]!)?.id.toUpperCase();
+    if (!id || !CRITERION_ID.test(id)) continue;
+    const indent = m[1]!.length;
+    const body = [lines[i]!];
+    while (i + 1 < lines.length) {
+      const next = lines[i + 1]!;
+      const lead = next.length - next.trimStart().length;
+      if (!next.trim() || lead <= indent || /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+\[/.test(next)) break;
+      body.push(next);
+      i++;
+    }
+    blocks.set(id, body.join("\n"));
+  }
+  return blocks;
+}
+
+/** The ids of the criteria added, removed or changed anywhere in their text (wrapped lines included) between two versions of an ISA. */
+export function changedCriteriaBetween(before: string, after: string): Set<string> {
+  const a = criterionBlocks(before);
+  const b = criterionBlocks(after);
+  const ids = new Set<string>();
+  for (const [id, text] of b) if (a.get(id) !== text) ids.add(id);
+  for (const id of a.keys()) if (!b.has(id)) ids.add(id);
+  return ids;
+}
+
 /** True when a unified diff of an ISA adds, removes or changes at least one criterion line. */
 export function diffTouchesCriterion(diff: string): boolean {
   return changedCriteria(diff).size > 0;

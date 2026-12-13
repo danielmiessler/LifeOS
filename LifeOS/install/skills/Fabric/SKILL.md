@@ -7,7 +7,7 @@ evals:
   deterministic:
     - command: "bun skills/Fabric/Tools/CheckPatterns.ts"
       falsifier: "a key pattern (extract_wisdom, summarize, create_threat_model, analyze_claims) has no system.md under Patterns/"
-version: 1.0.3.8
+version: 1.0.4.0
 description: Our ideal-state ports of the most-used Fabric patterns, each an intent with its own Assay suite and code checker that beat the upstream prompt head to head (security, reasoning, reading, engineering, writing), plus every other Fabric pattern run natively from Patterns/. USE WHEN word summary, ws, N levels, fabric, fabric pattern, run fabric, update patterns, any Fabric pattern name, threat report, threat scenarios, security finding, analyze logs, malware, incident, semgrep rule, sigma rules, nuclei template, email headers, terraform plan, analyze claims, logical fallacies, falsifiable, compare and contrast, analyze paper, summarize, meeting summary, extract insights, extract ideas, extract references, design document, explain code, review design, pull request description, commit message, code rules, analyze prose, threat model, mermaid, STRIDE. NOT FOR multi-agent investigation (Research) or content-adaptive extraction (ExtractWisdom).
 ---
 

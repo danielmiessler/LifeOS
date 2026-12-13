@@ -21,9 +21,10 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  * Get key at: https://cleanvoice.ai → Dashboard → Settings → API Key
  */
 
+import "../../../LIFEOS/TOOLS/LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { existsSync, readFileSync } from "fs";
 import { basename, dirname, extname, join, resolve } from "path";
-import { homedir } from "os";
+import { getClaudeDir } from "../../../LIFEOS/TOOLS/Paths";
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
 for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -39,7 +40,7 @@ for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 function loadEnv(): void {
   // Canonical .env is ~/.claude/.env — never $LIFEOS_CONFIG_DIR/.env, which
   // resolves to the dead ~/.claude/LIFEOS/.env path (public issue #1490).
-  const envPath = resolve(homedir(), ".claude/.env");
+  const envPath = resolve(getClaudeDir(), ".env");
   try {
     const content = readFileSync(envPath, "utf-8");
     for (const line of content.split("\n")) {

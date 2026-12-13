@@ -1,3 +1,4 @@
+import "../../TOOLS/LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { networkInterfaces } from "node:os";
 import { deviceOk, hostOk, identityOk, type TailnetAccess } from "./tailnet-identity.ts";
 

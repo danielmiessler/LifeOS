@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0.8
+ * @version 1.0.0.9
  * CoachReview.ts — the daily DA-coaching miner.
  *
  * The Upgrades pattern pointed at the assistant instead of the system: turn the
@@ -14,8 +14,8 @@
  *      per-source cursor, bounded by a lookback window (no raw-transcript sweep):
  *        · FAILURES incidents  (SatisfactionCapture's correction corpus)
  *        · Errata ledger entries ≤ rating_threshold (replacement since 2026-09-20)
- *        · REFLECTIONS/algorithm-reflections.jsonl self-critiques (failed budget
- *          or insufficient-context entries)
+ *        · REFLECTIONS/algorithm-reflections.jsonl self-critiques (every record
+ *          with a non-empty reflection)
  *   2. ONE schema-forced Inference call judges coachability, extracts a VERBATIM
  *      quote, clusters, and drafts claim/recommendation/category/confidence.
  *   3. Enqueue gates, in order: quote present (byte-substring of its source) →
@@ -98,6 +98,16 @@ export interface Candidate {
   context: string;       // extra context for the judge; NOT quote-checked
   rating?: number;
   evidenceRef: string;   // human-readable evidence pointer stored on the record
+  /** Commits recorded for this session since the signal (Replay `commit` rows). undefined: not looked up. null: the record could not be read. */
+  commits?: CommitFact[] | null;
+}
+
+/** One commit the Replay record holds for a signal's session, shown to the judge so it can see a fix already made (public issue #3166). */
+export interface CommitFact {
+  id: string;
+  ts: string;
+  title: string;
+  files: string[];
 }
 
 export interface Judgment {
@@ -107,7 +117,10 @@ export interface Judgment {
   quote?: string;
   category?: string;
   claim?: string;
-  current_state?: string;
+  /** "encoded-since" when one of the candidate's later_commits already makes the change, else "not-found". */
+  prior_status?: string;
+  /** The id of that commit, copied from later_commits; code checks it was one of those sent. */
+  prior_ref?: string;
   recommendation?: string;
   target_surface?: string;
   confidence?: number;
@@ -267,9 +280,9 @@ export function gatherReflections(reflectionsFile: string, floorEpoch: number): 
     try { r = JSON.parse(line); } catch { continue; }
     const ts = typeof r.ts === "string" ? r.ts : "";
     if (markerEpoch("reflections", ts) <= floorEpoch) continue;
-    // Admit only self-critiques that flag something went wrong (precision over recall).
-    const flagged = r.within_budget === false || r.context_sufficient === false;
-    if (!flagged) continue;
+    // Schema 9 made `reflection` the required self-critique on every record, and within_budget is retired (always null,
+    // Reflect.ts deriveWithinBudget), so a record is admitted for having a critique; the judge decides coachability, as it
+    // does for the other two sources. The two flags go to the judge as context. Public issue #3181.
     const reflection = typeof r.reflection === "string" ? r.reflection : "";
     if (!reflection.trim()) continue;
     out.push({
@@ -277,7 +290,11 @@ export function gatherReflections(reflectionsFile: string, floorEpoch: number): 
       marker: ts,
       session_id: typeof r.session_id === "string" ? r.session_id : "",
       quoteSource: reflection,
-      context: `${typeof r.slug === "string" ? r.slug : ""} ${typeof r.notes === "string" ? r.notes : ""}`.trim(),
+      context: [
+        typeof r.slug === "string" ? r.slug : "",
+        typeof r.notes === "string" ? r.notes : "",
+        `within_budget=${r.within_budget ?? "unknown"} context_sufficient=${r.context_sufficient ?? "unknown"}`,
+      ].filter(Boolean).join(" "),
       evidenceRef: `algorithm-reflections.jsonl ts=${ts} slug=${typeof r.slug === "string" ? r.slug : "?"}`,
     });
   }
@@ -301,7 +318,8 @@ When coachable:
 - quote: a VERBATIM span copied exactly from that candidate's quote_source text. It must appear character-for-character in quote_source. Never paraphrase, invent, or pull from context. If no usable verbatim span exists in quote_source, mark it NOT coachable with discard_reason "no verbatim quote".
 - category: exactly one of the provided categories.
 - claim: the derived behavioral rule, one sentence, in the third person ("the assistant should ...").
-- current_state: what happens today, one sentence.
+- prior_status: "encoded-since" when one of this candidate's later_commits (commits recorded in the same session after the signal) already makes the change the claim asks for; otherwise "not-found". You are not shown the rules or files as they are today, so never describe the current state yourself. A partial fix is "not-found".
+- prior_ref: when prior_status is "encoded-since", the id of that commit, copied exactly from later_commits; otherwise null.
 - recommendation: where/how to encode the change (which doctrine file, hook, or contract).
 - target_surface: one of hook | doctrine | rule | skill | settings | context.
 - confidence: 0-1, how strongly this is a real recurring coaching signal.
@@ -309,7 +327,7 @@ When coachable:
 
 Write claims in plain, direct language. Do not copy any example phrasing; derive every field from the candidate in front of you.
 
-Return ONLY JSON: {"judgments":[{"index":0,"coachable":true,"quote":"...","category":"voice","claim":"...","current_state":"...","recommendation":"...","target_surface":"doctrine","confidence":0.8,"cluster_with":null}, ...]}`;
+Return ONLY JSON: {"judgments":[{"index":0,"coachable":true,"quote":"...","category":"voice","claim":"...","prior_status":"not-found","prior_ref":null,"recommendation":"...","target_surface":"doctrine","confidence":0.8,"cluster_with":null}, ...]}`;
 
 const INFER_CHUNK = 8;
 
@@ -323,6 +341,7 @@ const realInfer: InferFn = async (candidates, existingClaims) => {
       rating: c.rating ?? null,
       quote_source: c.quoteSource.slice(0, 4000),
       context: c.context.slice(0, 1500),
+      later_commits: c.commits ? c.commits.map((k) => ({ ...k, files: k.files.slice(0, 5) })) : null,
     })),
   };
   const res = await inference({
@@ -340,6 +359,61 @@ const realInfer: InferFn = async (candidates, existingClaims) => {
 };
 
 // ── Judgment → drafted candidate (deterministic gates on the model output) ──
+
+/** Most commits shown to the judge per signal, newest last. */
+const MAX_COMMITS_PER_CANDIDATE = 10;
+
+/**
+ * Attach to each candidate the commits its session recorded at or after the signal. Pure: the rows come from the caller.
+ * A candidate with no session id has nothing to match, so it gets an empty list.
+ */
+export function attachCommits(candidates: Candidate[], rows: { ts: string; session?: string; ref?: string; title?: string; data: unknown }[] | null): void {
+  for (const c of candidates) {
+    if (rows === null) { c.commits = null; continue; }
+    const since = markerEpoch(c.source, c.marker);
+    c.commits = !c.session_id ? [] : rows
+      .filter((r) => r.session === c.session_id && Date.parse(r.ts) >= since)
+      .slice(-MAX_COMMITS_PER_CANDIDATE)
+      .map((r) => {
+        const d = (r.data ?? {}) as { commit_sha1?: unknown; files?: unknown };
+        const sha = typeof d.commit_sha1 === "string" ? d.commit_sha1 : "";
+        return {
+          id: r.ref || sha.slice(0, 12),
+          ts: r.ts,
+          title: r.title ?? "",
+          files: Array.isArray(d.files) ? d.files.filter((f): f is string => typeof f === "string") : [],
+        };
+      })
+      .filter((k) => k.id !== "");
+  }
+}
+
+/** Read the session's `commit` rows from the Replay record since the earliest signal. null when the record cannot be read. */
+function loadCommitRows(candidates: Candidate[]): ReturnType<typeof scanCommits> | null {
+  const earliest = Math.min(...candidates.map((c) => markerEpoch(c.source, c.marker)).filter((t) => t > 0), Date.now());
+  try { return scanCommits(new Date(earliest).toISOString().slice(0, 10)); } catch { return null; }
+}
+
+function scanCommits(fromDate: string) {
+  const { scan } = require("../REPLAY/index") as typeof import("../REPLAY/index");
+  return scan({ streams: ["commit"], fromDate }).rows;
+}
+
+/**
+ * What the record says about the signal today. Only a commit the judge named AND that was among those sent counts as
+ * "encoded"; the judge's own account of the current state is never stored, because it was shown nothing to check it
+ * against. Never a reason to drop the record: a person still decides (public issue #3166).
+ */
+export function currentStateOf(c: Candidate, j: Judgment): string {
+  if (c.commits === undefined || c.commits === null) return "unknown: this session's commits were not read, so whether a fix was already made is not known";
+  if (j.prior_status === "encoded-since") {
+    const hit = c.commits.find((k) => k.id === j.prior_ref);
+    if (hit) return `Possibly already encoded: commit ${hit.id} (${hit.ts}) "${hit.title}"; check it before acting`;
+  }
+  return c.commits.length === 0
+    ? "unknown: nothing found in this session's commits since the correction"
+    : `unknown: ${c.commits.length} commit(s) in this session since the correction, none matched to this claim`;
+}
 
 /** Apply the quote + confidence + category gates to raw judgments, pairing each
  *  back to its candidate. Returns the drafted survivors and the discard log.
@@ -366,7 +440,7 @@ export function draftFromJudgments(
       quote,
       category,
       claim,
-      current_state: (j.current_state ?? "").trim() || "(not stated)",
+      current_state: currentStateOf(c, j),
       recommendation: (j.recommendation ?? "").trim() || "(not yet drafted)",
       target_surface: (j.target_surface ?? "").trim() || "doctrine",
       confidence,
@@ -443,6 +517,7 @@ export async function run(opts: RunOptions = {}): Promise<RunResult> {
     ...gatherReflections(p.reflectionsFile, floor("reflections")),
   ];
   const deferred = state.deferred;
+  if (gathered.length > 0) attachCommits(gathered, loadCommitRows(gathered));
 
   // Empty window: no new signals AND nothing carried over → "skipped", not a
   // parse failure (the memory-reviewer empty-transcript lesson).

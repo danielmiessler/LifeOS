@@ -1,6 +1,6 @@
 # FindSources
 
-**Contents:** Ideal State · Anti-criteria · Inputs · Safety gates · Tool contract · Output format · Examples · References
+**Contents:** Ideal State · Anti-criteria · Inputs · Safety gates · Tool contract · Output format · 📌 MEDIUM PRIORITY (Consider) · 💡 LOW PRIORITY (Optional) · How to Add Sources
 
 Ranked recommendations of new sources to add to upgrade monitoring, each ready to add.
 

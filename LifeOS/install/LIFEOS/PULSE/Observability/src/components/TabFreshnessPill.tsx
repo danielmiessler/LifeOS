@@ -32,12 +32,17 @@ const TAB_FROM_PATH: Array<{ prefix: string; tabId: string }> = [
   { prefix: "/synapse", tabId: "synapse" },
   { prefix: "/fleet", tabId: "fleet" },
   { prefix: "/hillclimb", tabId: "hillclimb" },
-  { prefix: "/assay", tabId: "assay" },
   { prefix: "/replay", tabId: "replay" },
   { prefix: "/campaigns", tabId: "campaigns" },
   { prefix: "/ledger", tabId: "ledger" },
   { prefix: "/gear", tabId: "gear" },
   { prefix: "/atlas", tabId: "atlas" },
+  { prefix: "/apps", tabId: "apps" },
+  { prefix: "/router", tabId: "router" },
+  { prefix: "/usage", tabId: "usage" },
+  { prefix: "/velocity", tabId: "velocity" },
+  { prefix: "/vigil", tabId: "vigil" },
+  { prefix: "/watcher", tabId: "watcher" },
 ];
 
 function activeTabId(pathname: string | null): string | null {

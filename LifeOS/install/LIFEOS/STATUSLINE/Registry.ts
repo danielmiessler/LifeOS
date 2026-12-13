@@ -35,7 +35,8 @@ export interface Section {
 export const sections: readonly Section[] = [
   // The mode chips: the engine's ultracode rows and the session-shape file the dispatch hook writes (Router ISA F7), and
   // the docs chip's MicroIntegrity result and the doctrine mark's file, both written outside the transcript, so they are wake inputs (see Section.inputs).
-  { id: "ultracode", kind: "chip", inputs: ["transcript", "ultracode-session-cache", "MEMORY/STATE/session-shape/<session>.json", "wake:MEMORY/STATE/fleet/use/<session>.wake", "clock", "wake:MEMORY/STATE/micro-integrity/<session>.json", "wake:MEMORY/STATE/doctrine-mark/<session>.json", "wake:MEMORY/STATE/router-mode.json"], ttl: "mtime", render: prepareUltracode },
+  // Voice mode's is its folder: turning it off deletes the session's file, and only the folder's own time shows that.
+  { id: "ultracode", kind: "chip", inputs: ["transcript", "ultracode-session-cache", "MEMORY/STATE/session-shape/<session>.json", "wake:MEMORY/STATE/fleet/use/<session>.wake", "clock", "wake:MEMORY/STATE/micro-integrity/<session>.json", "wake:MEMORY/STATE/doctrine-mark/<session>.json", "wake:MEMORY/STATE/isa-sync/<session>.json", "wake:MEMORY/STATE/router-mode.json", "wake:MEMORY/STATE/session-minds/<session>.json", "wake:MEMORY/STATE/voice-mode", "wake:MEMORY/STATE/voice-mute.json", "wake:MEMORY/STATE/phone-call-active.json"], ttl: "mtime", render: prepareUltracode },
   { id: "header", inputs: ["versions", "session-names", "session-labels", "location-cache.json", "weather-cache.json", "tide-line.txt", "ultracode", "clock", "geometry"], ttl: "mtime", render: renderHeader },
   { id: "phone", inputs: ["session-names", "session-labels"], ttl: "mtime", render: renderPhone },
   { id: "state", priority: 80, inputs: ["USER/STATE/current.json", "memory-health.jsonl", "work-attention.json", "interview-due.json", "clock"], ttl: 0, render: renderStateRow },

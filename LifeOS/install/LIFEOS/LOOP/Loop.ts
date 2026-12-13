@@ -16,7 +16,7 @@
  *
  * @version 0.0.3.0
  */
-import { tick } from "./Tick";
+import { hoursLine, tick } from "./Tick";
 import { arc } from "./Arc";
 import { weeks } from "./Weeks";
 import { itemsSafe } from "./Items";
@@ -30,7 +30,7 @@ switch (cmd) {
   case "hours": {
     const r = tick();
     if (json) console.log(JSON.stringify(r));
-    else console.log(`hours tick ${r.now} (${r.mode}): ${r.conditions} condition(s), ${r.events} event(s), ${r.moves} gap(s), ${r.written} written, ${r.skipped} already moved, ${r.texts} text(s)${r.problems.length ? `\nproblems: ${r.problems.join("; ")}` : ""}`);
+    else console.log(hoursLine(r));
     process.exit(0);
   }
   case "weeks": {

@@ -58,16 +58,31 @@ export function vigilCredentials(env: NodeJS.ProcessEnv = process.env): { url: s
   const fileEnv = envFile(), url = env.VIGIL_URL ?? fileEnv.VIGIL_URL, token = env.VIGIL_TOKEN ?? fileEnv.VIGIL_TOKEN;
   return url && token ? { url, token } : null;
 }
+/**
+ * The rule forward() uses to pick what still has to go out: an outbox event is unsent unless sent.json records its id
+ * or its dedup_key (an event whose key already went out is a repeat, never posted again). `vigil status` counts with the
+ * same rule, so its "unsent" matches what forward() would send. public PR #3159 (item 6), @photomohsen
+ */
+export function isPendingWith(saved: ReadonlyArray<string | { id: string; dedup_key?: string }>): (e: Pick<VigilEvent, "id" | "dedup_key">) => boolean {
+  const sentIds = new Set(saved.map((x) => typeof x === "string" ? x : x.id));
+  const sentKeys = new Set(saved.flatMap((x) => typeof x === "string" || !x.dedup_key ? [] : [x.dedup_key]));
+  return (e) => !sentIds.has(e.id) && !sentKeys.has(e.dedup_key);
+}
+/**
+ * A store Worker over its CPU budget answers a batch it could take in smaller pieces with 503, or with Cloudflare error
+ * 1102 (Worker exceeded resource limits) under another 5xx. forward() halves the batch on such an answer.
+ */
+const overloaded = async (res: Response): Promise<boolean> => res.status === 503 || (res.status >= 500 && /\b1102\b/.test(await res.clone().text().catch(() => "")));
 /** `rows`: the outbox already parsed by the caller (the tick), so the 14-day outbox is not parsed again here. */
 export async function forward(opts: { url?: string; token?: string; batch?: number; fetchImpl?: typeof fetch; rows?: VigilEvent[] } = {}): Promise<ForwardResult> {
   const credentials = vigilCredentials(), url = opts.url ?? credentials?.url, token = opts.token ?? credentials?.token;
   const rows: VigilEvent[] = opts.rows ?? (existsSync(statePath("outbox.jsonl")) ? readFileSync(statePath("outbox.jsonl"), "utf8").split("\n").filter(Boolean).map((x) => JSON.parse(x)) : []);
-  const saved = readJson<Array<string | { id: string; dedup_key: string }>>(statePath("sent.json"), []); const sentIds = new Set(saved.map((x) => typeof x === "string" ? x : x.id)), sentKeys = new Set(saved.flatMap((x) => typeof x === "string" ? [] : [x.dedup_key])); const unsent = rows.filter((e) => !sentIds.has(e.id) && !sentKeys.has(e.dedup_key));
+  const saved = readJson<Array<string | { id: string; dedup_key: string }>>(statePath("sent.json"), []); const sentIds = new Set(saved.map((x) => typeof x === "string" ? x : x.id)), sentKeys = new Set(saved.flatMap((x) => typeof x === "string" ? [] : [x.dedup_key])); const unsent = rows.filter(isPendingWith(saved));
   const pending = unsent.filter(forwardable), withheld = unsent.length - pending.length;
   const result = (r: ForwardResult): ForwardResult => withheld > 0 ? { ...r, withheld } : r;
   if (!url) return result({ skipped: true, sent: 0, refused: 0, remaining: pending.length });
   if (!token) return result({ sent: 0, refused: 0, remaining: pending.length });
-  let count = 0, refused = 0; const size = Math.min(100, Math.max(1, opts.batch ?? 100));
+  let count = 0, refused = 0; let size = Math.min(100, Math.max(1, opts.batch ?? 100));
   const post = (batch: VigilEvent[]) => {
     invariant(batch.every(forwardable), "forward never uploads a privacy class outside FORWARDABLE_CLASSES");
     return (opts.fetchImpl ?? fetch)(`${url.replace(/\/$/, "")}/events`, { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify(batch) });
@@ -79,11 +94,15 @@ export async function forward(opts: { url?: string; token?: string; batch?: numb
     invariant(records.every((e) => e.id && e.dedup_key), "sent records have identities");
     writeJson(statePath("sent.json"), records);
   };
-  for (let i = 0; i < pending.length; i += size) {
+  // An overloaded store (see `overloaded`) halves the batch and the same events are tried again, so a long backlog
+  // drains over normal ticks instead of stalling on its first batch forever; only a batch of 1 that still gets that
+  // answer ends the tick. Any other non-2xx ends it as before. public PR #3159 (item 5), @photomohsen
+  for (let i = 0; i < pending.length;) {
     const batch = pending.slice(i, i + size);
     try {
       const res = await post(batch);
-      if (res.ok) { mark(batch); count += batch.length; continue; }
+      if (res.ok) { mark(batch); count += batch.length; i += batch.length; continue; }
+      if (batch.length > 1 && await overloaded(res)) { size = Math.floor(batch.length / 2); continue; }
       if (res.status !== 400 && res.status !== 403) break;
       for (const event of batch) {
         const single = await post([event]);
@@ -93,6 +112,7 @@ export async function forward(opts: { url?: string; token?: string; batch?: numb
         invariant(record.id && record.dedup_key && record.source && [400, 403].includes(record.status) && record.error.length <= 200 && Number.isFinite(Date.parse(record.ts)), "refused event record is valid");
         appendJson(statePath("refused.jsonl"), record); mark([event]); refused++;
       }
+      i += batch.length;
     } catch { break; }
   }
   return result({ sent: count, refused, remaining: pending.length - count - refused });

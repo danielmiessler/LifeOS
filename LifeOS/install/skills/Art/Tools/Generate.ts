@@ -23,6 +23,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  * @see ~/.claude/skills/Art/SKILL.md
  */
 
+import "../../../LIFEOS/TOOLS/LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import Replicate from "replicate";
 import { CROSS_VENDOR } from "../../../LIFEOS/TOOLS/models";
 import {
@@ -31,8 +32,8 @@ import {
   type ImageModelName, type ThinkingLevel, type GoogleImageInput, type GoogleVideoInput, type ImageBackground,
 } from "../../../LIFEOS/TOOLS/ImageModels";
 import { getClaudeDir } from "../../../LIFEOS/TOOLS/Paths";
-import { writeFile, readFile } from "node:fs/promises";
-import { extname, resolve } from "node:path";
+import { mkdir, writeFile, readFile } from "node:fs/promises";
+import { dirname, extname, resolve } from "node:path";
 import { lookup } from "node:dns/promises";
 import { isIP, type LookupFunction } from "node:net";
 import { request as httpsRequest } from "node:https";
@@ -291,6 +292,8 @@ export async function saveImage(data: Buffer | Uint8Array, requestedPath: string
       `The image provider returned ${buffer.length} bytes that match no PNG, JPEG, WebP, GIF or HEIC signature; refusing to save or post-process them.`
     );
   }
+  // The image is already paid for by now, so a missing output folder is created, never a failed save.
+  await mkdir(dirname(requestedPath), { recursive: true });
   const requestedExt = extname(requestedPath).toLowerCase();
   if (requestedExt && requestedExt !== detected.ext) {
     const correctedPath = siblingPath(requestedPath, detected.ext);

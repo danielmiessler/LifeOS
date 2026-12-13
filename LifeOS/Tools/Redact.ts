@@ -76,7 +76,8 @@ const SECRET_SHAPES: Array<[string, RegExp]> = [
   ["token", PEM_PRIVATE_KEY],
   ["token", /\bAIza[A-Za-z0-9_-]{35}(?![\w-])/g],
   ["email", /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g],
-  ["lan-ip", /\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b/g],
+  // "LifeOS 10.0.215.1" is the installed four-part version, not a 10.x address (public issue #3275).
+  ["lan-ip", /\b(?:(?<!LifeOS )10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b/g],
 ];
 
 // Use one assignment parser for mixed diagnostics, JSON and added diff lines. The

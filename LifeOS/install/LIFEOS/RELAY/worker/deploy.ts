@@ -5,8 +5,9 @@
  *   bun LIFEOS/RELAY/worker/deploy.ts first      a fresh install's first deploy (F45): every secret random or "off", refused
  *                                                once USER/RELAY/tex-worker.json names a Worker; LinqSetup then pushes the real ones
  *   bun LIFEOS/RELAY/worker/deploy.ts deploy     `cf deploy` through Airlock (its review gate and release record run); with no
- *                                                TWILIO_AUTH_TOKEN in .env the phone line is off and its secrets are "off" (F45)
- *   bun LIFEOS/RELAY/worker/deploy.ts secrets    BRIDGE_TOKEN (Keychain, created there once), DA_NAME and PRINCIPAL_NAME (the
+ *                                                TWILIO_AUTH_TOKEN in .env it refuses unless --calls-off says the line is texting-only (F45)
+ *   bun LIFEOS/RELAY/worker/deploy.ts secrets    (--texting: only what texting reads; no call secret is touched)
+ *                                                BRIDGE_TOKEN (Keychain, created there once), DA_NAME and PRINCIPAL_NAME (the
  *                                                names calls and notices speak, from the identity; `deploy` pushes
  *                                                them too), PRINCIPAL_HANDLES (the
  *                                                root-owned allowlist pin when present, else the bridge config's own
@@ -16,6 +17,10 @@
  *                                                (USER/RELAY/call-passphrase.json) and pushed as PASSPHRASE_CHECK
  *   bun LIFEOS/RELAY/worker/deploy.ts call-unlock reopen the phone line after two failed passphrase calls locked it
  *                                                (ISC-470), with the bridge token, over HTTPS; never a second bridge socket
+ *   bun LIFEOS/RELAY/worker/deploy.ts talk-pair   open pairing for the {{DA_NAME}} app for ten minutes (F54): the app, opened on
+ *                                                his phone, then shows a number
+ *   bun LIFEOS/RELAY/worker/deploy.ts talk-approve <number>  enroll the phone showing that number as the one phone
+ *   bun LIFEOS/RELAY/worker/deploy.ts talk-revoke forget the enrolled phone key and end every open app conversation
  *   bun LIFEOS/RELAY/worker/deploy.ts pronunciations  push USER/PRINCIPAL/PRONUNCIATIONS.json as PRONUNCIATIONS, so call
  *                                                lines say words the way every other voice does (ElevenLabs voice ISA F8)
  *   bun LIFEOS/RELAY/worker/deploy.ts voice P:V  set the call voice: Eleven:<voice id> ({{DA_NAME}}'s own voice, with the
@@ -24,11 +29,12 @@
  * `deploy` and `secrets` both push the talker models (TALKER_MODEL, and TALKER_FALLBACK_MODEL for a refused reply,
  * ISC-461) from models.ts, so a deploy always carries the current ones.
  *
- * Secret values only ever travel on stdin to Airlock: never an argument, a file or a log line.
+ * Every push is planned and checked before its first write, and `deploy` changes a live value only after Airlock passes
+ * (review 2026-12-11; runDeploy). Secret values only ever travel on stdin to Airlock: never an argument, a file or a log line.
  */
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { lifeosPath } from "../../TOOLS/Paths.ts";
@@ -63,16 +69,43 @@ export function callVoicePaceSecret(pace: string | undefined): string {
   return JSON.stringify(pace?.trim() ? { pace: pace.trim() } : {});
 }
 
+/**
+ * Review 2026-12-11: every push is a plan first. A plan holds every value it will write and every reason it cannot,
+ * worked out before the first write, so a missing key, passphrase, voice, rules file or identity leaves the live Worker
+ * exactly as it was. Writes then go in order and stop at the first failure; the call voice is always last.
+ */
+export type SecretWrite = { name: string; value: string } | { name: string; envKey: string };
+export type SecretPlan = { writes: SecretWrite[]; gaps: string[] };
+export const plan = (...parts: SecretPlan[]): SecretPlan => ({ writes: parts.flatMap(p => p.writes), gaps: parts.flatMap(p => p.gaps) });
+
+/** Write a plan in order, stopping at the first refused write. */
+export function writePlan(writes: SecretWrite[], put: (w: SecretWrite) => boolean = putWrite): boolean {
+  for (const w of writes) if (!put(w)) { console.error(`${w.name} did not upload; the writes after it were not made`); return false; }
+  return true;
+}
+function putWrite(w: SecretWrite): boolean {
+  return "value" in w ? putSecret(w.name, w.value) : putSecret(w.name, undefined, w.envKey);
+}
+
 /** The ElevenLabs secrets the call voice needs: the key (TTS scope) from .env, the low-latency model, the voice settings and its pace. */
-async function putElevenSecrets(): Promise<boolean> {
-  if (!hasEnv("ELEVENLABS_API_KEY")) { console.error("ELEVENLABS_API_KEY: not in .env"); return false; }
+async function elevenPlan(): Promise<SecretPlan> {
+  if (!hasEnv("ELEVENLABS_API_KEY")) return { writes: [], gaps: ["ELEVENLABS_API_KEY: not in .env"] };
   const { CROSS_VENDOR } = await import("../../TOOLS/models.ts");
   const { resolveElevenVoice } = await import("../../TOOLS/ElevenTTS.ts");
-  let ok = putSecret("ELEVENLABS_API_KEY");
-  ok = putSecret("ELEVENLABS_MODEL", CROSS_VENDOR.elevenFast) && ok;
-  ok = putSecret("ELEVENLABS_VOICE_SETTINGS", await callVoiceSettingsSecret()) && ok;
-  ok = putSecret("ELEVENLABS_VOICE_PACE", callVoicePaceSecret(resolveElevenVoice("main").pace)) && ok;
-  return ok;
+  const model = CROSS_VENDOR.elevenFast;
+  if (!model) return { writes: [], gaps: ["models.ts names no fast ElevenLabs model (CROSS_VENDOR.elevenFast)"] };
+  return { gaps: [], writes: [
+    { name: "ELEVENLABS_API_KEY", envKey: "ELEVENLABS_API_KEY" },
+    { name: "ELEVENLABS_MODEL", value: model },
+    { name: "ELEVENLABS_VOICE_SETTINGS", value: await callVoiceSettingsSecret() },
+    { name: "ELEVENLABS_VOICE_PACE", value: callVoicePaceSecret(resolveElevenVoice("main").pace) },
+  ] };
+}
+
+/** The pronunciation rules as a plan: a missing, malformed or oversized file is a gap, never a crash mid-push. */
+export function pronunciationsPlan(read: () => string = () => pronunciationsSecret()): SecretPlan {
+  try { return { writes: [{ name: "PRONUNCIATIONS", value: read() }], gaps: [] }; }
+  catch (e) { return { writes: [], gaps: [`PRONUNCIATIONS.json: ${String((e as Error)?.message ?? e).slice(0, 160)}`] }; }
 }
 
 /** The talker model and the model a refused reply is retried on (ISC-461), both current from models.ts. */
@@ -81,9 +114,9 @@ export async function talkerModels(): Promise<{ TALKER_MODEL: string; TALKER_FAL
   return { TALKER_MODEL: currentModel("haiku"), TALKER_FALLBACK_MODEL: currentModel("sonnet") };
 }
 
-async function putTalkerModels(): Promise<boolean> {
+async function talkerPlan(): Promise<SecretPlan> {
   const m = await talkerModels();
-  return putSecret("TALKER_MODEL", m.TALKER_MODEL) && putSecret("TALKER_FALLBACK_MODEL", m.TALKER_FALLBACK_MODEL);
+  return { gaps: [], writes: [{ name: "TALKER_MODEL", value: m.TALKER_MODEL }, { name: "TALKER_FALLBACK_MODEL", value: m.TALKER_FALLBACK_MODEL }] };
 }
 
 /**
@@ -97,10 +130,9 @@ export function callNames(read: { da: string; principal: string } = { da: getDAN
   return { da, principal };
 }
 
-function putNames(): boolean {
-  const names = callNames();
-  if (!names) { console.error("DA_NAME / PRINCIPAL_NAME: the identity names no assistant or principal yet, or still holds a template token"); return false; }
-  return putSecret("DA_NAME", names.da) && putSecret("PRINCIPAL_NAME", names.principal);
+export function namesPlan(names: { da: string; principal: string } | null = callNames()): SecretPlan {
+  if (!names) return { writes: [], gaps: ["DA_NAME / PRINCIPAL_NAME: the identity names no assistant or principal yet, or still holds a template token"] };
+  return { gaps: [], writes: [{ name: "DA_NAME", value: names.da }, { name: "PRINCIPAL_NAME", value: names.principal }] };
 }
 
 /** The bridge token, read from (or, when `create`, minted into) the login Keychain. */
@@ -163,7 +195,7 @@ function hasEnv(key: string): boolean {
  */
 export const CALL_ONLY_SECRETS = [
   "TWILIO_AUTH_TOKEN", "ANTHROPIC_API_KEY", "TALKER_MODEL", "TALKER_FALLBACK_MODEL", "PASSPHRASE_CHECK", "CALL_VOICE",
-  "ELEVENLABS_API_KEY", "ELEVENLABS_MODEL", "ELEVENLABS_VOICE_SETTINGS", "ELEVENLABS_VOICE_PACE", "PRONUNCIATIONS",
+  "ELEVENLABS_API_KEY", "ELEVENLABS_MODEL", "ELEVENLABS_VOICE_SETTINGS", "ELEVENLABS_VOICE_PACE", "PRONUNCIATIONS", "CALL_AUDIO",
 ] as const;
 
 /** F45: the phone line is on exactly when .env holds the Twilio auth token; without it the Worker is texting only. */
@@ -193,12 +225,27 @@ export function configuredWorkerUrl(path: string = lifeosPath("USER", "RELAY", "
   try { const url = (JSON.parse(readFileSync(path, "utf8")) as { url?: unknown }).url; return typeof url === "string" ? url.trim() : ""; } catch { return ""; }
 }
 
-/** F45: every call-only secret set to CALLS_OFF, through the given writer (putSecret in use, a recorder in tests). */
-export function putCallsOff(put: (name: string, value: string) => boolean = (n, v) => putSecret(n, v)): boolean {
-  let ok = true;
-  for (const name of CALL_ONLY_SECRETS) ok = put(name, CALLS_OFF) && ok;
-  console.log(`phone line: off (no TWILIO_AUTH_TOKEN in .env), ${CALL_ONLY_SECRETS.length} call secrets set to "${CALLS_OFF}"; texting is unaffected`);
-  return ok;
+/** The call credentials .env holds (the Twilio token among them) and the saved passphrase check, so a calls-on push
+ *  replaces every "off" value a texting-only Worker held. */
+function credentialsPlan(): SecretPlan {
+  const pass = callPassphrase();
+  const gaps = callCredentialGaps(hasEnv, pass !== null);
+  if (gaps.length) return { writes: [], gaps };
+  return { gaps: [], writes: [...CALL_ENV_KEYS.map(([name, envKey]) => ({ name, envKey })), { name: "PASSPHRASE_CHECK", value: `${pass!.salt}:${pass!.sha256}` }] };
+}
+
+/** What a calls-on push still lacks: each missing .env key and a missing saved passphrase. Empty means ready. */
+export function callCredentialGaps(has: (key: string) => boolean, hasPassphrase: boolean): string[] {
+  const gaps = CALL_ENV_KEYS.filter(([, envKey]) => !has(envKey)).map(([, envKey]) => `${envKey}: not in .env`);
+  if (!hasPassphrase) gaps.push(`no call passphrase yet: run \`bun ${join(DIR, "deploy.ts")} passphrase\` in a terminal`);
+  return gaps;
+}
+
+/** F45: every call-only secret set to CALLS_OFF, for a Worker said to be texting-only with --calls-off. */
+export function callsOffPlan(): SecretPlan {
+  // The off-switch goes first: the line stops answering before any of its other secrets changes (review round 3).
+  const names = ["TWILIO_AUTH_TOKEN", ...CALL_ONLY_SECRETS.filter(n => n !== "TWILIO_AUTH_TOKEN")];
+  return { gaps: [], writes: names.map(name => ({ name, value: CALLS_OFF })) };
 }
 
 /**
@@ -213,21 +260,73 @@ export function callHandles(cfg: { ownChannels?: { numbers?: string[] }; allowFr
   return { ok: true, handles };
 }
 
-/** The call voice from bridge-config.json or [da.voices.main], with its ElevenLabs secrets and the pronunciation rules. Refuses a provider ConversationRelay cannot speak. */
-async function putCallVoice(configured?: string): Promise<boolean> {
-  let voice = configured
+/** The call voice from bridge-config.json or [da.voices.main], with its ElevenLabs secrets and the pronunciation rules.
+ *  Refuses a provider ConversationRelay cannot speak. CALL_VOICE is the plan's last write, so the voice switches only
+ *  after everything it needs is in place. */
+async function voicePlan(configured?: string): Promise<SecretPlan> {
+  let voice = configured;
   if (voice === undefined) {
     try { voice = (JSON.parse(readFileSync(lifeosPath("USER", "RELAY", "state", "bridge-config.json"), "utf8")) as { callVoice?: string }).callVoice } catch { voice = undefined }
   }
   // A Fish call voice was valid until 2026-10-29; it migrates to the DA's ElevenLabs voice instead of failing.
   if (voice?.startsWith("Fish:")) { console.log(`call voice "${voice}" is the retired Fish voice; using the ElevenLabs main voice`); voice = undefined; }
   voice ??= await defaultCallVoice();
-  if (!/^Eleven:\S+$/.test(voice)) { console.error(`call voice "${voice}" is not an ElevenLabs voice (Eleven:<voice id>); fix callVoice in bridge-config.json`); return false; }
-  // The voice switches only after everything it needs is in place: an ElevenLabs voice with no key would answer calls
-  // with silence, so a failed key or rules upload leaves the previous CALL_VOICE live.
-  if (voice.startsWith("Eleven:") && !(await putElevenSecrets())) { console.error("ElevenLabs secrets did not upload; CALL_VOICE left as it was"); return false; }
-  if (!putSecret("PRONUNCIATIONS", pronunciationsSecret())) { console.error("PRONUNCIATIONS did not upload; CALL_VOICE left as it was"); return false; }
-  return putSecret("CALL_VOICE", voice);
+  if (!/^Eleven:\S+$/.test(voice)) return { writes: [], gaps: [`call voice "${voice}" is not an ElevenLabs voice (Eleven:<voice id>); fix callVoice in bridge-config.json`] };
+  return plan(await elevenPlan(), pronunciationsPlan(), { gaps: [], writes: [{ name: "CALL_VOICE", value: voice }] });
+}
+
+/** Everything a calls-on push writes. TWILIO_AUTH_TOKEN is what turns the line on (a Worker answers /voice/ only while it
+ *  is not "off"), so it is written last, after every credential, model and the voice it needs (review round 3). */
+export async function callsOnPlan(configuredVoice?: string): Promise<SecretPlan> {
+  return onSwitchLast(plan(credentialsPlan(), await talkerPlan(), await voicePlan(configuredVoice)));
+}
+export function onSwitchLast(p: SecretPlan): SecretPlan {
+  return { gaps: p.gaps, writes: [...p.writes.filter(w => w.name !== "TWILIO_AUTH_TOKEN"), ...p.writes.filter(w => w.name === "TWILIO_AUTH_TOKEN")] };
+}
+
+/** Defaults for a declared secret the live Worker does not have yet and no plan writes. */
+const ABSENT_DEFAULTS: Record<string, string> = { CALL_AUDIO: "wav" };
+
+/**
+ * Review 2026-12-11: Airlock refuses a deploy whose declared secrets have no value, so a newly declared secret must
+ * exist before the code goes out. Only secrets the live Worker LACKS are written here, which changes nothing the
+ * running code reads: "off" for every call-only secret (so the line cannot come on before the review), CALL_AUDIO's
+ * default, else the plan's own value or a random value nobody holds.
+ */
+export function absentDeclared(declared: string[], live: Set<string>, planned: SecretWrite[], random: () => string = () => randomBytes(32).toString("hex")): SecretWrite[] {
+  const callOnly = new Set<string>(CALL_ONLY_SECRETS);
+  // Round 5: a call-only secret is always created "off" here, never with the plan's real value, so nothing before the
+  // review can turn the phone line on; the post-review writes do that, with the on-switch last.
+  return declared.filter(n => !live.has(n)).map(name =>
+    callOnly.has(name) && name !== "CALL_AUDIO" ? { name, value: CALLS_OFF }
+      : planned.find(w => w.name === name) ?? { name, value: ABSENT_DEFAULTS[name] ?? random() });
+}
+
+/** The secret names the live Worker holds, or null when the account cannot say (then a deploy refuses). */
+async function liveSecretNames(): Promise<Set<string> | null> {
+  await import("../../TOOLS/LoadSecrets.ts");
+  const token = process.env.CLOUDFLARE_API_TOKEN, account = process.env.CLOUDFLARE_ACCOUNT_ID;
+  if (!token || !account) return null;
+  const res = await fetch(`https://api.cloudflare.com/client/v4/accounts/${account}/workers/scripts/${encodeURIComponent(WORKER_NAME)}/secrets`,
+    { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(15_000) }).catch(() => null);
+  if (!res?.ok) return null;
+  const body = await res.json().catch(() => null) as { result?: { name?: unknown }[] } | null;
+  if (!Array.isArray(body?.result)) return null;
+  return new Set(body.result.map(s => s.name).filter((n): n is string => typeof n === "string"));
+}
+
+/**
+ * Review 2026-12-11: the order a deploy runs in. Every value is worked out and checked first; then only the declared
+ * secrets the live Worker lacks are created; then Airlock reviews and deploys; and only after it passes do the live
+ * values change. A refused or failed deploy leaves every secret the running code reads exactly as it was.
+ */
+export async function runDeploy(d: { plan: SecretPlan; declared: string[]; live: () => Promise<Set<string> | null>; airlock: () => boolean; put: (w: SecretWrite) => boolean }): Promise<number> {
+  if (d.plan.gaps.length) { for (const g of d.plan.gaps) console.error(g); console.error("nothing was written; the live Worker is unchanged"); return 1; }
+  const live = await d.live();
+  if (!live) { console.error(`could not list ${WORKER_NAME}'s secrets on Cloudflare; deploy refused before any write`); return 1; }
+  if (!writePlan(absentDeclared(d.declared, live, d.plan.writes), d.put)) return 1;
+  if (!d.airlock()) return 1;
+  return writePlan(d.plan.writes, d.put) ? 0 : 1;
 }
 
 /** ISC-470: reopen a locked phone line. The Worker answers only the bridge token; the token never leaves the Keychain except in this request's header. */
@@ -245,6 +344,66 @@ async function callUnlock(): Promise<number> {
   const body = await res.json().catch(() => null) as { wasLocked?: unknown } | null;
   if (typeof body?.wasLocked !== "boolean") { console.error("unlock answer was not { wasLocked: boolean }"); return 1; }
   console.log(body.wasLocked ? "phone line unlocked" : "phone line was not locked");
+  return 0;
+}
+
+/** F54: one authenticated POST to the Worker's own app-door routes, with the bridge token from the Keychain. */
+async function talkBridge(route: "talk-pair-open" | "talk-approve" | "talk-revoke", body?: unknown): Promise<{ status: number; json: Record<string, unknown> } | null> {
+  const token = bridgeToken(false);
+  if (!token) { console.error("no bridge token in the Keychain"); return null; }
+  let inboxUrl: string | undefined;
+  try { inboxUrl = (JSON.parse(readFileSync(lifeosPath("USER", "RELAY", "state", "bridge-config.json"), "utf8")) as { linq?: { inboxUrl?: string } }).linq?.inboxUrl; } catch { inboxUrl = undefined; }
+  if (!inboxUrl) { console.error("bridge-config.json names no linq.inboxUrl"); return null; }
+  const { talkBridgeUrl } = await import("./src/talk-door.ts");
+  const res = await fetch(talkBridgeUrl(inboxUrl, route), { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify(body ?? {}), signal: AbortSignal.timeout(15_000) })
+    .catch(e => { console.error(`request failed: ${String(e).slice(0, 120)}`); return null; });
+  if (!res) return null;
+  return { status: res.status, json: (await res.json().catch(() => ({}))) as Record<string, unknown> };
+}
+
+/** F54: open pairing. For the next ten minutes the app, opened on his phone, is given a number to read to {{DA_NAME}}. */
+async function talkPair(): Promise<number> {
+  const r = await talkBridge("talk-pair-open");
+  if (!r || r.status !== 200) { console.error(`pairing not opened${r ? `: HTTP ${r.status}` : ""}`); return 1; }
+  console.log(`pairing open for ${Math.round(Number(r.json.open_for ?? 0) / 60)} minutes`);
+  return 0;
+}
+
+/** F54 ISC-1377: the approval key the guard checks a phone's Face ID answer against. Written only here, from the answer
+ *  to the pairing he approved; a pairing without one removes it, so an older phone's key can never approve. */
+export const APPROVE_PIN = () => lifeosPath("USER", "RELAY", "state", "talk-approve-key.json");
+export function writeApprovePin(answer: Record<string, unknown>, path: string, now = Date.now()): "pinned" | "removed" {
+  const k = answer.approve_key;
+  const raw = typeof k === "string" && k.length <= 128 ? Buffer.from(k, "base64") : null;
+  if (raw && raw.length === 65 && raw[0] === 4) {
+    const tmp = `${path}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ approveKey: k, pinnedAt: new Date(now).toISOString() }), { mode: 0o600 });
+    renameSync(tmp, path);
+    return "pinned";
+  }
+  rmSync(path, { force: true });
+  return "removed";
+}
+
+/** F54: approve the number he read off his phone. The key it names becomes the one enrolled phone. */
+async function talkApprove(code: string | undefined): Promise<number> {
+  const digits = (code ?? "").replace(/\D/g, "");
+  if (!/^\d{8}$/.test(digits)) { console.error("usage: deploy.ts talk-approve <the 8 digits the app shows>"); return 1; }
+  const r = await talkBridge("talk-approve", { code: digits });
+  if (!r) return 1;
+  if (r.status === 404) { console.error("no phone is waiting under that number (wrong number, or it ran out)"); return 1; }
+  if (r.status !== 200 || r.json.ok !== true) { console.error(`approval refused: HTTP ${r.status}${r.status === 401 ? " (the bridge token was not accepted)" : ""}`); return 1; }
+  const pin = writeApprovePin(r.json, APPROVE_PIN());
+  console.log(pin === "pinned" ? "phone paired; it can approve held actions with a tap on the card" : "phone paired; it sent no approval key, so it cannot approve held actions");
+  return 0;
+}
+
+/** F54: shut the app door. The enrolled key is forgotten; a phone talks again only after a new pairing. */
+async function talkRevoke(): Promise<number> {
+  const r = await talkBridge("talk-revoke");
+  if (!r || r.status !== 200) { console.error(`revoke refused${r ? `: HTTP ${r.status}` : ""}`); return 1; }
+  rmSync(APPROVE_PIN(), { force: true });
+  console.log(`app door shut; ${typeof r.json.ended === "number" ? r.json.ended : 0} open conversation(s) ended`);
   return 0;
 }
 
@@ -273,8 +432,14 @@ async function main(argv: string[]): Promise<number> {
       // TALKER_FALLBACK_MODEL and ELEVENLABS_VOICE_PACE) must exist first, and cf deploy then keeps every declared secret.
       // Pushing the voice here also migrates a stale CALL_VOICE (a pre-2026-10-29 "Fish:" value).
       // F45: with no Twilio token the phone line is off, and its secrets are set to "off" instead of being required.
-      if (!((callsOn() ? (await putCallVoice()) && (await putTalkerModels()) : putCallsOff()) && putNames())) return 1;
-      return (spawnSync("bun", [AIRLOCK, "deploy"], { cwd: DIR, stdio: "inherit" }).status ?? 1) === 0 ? 0 : 1;
+      // Review 2026-12-10: a missing Twilio token must never switch a live phone line off by accident, so a texting-only
+      // deploy says so with --calls-off; and a calls-on deploy pushes the call credentials too, so a Worker that was
+      // texting-only (TWILIO_AUTH_TOKEN "off") comes back on with the normal deploy.
+      if (!callsOn() && !argv.includes("--calls-off")) { console.error("no TWILIO_AUTH_TOKEN in .env: this deploy would switch the phone line off. For a texting-only Worker run `deploy.ts deploy --calls-off`."); return 1; }
+      // Airlock's own flags (--appeal "<why>") pass through untouched.
+      const airlock = () => (spawnSync("bun", [AIRLOCK, "deploy", ...argv.slice(1).filter(a => a !== "--calls-off")], { cwd: DIR, stdio: "inherit" }).status ?? 1) === 0;
+      // Review 2026-12-11: checked plan first, absent declared secrets next, then Airlock, then the live values (runDeploy).
+      return runDeploy({ plan: plan(callsOn() ? await callsOnPlan() : callsOffPlan(), namesPlan()), declared: declaredSecrets(), live: liveSecretNames, airlock, put: putWrite });
     case "first": {
       // F45: a fresh install's first deploy. Refused once tex-worker.json names a Worker, because a second run would
       // replace a live Worker's real secrets with random ones and stop its texting until `secrets` ran again.
@@ -297,32 +462,23 @@ async function main(argv: string[]): Promise<number> {
       }
     }
     case "secrets": {
+      // --texting (what LinqSetup runs) pushes only what texting reads and never touches a call secret, whatever .env holds.
+      const textingOnly = argv.includes("--texting");
+      if (!textingOnly && !callsOn() && !argv.includes("--calls-off")) { console.error("no TWILIO_AUTH_TOKEN in .env: pushing secrets now would switch the phone line off. For a texting-only Worker run `deploy.ts secrets --calls-off`, or `--texting` to leave the call secrets alone."); return 1; }
       const token = bridgeToken(true);
       if (!token) { console.error("could not read or create the bridge token in the Keychain"); return 1; }
       const cfg = JSON.parse(readFileSync(lifeosPath("USER", "RELAY", "state", "bridge-config.json"), "utf8")) as { ownChannels?: { numbers?: string[] }; allowFrom?: string[]; countersignSha256?: string; countersignSalt?: string; callVoice?: string };
       const caller = callHandles(cfg, pinnedAllowFrom());
-      if (!caller.ok) { console.error(caller.reason); return 1; }
-      const handles = caller.handles;
-      let ok = putSecret("BRIDGE_TOKEN", token);
-      ok = putSecret("PRINCIPAL_HANDLES", handles.join(",")) && ok;
-      for (const key of LINQ_KEYS) {
-        if (hasEnv(key)) ok = putSecret(key) && ok;
-        else console.log(`${key}: not in .env yet, skipped`);
-      }
-      if (callsOn()) {
-        // F29: the talker, the passphrase hash, and the voice.
-        for (const [name, envKey] of CALL_ENV_KEYS) {
-          if (hasEnv(envKey)) ok = putSecret(name, undefined, envKey) && ok;
-          else { console.error(`${envKey}: not in .env`); ok = false; }
-        }
-        ok = (await putTalkerModels()) && ok;
-        const pass = callPassphrase();
-        if (!pass) { console.error(`no call passphrase yet: run \`bun ${join(DIR, "deploy.ts")} passphrase\` in a terminal`); ok = false; }
-        else ok = putSecret("PASSPHRASE_CHECK", `${pass.salt}:${pass.sha256}`) && ok;
-        ok = (await putCallVoice(cfg.callVoice)) && ok;
-      } else ok = putCallsOff() && ok; // F45: texting only
-      ok = putNames() && ok;
-      return ok ? 0 : 1;
+      const linqKeys = LINQ_KEYS.filter(key => hasEnv(key) || (console.log(`${key}: not in .env yet, skipped`), false));
+      const texting: SecretPlan = {
+        gaps: caller.ok ? [] : [caller.reason],
+        writes: [{ name: "BRIDGE_TOKEN", value: token }, ...(caller.ok ? [{ name: "PRINCIPAL_HANDLES", value: caller.handles.join(",") }] : []), ...linqKeys.map(key => ({ name: key, envKey: key }))],
+      };
+      // Review 2026-12-11: the whole push is planned and checked before its first write.
+      const calls = textingOnly ? { writes: [], gaps: [] } : callsOn() ? await callsOnPlan(cfg.callVoice) : callsOffPlan();
+      const p = plan(texting, namesPlan(), calls);
+      if (p.gaps.length) { for (const g of p.gaps) console.error(g); console.error("nothing was written; the live Worker is unchanged"); return 1; }
+      return writePlan(p.writes) ? 0 : 1;
     }
     case "passphrase": {
       // {{PRINCIPAL_NAME}} types the phrase at a hidden prompt; only a salted hash is kept, then the Worker gets the new check.
@@ -339,10 +495,9 @@ async function main(argv: string[]): Promise<number> {
       // provider:voice. Not secret; a secret binding is how cf keeps it. ElevenLabs also needs its key, model and voice settings (ISC-396).
       const v = argv[1] ?? "";
       if (!/^Eleven:\S+$/.test(v)) { console.error("usage: deploy.ts voice Eleven:<voice id>"); return 2; }
-      if (v.startsWith("Eleven:")) {
-        if (!(await putElevenSecrets()) || !putSecret("PRONUNCIATIONS", pronunciationsSecret())) return 1;
-      }
-      return putSecret("CALL_VOICE", v) ? 0 : 1;
+      const p = await voicePlan(v);
+      if (p.gaps.length) { for (const g of p.gaps) console.error(g); console.error("nothing was written; CALL_VOICE is as it was"); return 1; }
+      return writePlan(p.writes) ? 0 : 1;
     }
     case "audio": {
       // F44: mu-law WAV is the default (ISC-466); "mp3" is the one-step way back if a carrier refuses it.
@@ -350,14 +505,23 @@ async function main(argv: string[]): Promise<number> {
       if (a !== "wav" && a !== "mp3") { console.error("usage: deploy.ts audio <wav|mp3>"); return 2; }
       return putSecret("CALL_AUDIO", a) ? 0 : 1;
     }
-    case "pronunciations":
-      return putSecret("PRONUNCIATIONS", pronunciationsSecret()) ? 0 : 1;
+    case "pronunciations": {
+      const p = pronunciationsPlan();
+      if (p.gaps.length) { for (const g of p.gaps) console.error(g); return 1; }
+      return writePlan(p.writes) ? 0 : 1;
+    }
     case "token":
       return bridgeToken(false) ? 0 : 1;
     case "call-unlock":
       return callUnlock();
+    case "talk-pair":
+      return talkPair();
+    case "talk-approve":
+      return talkApprove(process.argv[3]);
+    case "talk-revoke":
+      return talkRevoke();
     default:
-      console.error("usage: deploy.ts first | deploy | secrets | voice | audio <wav|mp3> | passphrase | pronunciations | token | call-unlock");
+      console.error("usage: deploy.ts first | deploy | secrets | voice | audio <wav|mp3> | passphrase | pronunciations | token | call-unlock | talk-pair | talk-approve <number> | talk-revoke");
       return 2;
   }
 }

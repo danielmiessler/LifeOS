@@ -71,7 +71,7 @@ Finding nested folders, and renaming to TitleCase:
 ```bash
 # Folders 3+ levels deep: under Intents/ they are an IntentLint error (nested-intent) and are flattened;
 # elsewhere (Templates/Primitives/) two levels is the target, not a rule, and they stay routed by their top-level Dir/
-find ~/.claude/skills/[SkillName]/ -type d -mindepth 2 -maxdepth 3
+fd --hidden --no-ignore --type d --min-depth 2 --max-depth 3 . ~/.claude/skills/[SkillName]/
 ```
 
 Renames follow `References/Conventions.md` § Naming (`create.md` becomes `Create.md`, `sync_repo.md` becomes `SyncRepo.md`), and a rename or a flatten updates every reference to the old path in the same edit.

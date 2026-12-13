@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 /**
- * @version 1.0.2.14
+ * @version 1.0.2.15
  * SettingsBackport.ts — propagate direct edits on the GENERATED settings.json
  * back into the SOURCE overlay so SessionStart regeneration never steps on them.
  *
@@ -53,7 +53,7 @@
 import { constants, copyFileSync, existsSync } from "node:fs";
 import path from "node:path";
 import os from "node:os";
-import { carriedFromExisting, mergeSettings, mergeSettingsPreserving, deepEqual, expandEnvHomeReferences, parseJsonFileOrThrow, MERGE_SNAPSHOT_PATH } from "./MergeSettings";
+import { carriedFromExisting, mergeSettings, mergeSettingsPreserving, deepEqual, expandEnvHomeReferences, isAppendAnnotation, parseJsonFileOrThrow, MERGE_SNAPSHOT_PATH } from "./MergeSettings";
 import { atomicWriteText } from "../PULSE/lib/atomic-write";
 import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { invariant } from "./Invariant";
@@ -250,6 +250,17 @@ export function arrayPinWarning(p: { segments: string[]; removed: unknown[] }): 
   );
 }
 
+/** Why a non-appendable array drift is refused where the overlay holds an append annotation (public issue #3245). */
+export function appendPinRefusal(p: { segments: string[]; removed: unknown[] }): string {
+  const removed = `[${p.removed.map((v) => displayValue(p.segments, v)).join(",")}]`;
+  return (
+    `❌ ${formatPath(p.segments)} in settings.json ${p.removed.length > 0 ? `drops ${p.removed.length} element(s)` : "reorders elements"} that the overlay ` +
+    `adds with { "__merge": "append" }. Backporting it would replace that annotation with a fixed array, so refused. Removed: ${removed}. ` +
+    `If settings.json was restored from a backup, restore settings-merge-snapshot.json with it, or move the snapshot aside and rerun. ` +
+    `To drop an element on purpose, edit "values" under ${formatPath(p.segments)} in settings.user.json.`
+  );
+}
+
 function formatPath(segments: string[]): string {
   return `$.${segments.join(".")}`;
 }
@@ -387,6 +398,16 @@ async function run(dryRun: boolean): Promise<number> {
   }
   for (const d of deletions) {
     console.log(`backport DELETE ${formatPath(d.segments)}`);
+  }
+
+  // A whole-array pin over an append annotation would erase the annotation: the overlay stops receiving system additions
+  // and, for permissions.deny, the dropped rules are gone for good. A restored settings.json without its snapshot looks
+  // exactly like that, so refuse, write nothing, and exit non-zero; MergeSettings then refuses to overwrite (#3245).
+  const pinsOverAppend = arrayPlans.filter((p) => !p.appendable && isAppendAnnotation(getAtPath(user, p.segments)));
+  if (pinsOverAppend.length > 0) {
+    for (const p of pinsOverAppend) console.error(appendPinRefusal(p));
+    console.error(`❌ ${USER_PATH} left unchanged.`);
+    return 1;
   }
 
   if (dryRun) {

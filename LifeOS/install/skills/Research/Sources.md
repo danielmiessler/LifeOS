@@ -71,9 +71,7 @@ QUERY
 ```
 
 ```bash
-MODEL=$(bun -e 'import {CROSS_VENDOR} from "'$HOME'/.claude/LIFEOS/TOOLS/models.ts"; console.log(CROSS_VENDOR.codexResearcher)')
-codex exec --sandbox read-only -c 'web_search="live"' -c 'approval_policy="never"' --model "$MODEL" \
-  -c model_reasoning_effort=high --skip-git-repo-check - <<'QUERY'
+bun ~/.claude/LIFEOS/TOOLS/CodexResearch.ts <<'QUERY'
 <query; ask for each finding with its URL>
 QUERY
 ```

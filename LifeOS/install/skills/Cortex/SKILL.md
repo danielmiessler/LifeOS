@@ -2,7 +2,7 @@
 name: Cortex
 metadata:
   short-description: "Search and manage typed Cortex notes and recall prior sessions, conversations, and ISAs."
-version: 2.0.2.11
+version: 2.0.2.12
 evals:
   manual:
     reason: "memory retrieval and archive management must be checked against the requested prior work and the authorized corpus"

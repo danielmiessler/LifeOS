@@ -38,7 +38,9 @@ export function setSinksForTest(next: Partial<Sinks>): () => void {
  *  is then known only to the worker, which writes the refusal row itself (record-worker.ts). */
 export function useWorkerSinks(): boolean {
   try {
-    const worker = new Worker(new URL("./record-worker.ts", import.meta.url).href);
+    // A worker starts from the environment the process launched with, so it is handed the current one: without it, a
+    // TMPDIR or STATVS_DIR set after launch leaves the worker writing one record while this thread reads another.
+    const worker = new Worker(new URL("./record-worker.ts", import.meta.url).href, { env: { ...process.env } as Record<string, string> });
     worker.unref();
     worker.addEventListener("error", (e) => console.error(`[relay-record] worker: ${String((e as ErrorEvent).message ?? e).slice(0, 160)}`));
     sinks = { append: (row) => { worker.postMessage({ kind: "append", row }); return undefined; }, alert: (event) => { worker.postMessage({ kind: "alert", event }); return undefined; } };

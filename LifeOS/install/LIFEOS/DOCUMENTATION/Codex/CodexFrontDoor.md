@@ -1,6 +1,6 @@
 ---
 convention: lifeos-freshness-v1
-version: 1.0.0.16
+version: 1.0.0.17
 ---
 
 # Codex Front Door — the same LifeOS, opened from Codex CLI
@@ -230,4 +230,4 @@ bun LIFEOS/CODEX/Mount.ts --check --only live      # one session in the last 24 
 
 ## Front doors retired
 
-The Pi front door was retired 2026-10-24. Its code, its ISA and `Pi/PiFrontDoor.md` are deleted, and the install's retirement registry (`skills/LifeOS/install/RETIREMENTS.json`) removes the files from existing installs on upgrade. Codex and Claude Code are the two remaining front doors.
+The Pi front door was retired 2026-10-24. On upgrade, `skills/LifeOS/install/RETIREMENTS.json` retires the bridge in the install tree. Its `agentFiles` list also identifies the generated `extensions/lifeos.ts` shim and `APPEND_SYSTEM.md` in the Pi agent home. Only files bearing the original LifeOS generation marker move to dated Trash. Codex and Claude Code are the two remaining front doors.

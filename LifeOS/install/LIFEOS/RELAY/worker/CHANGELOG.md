@@ -1,5 +1,183 @@
 # Changelog
 
+## 0.0.31.4 — 2026-12-13
+<!-- release: 11c00310a089e70d8fa1b30d90e6da4f708568c0 -->
+<!-- isc: ISC-1396 -->
+
+The app opens with "I'm here." instead of "Hey, I'm here.", so {{DA_NAME}} can never be heard saying hey twice.
+
+## 0.0.31.3 — 2026-12-13
+<!-- release: 5209e98e0d682352e15f8553d5ff36bcea8b7ae6 -->
+<!-- isc: ISC-1396, ISC-1395, ISC-1374 -->
+
+The app no longer greets twice: {{DA_NAME}} knows the app already said hello. Greetings get a greeting back with no advice, in loose spoken sentences. Pairing help says approvals are a tap on the card.
+
+## 0.0.31.2 — 2026-12-12
+<!-- release: ece1c549a6feb843442b300b3569c080c77fad53 -->
+<!-- isc: ISC-1374 -->
+
+In the app, {{DA_NAME}} tells you to tap Approve on the card for anything that sends, spends, deletes or publishes.
+
+## 0.0.31.1 — 2026-12-12
+<!-- release: 4a66fd9f1b5e15323b7669cb9f0101b52c83b559 -->
+<!-- isc: ISC-1384 -->
+
+A greeting in the app gets a greeting back, with nothing from his list unless he asks.
+
+## 0.0.31.0 — 2026-12-12
+<!-- release: 148c76515970a9be0c1d3e63d9fa2412e39a3f58 -->
+<!-- isc: ISC-1382, ISC-1383, ISC-1384 -->
+
+The app's {{DA_NAME}} carries on from what was said and done on every door: a live clock each turn, a picture kept current from the Mac, and rules against raising finished things or remarking on the hour.
+
+## 0.0.30.6 — 2026-12-12
+<!-- release: b149c242fcba53a0fed6185216d5109d61fb2de4 -->
+<!-- isc: ISC-583 -->
+
+Stored app answers are bound to the enrollment they were asked under: a phone enrolled later is never shown one, and it is texted instead.
+
+## 0.0.30.5 — 2026-12-12
+<!-- release: aee1bdf24968bbc3de4927dbc3575fe6838c8a4f -->
+<!-- isc: ISC-583 -->
+
+Stored app answers never cross to a newly enrolled phone (they are texted when the phone changes), and each answer is routed by what the conversation that asked could do.
+
+## 0.0.30.4 — 2026-12-12
+<!-- release: bae2bbcd72736ea3c4dd3306227b8ee7223989b6 -->
+<!-- isc: ISC-583 -->
+
+What he asks in the {{DA_NAME}} app is answered in the {{DA_NAME}} app, never by text, for an app build that shows answers itself: each answer is stored when it arrives, shown on the phone's screen whole, read aloud, and removed only when the phone reports it shown. Older app builds are unchanged. This replaces what 0.0.30.1 and 0.0.30.2 said; neither deployed.
+
+## 0.0.30.3 — 2026-12-12
+<!-- release: 6df0250ecdd90097645bf7eb44a500ab04af2456 -->
+<!-- isc: ISC-583 -->
+
+What he asks in the {{DA_NAME}} app is answered in the {{DA_NAME}} app, never by text. Each answer is stored when it arrives and removed only when a conversation reports the phone played it, so an answer that misses one conversation is read at the next. Links are shown on the phone's screen; an address keeps its balanced brackets, and sentence punctuation right after it is treated as prose (the GitHub autolink rule). This entry replaces what 0.0.30.1 and 0.0.30.2 said, which never deployed.
+
+## 0.0.30.2 — 2026-12-12
+<!-- release: e4ab3abd5ca682c0e58a28b794416a9744a790c6 -->
+<!-- isc: ISC-583 -->
+
+App answers are stored until the phone confirms it played them, so none is lost to a restart.
+
+## 0.0.30.1 — 2026-12-12
+<!-- release: 59a92676e9e805d648fda0ef8fda3f5ab01925cb -->
+<!-- isc: ISC-583 -->
+
+Review fixes to the app-answer change: answers stay recoverable until played, and links keep their full address.
+
+## 0.0.30.0 — 2026-12-12
+<!-- release: d0786107666f0f4c2739f5a2dcb753d689180646 -->
+<!-- isc: ISC-583 -->
+
+What he asks in the {{DA_NAME}} app is answered in the {{DA_NAME}} app: answers are no longer texted, links go to the phone's screen, and an answer that missed the conversation is read at the next one.
+
+## 0.0.29.0 — 2026-12-12
+<!-- release: 14937655470920e93a3f9583a76562b3bd043685 -->
+<!-- isc: ISC-1367, ISC-1368, ISC-1372, ISC-1377 -->
+
+The {{DA_NAME}} app's Face ID approval: the phone's pairing carries an approval key, held actions go to the phone as a card, and his signed answer goes back to the Mac to check. The talker no longer passes a spoken yes on as approval.
+
+## 0.0.27.10 — 2026-12-12
+<!-- release: 8ee48c3516ce682868741cca923d670d6e531d76 -->
+<!-- isc: ISC-1366 -->
+
+The server records failure reports from the phone, and log redaction covers grouped curl flags and long quoted passwords.
+
+## 0.0.27.9 — 2026-12-12
+<!-- release: 0523b94336f1b271e08cd147dbb782420638fcaf -->
+
+Log redaction masks curl credentials attached to the flag, with an escaped space, or quoted across a line.
+
+## 0.0.27.8 — 2026-12-12
+<!-- release: 8a392bc740198dd675981ea331616b3f55d76991 -->
+
+Log redaction now masks a curl password written in quotes after a bare user name.
+
+## 0.0.27.7 — 2026-12-12
+<!-- release: f4490363d3a0cb63abd3671b11624572b24f113a -->
+<!-- isc: ISC-1366 -->
+
+The {{DA_NAME}} app's server now hears the phone: audio frames were being dropped at the door. Each dropped frame is now recorded with its reason.
+
+## 0.0.27.6 — 2026-12-11
+<!-- release: 1bd2e02ce8fa15dd928095f9e4064ec401bf60a1 -->
+<!-- isc: ISC-612 -->
+
+The passphrase stays off the record however the transcriber splits its words.
+
+## 0.0.27.5 — 2026-12-11
+<!-- release: 855284769c04d8e2385dc6978a7ab569ba770fa3 -->
+<!-- isc: ISC-477, ISC-603, ISC-610, ISC-612 -->
+
+Missing call secrets start off; the record keeps a line only when the phone played all of it; the passphrase never reaches the record, even in pieces.
+
+## 0.0.27.4 — 2026-12-11
+<!-- release: 03b91214342549043e96321d2abe1c05a17eeaa2 -->
+<!-- isc: ISC-612 -->
+
+The call passphrase never reaches the record or the model, even said again after it cleared.
+
+## 0.0.27.3 — 2026-12-11
+<!-- release: abcf192c8445e397e766ad268123effb8c5b9d5c -->
+<!-- isc: ISC-603, ISC-610 -->
+
+Turning calls on flips the line's switch only after every other call secret is in place.
+
+## 0.0.27.2 — 2026-12-11
+<!-- release: 058b3b5bd21b6c2ba1c555f36bd72ca1dc73d99e -->
+<!-- isc: ISC-603 -->
+
+The call and app records keep words only when the phone reported playing them.
+
+## 0.0.27.1 — 2026-12-11
+<!-- release: 0af3aa00630ddefca76efd2e503c53dd7753a6c8 -->
+<!-- isc: ISC-477, ISC-603, ISC-610, ISC-611, ISC-612 -->
+
+Secret pushes are planned and checked before any write and change live values only after the review passes; Linq setup leaves the phone line alone; the call and app records keep only words he heard.
+
+## 0.0.27.0 — 2026-12-10
+<!-- release: 8a57b6a0a8bd5cbb3371939893efffbee5007ca0 -->
+<!-- isc: ISC-486, ISC-603 -->
+
+Safer deploys and setup for the phone and text line: nothing live changes until every check passes, the text line keeps its number, and the conversation record keeps only words that were really heard.
+
+## 0.0.26.5 — 2026-12-10
+<!-- release: ed0db4c82ced99593c66ebd992f9e766ec36918e -->
+<!-- isc: ISC-609 -->
+
+Phone persona keeps quiet about what it is, matching the fixed hello.
+
+## 0.0.26.4 — 2026-12-10
+<!-- release: 32002e647445f3b72a0ae9562149f3ff2ef160a9 -->
+<!-- isc: ISC-609 -->
+
+The phone persona no longer tells {{DA_NAME}} never to introduce himself, which clashed with the line's own hello; it now says never to explain what he is.
+
+## 0.0.26.3 — 2026-12-10
+<!-- release: b57cf8b29c94bc84b5ae67a7a2b99f9e74750900 -->
+<!-- isc: ISC-609 -->
+
+Calls and the {{DA_NAME}} app now sound like {{DA_NAME}} talking to a friend: a real reaction, his own take and a little humor, and he never introduces himself. The app's picture of who {{DA_NAME}} is now includes how he talks and his personality settings.
+
+## 0.0.26.2 — 2026-12-10
+<!-- release: 6673c02df85b83e69c425aaa0ee3f9f81f309092 -->
+<!-- isc: ISC-486, ISC-487 -->
+
+Deploy-review round three: turning calls back on restores the call passphrase, and stray call requests leave no path in the log.
+
+## 0.0.26.1 — 2026-12-10
+<!-- release: 7613d520b24052f0597dfec01ff3b95823d485ee -->
+<!-- isc: ISC-486, ISC-487 -->
+
+Deploy-review fixes: a missing call token no longer switches the phone line off, Linq setup replaces its webhook before removing the old one, and stray call requests on a texting-only line are capped in the log.
+
+## 0.0.26.0 — 2026-12-10
+<!-- release: 87dceae8ad3c3789795392b27a53802a65432c34 -->
+<!-- isc: ISC-570, ISC-583, ISC-594, ISC-600 -->
+
+The {{DA_NAME}} app's door on the phone line server: an iPhone pairs by a number read to {{DA_NAME}}, then talks to {{DA_NAME}} live in {{DA_NAME}}'s own voice, with the day's picture and real work handed to the Mac. Revoking a phone shuts it out within seconds; every call's record is kept until it is written. Also: shipped source scrubbed of personal content, and vite moved past a known-exploited range.
+
 ## 0.0.23.3 — 2026-12-02
 <!-- release: 5d085008f15319622a4cbdfb8d46550f2cd1fd82 -->
 <!-- isc: ISC-565 -->

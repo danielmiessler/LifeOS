@@ -195,6 +195,28 @@ export function withBackendAvailability(
   return out
 }
 
+/** Why a surface reads off: its switch, a backend this install lacks, or a module that failed when Pulse started. */
+export type ModuleOffReason = "config" | "backend-missing" | "startup-error"
+
+/**
+ * The reason behind every surface that reads off in `resolved` (public issue #3303). `configured` is the map the config
+ * tiers produced before withBackendAvailability(); `startupFailed` names the modules Pulse switched off when their start
+ * threw. A surface the config switched off reads "config" even when its backend is also missing, because turning it on
+ * is the first step either way. A surface that reads on has no entry.
+ */
+export function moduleOffReasons(
+  configured: Record<string, boolean>,
+  resolved: Record<string, boolean>,
+  startupFailed: ReadonlySet<string> = new Set(),
+): Record<string, ModuleOffReason> {
+  const out: Record<string, ModuleOffReason> = {}
+  for (const [key, on] of Object.entries(resolved)) {
+    if (on) continue
+    out[key] = configured[key] === false ? "config" : startupFailed.has(key) ? "startup-error" : "backend-missing"
+  }
+  return out
+}
+
 /**
  * The routes whose first path segment is not the key of the module that owns them: the local-intelligence module answers
  * under `/api/local-intelligence` for the `local` module, and observability.ts serves the Health, Finances, Business and

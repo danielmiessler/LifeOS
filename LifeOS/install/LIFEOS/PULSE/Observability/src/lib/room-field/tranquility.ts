@@ -22,6 +22,7 @@ import { CUE_REACH, CUE_REACH_K, drawEarthCues, earthCues } from "./cues";
 import { atmosphereRing, moonShadow, shadowOnFace, siteSun } from "./light";
 import { skyPoints, skyScale, sunMarker, type SkyBox, type SkyPoint } from "./sky";
 import { orrery, type Orrery } from "./orrery";
+import { coveredTop, drawLitLabel, litFont, litLabelSize, litReach, type LitSpot } from "./lit-label";
 
 export interface EarthData {
   /** coastlines as runs of [lat, lon] */
@@ -61,6 +62,8 @@ interface State {
   label: IsFree | null;
   /** the page's text lines from that same read, which the backdrop is cleared under (open-field.ts knockoutBoxes) */
   text: Box[];
+  /** where Earth's lit share was placed on the last full paint (HALO-51); a tick between redraws it there */
+  lit?: LitSpot | null;
 }
 
 const MASK_W = 1024, MASK_H = 512;
@@ -179,7 +182,11 @@ export function makeTranquility(A: AstroLib, data: EarthData, clock: (d: Date) =
       // the horizon or Earth's phase moving on, so a tick normally repaints Earth's own box and no more.
       const look = style();
       const paintFor = [pal.line, pal.warm, pal.ground, light, Math.round(sunLight * 40), Math.round(copper * 40), Math.round(T.earth.lit * 40), detail, look, Math.floor(date.getTime() / 60_000)].join("|");
-      const box = Math.max(look === "instrument" ? R * 1.2 + 40 : R + 26, R * (1 + CUE_REACH_K) + CUE_REACH);
+      // Earth's lit share, the number at its top (HALO-51): how far Earth's own marks reach there (the pole's tick and
+      // N, or the instrument's bearing ring), and how far the number can sit from the centre
+      const rim = look === "instrument" ? R * 1.07 + 22 : R + 24;
+      ctx.font = litFont(litLabelSize(R), pal.mono);
+      const box = Math.max(look === "instrument" ? R * 1.2 + 40 : R + 26, R * (1 + CUE_REACH_K) + CUE_REACH, litReach(rim, ctx.measureText("100%").width, litLabelSize(R), LABEL_AIR));
       // A large Earth reaches over the ground, so its box cannot be repainted without the ground under it.
       const full = detail || s.paintedFor !== paintFor || cy + box > H - 24;
       // Behind the pages the page is read once per full paint, the whole window, and every mark that could land on it
@@ -416,6 +423,12 @@ export function makeTranquility(A: AstroLib, data: EarthData, clock: (d: Date) =
           ctx.restore();
         }
       }
+      // How much of Earth is lit, as a number at its top (HALO-51), drawn last so the clearing under the page's text
+      // never dims its edge. In the full view the page can still be showing (/background keeps its header and its
+      // note), so the number reads the page there too; once the reveal has faded the page out, everything is open.
+      // The page is searched for its spot on a full paint; a tick redraws it where it was.
+      const pageShows = document.documentElement.dataset.roomReveal !== "on";
+      s.lit = drawLitLabel({ ctx, lit: T.earth.lit, cx, cy, R, rim, w, top: coveredTop(document), bottom: H - 8, open: detail ? (pageShows ? readField(0).label : () => true) : openSky, air: LABEL_AIR, ink: pal.line, ground: pal.ground, k: pal.k, mono: pal.mono }, full ? undefined : s.lit);
     },
   };
 }

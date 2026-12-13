@@ -7,7 +7,7 @@ evals:
 metadata:
   short-description: "Drive real-browser and macOS UI through DOM/AX handles; verify deploys, debug pages, inspect traffic, and complete logins. Pixel-only work: ComputerUse."
 description: Real Chrome plus macOS Computer Use from inside the browser, real sessions; mandatory for visual deploy verification. USE WHEN verify deploy, confirm UI, screenshot verification, debug web, visual check, animation bug, console errors, JS errors, network traffic, HAR export, blank-page debug, what is happening on the page, authenticated page, reproduce bug, drive native app. NOT FOR pixel-only GUI work (ComputerUse), crawling (Research fetch ladder), scraping (Research through treg).
-version: 4.0.5.17
+version: 4.0.6.1
 ---
 
 # Interceptor

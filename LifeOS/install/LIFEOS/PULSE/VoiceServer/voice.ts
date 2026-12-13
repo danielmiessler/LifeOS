@@ -22,6 +22,7 @@
  * parent pulse.ts to call on matching routes.
  */
 
+import "../../TOOLS/LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { spawn } from "child_process"
 import { dirname, join } from "path"
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs"
@@ -35,6 +36,7 @@ import { claudeDirFor, lifeosDirFor } from "../../TOOLS/Paths"
 import { loadLifeosConfig } from "../../TOOLS/LifeosConfig"
 import { record as recordInterruption } from "../../TOOLS/Interruptions"
 import { stripVoiceTags } from "../../TOOLS/VoiceTags"
+import { isMuted as voiceMuted } from "../../TOOLS/VoiceMode"
 import { phoneCallActive, phoneCallFlagPath } from "../../RELAY/bridge/call-active"
 import { elevenSpeak, type ElevenVoiceSettings } from "../../TOOLS/ElevenTTS"
 import { CROSS_VENDOR } from "../../TOOLS/models"
@@ -105,14 +107,8 @@ const CORS_HEADERS = {
 
 const MUTE_STATE_PATH = join(lifeosDirFor(process.env, HOME), "MEMORY", "STATE", "voice-mute.json")
 
-function isMuted(): boolean {
-  try {
-    if (!existsSync(MUTE_STATE_PATH)) return false
-    return JSON.parse(readFileSync(MUTE_STATE_PATH, "utf-8")).muted === true
-  } catch {
-    return false
-  }
-}
+/** Read through VoiceMode.ts, the reader the statusline's speech chip uses. */
+const isMuted = (): boolean => voiceMuted(MUTE_STATE_PATH)
 
 function setMuted(muted: boolean, source: string): void {
   // A non-boolean here would fail open — voice keeps playing during a recording.
@@ -662,6 +658,9 @@ async function playAudio(audioBuffer: ArrayBuffer | Uint8Array, volume: number =
 // Warn about a missing notify-send ONCE per process: /notify fires hundreds of
 // times a day and a per-call warning is journal spam (public issue #2024).
 let warnedNoNotifySend = false
+// A notify-send that is present but fails (no notification service on a headless host) is logged once per process too,
+// not on every /notify (public PR #3158, @photomohsen).
+let warnedNotifySendFailed = false
 
 async function showDesktopNotification(title: string, message: string): Promise<void> {
   if (!voiceConfig.desktopNotifications) return
@@ -684,7 +683,10 @@ async function showDesktopNotification(title: string, message: string): Promise<
         proc.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`notify-send exited ${code}`))))
       })
     } catch (error) {
-      log("error", "Voice: notification display error", { error: String(error) })
+      if (!warnedNotifySendFailed) {
+        warnedNotifySendFailed = true
+        log("error", "Voice: notification display error (further notify-send failures in this process are not logged)", { error: String(error) })
+      }
     }
     return
   }

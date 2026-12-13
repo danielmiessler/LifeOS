@@ -40,6 +40,8 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync
 import { createHash } from "node:crypto";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { invariant } from "../TOOLS/Invariant";
+import { foldAccents } from "../TOOLS/lib/FoldText";
+import { uniKey } from "../TOOLS/lib/UnicodeKey"; // public discussion #3107
 import { CORE_SOURCES, sourcePath } from "../TOOLS/SystemContext";
 import { v4Dir } from "./Exchanges";
 
@@ -83,8 +85,7 @@ export const normalizeRuleText = (s: string): string => s.replace(/\s+/g, " ").t
 export const ruleHash = (text: string): string => sha(normalizeRuleText(text)).slice(0, 16);
 
 export function slug(heading: string | undefined): string {
-  const s = (heading ?? "").toLowerCase().replace(/`/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-  return (s.slice(0, 32).replace(/-+$/, "") || "top");
+  return uniKey((heading ?? "").replace(/`/g, ""), { max: 32, fallback: "top" }); // a non-Latin heading keeps its own id (public discussion #3107)
 }
 
 const baseId = (source: RuleSource, path: readonly string[], text: string): string =>
@@ -195,7 +196,7 @@ const STOP = new Set(("the and for that this with you your are was were but not 
 /** Lowercase word tokens, stopwords out, each cut to its first five letters (a crude stem that joins verify/verification, deploy/deployment). Pure. */
 export function tokens(text: string): string[] {
   const out: string[] = [];
-  for (const w of text.toLowerCase().match(/[a-z][a-z0-9']+/g) ?? []) {
+  for (const w of foldAccents(text).match(/\p{L}[\p{L}\p{N}']+/gu) ?? []) {
     if (w.length < 3 || STOP.has(w)) continue;
     const t = w.replace(/'s$/, "").slice(0, 5);
     if (!STOP.has(t)) out.push(t);

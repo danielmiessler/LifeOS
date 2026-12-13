@@ -16,15 +16,23 @@ export function cfCacheDir(pkg: string, root = DEFAULT_ROOT): string {
 }
 
 /**
+ * The argv that runs an installed cf bin. The bin starts with `#!/usr/bin/env node`, so on a host with no
+ * Node (a Bun-only Linux install) it is handed to Bun, which runs it unchanged (public issue #3068, @MaswekGit).
+ */
+export function cfArgv(bin: string, nodeOnPath: boolean): string[] {
+  return nodeOnPath ? [bin] : [process.execPath, bin];
+}
+
+/**
  * The argv prefix that runs the pinned cf: its installed bin, by full path (launchd has no
  * ~/.bun/bin on PATH). A missing version is installed into a private temp dir and renamed into
  * place in one step, so a concurrent caller never sees a half-installed copy; the loser of an
  * install race keeps the winner's copy.
  */
-export function cfCommand(pkg: string, root = DEFAULT_ROOT): string[] {
+export function cfCommand(pkg: string, root = DEFAULT_ROOT, nodeOnPath: boolean = Bun.which("node") !== null): string[] {
   const dir = cfCacheDir(pkg, root);
   const bin = join(dir, "node_modules", ".bin", "cf");
-  if (existsSync(bin)) return [bin];
+  if (existsSync(bin)) return cfArgv(bin, nodeOnPath);
   mkdirSync(dirname(dir), { recursive: true });
   const tmp = mkdtempSync(`${dir}.tmp-`);
   try {
@@ -42,5 +50,5 @@ export function cfCommand(pkg: string, root = DEFAULT_ROOT): string[] {
     rmSync(tmp, { recursive: true, force: true });
   }
   invariant(existsSync(bin), `cf bin missing after install: ${bin}`);
-  return [bin];
+  return cfArgv(bin, nodeOnPath);
 }

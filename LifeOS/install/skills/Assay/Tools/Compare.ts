@@ -23,12 +23,12 @@
 
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { homedir } from 'node:os';
 import { parseArgs } from 'node:util';
 import { runSuite, type EvalSuiteV2 } from './EvalRunner.ts';
 import { pairedDiff, pairedPowerN } from './Stats.ts';
+import { getClaudeDir } from '../../../LIFEOS/TOOLS/Paths';
 
-const RESULTS_DIR = join(homedir(), '.claude', 'LIFEOS', 'MEMORY', 'STATE', 'Evals-Results');
+const RESULTS_DIR = join(getClaudeDir(), 'LIFEOS', 'MEMORY', 'STATE', 'Evals-Results');
 
 interface ArmSpec {
   system_prompt?: string;

@@ -15,7 +15,7 @@
  * Deleted in p3, with Emit.ts and Schema.ts.
  * @version 1.0.0.0
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { invariant } from "../../TOOLS/Invariant";
@@ -28,6 +28,25 @@ export function legacyStateDir(): string {
 }
 export const outboxPath = () => join(legacyStateDir(), "outbox.jsonl");
 export const digestPath = () => join(legacyStateDir(), "digest.jsonl");
+export const editorPath = () => join(legacyStateDir(), "editor.jsonl");
+
+/** The dated files Vigil's daily rotation moves outbox, digest and editor rows into (VIGIL/Tick.ts moveToArchive). */
+const ARCHIVED = /^(outbox|digest|editor)-\d{4}-\d{2}-\d{2}\.jsonl$/;
+
+/**
+ * Every archived copy of the legacy ledgers, by kind, oldest date first. A redaction scrubs these as well as the live
+ * files (Replay ISC-559): a row older than 14 days lives only here, and a scrub of the live files alone would leave it.
+ */
+export function archivedPaths(): { events: string[]; editor: string[] } {
+  const dir = join(legacyStateDir(), "archive");
+  const out = { events: [] as string[], editor: [] as string[] };
+  if (!existsSync(dir)) return out;
+  for (const name of readdirSync(dir).sort()) {
+    const m = ARCHIVED.exec(name);
+    if (m) (m[1] === "editor" ? out.editor : out.events).push(join(dir, name));
+  }
+  return out;
+}
 
 function appendLine(path: string, value: unknown): void {
   const body = JSON.stringify(value);

@@ -19,12 +19,11 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { assayUserDir } from '../../../LIFEOS/TOOLS/Paths.ts';
-import { homedir } from 'node:os';
+import { assayUserDir, getClaudeDir } from '../../../LIFEOS/TOOLS/Paths.ts';
 import { parseArgs } from 'node:util';
 import { parse as parseYaml, stringify as stringifyYaml } from 'yaml';
 
-const DRAFTS = join(assayUserDir(join(homedir(), '.claude', 'LIFEOS')), 'Suites', '_drafts');
+const DRAFTS = join(assayUserDir(join(getClaudeDir(), 'LIFEOS')), 'Suites', '_drafts');
 
 if (import.meta.main) {
   const { values } = parseArgs({

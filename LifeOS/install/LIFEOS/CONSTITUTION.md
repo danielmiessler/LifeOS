@@ -1,6 +1,6 @@
 ---
 convention: lifeos-freshness-v1
-version: 5.0.0.9
+version: 5.0.0.10
 ---
 
 # The LifeOS Constitution
@@ -317,7 +317,7 @@ This rule applies to every file under `~/.claude` regardless of subdirectory, ev
 
 ## Personal Use Boundary
 
-**This DA instance is configured for the principal's individual use only.** One beneficiary per subscription — the test: am I the only human whose work these agents are running? Channels serving other humans route API-key billing per `PREFERENCES.md`. `/USER` + Pulse are dual-use by design: template (clean) content for the shadow release vs the principal's ACTUAL data — never blur that separation.
+**This DA instance is configured for the principal's individual use only.** One beneficiary per subscription — the test: am I the only human whose work these agents are running? Channels serving other humans run on API-key billing, never on this subscription. `/USER` + Pulse are dual-use by design: template (clean) content for the shadow release vs the principal's ACTUAL data — never blur that separation.
 
 ## Context Hierarchy
 

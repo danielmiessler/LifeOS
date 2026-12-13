@@ -21,6 +21,9 @@ export function liveProbeTimeoutDetail(bin: string, args: string[], timeoutMs: n
 /** winget package ids for the tools Doctor probes. */
 export const WINGET_IDS: Readonly<Record<string, string>> = {
   rg: "BurntSushi.ripgrep.MSVC",
+  fd: "sharkdp.fd",
+  bat: "sharkdp.bat",
+  eza: "eza-community.eza",
   magick: "ImageMagick.ImageMagick",
   gh: "GitHub.cli",
   ffmpeg: "Gyan.FFmpeg",

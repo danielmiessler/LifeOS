@@ -274,7 +274,7 @@ export function compositionProblem(sha256: string, composition: string, o: { loo
 }
 
 /** The env vars that redirect a store a release gate reads: the receipt store, the eval memo, the Replay record. */
-export const GATE_ENV_OVERRIDES = ["LIFEOS_PROOF_RECEIPTS", "LIFEOS_VIDEO_EVAL_MEMO", "STATVS_DIR"] as const;
+export const GATE_ENV_OVERRIDES = ["LIFEOS_PROOF_RECEIPTS", "LIFEOS_VIDEO_EVAL_MEMO", "STATVS_DIR", "LIFEOS_VIDEO_TYPES"] as const;
 
 /** Outside tests (NODE_ENV=test), why a release gate refuses to run in this environment, or null. */
 export function gateEnvProblem(env: NodeJS.ProcessEnv = process.env): string | null {

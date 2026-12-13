@@ -1,6 +1,6 @@
 # Writing
 
-**Contents:** What it does · Fill in · Accounts and secrets · Prove it works
+**Contents:** What it does · Fill in · Accounts and secrets · Language · Prove it works
 
 Status: `bun ~/.claude/skills/Writing/Tools/WritingConfig.ts status` · optional
 
@@ -177,6 +177,10 @@ The style guide the rewrite and voice intents follow is `LIFEOS/USER/PRINCIPAL/W
 | Pangram (AI-detection scores; only the ScoreAI intent uses it) | `PANGRAM_API_KEY` | Create an account at pangram.com and copy an API key from its dashboard. Calls are billed per word. |
 
 The voice judge grades through the Assay skill's judge and needs no key of its own.
+
+## Language
+
+`VoiceMetrics.ts` measures English only. Words are counted in any script, so word, sentence and paragraph counts are right in every language, but the word lists behind the person, hedge, intensifier, conjunction, clause and banned-construction counts are English, and there is no setting that picks another language. A corpus written in another language gets bands that do not describe the writer, so build a voice model from English prose (public issue #3085, @drpaulobernardy).
 
 ## Prove it works
 

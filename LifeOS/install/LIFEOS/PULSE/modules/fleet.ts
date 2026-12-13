@@ -8,11 +8,16 @@
  * Skiffs are listed live with Fleet's own skiffList (over Fleet's SSH transport) at most every 30 s; runs are folded
  * from Replay in a child process (scan is synchronous and the record is large), incrementally after the first read,
  * so the Pulse event loop never waits on either. The payload never carries an SSH host or an address.
+ *
+ * `placed` is the runs Fleet placed on a machine and still has out (Fleet ISA ISC-1555), read with the status line's own
+ * reader (FLEET/lib/use.ts allUse): worker agent runs, heavy commands, skiffs, batch job heads and browser checks, which
+ * the process scan of a machine misses. It carries host, kind, label and start only: never a session id, pid or run id.
  */
 import { join } from "node:path";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { callerRefusedResponse, moduleCallerRefusal } from "../lib/module-caller.ts";
-import { loadRoster, loadState } from "../../FLEET/lib/roster";
+import { lifeosDir, loadRoster, loadState } from "../../FLEET/lib/roster";
+import { allUse, type Alive, type UseKind } from "../../FLEET/lib/use";
 import { BASE, launchedAt } from "../../FLEET/lib/skiff";
 import { activityRead, type Activity, type Mode, type WorkKind } from "../../FLEET/lib/activity";
 import { invariant } from "../../TOOLS/Invariant";
@@ -50,6 +55,10 @@ export interface TrailPoint { t: number; ship: number; skiff: number; other: num
 export interface ShipJob { machine: string; kind: WorkKind; label: string; family?: string; startedAt: string; lastSeen: string; /** Seen in the ship's latest read: the one fact every view uses to say a job is running (ISC-739). */ live: boolean; /** Ran on the GPU (Fleet ISC-94). */ gpu?: true }
 export interface RunView { at: string; machine: string; skiff: string; exit: number; seconds: number; label?: string | null }
 export interface LaunchView { at: string; machine: string; skiff: string; label: string | null }
+/** A run Fleet placed on a machine and still has out (ISC-1555): the status line's own words, no session, pid or run id. */
+export interface PlacedView { host: string; kind: UseKind; label: string; startedAt: string }
+/** The most runs one machine lists, the same cap the status line draws. */
+export const PLACED_MAX = 12;
 /** A skiff out right now: launched, not yet struck (ISC-701). */
 export interface ActiveView { machine: string; skiff: string; label: string | null; startedAt: string; status: string }
 
@@ -240,9 +249,17 @@ export function thinTrail(t: Record<string, TrailPoint[]>): Record<string, Trail
   return out;
 }
 
+/**
+ * Every live run Fleet has out from this Mac, oldest first (ISC-1555): the status line's one source, read only and
+ * lock-free. A root with no use folder is an empty list, never an error.
+ */
+export function placedRuns(root: string, nowMs = Date.now(), alive?: Alive): PlacedView[] {
+  return allUse({ root, nowMs, ...(alive ? { alive } : {}) }).map((r) => ({ host: r.host, kind: r.kind, label: r.label, startedAt: r.at }));
+}
+
 const lastGoodSkiff = new Map<string, { ready: boolean; reason: string | null; lima: string | null }>();
 
-export function buildStatus(state: FleetState | null, roster: { machines: { name: string; os: string; self?: true; prefer?: "prefer" | "less" | "manual" }[] }, live: { skiffs: typeof skiffs; runs: RunView[]; launches?: LaunchView[]; work?: Record<string, WorkView>; trail?: Record<string, TrailPoint[]>; shipJobs?: ShipJob[] }, nowMs = Date.now()) {
+export function buildStatus(state: FleetState | null, roster: { machines: { name: string; os: string; self?: true; prefer?: "prefer" | "less" | "manual" }[] }, live: { skiffs: typeof skiffs; runs: RunView[]; launches?: LaunchView[]; work?: Record<string, WorkView>; trail?: Record<string, TrailPoint[]>; shipJobs?: ShipJob[]; placed?: PlacedView[] }, nowMs = Date.now()) {
   const by = new Map((state?.machines ?? []).map((m) => [m.name, m]));
   const machines = roster.machines.map((m) => machineView(m.name, m.os, !!m.self, by.get(m.name), m.prefer));
   // The last good skiff readiness per ship, so one timed-out check does not turn a skiff-ready ship into "can't launch
@@ -259,6 +276,14 @@ export function buildStatus(state: FleetState | null, roster: { machines: { name
     }
   }
   const up = machines.filter((m) => m.reachable);
+  // Placed runs, per machine on the roster and capped as the status line caps them, so the page and the line list the same runs.
+  const perHost = new Map<string, number>();
+  const placed = (live.placed ?? []).filter((p) => {
+    if (!machines.some((m) => m.name === p.host)) return false;
+    const n = (perHost.get(p.host) ?? 0) + 1;
+    perHost.set(p.host, n);
+    return n <= PLACED_MAX;
+  }).map((p) => ({ host: p.host, kind: p.kind, label: p.label, startedAt: p.startedAt }));
   const active = activeSkiffs(live, nowMs);
   const day = live.runs.filter((r) => nowMs - Date.parse(r.at) < 86400_000);
   // A short-lived skiff can start between activity reads. Its active run record can still lift the ship's mode.
@@ -283,7 +308,7 @@ export function buildStatus(state: FleetState | null, roster: { machines: { name
   for (const k of Object.keys(cpu) as (keyof typeof cpu)[]) cpu[k] = Math.round(cpu[k] * 10) / 10;
   return {
     generatedAt: new Date(nowMs).toISOString(), checkedAt: state?.at ?? null, stale: isStale(state, nowMs),
-    machines, skiffs: live.skiffs, runs: live.runs, active,
+    machines, skiffs: live.skiffs, runs: live.runs, active, placed,
     work: w, trail: thinTrail(live.trail ?? {}), shipJobs: (live.shipJobs ?? []).filter((j) => nowMs - Date.parse(j.lastSeen) < JOBS_MS),
     cpu, modes,
     counts: {
@@ -301,7 +326,7 @@ async function status() {
   void refreshSkiffs(); void refreshRuns();
   const roster = loadRoster();
   const unset = roster.machines.length === 0 ? { configured: false, reason: "No machines are listed in the fleet roster yet. Add the machines you want watched and they appear here." } : {};
-  return { ...unset, ...buildStatus(loadState(), roster, { skiffs, runs, launches, work, trail, shipJobs: [...shipJobs.values()] }), loading: { skiffs: skiffsAt === 0, runs: runsAt === 0 }, ...(runsError ? { errors: { runs: runsError } } : {}) };
+  return { ...unset, ...buildStatus(loadState(), roster, { skiffs, runs, launches, work, trail, shipJobs: [...shipJobs.values()], placed: placedRuns(lifeosDir()) }), loading: { skiffs: skiffsAt === 0, runs: runsAt === 0 }, ...(runsError ? { errors: { runs: runsError } } : {}) };
 }
 
 /** What the sampler holds now: for tests and the status read. */

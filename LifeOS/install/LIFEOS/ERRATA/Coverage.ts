@@ -125,7 +125,7 @@ export function candidatesFor(f: Failure, r: RuleRetriever, k = RULES_PER_FAILUR
 export function ruleExcerpt(text: string, query: Map<string, number>, max: number): string {
   const t = normalizeRuleText(text);
   if (t.length <= max) return t;
-  const sentences = t.split(/(?<=[.;:!?])\s+(?=[A-Z0-9*`"(\[-])/);
+  const sentences = t.split(/(?<=[.;:!?])\s+(?=[\p{Lu}\p{Lo}0-9*`"(\[-])/u);
   const score = (s: string): number => tokens(s).reduce((acc, w) => acc + (query.get(w) ?? 0), 0);
   const order = sentences.map((s, i) => ({ s, i, sc: i === 0 ? Infinity : score(s) })).sort((a, b) => b.sc - a.sc || a.i - b.i);
   const keep = new Set<number>();

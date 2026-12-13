@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // ported from public PR #1754, @elhoim
 /**
- * @version 1.0.1.7
+ * @version 1.0.1.8
  * Apple Health import — turns the Health app's "Export All Health Data" backup
  * into a markdown summary the Pulse HEALTH tab reads.
  *
@@ -173,7 +173,12 @@ const SPEC_BY_KEY = new Map(METRICS.map((m) => [m.key, m]));
  */
 const UNIT_ALIASES: Record<string, string> = {
   "count/min": "bpm", "Cal": "kcal", "min": "min", "ms": "ms", "%": "%",
+  // Health writes VO2 max as mL/min·kg (middle dot); the spec reads mL/kg/min. Same quantity (public issue #3234).
+  "mL/min·kg": "mL/kg/min",
 };
+
+/** Respiratory rate arrives as `count/min`, which the global alias reads as bpm; it is the same per-minute tally as the spec's `breaths/min`. */
+const PER_MINUTE_COUNT_UNITS = new Set(["breaths/min"]);
 
 /**
  * Units that are a bare tally of things. Health writes `unit="count"` for all
@@ -203,6 +208,7 @@ function scale(spec: MetricSpec, value: number, rawUnit: string): number | null 
   if (spec.unit === "%") return value * 100;
   if (!rawUnit) return value;
   if ((rawUnit === "count" || rawUnit === "count/day") && TALLY_UNITS.has(spec.unit)) return value;
+  if (rawUnit === "count/min" && PER_MINUTE_COUNT_UNITS.has(spec.unit)) return value;
   const unit = UNIT_ALIASES[rawUnit] ?? rawUnit;
   if (unit === spec.unit) return value;
   const factor = CONVERSIONS[rawUnit]?.[spec.unit];

@@ -3,6 +3,7 @@
  * Manually run a specific Pulse job by name.
  * Usage: bun run run-job.ts <job-name>
  */
+import "../TOOLS/LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { join } from "path"
 import { readFileSync } from "fs"
 import { getEnvPath, getLifeosDir } from "../TOOLS/Paths"

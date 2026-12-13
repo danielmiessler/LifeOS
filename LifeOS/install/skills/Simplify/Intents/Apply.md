@@ -15,6 +15,7 @@ The approved simplifications landed in the target, with before-and-after parity 
 
 - Only changes the principal approved are in the diff, and each one maps to a numbered row in the proposal.
 - Every baseline check from the survey passes after the change with at least the same pass count, and every parity probe named in the proposal ran and passed. The report shows the before and after numbers side by side.
+- Every interface snapshot from the survey is taken again into `simplify/interfaces-after/` and matches the original byte for byte (`diff -r interfaces interfaces-after`). A difference lands only when its proposal row approved that exact change, and the report shows it; any other difference reverts its group.
 - After any delete, merge or inline, a fresh reference search for each removed name finds no remaining caller. Inside `~/.claude`, `ReferenceCheck.ts` reports no new missing reference.
 - Each approved group is its own commit, staged by explicit path, with a message naming the proposal rows it lands. When the diff came from a delegate, the commit carries that delegate's co-author trailer.
 - The report states the measured reduction (bytes, lines, files or symbols removed) next to the estimate in the proposal.

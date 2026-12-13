@@ -5,7 +5,7 @@
  *
  *   bun Probe.ts <scenario>
  *   scenarios: principal-write |
- *              confirm | approve | sensitive | egress | url | stripe | stripe-history | attachment | interim | progress | stop |
+ *              confirm | approve | sensitive | egress | url | stripe | stripe-history | attachment | interim | progress | status | stop |
  *              injected-mail | cleanup
  *
  * Uses a synthetic sender id so the principal's live session and lock state
@@ -230,12 +230,55 @@ switch (scenario) {
   case "progress": {
     // F8 ISC-79: the stream-json run surfaces live tool events and still returns the final answer.
     reset();
-    const { describeActivity } = await import("./progress.ts");
-    const seen: string[] = [];
-    const r = await askDA(SENDER, "Read ~/.claude/LIFEOS/CONSTITUTION.md, then tell me in one sentence what the file is for.", cfg, { onEvent: (e) => { const a = describeActivity(e); if (a) seen.push(a); } });
+    // F8 ISC-1387: the same run's steps and notes go to the real status writer, and its line passes the code check.
+    const { cleanStatus, describeActivity, statusProblem, stepDetail } = await import("./progress.ts");
+    const { statusWriter } = await import("./status-line.ts");
+    const seen: string[] = [], tools = new Set<string>();
+    const trail: Array<{ kind: "note" | "step"; text: string }> = [];
+    const request = "Read ~/.claude/LIFEOS/CONSTITUTION.md, then tell me in one sentence what the file is for.";
+    let midRun: Promise<string | undefined> | undefined;
+    const r = await askDA(SENDER, request, cfg, { onEvent: (e) => {
+      const a = describeActivity(e); if (a) seen.push(a);
+      if (e.kind === "tool") { tools.add(e.name); const d = stepDetail(e); if (d) trail.push({ kind: "step", text: d }); }
+      else if (e.kind === "note") trail.push({ kind: "note", text: e.text.slice(0, 320) });
+      // The line is asked for while the run is still going, from the trail as it stands after its first step.
+      if (e.kind === "tool" && !midRun) midRun = statusWriter()({ request, added: [], elapsedMs: 120_000, n: 0, trail: [...trail], fresh: trail.length, earlier: [] }, new AbortController().signal).catch((err) => `✗ ${String(err).slice(0, 160)}`);
+    } });
     console.log("reply:", r.text.slice(0, 200), "| ms:", r.ms, "| tools:", r.toolCalls, "| activity:", seen.join(" · "));
     if (r.parseError || !r.text.trim()) fail("stream-json run returned no answer");
     if (!seen.length) fail("no live tool activity was surfaced");
+    console.log("trail:", trail.map((t) => `${t.kind}: ${t.text.slice(0, 80)}`).join(" | "));
+    const line = cleanStatus((await midRun) ?? "");
+    const problem = statusProblem(line, { tools });
+    console.log("status line:", line, problem ? `| refused: ${problem}` : "| passes the code check");
+    if (problem) fail("the real writer's line for the real run did not pass the code check");
+    break;
+  }
+  case "status": {
+    // F8 ISC-1392: the real status writer over synthesized long turns. Every round must come back as a line the code
+    // check passes, and the lines for one turn must differ. Sends nothing. `status medium` runs the writer one level up.
+    const { statusWriter } = await import("./status-line.ts");
+    const { cleanStatus, statusProblem } = await import("./progress.ts");
+    const { STATUS_SCENARIOS } = await import("./status-scenarios.ts");
+    const write = statusWriter(process.argv[3] === "medium" ? { level: "medium" } : {});
+    const runs = await Promise.all(STATUS_SCENARIOS.map(async (sc) => {
+      const earlier: string[] = [], out: string[] = [];
+      let bad = 0;
+      for (const [n, round] of sc.rounds.entries()) { // serial: each round reads the lines the rounds before it sent
+        const started = Date.now();
+        let line = "", problem: string | null = "writer_failed";
+        try {
+          line = cleanStatus(await write({ request: sc.request, added: [], elapsedMs: round.min * 60_000, n, trail: round.trail, fresh: round.trail.length - (n > 0 ? sc.rounds[n - 1]!.trail.length : 0), earlier: [...earlier] }, new AbortController().signal) ?? "");
+          problem = statusProblem(line, { earlier, tools: sc.tools }) ?? (sc.never?.test(line) ? "not_his_yet" : null);
+        } catch (e) { line = String(e).slice(0, 160); }
+        out.push(`${problem ? "✗" : "✓"} [${sc.name} #${n + 1}, ${Date.now() - started} ms${problem ? `, ${problem}` : ""}] ${line}`);
+        if (problem) bad++; else earlier.push(line);
+      }
+      return { out, bad };
+    }));
+    for (const r of runs) for (const l of r.out) console.log(l);
+    const bad = runs.reduce((n, r) => n + r.bad, 0);
+    if (bad) fail(`${bad} status line(s) did not pass the code check`);
     break;
   }
   case "stop": {

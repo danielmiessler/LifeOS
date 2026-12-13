@@ -70,7 +70,7 @@ cd ~/.claude/LIFEOS/RELAY/worker && bun install
 bun deploy.ts first
 ```
 
-`first` runs once, for a Worker that does not exist yet: every Worker secret starts as a random value nobody holds, so the Worker answers nothing until step 4 pushes the real ones. It refuses to run once `tex-worker.json` names a Worker. Later deploys are `bun deploy.ts deploy`. Without `TWILIO_AUTH_TOKEN` in `.env` the phone line is off and the Worker answers no call address; texting needs no call secret.
+`first` runs once, for a Worker that does not exist yet: every Worker secret starts as a random value nobody holds, so the Worker answers nothing until step 4 pushes the real ones. It refuses to run once `tex-worker.json` names a Worker. Later deploys are `bun deploy.ts deploy`. Without `TWILIO_AUTH_TOKEN` in `.env` the phone line is off and the Worker answers no call address; texting needs no call secret. A texting-only Worker deploys with `bun deploy.ts deploy --calls-off`, so a missing token can never switch a live phone line off by accident.
 
 Put the `workers.dev` address the deploy prints into `tex-worker.json` in this folder:
 
@@ -84,7 +84,7 @@ Put the `workers.dev` address the deploy prints into `tex-worker.json` in this f
 bun ~/.claude/LIFEOS/RELAY/worker/LinqSetup.ts
 ```
 
-It finds your Linq line, subscribes the Worker to its webhooks, stores `LINQ_WEBHOOK_SECRET`, pushes the Worker's real secrets, and writes `linq.inboxUrl` and `linq.line` into `bridge-config.json`.
+It finds your Linq line, subscribes the Worker to its webhooks, stores `LINQ_WEBHOOK_SECRET`, pushes the Worker's real secrets, and writes `linq.inboxUrl` and `linq.line` into `bridge-config.json`. With several lines on the account it keeps the line the bridge config already names, or asks for one with `--line=<number>`; it never guesses. It creates the new subscription before removing the old one, and only that line's.
 
 ### 5. Set the countersign
 

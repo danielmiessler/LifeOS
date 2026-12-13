@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.3.1.1
+ * @version 1.3.1.2
  * Upgrades.ts — the Upgrades store: every system-improvement candidate as one
  * typed record with a lifecycle, regardless of where it came from.
  *
@@ -61,6 +61,7 @@ import { join, resolve } from "path";
 import { createHash, randomUUID } from "crypto";
 import { invariant, InvariantViolation } from "./Invariant";
 import { confinedPath } from "./lib/Boundary";
+import { scriptSuffix } from "./lib/UnicodeKey"; // public discussion #3107
 import { getClaudeDir, getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { proportionVerdict } from "../ASSAY/Impact";
 import { lifeosUserDir } from "./LifeosConfig";
@@ -90,10 +91,10 @@ function storeRoot(): string {
 const SLUG_MAX = 150;
 
 export type UpgradeStatus = "recommended" | "accepted" | "applied" | "verified" | "rejected" | "expired";
-export type UpgradeSource = "directive" | "correction" | "upgrade-skill" | "algo-run" | "autonomous" | "manual" | "coach" | "errata" | "assay-miss" | "hillclimb" | "review" | "evidence" | "analysis" | "loop" | "distill";
+export type UpgradeSource = "directive" | "correction" | "upgrade-skill" | "algo-run" | "autonomous" | "manual" | "coach" | "errata" | "assay-miss" | "hillclimb" | "review" | "evidence" | "analysis" | "loop" | "distill" | "integrity";
 
 /** Runtime allow-lists: the TypeScript unions vanish at the CLI boundary, so the values are enforced here. */
-export const UPGRADE_SOURCES: readonly UpgradeSource[] = ["directive", "correction", "upgrade-skill", "algo-run", "autonomous", "manual", "coach", "errata", "assay-miss", "hillclimb", "review", "evidence", "analysis", "loop", "distill"];
+export const UPGRADE_SOURCES: readonly UpgradeSource[] = ["directive", "correction", "upgrade-skill", "algo-run", "autonomous", "manual", "coach", "errata", "assay-miss", "hillclimb", "review", "evidence", "analysis", "loop", "distill", "integrity"];
 export const UPGRADE_STATUSES: readonly UpgradeStatus[] = ["recommended", "accepted", "applied", "verified", "rejected", "expired"];
 
 /** An id becomes a filename: one safe path segment, no separators, no dot-dot, bounded. */
@@ -385,7 +386,7 @@ function saveState(st: StoreState): void {
 }
 
 export function claimHash(claim: string): string {
-  const norm = claim.toLowerCase().replace(/[^a-z0-9 ]/g, "").replace(/\s+/g, " ").trim();
+  const norm = claim.normalize("NFC").toLowerCase().replace(/[^\p{L}\p{N} ]/gu, "").replace(/\s+/g, " ").trim(); // letters of any script count (public discussion #3107)
   return createHash("sha256").update(norm).digest("hex").slice(0, 16);
 }
 
@@ -395,7 +396,8 @@ function slugify(text: string): string {
   // A digest in the claim (a false-pass output id) keeps its first 8 characters: a 40+ hex run in an id reads as a
   // credential to the record, which then refuses every commit row naming the file (2026-12-01).
   const slug = text.toLowerCase().replace(/[a-f0-9]{16,}/g, (h) => h.slice(0, 8)).replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").split("-").slice(0, 8).join("-");
-  return slug.slice(0, SLUG_MAX).replace(/-+$/, "") || "upgrade";
+  const suffix = scriptSuffix(text); // a non-Latin proposal keeps its own name, not "upgrade" (public discussion #3107)
+  return `${slug.slice(0, SLUG_MAX - suffix.length).replace(/-+$/, "") || "upgrade"}${suffix}`;
 }
 
 function esc(s: string): string {
@@ -1654,7 +1656,7 @@ if (import.meta.main) {
       else {
         console.log(`budgets: ${rep.config}${rep.path ? ` (${rep.path})` : ""}${rep.why ? `: ${rep.why}` : ""}${rep.total_budget !== null ? `; one budget of ${rep.total_budget} across generators` : ""}`);
         for (const r of rep.rows) {
-          const label = r.budget !== null ? `budget ${r.budget}${r.over ? "  FULL" : ""}` : UNBUDGETED_SOURCES.includes(r.source as UpgradeSource) ? "unbudgeted (principal's words or yes)" : UPGRADE_SOURCES.includes(r.source as UpgradeSource) ? "no budget (refused)" : "retired source (cannot file)";
+          const label = r.budget !== null ? `budget ${r.budget}${r.budget === 0 ? "  PAUSED" : r.over ? "  FULL" : ""}` : UNBUDGETED_SOURCES.includes(r.source as UpgradeSource) ? "unbudgeted (principal's words or yes)" : UPGRADE_SOURCES.includes(r.source as UpgradeSource) ? "no budget (refused)" : "retired source (cannot file)";
           console.log(`${r.source.padEnd(18)} ${String(r.open).padStart(4)} open  ${label}`);
         }
       }

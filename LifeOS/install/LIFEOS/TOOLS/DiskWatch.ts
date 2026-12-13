@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 0.0.2.1
+ * @version 0.0.2.2
  * DiskWatch — warns before the startup disk fills, and says how fast it is falling.
  *
  * Run every 5 minutes by the `disk-watch` workflow. Each run reads the data volume's free space, compares it with the

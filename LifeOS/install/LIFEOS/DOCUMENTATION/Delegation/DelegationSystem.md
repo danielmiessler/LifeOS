@@ -3,7 +3,7 @@ name: DelegationReference
 description: Comprehensive delegation and agent parallelization patterns. Reference material extracted from SKILL.md for on-demand loading.
 created: 2025-12-17
 extracted_from: SKILL.md lines 535-627
-version: 1.0.8.3
+version: 1.0.8.5
 ---
 
 > **RETIRED 2026-07-21 (BLE capability-surfacing cleanup).** The Delegation skill and this
@@ -183,7 +183,7 @@ Timing: DEEP — comprehensive analysis.
 
 Which lane a leg gets is PREFERENCES § Routing. These say how the leg is sent; they moved here from the routing rules on 2026-09-24.
 
-- A leg goes down in one call: `bun ~/.claude/LIFEOS/TOOLS/Worker.ts <sol|astra|neon|carbon|argon|opus|sonnet> --slug <slug> --cwd <absolute task dir>`, in the background. Sol and Astra run on codex (CodexProgress.ts); Neon, Carbon and Argon on the Antigravity plan (agy) inside macOS Seatbelt, with the Gemini CLI on the API key as the fallback (GeminiProgress.ts). Without `--cwd` the child runs in the caller's directory, and the helper refuses that when it is the LifeOS install. A Workflow agent waits on the run with `Worker.ts wait <worker> --slug <slug>`. `--host <fleet machine|auto>` sends a Sol or Astra leg to a fleet machine, and is required for Opus and Sonnet, which run Claude Code only there; its files and record stay here (`Fleet/FleetSystem.md` § How a worker lane runs remotely).
+- A leg goes down in one call: `bun ~/.claude/LIFEOS/TOOLS/Worker.ts <astra|neon|carbon|opus|sonnet> --slug <slug> --cwd <absolute task dir>`, in the background (`sol` only when {{PRINCIPAL_NAME}} names Sol). Astra runs on codex (CodexProgress.ts); Neon and Carbon on the Antigravity plan (agy) inside macOS Seatbelt, with the Gemini CLI on the API key as the fallback (GeminiProgress.ts). Without `--cwd` the child runs in the caller's directory, and the helper refuses that when it is the LifeOS install. A Workflow agent waits on the run with `Worker.ts wait <worker> --slug <slug>`. `--host <fleet machine|auto>` sends a Sol or Astra leg to a fleet machine, and is required for Opus and Sonnet, which run Claude Code only there; its files and record stay here (`Fleet/FleetSystem.md` § How a worker lane runs remotely). Gemini 4 Argon is retired. Whatever this Mac's load, a Sol or Astra leg whose `--cwd` is outside the private trees, given no `--host`, goes to `--host auto` by itself when a fleet machine qualifies (Fleet ISA ISC-1543, ISC-1545: Fleet is the default).
 - Haiku runs in session as a native dispatch (`Agent({ subagent_type: "general-purpose", model: "haiku", effort })`, no agent file since 2026-11-20).
 - A worker facing an undecided choice returns `needs-judgment` instead of guessing.
 - Fully specified work gets a script, not a model.

@@ -9,7 +9,7 @@
  * Attribute a deployment to its configured worker name. A checkout directory can differ from that name.
  * Recording never changes the caller's outcome; a refused or spooled row only warns.
  *
- * @version 1.0.1.2
+ * @version 1.0.1.3
  */
 import { existsSync, readFileSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -84,7 +84,7 @@ export function healthRow(f: HealthFacts): ReplayInput {
   const ok = f.outcome === "pass";
   return {
     writer: "tool:UxProbe", stream: "app-health", class: "system", app: f.app, // UxProbe is the maintainer-side journey probe; not in the public release
-    kind: "journey", severity: ok ? "info" : "medium",
+    kind: "journey", severity: ok || f.outcome === "unmeasured" ? "info" : "medium", // unmeasured: the probe's fault, not the app's
     title: `${f.journey} ${f.outcome}${f.median_ms != null ? ` ${f.median_ms} ms` : ""} (budget ${f.budget_ms})`,
     data: { ...f },
   };

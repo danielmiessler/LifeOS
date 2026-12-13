@@ -6,7 +6,7 @@ evals:
     falsifier: "a reviewer finds a cited source does not support its claim, a material counter-source is omitted, confidence is overstated, or a run broke a line in Rules.md"
 metadata:
   short-description: "Find anything: answers, the truth behind companies and campaigns, ranked customer and lead lists, and what an unknown thing is, with verified sources."
-version: 1.0.9.3
+version: 1.0.9.4
 description: "Finds anything about the world: answers at any depth, the truth behind companies, domains and campaigns, ranked lists of customers, leads and sponsors, and what an unknown product, image or account is, with verified sources. USE WHEN research, quick or extensive research, deep investigation, find information, investigate, OSINT, due diligence, vet a startup, who runs this company, who is behind, follow the money, campaign funding, domain lookup, threat intel, map the landscape, find customers, find leads, prospects, sponsor prospecting, companies hiring, enrich a list, identify this, what is this thing, find this product, reverse image, who is this account, username search, find a person, reverse lookup, verify identity, background check, track down, locate, is X open, hours, trip planning, what did people think, scrape or crawl a page, interview prep. NOT FOR papers (ArXiv), one piece of content (ExtractWisdom), X reads (X), media generation, zeitgeist (Pareto), pentests."
 ---
 

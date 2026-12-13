@@ -40,7 +40,8 @@ const input = (() => {
 })()
 
 const subject = String(input.subject || '')
-const ideal = String(input.ideal || '').trim()
+// Only a string is an ideal state: an object would stringify to "[object Object]" and every pass would run with a blank measure.
+const ideal = typeof input.ideal === 'string' ? input.ideal.trim() : ''
 const facts = String(input.facts || '')
 const tier = Math.max(3, Math.min(5, Number(input.tier) || 4))
 // Every /a pass is deep work on the hardest calls we make, so it runs on Fable (PREFERENCES § Routing: Fable takes the

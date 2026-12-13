@@ -6,7 +6,7 @@ evals:
     falsifier: "the reviewer finds the prompt omits a material requirement or its output contract cannot guide the intended downstream task"
 metadata:
   short-description: "Generate, compose, or optimize reusable prompts and templates, including system prompts. Produces prompts, not final domain content."
-version: 1.0.1.48
+version: 1.0.1.49
 description: "Meta-prompting standard library for generating, optimizing, and composing prompts programmatically via Standards, Handlebars Templates, and Tools; output is always a prompt to use elsewhere, not final content. USE WHEN meta-prompting, template generation, prompt optimization, prompt engineering, write a prompt, create system prompt, Handlebars template. NOT FOR generating final content (use the appropriate domain skill), or any eval: judge prompts, rubrics, scoring, grading or comparing outputs all run through Assay, the one eval system."
 ---
 

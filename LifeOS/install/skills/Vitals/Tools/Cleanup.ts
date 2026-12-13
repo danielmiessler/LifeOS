@@ -18,6 +18,7 @@
 import { accessSync, appendFileSync, constants, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
+import { getClaudeDir } from "../../../LIFEOS/TOOLS/Paths";
 
 class InvariantViolation extends Error {}
 function invariant(cond: unknown, msg: string): asserts cond {
@@ -337,7 +338,7 @@ const exists = (p: string) => { try { lstatSync(p); return true; } catch { retur
 
 type Config = { keep?: string[]; refRoots?: string[]; refExclude?: string[]; declaredSoftwareFile?: string; gearSyncFile?: string; usageEventsDir?: string; usageDailyDir?: string; staleDays?: number };
 function loadConfig(): Config {
-  const root = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+  const root = getClaudeDir();
   const p = process.env.CLEANUP_CONFIG ?? join(root, "LIFEOS/USER/CUSTOMIZATIONS/SKILLS/Vitals/Cleanup.json");
   try { return JSON.parse(readFileSync(p, "utf8")); } catch { return {}; }
 }

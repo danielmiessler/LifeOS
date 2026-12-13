@@ -14,6 +14,7 @@ import type { CaptureMeta, RaceLane, RaceVisual, ReadPost, Region, Visual, Word 
 import { DIAGRAM, layoutDiagram, type DiagramText, type Measure, type PlacedNode } from "./DiagramLayout.ts";
 import { cueOf, drawSeconds, frameBox, framingAt, holdSeconds, tourZoom, type Box, type Framing, lastMentionOf, mix, MOTION, multiDigitFigures, progress, readScrollPlan, span, SWAP, wordCount, type SpokenWord } from "./Motion.ts";
 import { followCamera, sceneInsertOf, sceneLabels } from "./Scenes.ts";
+import { mountScene, resolveMoments, type SceneOverlay } from "./SceneContract.ts";
 import { highlightBoxes, highlightLines, postColumn, readCamera, readFrameAt, type ReadCamera } from "./ReadCamera.ts";
 import { CODE_GROUND_DARKEN, COLLISION, FACES, family, FILL, FRAME, GRID, HIGHLIGHT, KEEP_OUT, OPTICAL, READ, SAFE, TYPE, houseTitleCase, type Ink, type Rect, type TypeName } from "./Theme.ts";
 
@@ -323,6 +324,12 @@ export function insertCues(v: Visual, words: readonly SpokenWord[]): InsertCues 
     case "race": return cuesOver(v.lanes.map((l) => l.label), words);
     case "code": return { words: 0, figures: 0 };
     case "tree": case "editor": case "terminal": case "stack": case "sort": case "fanout": case "grow": return cuesOver(sceneLabels(v), words);
+    // A bespoke scene builds from its own start; it holds after the last moment it acts out, for the words it shows.
+    case "scene": {
+      const spoken = resolveMoments(v.moments, words.map((w) => ({ w: w.w, s: w.s, e: w.e ?? w.s }))).map((m) => m.at).filter((t): t is number => t !== null);
+      const shown = v.onScreenText.join(" ");
+      return { first: undefined, ...(spoken.length ? { lastReferent: Math.max(...spoken) } : {}), words: wordCount(shown), figures: multiDigitFigures(shown) };
+    }
     default: return { words: 0, figures: 0 };
   }
 }
@@ -1391,13 +1398,15 @@ export function pageLayer(post: ReadPost, words: readonly Word[], highlight: str
 
 // ---------- router ----------
 
-export function beatInsert(env: Env, a: { id: string; visual: Visual & { tokens?: CodeToken[][] }; regions: Record<string, Region>; captures: Record<string, CaptureMeta> }): Insert {
+export function beatInsert(env: Env, a: { id: string; visual: Visual & { tokens?: CodeToken[][] }; regions: Record<string, Region>; captures: Record<string, CaptureMeta>; overlays?: SceneOverlay[] }): Insert {
+  // A bespoke scene draws in frame pixels and moves itself: no camera.
+  if (a.visual.type === "scene") return mountScene(env, { id: a.id, visual: a.visual }, a.overlays ?? []);
   const ins = insertOf(env, a);
   // Captures tour themselves; every other insert lands with the camera (a diagram has its own) and is toured once it settles.
   return a.visual.type === "screenshot" || a.visual.type === "scroll" || a.visual.type === "zoom" ? ins : followCamera(ins, env, () => [], undefined, { land: a.visual.type !== "diagram" });
 }
 
-function insertOf(env: Env, a: { id: string; visual: Visual & { tokens?: CodeToken[][] }; regions: Record<string, Region>; captures: Record<string, CaptureMeta> }): Insert {
+function insertOf(env: Env, a: { id: string; visual: Visual & { tokens?: CodeToken[][] }; regions: Record<string, Region>; captures: Record<string, CaptureMeta>; overlays?: SceneOverlay[] }): Insert {
   const v = a.visual;
   switch (v.type) {
     case "title": return titleInsert(env, a.id, v);
@@ -1412,6 +1421,7 @@ function insertOf(env: Env, a: { id: string; visual: Visual & { tokens?: CodeTok
     case "screenshot": return captureInsert(env, a.id, "screenshot", v.url, a.captures[a.id], a.regions[a.id], v.caption, {});
     case "zoom": return captureInsert(env, a.id, "zoom", v.url, a.captures[a.id], a.regions[a.id], v.caption, {});
     case "read": throw new Error(`${a.id}: a read beat is the page layer, not an insert`);
+    case "scene": return mountScene(env, { id: a.id, visual: v }, a.overlays ?? []);
     default: return sceneInsertOf(env, a.id, v);
   }
 }

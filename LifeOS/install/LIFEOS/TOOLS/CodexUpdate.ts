@@ -1,14 +1,14 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.2.9
+ * @version 1.0.2.10
  * CodexUpdate.ts — Keep the OpenAI Codex CLI current.
  *
- *   bun ~/.claude/LIFEOS/TOOLS/CodexUpdate.ts            # update to @latest
+ *   bun ~/.claude/LIFEOS/TOOLS/CodexUpdate.ts            # update to the newest day-old release
  *   bun ~/.claude/LIFEOS/TOOLS/CodexUpdate.ts --check    # report versions only
  *
  * codex is the agentic runtime behind the cross-vendor GPT-5.6 Sol agents (the builders and
  * the researchers). It's a Bun global (`@openai/codex`), so "stay updated" means
- * `bun install -g @openai/codex@latest` on a cadence. The com.lifeos.codexupdate
+ * installing the newest day-old release by name on a cadence. The com.lifeos.codexupdate
  * launchd agent runs this daily; see InstallCodexUpdate.ts.
  *
  * Logs every run (version transition + result) to
@@ -41,14 +41,32 @@ function logEvent(event: Record<string, unknown>): void {
   } catch { /* logging is best-effort */ }
 }
 
+type RegistryDoc = { "dist-tags"?: { latest?: string }; versions?: Record<string, { deprecated?: unknown }>; time?: Record<string, string> };
+
+const DAY_MS = 86_400_000;
+
+/**
+ * The newest stable, undeprecated release at least a day old, or null when there is none. The version is picked here
+ * and named, never left to `@latest`: under a release-age gate bun also steps back past releases published close
+ * together, which rolled this CLI back overnight on 2026-12-12. Same rule as the Fleet's harness step (Fleet ISC-1131).
+ */
+export function pickRelease(doc: RegistryDoc, now = Date.now()): string | null {
+  const latest = doc["dist-tags"]?.latest;
+  if (!latest) return null;
+  return Object.entries(doc.versions ?? {})
+    .filter(([v, meta]) => !v.includes("-") && !meta.deprecated && Bun.semver.order(v, latest) <= 0 && Date.parse(doc.time?.[v] ?? "") <= now - DAY_MS)
+    .map(([v]) => v)
+    .sort(Bun.semver.order)
+    .pop() ?? null;
+}
+
 async function latestVersion(): Promise<string | null> {
   try {
-    const res = await fetch(`https://registry.npmjs.org/${PKG}/latest`, {
-      signal: AbortSignal.timeout(10_000),
+    const res = await fetch(`https://registry.npmjs.org/${PKG}`, {
+      signal: AbortSignal.timeout(20_000),
     });
     if (!res.ok) return null;
-    const json = await res.json() as { version?: string };
-    return json.version ?? null;
+    return pickRelease(await res.json() as RegistryDoc);
   } catch {
     return null; // offline/registry down — the caller waits, then skips
   }
@@ -80,7 +98,7 @@ export async function latestWithWait(
  */
 export function updateAction(before: string | null, latest: string | null): "current" | "offline" | "install" {
   if (latest === null) return "offline";
-  return before === latest ? "current" : "install";
+  return before !== null && Bun.semver.order(before, latest) >= 0 ? "current" : "install"; // never backwards
 }
 
 async function main(): Promise<void> {
@@ -111,8 +129,8 @@ async function main(): Promise<void> {
     return;
   }
 
-  console.log(`[CodexUpdate] current: ${before ?? "not installed"} — installing ${PKG}@latest`);
-  const r = spawnSync("bun", ["install", "-g", `${PKG}@latest`], { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] });
+  console.log(`[CodexUpdate] current: ${before ?? "not installed"} — installing ${PKG}@${latest}`);
+  const r = spawnSync("bun", ["install", "-g", `${PKG}@${latest}`], { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"] });
   if (r.stdout) process.stdout.write(r.stdout);
   if (r.stderr) process.stderr.write(r.stderr);
 

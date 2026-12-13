@@ -5,12 +5,12 @@
  */
 
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Adapter } from "./types";
 import type { AnswerInput } from "../Store";
 import type { Question } from "../Registry";
 import { workflowsConfigPath } from "../../TOOLS/WorkflowsConfig";
+import { getClaudeDir } from "../../TOOLS/Paths";
 
 const VERSION = "bunker/1.1.0";
 
@@ -82,7 +82,7 @@ async function heartbeatAnswers(questions: Question[]): Promise<AnswerInput[]> {
 }
 
 async function pulseDisplayAnswers(questions: Question[]): Promise<AnswerInput[]> {
-  const bin = join(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude"), "LIFEOS/PULSE/Bunker/bin/bunker.ts");
+  const bin = join(getClaudeDir(), "LIFEOS/PULSE/Bunker/bin/bunker.ts");
   if (!existsSync(bin)) {
     return questions.map((q) => ({
       question_id: q.id, verdict: "unknown" as const,
@@ -126,9 +126,12 @@ async function cloudAnswers(questions: Question[]): Promise<AnswerInput[]> {
       signal: AbortSignal.timeout(15000),
     });
     if (!r.ok) throw new Error(`site-health /status HTTP ${r.status}`);
-    const data = (await r.json()) as { apps?: Array<{ name: string; state: string }>; total?: number; red?: number; degraded?: number };
-    const red = (data.apps ?? []).filter((a) => a.state === "red");
-    const degraded = (data.apps ?? []).filter((a) => a.state === "degraded");
+    const data = (await r.json()) as { apps?: Array<{ name: string; state: string; type?: string; synthetic?: boolean }>; total?: number; red?: number; degraded?: number };
+    // Registered apps only: a quiet watcher or the credit probe is a synthetic row, and the heartbeats question owns
+    // those (one quiet heartbeat used to fail both questions, 2026-12-10).
+    const registered = (data.apps ?? []).filter((a) => !a.synthetic && a.type !== "heartbeat");
+    const red = registered.filter((a) => a.state === "red");
+    const degraded = registered.filter((a) => a.state === "degraded");
     const computed_from = {
       touched: [`site-health:/status (${data.total ?? data.apps?.length ?? 0} apps)`],
       untouched: ["apps never registered in Bunker (the atlas unregistered question covers those)"],

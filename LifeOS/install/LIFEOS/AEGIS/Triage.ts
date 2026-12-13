@@ -21,17 +21,18 @@
  *   bun LIFEOS/AEGIS/Triage.ts run [--dry-run] [--json] < alarm.json   triage one alarm (the workflow step)
  *   bun LIFEOS/AEGIS/Triage.ts replay <alarm-id> [--json]               dry-run triage of a past alarm from Vigil's logs
  *
- * A test alarm (`meta.test === true` from an allowlisted internal emitter, never inferred from words or keys) is not
- * taken, so it opens no incident; Vigil's hand-off records each such skip. See isTestAlarm.
+ * Triage takes only an alarm that names a resource it can check (ISC-501): a decoy R2, D1 or KV, a canary tripwire's
+ * bait, or the canary's decoy mailbox or account audit log, each named by its own alert id (ISC-502). Any other alarm keeps its own Vigil routing and opens no incident here. A test alarm (`meta.test === true` from an
+ * allowlisted internal emitter, never inferred from words or keys) names no resource, so it is never taken. See isTestAlarm.
  *
- * @version 1.1.0.0
+ * @version 1.3.0.0
  */
 import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { invariant } from "../TOOLS/Invariant";
 
-export type ResourceClass = "r2" | "d1" | "kv";
+export type ResourceClass = "r2" | "d1" | "kv" | "tripwire" | "mailbox" | "audit";
 export interface Resource { cls: ResourceClass; name: string }
 export interface Alarm { id: string; source: string; ts: string; kind: string; severity: string; title: string; summary?: string; ref?: string | null; dedup_key?: string; meta?: Record<string, unknown> }
 export interface Window { start: Date; end: Date }
@@ -43,12 +44,37 @@ export interface Verdict { alarm_id: string; resource: Resource | null; window: 
 const NAME_RE = /^[a-z0-9][a-z0-9._-]{1,62}$/;
 /** The canary's titles: "decoy R2 <bucket>: …", "decoy D1 <db>: …", "decoy KV <namespace>: …". */
 const TITLE_RE = /^decoy (R2|D1|KV) ([a-z0-9][a-z0-9._-]{1,62}):/;
-/** What touching a resource class looks like in a command or a log line, when the name itself never appears. */
-const CLASS_RE: Record<ResourceClass, RegExp> = {
+/**
+ * ISC-501: the canary's bait-URL hit (meta.class "tripwire"), titled "Tripwire: <bait label>: <METHOD> <path>". The canary
+ * raises it only when the path is one of its own bait tokens, so the path's hex segment (8 to 32 hex characters, the part
+ * the seed generates) names exactly one planted bait: a URL or an API base and key planted in a decoy file, mail or sheet.
+ */
+const TRIPWIRE_TITLE_RE = /^Tripwire: [^\n]{1,100}: \S{1,20} (\/[A-Za-z0-9._\/-]{1,100})$/;
+const TRIPWIRE_TOKEN_RE = /^[0-9a-f]{8,32}$/;
+/**
+ * ISC-502: the canary's decoy-mailbox hit (meta.class "mailbox", titled "Decoy mailbox: …") and its Cloudflare audit-log hit
+ * (meta.class "audit", titled "Cloudflare account audit log: …": a decoy changed, a member added, a token created). Neither
+ * carries a planted token, so the resource is named by the alert's own id from its ref ("pentest-canary:alert/<16 hex>"), which
+ * nothing of ours can name before the alarm exists. Every real hit of these classes therefore opens an incident.
+ */
+const CANARY_ALERT_REF_RE = /^pentest-canary:alert\/([0-9a-f]{16})$/;
+const CANARY_TITLE_PREFIX: Record<"mailbox" | "audit", string> = { mailbox: "Decoy mailbox: ", audit: "Cloudflare account audit log: " };
+/**
+ * What touching a resource class looks like in a command or a log line, when the name itself never appears. A tripwire has
+ * no class: nothing of ours follows bait as routine, so only a run or session that named that exact bait explains a hit, and
+ * anything less leaves the verdict unknown, which opens the incident.
+ */
+const CLASS_RE: Record<ResourceClass, RegExp | null> = {
   r2: /\br2\b|R2Mirror|ListObjects|r2\.cloudflarestorage|s3api/i,
   d1: /\bd1\b|D1Export|\/d1\/database/i,
   kv: /\bkv\b|kv:namespace|\/storage\/kv\//i,
+  tripwire: null,
+  // ISC-502: a class match makes a verdict "likely ours", which opens no incident, so these classes have none: a session that
+  // happened to touch tokens or mail must never hide a member added or a token minted by someone else.
+  mailbox: null,
+  audit: null,
 };
+const classTouch = (cls: ResourceClass, text: string): boolean => CLASS_RE[cls]?.test(text) ?? false;
 /** How far before the alarm's own timestamp a touch can sit: the canary polls analytics on a lag. */
 export const LOOKBACK_MS = 60 * 60_000;
 /** A tool result or log write lands a little after the call that caused it. */
@@ -74,28 +100,39 @@ const TEST_EMITTERS: ReadonlySet<string> = new Set(["achilles", "relay"]);
  * (a canary decoy) is never a test; a canary self-test says so through `meta.selftest`.
  */
 export function isTestAlarm(e: AlarmHead): boolean {
-  if (resourceOf({ title: e.title ?? "", meta: e.meta ?? undefined }) !== null) return false;
+  if (resourceOf({ title: e.title ?? "", meta: e.meta ?? undefined, ref: e.ref }) !== null) return false;
   return e.meta?.test === true && TEST_EMITTERS.has(e.source);
 }
 
 /**
- * ISC-47, ISC-54, ISC-500: which events triage takes. Vigil's tick calls this before it hands one off. A test alarm is not
- * taken, so it opens no incident. Nor is an Achilles event that names no resource triage can check: a finding, its
- * reminder and its escalation already have an entry, a ticket and their own text in Achilles, and triage's question
- * has nothing to match unless the alarm names a resource. Skip unmatched reminders to avoid duplicating tickets.
+ * ISC-47, ISC-54, ISC-500, ISC-501: which events triage takes. Vigil's tick calls this after it has routed the alarm, so
+ * whatever this answers, the alarm's own text, digest or Pulse row has already gone out. Triage asks one question, "did
+ * something of ours touch this resource in the window?", so an alarm that names no resource triage can check (resourceOf
+ * null) is not taken from any source: there is nothing to match, and the incident it would open could never be worked.
+ * A test alarm is resourceless by definition (isTestAlarm), so it is never taken either.
  */
 export function isTriageable(e: AlarmHead): boolean {
   if (e.kind !== "security" || (e.severity !== "high" && e.severity !== "critical")) return false;
   if (e.source === "aegis" || e.source === "vigil" || e.source.startsWith("advocate-")) return false;
-  if (e.source === "achilles" && resourceOf({ title: e.title ?? "", meta: e.meta ?? undefined }) === null) return false;
   if (e.meta?.selftest === true || e.meta?.shadow === true) return false;
-  return !isTestAlarm(e);
+  return resourceOf({ title: e.title ?? "", meta: e.meta ?? undefined, ref: e.ref }) !== null;
 }
 
-/** ISC-53: the resource, only when it matches the strict pattern. Anything else is no resource. */
-export function resourceOf(alarm: Pick<Alarm, "title" | "meta">): Resource | null {
+/** ISC-53, ISC-501: the resource, only when it matches the strict pattern. Anything else is no resource. */
+export function resourceOf(alarm: Pick<Alarm, "title" | "meta"> & { ref?: string | null }): Resource | null {
   const m = TITLE_RE.exec(alarm.title ?? "");
   if (m) return { cls: m[1]!.toLowerCase() as ResourceClass, name: m[2]! };
+  if (alarm.meta?.class === "tripwire") {
+    const path = TRIPWIRE_TITLE_RE.exec(alarm.title ?? "")?.[1];
+    const token = path?.split("/").find((seg) => TRIPWIRE_TOKEN_RE.test(seg));
+    return token ? { cls: "tripwire", name: token } : null;
+  }
+  if (alarm.meta?.class === "mailbox" || alarm.meta?.class === "audit") {
+    const cls = alarm.meta.class;
+    if (!(alarm.title ?? "").startsWith(CANARY_TITLE_PREFIX[cls])) return null;
+    const id = CANARY_ALERT_REF_RE.exec(alarm.ref ?? "")?.[1];
+    return id ? { cls, name: id } : null;
+  }
   const cls = alarm.meta?.class, name = alarm.meta?.resource;
   if ((cls === "r2" || cls === "d1" || cls === "kv") && typeof name === "string" && NAME_RE.test(name)) return { cls, name };
   return null;
@@ -175,7 +212,7 @@ export function runEvidence(run: RunLine, r: Resource, w: Window, artifactsDir: 
   for (const f of files) {
     let text: string; try { text = readFileSync(f, "utf8"); } catch { continue; }
     if (text.includes(r.name)) return { kind: "workflow", id: run.run_id, label, at: run.started_at, strength: "named", where: f };
-    if (!classHit && CLASS_RE[r.cls].test(text)) classHit = f;
+    if (!classHit && classTouch(r.cls, text)) classHit = f;
   }
   return classHit ? { kind: "workflow", id: run.run_id, label, at: run.started_at, strength: "class", where: classHit } : null;
 }
@@ -223,7 +260,7 @@ export function sessionEvidence(root: string, r: Resource, w: Window): Match[] {
       let line: any; try { line = JSON.parse(raw); } catch { continue; }
       const t = Date.parse(line.timestamp ?? ""); if (!inWindow(t, w)) continue;
       const words = toolText(line); if (!words) continue;
-      const strength = words.includes(r.name) ? "named" : CLASS_RE[r.cls].test(words) ? "class" : null;
+      const strength = words.includes(r.name) ? "named" : classTouch(r.cls, words) ? "class" : null;
       if (!strength) continue;
       const key = `${session}:${sub ? basename(f, ".jsonl") : "main"}`, prev = out.get(key);
       if (prev && (prev.strength === "named" || strength === "class")) continue;
@@ -247,7 +284,7 @@ const hhmm = (d: Date, tz: string): string => d.toLocaleTimeString("en-GB", { ti
 
 /** ISC-50: the one text. Plain, short, the job named, and what the principal can do next. */
 export function textFor(v: Pick<Verdict, "verdict" | "matches" | "resource" | "incident" | "window">, tz: string): { title: string; summary: string; severity: "high" | "critical" } {
-  const what = v.resource ? `${v.resource.cls.toUpperCase()} ${v.resource.name}` : "the resource";
+  const what = !v.resource ? "the resource" : v.resource.cls === "tripwire" ? `bait ${v.resource.name}` : v.resource.cls === "mailbox" ? "the decoy mailbox" : v.resource.cls === "audit" ? "the Cloudflare account" : `${v.resource.cls.toUpperCase()} ${v.resource.name}`;
   const span = `${hhmm(new Date(v.window.start), tz)}–${hhmm(new Date(v.window.end), tz)}`;
   const best = ranked(v.matches)[0];
   if (v.verdict === "ours") return { severity: "high", title: `Canary alert was ours: ${best!.label}`.slice(0, 140), summary: `Aegis triage: ${best!.label} named ${what} in that window, so the touch was our own tooling. ${v.matches.length > 1 ? `${v.matches.length - 1} more match(es) in the local triage log. ` : ""}No action needed unless that job should not touch it.` };
@@ -272,7 +309,8 @@ export interface TriageDeps {
 export async function triage(alarm: Alarm, deps: TriageDeps, o: { dryRun?: boolean } = {}): Promise<Verdict> {
   invariant(isTriageable(alarm), `alarm ${alarm.id} is not a triageable security event`);
   const resource = resourceOf(alarm), w = windowOf(alarm);
-  const matches = resource ? ranked([...runsInWindow(deps.ledger, w).map((r) => runEvidence(r, resource, w, deps.artifacts)).filter((m): m is Match => m !== null), ...sessionEvidence(deps.transcripts, resource, w)]) : [];
+  invariant(resource !== null, `alarm ${alarm.id} names a resource triage can check`);
+  const matches = ranked([...runsInWindow(deps.ledger, w).map((r) => runEvidence(r, resource, w, deps.artifacts)).filter((m): m is Match => m !== null), ...sessionEvidence(deps.transcripts, resource, w)]);
   const verdict = decide(matches);
   const v: Verdict = { alarm_id: alarm.id, resource, window: { start: w.start.toISOString(), end: w.end.toISOString() }, verdict, matches, incident: null, event_id: null };
   if (o.dryRun) return v;

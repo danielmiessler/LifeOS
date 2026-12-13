@@ -32,7 +32,7 @@
  * its seal hash, which verify accepts in place of the seal anchor's segment. Every registered
  * stream is kept forever (Q-1, ISC-107), so only a stream registered with a window could be pruned.
  *
- * @version 1.0.5.0
+ * @version 1.0.5.1
  */
 
 import {
@@ -1464,7 +1464,8 @@ export function prune(opts: PruneOptions): PruneResult {
   const tomb = append({
     writer: "statvs", stream: "statvs", class: "system", kind: "prune",
     title: `Prune ${opts.stream}: ${plan.length} segments before ${cutoff}`,
-    data: { stream: opts.stream, days: opts.days, cutoff, segments: deleted },
+    // The objects the deleted segments point at are named too, so the backup drops a pruned object only by this tombstone (#3240).
+    data: { stream: opts.stream, days: opts.days, cutoff, segments: deleted, object_sha256: [...new Set(plan.flatMap((p) => p.objs))] },
   }, { durable: true });
   if (!tomb.ok) return fail("refused" in tomb ? `tombstone refused: ${tomb.refused}` : `tombstone spooled, nothing deleted: ${tomb.reason}`);
 

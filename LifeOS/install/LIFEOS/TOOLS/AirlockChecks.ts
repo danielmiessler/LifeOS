@@ -722,3 +722,43 @@ export function containsLiveOutcome(live: string | null, worker: string, git: Li
   if (git.has(live) && git.isAncestor(live)) return { ok: true };
   return { ok: false, error: `deploy stopped: HEAD does not contain ${live.slice(0, 9)}, the commit live on ${worker} now, so this build would take that release down. Nothing was uploaded. Bring this checkout up to date (git fetch, then merge or rebase origin/main) and deploy again; to go back to an older version on purpose, roll back with \`workers deployments create\`.` };
 }
+
+/** The one Cloudflare ruleset phase Airlock admits: the zone's Single Redirect rules (public #3084). */
+export const REDIRECT_PHASE = "http_request_dynamic_redirect";
+
+/**
+ * Why Airlock refuses a `rulesets` call, or null for the one admitted shape:
+ * `rulesets account-rulesets phases get|update http_request_dynamic_redirect` with the zone named on the call
+ * (`-z <zone>`, `--zone <zone>` or `--zone=<zone>`). The zone is never taken from CLOUDFLARE_ZONE_ID, since
+ * without -z cf addresses the account-level ruleset. An empty or ambiguous zone flag refuses. `update` replaces
+ * every rule in the phase, so the caller reads with `get` first.
+ */
+export function rulesetsRefusal(args: readonly string[]): string | null {
+  const admitted = args[1] === "account-rulesets" && args[2] === "phases"
+    && (args[3] === "get" || args[3] === "update") && args[4] === REDIRECT_PHASE;
+  if (!admitted) {
+    return `rulesets is limited to "account-rulesets phases get|update ${REDIRECT_PHASE} -z <zone>" (got "${args.slice(1, 5).join(" ")}").`;
+  }
+  const zones: string[] = [];
+  const rest = args.slice(5);
+  for (let k = 0; k < rest.length; k++) {
+    const a = rest[k]!;
+    if (a === "-z" || a === "--zone") {
+      const v = rest[k + 1];
+      if (!v || v.startsWith("-") || !v.trim()) return zoneMissing();
+      zones.push(v);
+      k++;
+      continue;
+    }
+    const m = a.match(/^--zone=(.*)$/);
+    if (m) {
+      if (!m[1]!.trim()) return zoneMissing();
+      zones.push(m[1]!);
+    }
+  }
+  return zones.length ? null : zoneMissing();
+}
+
+function zoneMissing(): string {
+  return `rulesets needs the zone on the call: add -z <zone> (a zone is never taken from the environment, and an account-level ruleset is refused).`;
+}

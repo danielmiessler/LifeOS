@@ -1,5 +1,5 @@
 ---
-version: 0.0.2.4
+version: 0.0.2.5
 convention: lifeos-freshness-v1
 status: hours-shadow
 ---
@@ -138,22 +138,20 @@ An absence review, run by a reviewer who never saw the criteria, named these fai
 
 ## What is built today
 
-- **The hours speed, in shadow.** `Conditions.ts` reads `type: condition` rows, `Hours.ts` picks one move per gap, and `Tick.ts` writes each gap and a heartbeat to Replay. The `loop-hours` workflow runs it every 15 minutes. `bun LIFEOS/LOOP/Loop.ts hours` runs one tick.
+- **The hours speed, in shadow.** `Conditions.ts` reads `type: condition` rows, `Hours.ts` picks one move per gap, and `Tick.ts` writes each gap and a heartbeat to Replay. On a public install, schedule `bun LIFEOS/LOOP/Loop.ts hours` yourself or run it by hand. `bun LIFEOS/LOOP/Loop.ts hours` runs one tick.
 - **The calendar is a configured command** (`calendar` in `USER/LOOP/config.json`, argv with `{from}`, `{to}` and `{claude}` filled in). With none configured, the tick reports `calendar: none` and still runs.
 - **Late and shadow nudges never reach the phone.** Every text carries `valid_until` = its deadline, and Vigil never texts an event past it. Vigil's editor excludes source `loop`, so a shadow row is never promoted. Setup: `../Setup/Loop.md`.
 - **The weeks speed, recording.** `Weeks.ts` runs in the daily chain right after the reconcile. It turns each bound target's tier into one move (on-track or drift is let be, close-now is a text, needs-input is an upgrade) and records it at info severity. A target is recorded again only when its tier changes. Until cutover the reconcile still sends its own close-now texts, so two deciders never text the same gap. `bun LIFEOS/LOOP/Loop.ts weeks` runs it by hand.
-- **The arc speed, recording.** `Arc.ts` runs weekly (`loop-arc`, Sunday). It reads the pursuit graph the reconcile computed, with the open proposals, and gives every ideal-state row one direction move. Pursued and declined rows are let be. A stalled pursuit, a row nothing pursues, or a target with no sensor is an upgrade. A standing condition whose threat signal nothing measures gets an upgrade naming the missing sensor. `sensors` in `USER/LOOP/config.json` lists the signals something measures. Rows are recorded once and again only when their move changes. The most direct upgrade moves are also filed as proposals in the Upgrades queue (source `loop`, `serves: IS-NNNN`, the row quoted in its own words). A condition's missing sensor comes first, then target sensors, stalled pursuits and rows nothing pursues. At most 3 wait for a yes at once. `bun LIFEOS/LOOP/Loop.ts arc` runs it by hand.
+- **The arc speed, recording.** Pursued and declined rows are let be. A stalled pursuit, a row nothing pursues, or a target with no sensor is an upgrade. A standing condition whose threat signal nothing measures gets an upgrade naming the missing sensor. `sensors` in `USER/LOOP/config.json` lists the signals something measures. Rows are recorded once and again only when their move changes. The most direct upgrade moves are also filed as proposals in the Upgrades queue (source `loop`, `serves: IS-NNNN`, the row quoted in its own words). A condition's missing sensor comes first, then target sensors, stalled pursuits and rows nothing pursues. At most 3 wait for a yes at once. `bun LIFEOS/LOOP/Loop.ts arc` runs it by hand.
 - **The whole-picture comparison, on demand.** `Items.ts` judges every ideal item against the current state and writes one counts row to Replay per run (§ The whole-picture comparison). `bun LIFEOS/LOOP/Loop.ts items` runs it; the Telos state delta renders it.
-- The pieces this design replaces still run on their own clocks: `LIFEOS/IDEALSTATE/` (Reconcile, Recommend, Wants, Tiers, Pursuit) and the `delta-daily`, `wants-refresh`, `ideal-reconcile` and `ideal-recommend` workflows. They move into `LIFEOS/LOOP/` with the weeks and arc speeds, and the old path becomes a re-export shim until its callers move.
 - **Rate targets.** `Rate.ts` measures "at least N per week, month or year" rows from `OutputSnapshot.ts`'s dated lists, in the daily reconcile; a behind row past mid-period texts once through Vigil, and `IdealState.ts output` gives today's line to the morning brief.
 - Stable `IS-NNNN` ids, `measure:` bindings, `pursuit:` links and the fenced AUTOMATED regions, all unchanged.
 
 - **The lanes you can see.** Pulse's `/state` page draws the three lanes plus Vigil's delivery as four, each with its job, one number and every workflow in it with its last run (`Lanes.ts`; which workflows sit in which lane is install data, `USER/LOOP/lanes.json`). `bun LIFEOS/LOOP/Loop.ts lanes` prints the same report.
-- **One text a day of what moved.** `Morning.ts`, run by the `loop-morning` workflow at 08:14, words which goals moved since yesterday, how many moves did not, and whether every lane ran, and writes one row for Vigil (`Loop.ts morning`). It follows the Loop's mode: info in shadow, high in enforce.
 
 ## What is not built yet
 
-- The cutovers: the reconcile stops emitting so the weeks speed carries its moves, and `ideal-recommend`'s pursuit proposals fold into the arc's filing. Then the reconcile machinery moves into `LIFEOS/LOOP/`.
+- Then the reconcile machinery moves into `LIFEOS/LOOP/`.
 - The enforce switch's prerequisites on an install: `loop` on Vigil's text-trusted list, chosen by the principal.
 - The current-state lane's read of Census and the record.
 - The curation suite in Assay and the pruning proposals.

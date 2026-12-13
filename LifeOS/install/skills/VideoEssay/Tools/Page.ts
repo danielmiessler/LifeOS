@@ -12,10 +12,14 @@
  * ink leaves over 233 ms, 4 frames of bare paper, then the new ink builds. Chapter cards swap the same way.
  */
 import type { EssayProps, Timeline } from "./CompositionTypes.ts";
+import type { SceneOverlay } from "./SceneContract.ts";
+import { DISCLAIMER_ZONE, disclaimerWindow } from "./Theme.ts";
 import { CARD_TIMES, cardSeconds, GAP, MOTION, progress, SWAP, type SpokenWord } from "./Motion.ts";
 import { badgeVoiceFor, presence, type Spectrum } from "./PagePresence.ts";
 import { beatInsert, canvasMeasure, css, darkenL, enterStyle, exitStyle, FILL_FRAME, h, insertCues, insertHold, pageLayer, placeBlock, readableOn, svg, text, typeStyle, type CodeToken, type Env, type Insert, type Part } from "./PageVisuals.ts";
-import { CODE_GROUND_DARKEN, DEFAULT_BADGE, DEFAULT_BADGE_COPY, DEFAULT_PALETTE, DISCLAIMER, FACES, family, FRAME, OPTICAL, TYPE, type Ink, type StagedFace } from "./Theme.ts";
+import { CODE_GROUND_DARKEN, DEFAULT_BADGE, DEFAULT_BADGE_COPY, DEFAULT_PALETTE, DISCLAIMER, FACES, family, FRAME, OPTICAL, PLATE_FOOT, PLATE_PAPER, TYPE, type FaceId, type Ink, type Palette, type StagedFace } from "./Theme.ts";
+import { cubicBezier } from "./Motion.ts";
+import { skinOf } from "./PagePresence.ts";
 
 /** What Compose.ts stages beyond the Build props: build-time syntax tokens for code beats. */
 export type PageProps = EssayProps & { codeTokens?: Record<string, CodeToken[][]> };
@@ -211,40 +215,113 @@ function chapterCard(ink: Ink, index: number, title: string, chapters: { start: 
   };
 }
 
-// ---------- disclaimer card ----------
+// ---------- disclaimer lower-third ----------
 
 /**
- * How long the disclaimer card holds (seconds from frame 0): Theme DISCLAIMER.hold, cut short only when the whole
- * composition is shorter, so the card still exits before the last frame.
+ * How long the disclaimer holds whole (seconds from frame 0): Theme DISCLAIMER.hold, cut short only when the whole
+ * composition is shorter, so the plate is still gone before the last frame (Theme disclaimerWindow).
  */
-export const disclaimerHold = (totalSeconds: number): number => Math.max(0, Math.min(DISCLAIMER.hold, totalSeconds - MOTION.exit));
+export const disclaimerHold = (totalSeconds: number): number => disclaimerWindow(totalSeconds).to - DISCLAIMER.exit;
+
+const DISCLAIMER_EASE = cubicBezier(DISCLAIMER.curve);
+const eased = (t: number, t0: number, dur: number): number => { const k = (t - t0) / dur; return k <= 0 ? 0 : k >= 1 ? 1 : DISCLAIMER_EASE(k); };
+
+/** A run of the disclaimer: `head` is the run-in head through the first ": ", set in DISCLAIMER.headFace; the rest in tailFace. */
+export interface DisclaimerRun { text: string; head: boolean }
+
+/** The disclaimer text as runs: the head through the first ": ", then the tail; no colon, the whole text is tail. */
+export function disclaimerRuns(words: string): DisclaimerRun[] {
+  const i = words.indexOf(": ");
+  return i < 0 ? [{ text: words, head: false }] : [{ text: words.slice(0, i + 1), head: true }, { text: words.slice(i + 2), head: false }];
+}
+
+/** The face id a disclaimer run is set in: both are cuts of the house serif role, at the weight that role lists. */
+export const disclaimerFace = (head: boolean): FaceId => (head ? DISCLAIMER.headFace : DISCLAIMER.tailFace);
 
 /**
- * The disclaimer card (Style.md § Disclaimer card): the run's own paper over the whole frame, a drawn green check
- * (an SVG disc and stroke, never a font glyph) and the configured words under it, centred on the optical centre. It is
- * whole on frame 0 with no entrance, holds until `hold`, then its block leaves on the exit curve and the paper goes with
- * the exit's last frame; the page under it comes back by the ink swap (its window is in `mount`). It is drawn above every
- * beat and below the progress line and the badge, and it moves no timing: `update` takes composition seconds.
+ * The disclaimer's type plan (Style.md § Disclaimer lower-third): one line at DISCLAIMER.size, stepping down to minSize
+ * until the plate fits maxW, else two balanced lines at two.size. `measure(text, head, size)` is the set width in px of
+ * `text` in the face that run draws in (disclaimerFace).
  */
-export function disclaimerCard(ink: Ink, words: string, hold: number): Part {
+export function disclaimerFit(words: string, measure: (text: string, head: boolean, size: number) => number): { size: number; lines: DisclaimerRun[][]; textW: number; w: number; h: number } {
   const D = DISCLAIMER;
+  const runs = disclaimerRuns(words);
+  const width = (line: DisclaimerRun[], size: number) => line.reduce((s, r, k) => s + measure((k ? " " : "") + r.text, r.head, size), 0);
+  const plateW = (textW: number) => D.padL + D.mark + D.gap + Math.ceil(textW) + D.padR;
+  for (let size = D.size; size >= D.minSize; size -= D.step) {
+    const textW = width(runs, size);
+    if (plateW(textW) <= D.maxW) return { size, lines: [runs], textW, w: plateW(textW), h: D.h };
+  }
+  // Two balanced lines: the break between words that makes the longer line shortest, at two.size, stepping down to
+  // minSize until the longer line fits the plate; a text that fits nowhere is refused rather than run past the plate.
+  const tokens = runs.flatMap((r) => r.text.split(" ").filter(Boolean).map((text) => ({ text, head: r.head })));
+  const join = (ts: typeof tokens) => ts.reduce<DisclaimerRun[]>((acc, t) => { const last = acc[acc.length - 1]; if (last && last.head === t.head) last.text += " " + t.text; else acc.push({ ...t }); return acc; }, []);
+  const room = D.maxW - (D.padL + D.mark + D.gap + D.padR);
+  for (let size = D.two.size; size >= D.minSize; size -= D.step) {
+    let best = { lines: [join(tokens)], textW: width(join(tokens), size) };
+    for (let k = 1; k < tokens.length; k++) {
+      const lines = [join(tokens.slice(0, k)), join(tokens.slice(k))];
+      const textW = Math.max(...lines.map((l) => width(l, size)));
+      if (textW < best.textW) best = { lines, textW };
+    }
+    if (best.textW <= room) return { size, lines: best.lines, textW: best.textW, w: plateW(best.textW), h: best.lines.length > 1 ? D.two.h : D.h };
+  }
+  throw new Error(`disclaimer "${words}" does not fit the lower-third: even two lines at ${D.minSize} px run past the plate's ${room} px of text (Theme DISCLAIMER.maxW); shorten Config.json disclaimer`);
+}
+
+/** A canvas measure in the faces the disclaimer draws in (disclaimerFace; the fonts are loaded and gated before mount). */
+function disclaimerMeasure(): (text: string, head: boolean, size: number) => number {
+  const ctx = document.createElement("canvas").getContext("2d");
+  if (!ctx) throw new Error("disclaimer: no 2d canvas to measure its text");
+  return (text, head, size) => {
+    const id = disclaimerFace(head);
+    ctx.font = `${FACES[id].style} ${FACES[id].weight} ${size}px ${family(id)}`;
+    return ctx.measureText(text).width;
+  };
+}
+
+/**
+ * The disclaimer lower-third (Style.md § Disclaimer lower-third): an opaque plate standing on PLATE_FOOT, centred on
+ * x 960, with a drawn green check (an SVG disc and stroke, never a glyph) and the configured words exactly as written.
+ * Its skin is the one the run's ground takes at frame 0 (`ink.ground`), fixed for its life. Whole at frame 0 with no
+ * entrance; at the hold the ink lifts, then the paper goes, and from `window.to` it is hidden. No full-frame ground and
+ * no ink swap: the page and every beat under it keep their own times. `update` takes composition seconds.
+ */
+export function disclaimerOverlay(ink: Ink, palette: Palette, words: string, window: { from: 0; to: number }): Part {
+  const D = DISCLAIMER;
+  const dark = skinOf(ink.ground) === "dark";
+  const plateFill = dark ? palette.darkInk.codeGround : PLATE_PAPER;
+  const hairline = dark ? palette.darkInk.rule : palette.paperInk.rule;
+  const textInk = readableOn(dark ? palette.darkInk.ink : palette.paperInk.ink, plateFill, 4.5);
+  const fit = disclaimerFit(words, disclaimerMeasure());
+  const x = Math.round(D.centreX - fit.w / 2), y = PLATE_FOOT - fit.h;
+  const plate = h("div", { position: "absolute", left: x, top: y, width: fit.w, height: fit.h, borderRadius: D.radius, background: plateFill, outline: `1px solid ${hairline}`, outlineOffset: -1 });
+  plate.setAttribute("data-ve-disclaimer-plate", "");
   const mark = svg("svg", { width: D.mark, height: D.mark, viewBox: `0 0 ${D.box} ${D.box}`, style: "display: block; flex-shrink: 0" },
-    svg("circle", { cx: D.box / 2, cy: D.box / 2, r: D.box / 2, fill: D.ground }),
-    svg("polyline", { points: D.check.map(([x, y]) => `${x},${y}`).join(" "), fill: "none", stroke: D.tick, "stroke-width": D.stroke, "stroke-linecap": "round", "stroke-linejoin": "round" }));
+    svg("circle", { cx: D.box / 2, cy: D.box / 2, r: D.box / 2, fill: D.disc }),
+    svg("path", { d: `M${D.check.map(([px, py]) => `${px} ${py}`).join(" L")}`, fill: "none", stroke: D.tick, "stroke-width": D.stroke, "stroke-linecap": "round", "stroke-linejoin": "round" }));
   mark.setAttribute("data-ve-disclaimer-check", "");
-  const line = h("div", { fontFamily: family("sansBold"), fontWeight: FACES.sansBold.weight, fontStyle: FACES.sansBold.style, fontSynthesis: "none", fontKerning: "normal", fontSize: D.size, lineHeight: D.leading, color: ink.ink, textAlign: "center", maxWidth: D.measure, textWrap: "balance", marginTop: D.gap }, words);
-  line.setAttribute("data-ve-disclaimer-text", "");
+  const face = (head: boolean) => { const id = disclaimerFace(head); return { fontFamily: family(id), fontWeight: FACES[id].weight, fontStyle: FACES[id].style, fontSynthesis: "none" }; };
+  const two = fit.lines.length > 1;
+  const textEl = h("div", { fontSize: fit.size, lineHeight: two ? `${D.two.leading}px` : 1, letterSpacing: 0, whiteSpace: "nowrap", paddingTop: D.padTop, color: textInk, fontKerning: "normal", fontVariantNumeric: "lining-nums" },
+    ...fit.lines.map((line) => h("div", {}, ...line.map((r, k) => h("span", face(r.head), (k ? " " : "") + r.text)))));
+  textEl.setAttribute("data-ve-disclaimer-text", "");
   // Text over the beat it opens is deliberate, as on a chapter card; HyperFrames' overlap audit needs the flag on the text block.
-  line.setAttribute("data-layout-allow-overlap", "");
-  const block = h("div", { position: "absolute", left: 0, top: 0, width: FRAME.w, height: 2 * OPTICAL.y, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center" }, mark, line);
-  const el = h("div", { ...FILL_FRAME, background: ink.ground }, block);
+  textEl.setAttribute("data-layout-allow-overlap", "");
+  const row = h("div", { position: "absolute", left: x + D.padL, top: y, height: fit.h, display: "flex", alignItems: "center", gap: D.gap }, mark, textEl);
+  const el = h("div", { position: "absolute", left: 0, top: 0, width: 0, height: 0 }, plate, row);
   el.setAttribute("data-ve-disclaimer", "");
+  el.setAttribute("data-ve-furniture", "");
+  const hold = window.to - D.exit;
   return {
     el,
     update(t) {
-      const on = t < hold + MOTION.exit;
-      css(el, { display: on ? "block" : "none" });
-      if (on) css(block, t >= hold ? exitStyle(t, hold) : { opacity: 1, transform: "none", visibility: "visible" });
+      const on = t < window.to;
+      css(el, { visibility: on ? "visible" : "hidden" });
+      if (!on) return;
+      const lift = eased(t, hold, D.inkLift);
+      css(row, { opacity: (1 - lift).toFixed(4), transform: `translateY(${(lift * D.rise).toFixed(2)}px)` });
+      css(plate, { opacity: (1 - eased(t, hold + D.paperDelay, D.paperOut)).toFixed(4) });
     },
   };
 }
@@ -276,8 +353,10 @@ interface BeatPart { el: HTMLElement; from: number; frames: number; insert?: Ins
 export function mount(root: HTMLElement, props: PageProps, spectrum: Spectrum, fps: number): { draw(frame: number): void; total: number } {
   const total = durationInFrames(props.timeline.total, fps);
   const voice = props.mode === "voice";
+  // A concept run draws a bespoke scene per beat on the configured paper: no post page anywhere.
+  const concept = voice && props.picture === "concept";
   const palette = props.palette ?? DEFAULT_PALETTE;
-  const paper = voice ? props.post?.paper ?? palette.paper : palette.darkInk.ground;
+  const paper = concept ? palette.paper : voice ? props.post?.paper ?? palette.paper : palette.darkInk.ground;
   const base: Ink = voice ? { ...palette.paperInk, ground: paper, codeGround: darkenL(paper, CODE_GROUND_DARKEN) } : palette.darkInk;
   // Every token that sets text is held to AA on this run's own ground: a darker capture paper would otherwise pull the greys under 4.5:1.
   const ink: Ink = { ...base, secondary: readableOn(base.secondary, base.ground), muted: readableOn(base.muted, base.ground), accent: readableOn(base.accent, base.ground) };
@@ -291,7 +370,9 @@ export function mount(root: HTMLElement, props: PageProps, spectrum: Spectrum, f
   const parts: BeatPart[] = [];
   const ground = h("div", { ...FILL_FRAME, background: paper });
   ground.setAttribute("data-ve-paper", "");
-  const page = voice && props.post ? pageLayer(props.post, words, palette.highlight) : undefined;
+  const page = voice && !concept && props.post ? pageLayer(props.post, words, palette.highlight) : undefined;
+  // The disclaimer's reserved zone, over its window: scenes keep their ink out of it (SceneEnv.overlays, beat-local).
+  const disclaimerSpan = voice && props.disclaimer ? props.disclaimerWindow ?? disclaimerWindow(total / fps) : undefined;
   const layer = h("div", { ...FILL_FRAME });
   root.append(h("div", { ...FILL_FRAME, overflow: "hidden" }, ground, layer));
   for (const [k, { b, i, tb }] of beats.entries()) {
@@ -318,24 +399,27 @@ export function mount(root: HTMLElement, props: PageProps, spectrum: Spectrum, f
     const local: SpokenWord[] = tb.words.map((w) => ({ w: w.w, s: w.s - start, e: w.e - start }));
     const cues = insertCues(b.visual, local);
     const capture = CAPTURE_TYPES.has(b.visual.type);
-    const a = voice && !capture ? Math.max(minA, Math.min(cues.first ?? minA, seconds - 2)) : minA;
-    // The end screen owns the last 5 s: an insert that would start there is not drawn, and the page stays.
-    if (voice && start + a > total / fps - END_SCREEN_SECONDS) { pageBeat(b.visual.type, "end-screen"); continue; }
+    // A bespoke scene starts at minA, as essay inserts do: it builds from its own first second.
+    const scene = b.visual.type === "scene";
+    const a = voice && !capture && !scene ? Math.max(minA, Math.min(cues.first ?? minA, seconds - 2)) : minA;
+    // The end screen owns the last 5 s: an insert that would start there is not drawn, and the page stays. A concept run
+    // has no page to fall back to, so its last scene still draws, as an essay's last insert does.
+    if (voice && !concept && start + a > total / fps - END_SCREEN_SECONDS) { pageBeat(b.visual.type, "end-screen"); continue; }
     const env: Env = { fps, mode: voice ? "voice" : "essay", ink, highlight: palette.highlight, start: a, seconds, words: local, measure };
     const visual = { ...b.visual, ...(b.visual.type === "code" && props.codeTokens?.[b.id] ? { tokens: props.codeTokens[b.id] } : {}) };
-    const insert = beatInsert(env, { id: b.id, visual, regions: props.regions, captures: props.captures });
+    const overlays: SceneOverlay[] = disclaimerSpan && disclaimerSpan.to > start ? [{ rect: { ...DISCLAIMER_ZONE }, from: Math.max(0, disclaimerSpan.from - start), to: disclaimerSpan.to - start }] : [];
+    const insert = beatInsert(env, { id: b.id, visual, regions: props.regions, captures: props.captures, overlays });
     el.prepend(insert.el);
     parts.push({ el, from, frames, insert, b: seconds, tail: 0, card, cardExit: CARD_TIMES.exit, pageHost: el });
   }
   const caps = props.captions ? captions(props.timeline, ink, fps) : undefined;
-  // The disclaimer card overlays the opening on a voice run whose narrator has one; the page holds no ink under it.
-  const hold = disclaimerHold(total / fps);
-  const disclaimer = voice && props.disclaimer ? disclaimerCard(ink, props.disclaimer, hold) : undefined;
-  const cardWindow: InkWindow | undefined = disclaimer ? { a: 0, b: hold } : undefined;
+  // The disclaimer lower-third overlays the opening on a voice run whose narrator has one; nothing under it moves.
+  const disclaimer = voice && props.disclaimer && disclaimerSpan ? disclaimerOverlay(ink, palette, props.disclaimer, disclaimerSpan) : undefined;
   const progressLine = h("div", { position: "absolute", left: 0, bottom: 0, height: 4, background: props.accent });
   progressLine.setAttribute("data-ve-furniture", "");
-  const badge = presence({ fps, spectrum, label: props.daLabel, accent: props.accent, dark: palette.darkInk, variant: voice ? "voice" : "essay", badge: props.badge ?? DEFAULT_BADGE, copy: props.badgeCopy ?? DEFAULT_BADGE_COPY, voice: badgeVoiceFor(props.narrator, props.reader, props.daLabel, props.possessive) });
-  root.append(...[caps?.el, disclaimer?.el, progressLine, badge.el].filter((x): x is HTMLElement => !!x));
+  const badge = presence({ fps, spectrum, label: props.daLabel, accent: props.accent, dark: palette.darkInk, paperInk: palette.paperInk, ground: paper, variant: voice ? "voice" : "essay", badge: props.badge ?? DEFAULT_BADGE, copy: props.badgeCopy ?? DEFAULT_BADGE_COPY, voice: badgeVoiceFor(props.narrator, props.reader, props.daLabel, props.possessive) });
+  // Bottom to top: beats, captions, the disclaimer, the badge, the progress line (the channel mark is index.html's, above the stage).
+  root.append(...[caps?.el, disclaimer?.el, badge.el, progressLine].filter((x): x is HTMLElement => !!x));
   // Lay every insert and card out on its rendered strings, each while it is displayed, then plan its exit.
   for (const [k, p] of parts.entries()) {
     css(p.el, { display: "block" });
@@ -349,7 +433,7 @@ export function mount(root: HTMLElement, props: PageProps, spectrum: Spectrum, f
       const cues = insertCues(beats[k].b.visual, local);
       const nextIsCard = !!next?.card;
       const capture = CAPTURE_TYPES.has(beats[k].b.visual.type);
-      p.b = voice && !capture && !nextIsCard ? exitAt(seconds, p.insert.settle, cues.lastReferent, insertHold(cues), !next) : next ? seconds - SWAP : seconds;
+      p.b = voice && !concept && !capture && !nextIsCard ? exitAt(seconds, p.insert.settle, cues.lastReferent, insertHold(cues), !next) : next ? seconds - SWAP : seconds;
     }
     css(p.el, { display: "none" });
   }
@@ -363,7 +447,7 @@ export function mount(root: HTMLElement, props: PageProps, spectrum: Spectrum, f
       p.cardExit = voice && due - CARD_TIMES.exit > CARD_HOLD_MAX ? CARD_TIMES.exit : Math.max(CARD_TIMES.exit, Math.min(seconds - MOTION.exit, due));
     }
     const next = parts[k + 1];
-    if (p.insert && next && (!voice || next.card)) {
+    if (p.insert && next && (!voice || concept || next.card)) {
       const nextInk = next.from / fps + (next.card ? 0 : next.insert ? next.insert.first : 0) - p.from / fps;
       p.b = Math.max(p.b, nextInk - SWAP);
       p.tail = Math.max(0, Math.ceil((p.b + MOTION.exit - seconds) * fps - 1e-6));
@@ -371,18 +455,13 @@ export function mount(root: HTMLElement, props: PageProps, spectrum: Spectrum, f
     if (p.card) windows.push({ a: p.from / fps, b: p.from / fps + p.cardExit });
     if (p.insert) windows.push({ a: p.from / fps + p.insert.first, b: p.from / fps + p.b });
   }
-  // The page holds no ink under the disclaimer card and returns by the swap after it.
-  const pageWindows = cardWindow ? [...windows, cardWindow] : windows;
   // A beat that shows the page settles once the page is fully back: after the swap from whatever ink held the frame as
-  // it opened (the previous beat's insert, its own chapter card, or the disclaimer card), never at 0 while that ink is
-  // still leaving. A beat the disclaimer card covers to its end settles as if the card were not there: the page under the
-  // card is the page that beat shows, only unseen.
-  const cardBack = cardWindow ? cardWindow.b + SWAP + MOTION.enterLine : 0;
+  // it opened (the previous beat's insert or its own chapter card), never at 0 while that ink is still leaving. The
+  // disclaimer is an overlay and holds no window: nothing under it waits for it.
   for (const p of parts) {
     if (!p.marker) continue;
     const start = p.from / fps, seconds = p.frames / fps;
-    const held = cardBack < start + seconds ? pageWindows : windows;
-    const back = Math.max(0, ...held.filter((w) => w.a < start + seconds && w.b + SWAP + MOTION.enterLine > start).map((w) => w.b + SWAP + MOTION.enterLine - start));
+    const back = Math.max(0, ...windows.filter((w) => w.a < start + seconds && w.b + SWAP + MOTION.enterLine > start).map((w) => w.b + SWAP + MOTION.enterLine - start));
     p.marker.dataset.veSettle = Math.min(seconds, Math.ceil(back * fps - 1e-6) / fps).toFixed(3);
   }
   let lastFrame = -1;
@@ -404,7 +483,7 @@ export function mount(root: HTMLElement, props: PageProps, spectrum: Spectrum, f
       }
       if (p.card) { const cardOn = local < p.cardExit + MOTION.exit; css(p.card.el, { display: cardOn ? "block" : "none" }); if (cardOn) p.card.update(local, p.cardExit); }
     }
-    page?.update(t, pageInk(pageWindows, t));
+    page?.update(t, pageInk(windows, t));
     caps?.update(frame);
     disclaimer?.update(t);
     css(progressLine, { width: `${(frame / total) * 100}%` });

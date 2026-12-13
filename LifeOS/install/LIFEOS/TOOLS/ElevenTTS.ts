@@ -12,7 +12,8 @@
  * playback path (ISC-15). The one place a render is processed is a published podcast episode file, normalized to
  * podcast loudness and encoded once by AudioGenerator's masterEpisode (ISC-67). v4 ignores voice_settings.speed, so no speed is sent.
  *
- *   elevenSpeak(text, { voice })                → audio bytes (mp3 44.1 kHz 192 kbps by default)
+ *   elevenSpeak(text, { voice })                → audio bytes (mp3 44.1 kHz 192 kbps by default; 128 kbps on a plan below
+ *                                                 Creator, which refuses 192 — public issue #3288)
  *   elevenSpeakWithTimestamps(text, { voice })  → { audio, words: [{ text, start, end }], durationSec }
  */
 import "./LoadSecrets.ts"; // keys from .env, not the shell (injection-defense ISC-7)
@@ -20,6 +21,7 @@ import { CROSS_VENDOR } from "./models"
 import { loadLifeosConfig } from "./LifeosConfig"
 import { principalPronunciations, pronounce } from "./Pronounce"
 import { invariant } from "./Invariant"
+import { redact } from "./lib/Boundary"
 import { OPENING_CONTEXT, withPace } from "./ElevenPace"
 import { stripVoiceTags } from "./VoiceTags"
 
@@ -31,7 +33,8 @@ export interface ElevenOptions {
   voice: ElevenVoice
   /** Model id; unset uses the role's model, else CROSS_VENDOR.elevenVoice. Closers pass CROSS_VENDOR.elevenFast. */
   model?: string
-  /** ElevenLabs output_format, e.g. mp3_44100_192 (default) or pcm_44100. */
+  /** ElevenLabs output_format, e.g. pcm_44100. Unset asks for mp3_44100_192 and falls back to mp3_44100_128 when the
+   *  key's plan refuses it; a format the caller names is never swapped. */
   outputFormat?: string
   /** Merged over the role's voice settings. */
   settings?: ElevenVoiceSettings
@@ -120,6 +123,9 @@ export function paced(text: string, r: { pace?: string; paceEachParagraph?: bool
 }
 
 export function elevenRequestBody(text: string, o: Omit<ElevenOptions, "voice">, resolved: { modelId?: string; settings: ElevenVoiceSettings; pace?: string; paceEachParagraph?: boolean; seed?: number }, stitch: { previous?: string; next?: string } = {}): Record<string, unknown> {
+  // No secret value reaches the voice vendor: every text this body carries is redacted first (One {{DA_NAME}} ISC-23).
+  text = redact(text)
+  stitch = { previous: stitch.previous && redact(stitch.previous), next: stitch.next && redact(stitch.next) }
   const model = o.model ?? resolved.modelId
   const legacy = model !== undefined && /^eleven_(?:monolingual_v1|multilingual_v[12]|turbo_v2(?:_5)?|flash_v2(?:_5)?)$/.test(model)
   // Every caller speaks through the one pronunciation pass unless it already ran it itself.
@@ -162,15 +168,34 @@ function apiKey(explicit?: string): string {
   return k
 }
 
+/** The default render: 192 kbps, which ElevenLabs serves only on the Creator tier and above. */
+export const ELEVEN_DEFAULT_FORMAT = "mp3_44100_192"
+/** The format every ElevenLabs plan serves. A key whose plan refuses the default gets this (public issue #3288, @bvcyberguardian). */
+export const ELEVEN_PLAN_SAFE_FORMAT = "mp3_44100_128"
+/** Keys this process has seen refuse the default format, so their later calls skip the refused request. */
+const planSafeKeys = new Set<string>()
+
 async function post(path: string, body: Record<string, unknown>, o: ElevenOptions, defaultTimeout: number): Promise<Response> {
-  const res = await (o.fetch ?? fetch)(`${path}?output_format=${o.outputFormat ?? "mp3_44100_192"}`, {
+  const key = apiKey(o.apiKey)
+  const send = (format: string) => (o.fetch ?? fetch)(`${path}?output_format=${format}&enable_logging=false`, {
     method: "POST",
-    headers: { "xi-api-key": apiKey(o.apiKey), "Content-Type": "application/json" },
+    headers: { "xi-api-key": key, "Content-Type": "application/json" },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(o.timeoutMs ?? defaultTimeout),
   })
-  if (!res.ok) throw new Error(`ElevenLabs API error: ${res.status} - ${(await res.text().catch(() => "")).slice(0, 200)}`)
-  return res
+  const format = o.outputFormat ?? (planSafeKeys.has(key) ? ELEVEN_PLAN_SAFE_FORMAT : ELEVEN_DEFAULT_FORMAT)
+  const res = await send(format)
+  if (res.ok) return res
+  const detail = (await res.text().catch(() => "")).slice(0, 200)
+  // A plan below Creator refuses 192 kbps with 403 output_format_not_allowed. Only the default is swapped, once.
+  if (o.outputFormat === undefined && format === ELEVEN_DEFAULT_FORMAT && res.status === 403 && detail.includes("output_format_not_allowed")) {
+    planSafeKeys.add(key)
+    console.error(`ElevenTTS: this ElevenLabs plan refuses ${ELEVEN_DEFAULT_FORMAT}; using ${ELEVEN_PLAN_SAFE_FORMAT}`)
+    const retry = await send(ELEVEN_PLAN_SAFE_FORMAT)
+    if (retry.ok) return retry
+    throw new Error(`ElevenLabs API error: ${retry.status} - ${(await retry.text().catch(() => "")).slice(0, 200)}`)
+  }
+  throw new Error(`ElevenLabs API error: ${res.status} - ${detail}`)
 }
 
 function join(chunks: Uint8Array[]): Uint8Array {

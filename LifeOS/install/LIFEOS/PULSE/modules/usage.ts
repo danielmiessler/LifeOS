@@ -6,7 +6,7 @@
  *                                          today, week, month, hasDaily }
  *   GET /api/usage/trend?range=daily|weekly|monthly → { range, points:[{label,totalTokens,costUsd,messages}] }
  *   GET /api/usage/models?window=30|all             → { window, models:[{model,messages,totalTokens,costUsd,pct}] }
- *   GET /api/usage/accounts           → per-account Claude Code usage rows (empty unless an install adds per-account polling)
+ *   GET /api/usage/accounts           → per-account Claude Code usage rows (an install's per-account extension writes them; without one, a single row for the install's own subscription from the status line's usage cache)
  *   GET /api/usage/codex              → { accounts:[{email,plan,source,fetched_at,limit_reached,stale,windows}] }
  *
  * SOURCES (all read-only, produced elsewhere):
@@ -21,9 +21,10 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { dayKey } from "../../TOOLS/lib/Timezone.ts"; // public PR #2294, @jacobo-ortiz
 import { callerRefusedResponse, moduleCallerRefusal } from "../lib/module-caller.ts";
+import { getClaudeDir } from "../../TOOLS/Paths";
 
 const MODULE_NAME = "usage";
-const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+const CLAUDE_DIR = getClaudeDir();
 const OBS_DIR = join(CLAUDE_DIR, "LIFEOS", "MEMORY", "OBSERVABILITY");
 const ANTHROPIC_COST = join(OBS_DIR, "anthropic-cost.jsonl");
 const USAGE_DAILY = join(OBS_DIR, "usage-daily.jsonl");
@@ -291,9 +292,80 @@ export function activeRow(state: any): any | null {
   return state.accounts.find((a: any) => a.slug === state.active_slug && a.status === "ok") ?? null;
 }
 
+// ── The subscription this install runs on (no per-account extension) ────────
+//
+// The status line keeps the subscription's limits fresh in MEMORY/STATE/usage-cache.json. When no per-account
+// state file exists, /accounts answers with one row built from that cache, so a public install still sees its own
+// Anthropic card. An installed extension writes the state file and takes precedence (public discussion #3105).
+
+/** LIFEOS_USAGE_CACHE points the module at a fixture cache (tests); read per request. */
+function usageCachePath(): string { return process.env.LIFEOS_USAGE_CACHE || join(CLAUDE_DIR, "LIFEOS", "MEMORY", "STATE", "usage-cache.json"); }
+/** Claude Code keeps the signed-in account's plan beside the config root, or in the home directory by default. */
+function claudeJsonPath(): string { return process.env.CLAUDE_CONFIG_DIR ? join(process.env.CLAUDE_CONFIG_DIR, ".claude.json") : join(homedir(), ".claude.json"); }
+const LOCAL_ACCOUNT_STALE_MS = 3_600_000;
+
+interface LocalWindow { name: string; pct: number; resets_at: string | null; active: boolean }
+
+/** The labelled windows of a usage cache: the five_hour and seven_day objects, or the limits[] list with its per-model weekly scopes. Pure. */
+export function cacheWindows(cache: any): LocalWindow[] {
+  const out: LocalWindow[] = [];
+  const pct = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? Math.round(v) : null);
+  const at = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
+  if (Array.isArray(cache?.limits) && cache.limits.length > 0) {
+    for (const l of cache.limits) {
+      const p = pct(l?.percent);
+      if (p === null) continue;
+      if (l.kind === "session") out.push({ name: "5h", pct: p, resets_at: at(l.resets_at), active: false });
+      else if (l.kind === "weekly_all") out.push({ name: "7d", pct: p, resets_at: at(l.resets_at), active: false });
+      else if (l.kind === "weekly_scoped") {
+        const model = l.scope?.model?.display_name;
+        if (typeof model === "string" && model) out.push({ name: `7d ${model.toLowerCase()}`, pct: p, resets_at: at(l.resets_at), active: false });
+      }
+    }
+    return out;
+  }
+  for (const [key, name] of [["five_hour", "5h"], ["seven_day", "7d"], ["seven_day_opus", "7d opus"], ["seven_day_sonnet", "7d sonnet"]] as const) {
+    const p = pct(cache?.[key]?.utilization);
+    if (p !== null) out.push({ name, pct: p, resets_at: at(cache[key].resets_at), active: false });
+  }
+  return out;
+}
+
+/** The per-account state shape with one row for the install's own subscription, or null when the cache has no window. Pure. */
+export function localAccountState(cache: any, plan: string | null, now = Date.now()) {
+  const windows = cacheWindows(cache);
+  if (windows.length === 0) return null;
+  const worst = windows.reduce((a, b) => (b.pct > a.pct ? b : a));
+  const marked = windows.map((w) => ({ ...w, active: w === worst }));
+  const first = (name: string) => marked.find((w) => w.name === name);
+  const fetchedAt = typeof cache?.fetched_at === "string" ? cache.fetched_at : null;
+  const age = now - Date.parse(fetchedAt ?? "");
+  return {
+    fetched_at: fetchedAt, active_email: null, active_slug: "claude", recommendation: null,
+    stale: !(age < LOCAL_ACCOUNT_STALE_MS), configured: true,
+    accounts: [{
+      slug: "claude", email: plan || "Claude subscription", status: "ok", kind: "personal", active: true, org_label: "Personal",
+      five_hour: first("5h"), seven_day: first("7d"),
+      windows: marked.filter((w) => w.name !== "5h" && w.name !== "7d"),
+      headroom: Math.max(0, 100 - worst.pct), binding: worst.name.replace(" ", "_"), fetched_at: fetchedAt ?? undefined,
+    }],
+  };
+}
+
+function localAccounts() {
+  let cache: unknown;
+  try { cache = JSON.parse(readFileSync(usageCachePath(), "utf8")); } catch { return null; }
+  let plan: string | null = null;
+  try {
+    const p = JSON.parse(readFileSync(claudeJsonPath(), "utf8"))?.oauthAccount?.planDisplayName;
+    if (typeof p === "string" && p.trim()) plan = p.trim();
+  } catch { /* no account file: the card says "Claude subscription" */ }
+  return localAccountState(cache, plan);
+}
+
 function buildAccounts() {
   const path = accountsStatePath();
-  if (!existsSync(path)) return { fetched_at: null, active_email: null, active_slug: null, accounts: [], recommendation: null, stale: true, configured: false, reason: "No Claude accounts are set up for per-account tracking yet." };
+  if (!existsSync(path)) return localAccounts() ?? { fetched_at: null, active_email: null, active_slug: null, accounts: [], recommendation: null, stale: true, configured: false, reason: "No Claude accounts are set up for per-account tracking yet." };
   // Absent is the normal fresh install; present but unreadable is a failure the page must say (public issue #2508).
   let raw: any;
   try { raw = JSON.parse(readFileSync(path, "utf8")); }

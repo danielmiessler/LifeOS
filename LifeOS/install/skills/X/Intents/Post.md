@@ -4,14 +4,12 @@ A single tweet or a thread posted to X through `Tools/post.ts` and verified by r
 
 ## Ideal State
 
-- Every tweet, single or in a thread, is at most 280 X-weighted characters as `Tools/TwitterText.ts` counts them (every HTTP(S) URL is 23), and a thread's tweets remain in logical order.
-- The posted text is the exact input text, with full canonical URLs unchanged.
-- A success report rests on a `Tools/read.ts` read-back of every returned tweet in which the author, the exact intended text and every displayed `expanded_url` (especially final canonical links) match.
+- Every tweet, single or in a thread, is at most 280 X-weighted characters as `Tools/TwitterText.ts` counts them (every HTTP(S) URL is 23).
+- A thread's tweets remain in logical order.
 
 ## Anti-criteria
 
 - Over-limit text is never sliced or ellipsized; it is rejected.
-- The script output is never treated as proof of posting: a missing post, or a URL expanded to a truncated destination, means posting failed.
 - Nothing is posted without the principal's confirmation; posting is irreversible.
 - A `SEND BLOCKED` result or a video PII-gate finding is reported to the principal with its finding, never bypassed; `--pii-reviewed` is used only on the principal's word, and `--skip-pii` only for bytes the principal authorized with `VideoPiiGate.ts approve-skip`.
 
@@ -48,6 +46,14 @@ Every check runs before any byte reaches X, so a stop means nothing was sent:
 - **Send gate:** every real post passes `LIFEOS/TOOLS/lib/SendGate.ts`, which checks the exact text and each media file, and holds a post whose text has no passing voice check from the Writing skill (`VoiceJudge.ts --short`) or names a short link that does not resolve. A block prints `SEND BLOCKED (x)`, the finding, a `Block <id>` line and `Nothing was sent.`, and exits 1. The fix is to remove what the finding names (or, for a voice hold, run the voice check on the exact text) and run the same command again. `--dry-run` does not run this gate.
 
 Media needs the OAuth 2.0 grant. The OAuth 1.0a fallback posts text only, so a media tweet without a grant stops with an error naming `Setup.md`; in a thread, tweets before it may already be live, so read back what was returned.
+
+### After sending
+
+These hold once the post is live; they are checked on the read-back, never on the text before it is sent.
+
+- The posted text is the exact input text, with full canonical URLs unchanged.
+- A success report rests on a `Tools/read.ts` read-back of every returned tweet in which the author, the exact intended text and every displayed `expanded_url` (especially final canonical links) match.
+- The script output is never treated as proof of posting: a missing post, or a URL expanded to a truncated destination, means posting failed.
 
 Read back every returned tweet:
 

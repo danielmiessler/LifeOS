@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 /**
- * @version 1.0.5.2
+ * @version 1.0.5.3
  * split-and-transcribe.ts
  *
  * Helper to split large audio files and transcribe them
@@ -17,6 +17,30 @@ import OpenAI from "openai";
 import { createReadStream } from "fs";
 import { writeFile } from "fs/promises";
 import { CROSS_VENDOR } from "./models";
+
+/** ISO-639-1, the form the transcription API takes for the language of the input audio. */
+const ISO_639_1 = /^[a-z]{2}$/;
+
+/**
+ * The transcription request for one file. With no language the API detects it from the audio; a language is passed
+ * only when the caller names one, so a non-English recording is never declared English (public discussion #3111).
+ */
+export function transcriptionRequest(
+  file: unknown,
+  format: string,
+  language?: string
+): { file: unknown; model: string; response_format: string; language?: string } {
+  const req: { file: unknown; model: string; response_format: string; language?: string } = {
+    file,
+    model: CROSS_VENDOR.openaiTranscribe,
+    response_format: format === "txt" ? "text" : format,
+  };
+  if (language !== undefined) {
+    if (!ISO_639_1.test(language)) throw new Error(`language must be a two-letter ISO-639-1 code (en, es, ru), got "${language}"`);
+    req.language = language;
+  }
+  return req;
+}
 
 interface ChunkInfo {
   path: string;
@@ -133,16 +157,12 @@ export async function splitAudioFile(
 async function transcribeChunk(
   chunk: ChunkInfo,
   openai: OpenAI,
-  format: string
+  format: string,
+  language?: string
 ): Promise<string> {
   const fileStream = createReadStream(chunk.path) as any;
 
-  const transcription = await openai.audio.transcriptions.create({
-    file: fileStream,
-    model: CROSS_VENDOR.openaiTranscribe,
-    response_format: format === "txt" ? "text" : (format as any),
-    language: "en",
-  });
+  const transcription = await openai.audio.transcriptions.create(transcriptionRequest(fileStream, format, language) as any);
 
   return typeof transcription === "string"
     ? transcription
@@ -155,8 +175,10 @@ async function transcribeChunk(
 export async function splitAndTranscribe(
   filePath: string,
   apiKey: string,
-  format: string = "txt"
+  format: string = "txt",
+  language?: string
 ): Promise<string> {
+  transcriptionRequest(null, format, language);
   const openai = new OpenAI({ apiKey });
 
   const fileSizeMB = statSync(filePath).size / (1024 * 1024);
@@ -178,7 +200,7 @@ export async function splitAndTranscribe(
         `\nTranscribing chunk ${chunk.index}/${chunks.length} (${chunkSizeMB.toFixed(2)} MB)...`
       );
 
-      const transcript = await transcribeChunk(chunk, openai, format);
+      const transcript = await transcribeChunk(chunk, openai, format, language);
       transcripts.push(transcript);
 
       console.log(`✓ Chunk ${chunk.index} complete`);
@@ -208,11 +230,14 @@ export async function splitAndTranscribe(
 
 // CLI usage
 if (import.meta.main) {
-  const filePath = process.argv[2];
-  const format = process.argv[3] || "txt";
+  const langAt = process.argv.indexOf("--language");
+  const language = langAt > 0 ? process.argv[langAt + 1] : undefined;
+  const positional = process.argv.slice(2).filter((_, i) => langAt < 0 || (i + 2 !== langAt && i + 2 !== langAt + 1));
+  const filePath = positional[0];
+  const format = positional[1] || "txt";
 
-  if (!filePath) {
-    console.error("Usage: bun SplitAndTranscribe.ts <file> [format]");
+  if (!filePath || (langAt > 0 && !language)) {
+    console.error("Usage: bun SplitAndTranscribe.ts <file> [format] [--language <iso-639-1>]");
     process.exit(1);
   }
 
@@ -221,7 +246,7 @@ if (import.meta.main) {
     process.exit(1);
   }
 
-  splitAndTranscribe(filePath, process.env.OPENAI_API_KEY, format)
+  splitAndTranscribe(filePath, process.env.OPENAI_API_KEY, format, language)
     .then((transcript) => {
       console.log("\nFinal transcript:\n");
       console.log(transcript);

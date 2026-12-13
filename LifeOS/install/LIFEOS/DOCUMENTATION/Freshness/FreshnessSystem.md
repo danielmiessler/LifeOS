@@ -1,5 +1,5 @@
 ---
-version: 1.0.4.7
+version: 1.0.4.8
 ---
 
 # Freshness System
@@ -213,13 +213,12 @@ The file is private (under `USER/`, never released), atomically written (temp fi
 2. **Pulse `invalidate()`** — when the in-memory cache flips, the on-disk cache is rewritten so remaining consumers see the same view.
 3. **SessionStart hook** — `bun LIFEOS/TOOLS/FreshnessCache.ts --quiet` runs async at session start, catching age-progression grade flips (a 28-day file with a 30-day threshold ages to 32 days and flips B→F with no bump event).
 4. **CLI** — `bun LIFEOS/TOOLS/FreshnessCache.ts` (or `--rebuild`) for manual rebuild; `--print` to dump JSON without writing; `--quiet` for silent success.
-5. **Daily refresh** — the `delta-daily` workflow's evidence step runs `InterviewDue.ts --refresh`, which rewrites the cache so the interview-due verdict reads today's grades.
 
 Pulse remains the canonical reader for the dashboard. The cache preserves the same summary schema for non-statusline consumers.
 
 ## Interview integration
 
-`/interview` runs the **ContextCheckin** intent at `~/.claude/skills/Interview/Intents/ContextCheckin.md`. Since 2026-08-11 the interview is evidence-grounded: `StateEvidence.ts` caches observed data per domain (`USER/CACHE/state-evidence.json`), `InterviewDue.ts` computes a deterministic due-verdict (`USER/CACHE/interview-due.json`, refreshed daily by the `delta-daily` workflow (its `evidence` step runs `InterviewDue.ts --refresh`), rendered as an "Interview due" item in STATE's attention stream), and the conversation opens with claim-vs-evidence contradictions. `InterviewDue.ts --mark-done` at wrap records completion (`MEMORY/STATE/interview.json`) and clears the attention item; it is refused (exit 2) while reasons are still overdue, and `--mark-done --partial` records a deliberately stopped interview. The intent:
+`/interview` runs the **ContextCheckin** intent at `~/.claude/skills/Interview/Intents/ContextCheckin.md`. Since 2026-08-11 the interview is evidence-grounded: `StateEvidence.ts` caches observed data per domain (`USER/CACHE/state-evidence.json`), `InterviewDue.ts` computes a deterministic due-verdict, and the conversation opens with claim-vs-evidence contradictions. `InterviewDue.ts --mark-done` at wrap records completion (`MEMORY/STATE/interview.json`) and clears the attention item; it is refused (exit 2) while reasons are still overdue, and `--mark-done --partial` records a deliberately stopped interview. The intent:
 
 1. Reads `readContextFreshness()` plus `readTelosFreshness()` for the per-section detail, plus `readStateFreshness()` for the dimension files, plus the evidence cache.
 2. Identifies stale files and stale TELOS sections, sorted most-stale-first.

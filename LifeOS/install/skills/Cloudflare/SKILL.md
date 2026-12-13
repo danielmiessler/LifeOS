@@ -2,7 +2,7 @@
 name: Cloudflare
 metadata:
   short-description: "Deploy and manage Cloudflare Workers, storage, DNS, and queues; build Worker MCP servers through gated tooling. Excludes MCP client configuration."
-version: 1.0.2.12
+version: 1.0.2.13
 evals:
   manual:
     reason: "Judging a live deploy or DNS change needs the real account, and exercising a deployment or DNS mutation as a verifier would be unsafe."

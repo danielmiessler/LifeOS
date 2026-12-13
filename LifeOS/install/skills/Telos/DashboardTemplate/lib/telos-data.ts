@@ -11,7 +11,14 @@ export interface TelosFile {
 }
 
 // Config root honors CLAUDE_CONFIG_DIR (isolated installs); LIFEOS_USER_DIR relocates the user data tree.
-const CONFIG_ROOT = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude')
+// This template also runs after being copied out of the install. Mirror Paths.claudeDirFor here.
+export function configRoot(env: Record<string, string | undefined> = process.env, home: string = os.homedir()): string {
+  const expand = (p: string) => p.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, () => home)
+  const root = env.CLAUDE_PLUGIN_ROOT || env.CLAUDE_CONFIG_DIR
+  if (root) return expand(root)
+  return env.LIFEOS_SKILLS_DIR ? path.dirname(expand(env.LIFEOS_SKILLS_DIR)) : path.join(home, '.claude')
+}
+const CONFIG_ROOT = configRoot()
 // The one TELOS location: discovery, save and upload all use it.
 export const TELOS_DIR = path.join(process.env.LIFEOS_USER_DIR || path.join(CONFIG_ROOT, 'LIFEOS/USER'), 'TELOS')
 

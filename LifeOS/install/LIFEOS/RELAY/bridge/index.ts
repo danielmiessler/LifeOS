@@ -20,9 +20,13 @@ import { admit, askDA, confirmIsOpen, forgetSession, heldDisplay, ingestAttachme
 import type { IncomingMessage, MessageSpace } from "./handler.ts";
 import { auditFact, LinqClient, linqVoiceClient, mapEvent, placeReaction, threadIdFor } from "./linq.ts";
 import { InboxLink } from "./inbox-link.ts";
-import { deliverPendingReplies, InboxPump, restartWhenIdle } from "./inbox-pump.ts";
+import { deliverPendingReplies, InboxPump, restartWhenIdle, KeepEvent } from "./inbox-pump.ts";
 import { bridgeToken } from "../worker/deploy.ts";
-import { callEnded, callPointer, callTurn } from "./call-turns.ts";
+import { callEnded, callPointer, callTurn, openHolds, talkConfirm, writeCardAnswer } from "./call-turns.ts";
+import { buildTalkPack, LIFEOS_ROOT, talkPackSources, talkStarted } from "./talk-pack.ts";
+/** Relay F55 ISC-1382: how long after something happens the picture is rebuilt, and how often it is rebuilt anyway. */
+const PACK_SETTLE_MS = 4_000;
+const PACK_EVERY_MS = 5 * 60_000;
 import { existingRecord, newRecord, savedText, seedConversation, writeRecord } from "./call-record.ts";
 import { principalTimezone } from "../../TOOLS/lib/Timezone.ts";
 import { countBridges, HEALTH_PROMPT, HEALTH_SENDER, startHealthCheck, writeHealthEvent } from "./health.ts";
@@ -30,7 +34,7 @@ import { synthesizeSpeech } from "./voice.ts";
 import { remoteLinks } from "./remote-links.ts";
 import { CONVERSATIONS, ConversationStore } from "./conversation.ts";
 import { syncContactChannels } from "./contacts-sync.ts";
-import { GROUP_SENDER, handleMessage, invalidateGroupContext } from "./handler.ts";
+import { APP_CALL_SERVICE, GROUP_SENDER, handleMessage, invalidateGroupContext } from "./handler.ts";
 import { closeLostTurns, followGuardLog, useWorkerSinks } from "./record.ts";
 import { routeWorkflowTapback, spawnResume } from "./workflow-tapback.ts";
 import { routeNudge, runNudge } from "./nudge.ts";
@@ -48,6 +52,7 @@ import { remoteClient, sendNativeVoice } from "./voice-send.ts";
 import { HerdrMirror } from "./herdr.ts";
 import { PrincipalThread, PrincipalThreadHandle, THREAD_ROOT, resolvePrincipalThread } from "./thread.ts";
 import { inferenceSummarizer } from "./compactor.ts";
+import { statusWriter } from "./status-line.ts";
 import { exitWhenOrphaned } from "./orphan.ts";
 import { relaySend } from "./send.ts";
 import { applyCallFact, callKey } from "./call-active.ts";
@@ -94,7 +99,7 @@ setInterval(() => { followGuardLog(); }, 5_000).unref();
 // Tex F19 (ISC-244): every record the bridge writes reaches the principal thread when it is written. The hook is
 // called only after both are set up below, and principalMemory.recorded never throws into a send.
 const conversations: ConversationStore = new ConversationStore(CONVERSATIONS, (sender, thread, message) => principalMemory.recorded(conversations, sender, thread, message));
-const herdr = new HerdrMirror({ stateDir: STATE });
+const herdr = process.env.LIFEOS_HERDR_MIRROR === "1" ? new HerdrMirror({ stateDir: STATE }) : undefined;
 // Tex F18: the bridge is the thread's single writer. It takes the lock now and runs the Haiku compactor queue
 // in-process; if the Thread CLI holds the lock (a backfill), texts fall back to the delivered-history block until it exits.
 const principal = resolvePrincipalThread(cfg.ownChannels.numbers, conversations);
@@ -139,7 +144,18 @@ interface TransportOps {
 // Never await a task here: the loop must keep receiving so a follow-up, a "stop", or a second
 // thread is seen while a long task runs (F8 ISC-77). handleMessage serializes per thread itself. The returned promise
 // settles when the turn does and never rejects; the Linq inbox acks its event then (Relay F51 ISC-528).
+/** Relay F55 ISC-1382: set once the inbox link exists; asks for the app's picture to be rebuilt after anything that
+ *  changes what {{DA_NAME}} knows (a text answered, a conversation ended, work done). */
+const packHooks = { refresh: (_why: string): void => {} };
+
+/** Relay F8 ISC-1387: one status writer for every turn; each call is its own short model call. */
+const textStatusWriter = statusWriter();
+
 function dispatch(space: MessageSpace, message: IncomingMessage, ops: TransportOps): Promise<void> {
+  return handleDispatch(space, message, ops).finally(() => packHooks.refresh("turn"));
+}
+
+function handleDispatch(space: MessageSpace, message: IncomingMessage, ops: TransportOps): Promise<void> {
   return handleMessage(space, message, {
       store: conversations, allowFrom: cfg.allowFrom, chatFrom: cfg.chatFrom,
       admit: (sender, body, opts) => admit(sender, body, cfg, Date.now(), space.id, opts),
@@ -169,6 +185,8 @@ function dispatch(space: MessageSpace, message: IncomingMessage, ops: TransportO
         outageRuns: (cfg as { screenOutage?: unknown }).screenOutage === "run",
       } } : {}),
       sweep: () => { principalMemory.sweep(conversations); },
+      // Relay F8 ISC-1387: a long turn's status is written from his request and the live work.
+      statusLine: textStatusWriter,
       // Work ISA F6/F4: board asks and replies to board notices (the handler gates this to the principal's own thread).
       workCard: (_sender, thread, text, o) => workCardTurn({ ctx: openWorkContext(), origins: new WorkOriginStore() }, { thread, text, swipeReply: o.swipeReply }),
       workflowTapback: (sender, thread, content) => routeWorkflowTapback(sender, thread, content, conversations, { resume: runId => spawnResume(runId, log) }),
@@ -224,11 +242,49 @@ if (transport === "linq") {
         if (p.sender === GROUP_SENDER) conversations.finishReply(p.sender, p.thread, p.requestId);
       }
       void deliverPendingReplies(conversations, (chat, body, rich) => linq.sendText(chat, body, undefined, rich), log);
+      // F55 ISC-1382: the Worker may hold an old picture; it gets a fresh one at every connect.
+      lastPack = "";
+      packHooks.refresh("connected");
     },
   }).start();
+  // Relay F55 ISC-1382: the app's picture is kept current without waiting for a conversation to start. It is rebuilt a
+  // few seconds after anything happens and every few minutes regardless, and sent only when it changed, so the
+  // Worker's cached prompt stays warm. One build runs at a time; a request during one runs once more after it.
+  let lastPack = "", building = false, again = false, soon: ReturnType<typeof setTimeout> | undefined;
+  async function rebuildPack(why: string): Promise<void> {
+    if (building) { again = true; return; }
+    building = true;
+    try {
+      const tz = principalTimezone();
+      const p = await buildTalkPack(talkPackSources(LIFEOS_ROOT, tz), new Date(), tz);
+      if (p.text === lastPack) return;
+      if (link.send({ type: "talk_pack", text: p.text, at: p.at, tz: p.tz })) {
+        lastPack = p.text;
+        log("talk_pack_pushed", { why, chars: p.text.length, missing: p.missing, kept: p.kept });
+      }
+    } catch (e) { log("talk_pack_failed", { why, error: String(e).slice(0, 200) }); }
+    finally { building = false; if (again) { again = false; packHooks.refresh("again"); } }
+  }
+  packHooks.refresh = (why) => { if (soon) clearTimeout(soon); soon = setTimeout(() => { soon = undefined; void rebuildPack(why); }, PACK_SETTLE_MS); };
+  setInterval(() => { void rebuildPack("interval"); }, PACK_EVERY_MS).unref();
   const principalNumber = cfg.ownChannels.numbers[0] ?? "";
   // Relay F51 ISC-528/529: an event is acked when every turn it started has settled, and a replay of one still
   // running starts nothing.
+  /** Relay F54 ISC-1368: sends each hold the guard opens for this conversation to the phone, and clears it once the
+   *  guard stops waiting; the returned stop clears whatever is still up when the turn settles. */
+  function relayHolds(callId: string): () => void {
+    const sent = new Set<string>();
+    const tick = () => {
+      const open = openHolds(STATE, callId);
+      for (const h of open) {
+        if (sent.has(h.hold)) continue;
+        if (link.send({ type: "talk_confirm", call_id: callId, hold: h.hold, title: h.title, text: h.text, expires_at: h.expires_at })) { sent.add(h.hold); log("talk_confirm_sent", { call: callId }); }
+      }
+      for (const hold of [...sent]) if (!open.some((h) => h.hold === hold)) { link.send({ type: "talk_confirm_clear", call_id: callId, hold }); sent.delete(hold); }
+    };
+    const timer = setInterval(tick, 250);
+    return () => { clearInterval(timer); for (const hold of sent) link.send({ type: "talk_confirm_clear", call_id: callId, hold }); sent.clear(); };
+  }
   const pump = new InboxPump({ link, log, handle: (event) => {
     const turns: Promise<unknown>[] = [];
     try {
@@ -237,8 +293,11 @@ if (transport === "linq") {
       // passphrase (worker/src/index.ts handoff). A Linq webhook never carries one (worker/src/classify.ts keeps only
       // message, reaction and delivery facts), and this socket opens only with the bridge token. call-origin.test.ts.
       const turn = callTurn(event, principalNumber);
+      // Relay F54 ISC-1368: while an app turn runs, each hold its guard opens goes to the phone as a card, and comes
+      // down when the guard stops waiting (answered, declined or run out).
+      const relay = turn && turn.message.sender?.service === APP_CALL_SERVICE ? relayHolds(turn.callId) : undefined;
       if (turn) {
-        turns.push(dispatch(turn.space, turn.message, {
+        turns.push((dispatch(turn.space, turn.message, {
           send: async (body) => {
             if (!link.send({ type: "call_result", call_id: turn.callId, text: body })) throw new Error("inbox not connected");
             return { id: `call-${crypto.randomUUID()}`, timestamp: new Date() };
@@ -247,29 +306,65 @@ if (transport === "linq") {
           react: async () => undefined,
           ack: async () => undefined,
           sendVoice: async () => undefined,
-        }));
+        })).finally(() => relay?.()));
       }
+      // Relay F54 ISC-1368: his answer on the phone goes to the guard waiting on that hold, which checks it itself.
+      const answer = talkConfirm(event);
+      if (answer) log("talk_confirm_answer", { call: answer.call, decision: answer.decision, outcome: writeCardAnswer(STATE, answer) });
       const ended = callEnded(event, principalNumber);
-      if (ended) {
-        // Relay F33 ISC-414: the words go on the record; the passphrase is already a placeholder in them (call-core.ts).
-        log("call_transcript_recorded", { chars: ended.transcript.length, text: ended.transcript });
-        // F40: the call is its own conversation. A replayed call.ended finds its record and makes nothing new.
-        if (existingRecord(ended.callId)) log("call_record_duplicate", { call: ended.callId });
-        else {
-          const rec = newRecord(ended.callId, ended.transcript, new Date(), principalTimezone());
-          writeRecord(rec);
-          conversations.record(ended.sender, ended.thread, callPointer(event.event_id, rec.when, rec.path));
-          principalMemory.sweep(conversations);
-          log("call_record_written", { call: ended.callId, file: rec.path });
-          // Tracked like a turn, so a restart waits for the call's conversation and its text (ISC-532).
-          turns.push(seedConversation(rec)
-            .then(async (done) => {
-              log("call_conversation_saved", { call: ended.callId, file: done.path, session: done.sessionId, title: done.title });
-              const sent = await relaySend({ to: principalNumber, body: savedText(done), md: true, origin: "call-record" });
-              if (!sent.ok) log("call_saved_text_failed", { call: ended.callId, message: sent.message.slice(0, 200) });
-            })
-            .catch((e) => log("call_conversation_failed", { call: ended.callId, file: rec.path, error: String(e).slice(0, 300) })));
+      // A finished call that cannot be read as one here (no own number configured, say) still carries its only
+      // transcript: it is kept for a bridge that can read it, never acked away.
+      if (!ended && event.event_type === "call.ended" && typeof event.data?.transcript === "string" && event.data.transcript.trim()) {
+        log("call_record_failed", { error: "the call's end could not be read as a call" });
+        turns.push(Promise.reject(new KeepEvent("the call's end could not be read")));
+        return turns;
+      }
+      // F54: an app conversation in which he never spoke (a double tap by accident) is not kept as a conversation.
+      if (ended && ended.turns === 0) log("call_record_skipped", { call: ended.callId, why: "he said nothing" });
+      else if (ended) {
+        // The Worker deletes its copy when this event is acked. Until the record is known to be on disk the event is
+        // owed: whatever goes wrong before then, in any step, the event is kept and handed over again (F40, F54 ISC-600).
+        let made: ReturnType<typeof newRecord> | undefined;
+        try {
+          // Relay F33 ISC-414: the words go on the record; the passphrase is already a placeholder in them (call-core.ts).
+          log("call_transcript_recorded", { chars: ended.transcript.length, text: ended.transcript });
+          // F40: the call is its own conversation. A replayed call.ended finds its record and makes nothing new.
+          if (existingRecord(ended.callId)) log("call_record_duplicate", { call: ended.callId });
+          else { made = newRecord(ended.callId, ended.transcript, new Date(), principalTimezone()); writeRecord(made); packHooks.refresh("call-ended"); }
+        } catch (e) {
+          log("call_record_failed", { call: ended.callId, error: String(e).slice(0, 200) });
+          turns.push(Promise.reject(new KeepEvent("the call's record was not written")));
+          return turns;
         }
+        if (made) {
+          const rec = made;
+        conversations.record(ended.sender, ended.thread, callPointer(event.event_id, rec.when, rec.path));
+        principalMemory.sweep(conversations);
+        log("call_record_written", { call: ended.callId, file: rec.path });
+        // Tracked like a turn, so a restart waits for the call's conversation and its text (ISC-532).
+        turns.push(seedConversation(rec)
+          .then(async (done) => {
+            log("call_conversation_saved", { call: ended.callId, file: done.path, session: done.sessionId, title: done.title });
+            packHooks.refresh("call-saved");
+            // Relay F54 ISC-583: a conversation in the app is never followed by a text; the phone line's still is (F40).
+            if (/^KV[0-9a-f]{32}$/.test(ended.callId)) return;
+            const sent = await relaySend({ to: principalNumber, body: savedText(done), md: true, origin: "call-record" });
+            if (!sent.ok) log("call_saved_text_failed", { call: ended.callId, message: sent.message.slice(0, 200) });
+          })
+          .catch((e) => log("call_conversation_failed", { call: ended.callId, file: rec.path, error: String(e).slice(0, 300) })));
+        }
+      }
+      // Relay F54 ISC-580: an app conversation opened; build the picture {{DA_NAME}} holds and send it back. Only sizes are logged.
+      const talk = talkStarted(event);
+      if (talk) {
+        const tz = principalTimezone();
+        turns.push(buildTalkPack(talkPackSources(LIFEOS_ROOT, tz), new Date(), tz)
+          .then((p) => {
+            const sent = link.send({ type: "talk_pack", call_id: talk.callId, text: p.text, at: p.at, tz: p.tz });
+            if (sent) lastPack = p.text;
+            log(sent ? "talk_pack_sent" : "talk_pack_unsent", { call: talk.callId, chars: p.text.length, missing: p.missing, kept: p.kept });
+          })
+          .catch((e) => log("talk_pack_failed", { call: talk.callId, error: String(e).slice(0, 200) })));
       }
       const fact = auditFact(event);
       if (fact) log(fact.event, fact.data);

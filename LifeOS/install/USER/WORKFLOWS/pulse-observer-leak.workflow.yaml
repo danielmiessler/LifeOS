@@ -1,0 +1,58 @@
+# pulse-observer-leak: proves that Pulse's observer mode shows no private value, on the wire and on every nav page.
+# Pulse runs it by name after each dashboard build (LIFEOS/PULSE/modules/live.ts LEAK_WORKFLOW), so a public install needs
+# the definition (public issue #3297: shipped modules call it by name). It ships paused: neither its daily schedule nor
+# the run Pulse starts after a build runs until you resume it, so a first install records no run of it.
+# The browser step needs the Interceptor test profile; without it that step fails and says why.
+# Resume it: bun LIFEOS/WORKFLOWS/workflow.ts resume pulse-observer-leak
+version: 2
+name: pulse-observer-leak
+runs_on: local
+description: "Prove daily that Pulse's observer mode leaks no private string on the wire or in any nav page, and write a Replay event when it does."
+enabled: false
+paused:
+  since: "2026-12-12T00:00:00Z"
+  until: "by design: shipped off; workflow resume pulse-observer-leak turns on the daily run"
+triggers:
+  - type: manual
+  - type: schedule
+    cron: "35 2 * * *"
+    timezone: principal
+    missed_run: once
+steps:
+  wire:
+    kind: command
+    description: "Fetch every GET route the dashboard reads normally and at the observer address; any private string in the observer answer is a leak."
+    side_effects: [ read, write ]
+    timeout_ms: 600000
+    env: [ LIFEOS_DIR, CLAUDE_CONFIG_DIR ]
+    argv: [ sh, -c, 'export LIFEOS_NOTIFICATION_CHANNEL=headless; export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; root="${LIFEOS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS}"; cd "$root/.." && exec bun "$root/PULSE/tests/observer-wire.probe.ts" --json' ]
+    output:
+      type: object
+      required: [ status, counts ]
+      properties:
+        status: { type: string }
+        reason: { type: string }
+        counts: { type: object }
+        routes: { type: array, items: { type: string } }
+        details: { type: string }
+        event: { type: string }
+  browser:
+    kind: command
+    description: "Open every nav page at observer.localhost in the Interceptor test profile, read its text and attributes for a private string, and check it rendered."
+    side_effects: [ read, write ]
+    timeout_ms: 3600000
+    env: [ LIFEOS_DIR, CLAUDE_CONFIG_DIR ]
+    argv: [ sh, -c, 'export LIFEOS_NOTIFICATION_CHANNEL=headless INTERCEPTOR_VIEWPORT_HOST=local; export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; root="${LIFEOS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS}"; cd "$root/.." && exec bun "$root/PULSE/Observability/tests/observer-leak.browser.ts" --check all --json' ]
+    output:
+      type: object
+      required: [ status, counts ]
+      properties:
+        status: { type: string }
+        reason: { type: string }
+        counts: { type: object }
+        pages: { type: array, items: { type: string } }
+        details: { type: string }
+        event: { type: string }
+result:
+  wire: { $ref: steps.wire.output }
+  browser: { $ref: steps.browser.output }

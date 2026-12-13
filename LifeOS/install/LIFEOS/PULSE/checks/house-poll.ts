@@ -25,10 +25,11 @@ import { homedir } from "node:os";
 import { readHouseDevices } from "../lib/house-devices";
 import { withVacuumHistory } from "../lib/vacuum-history";
 import { invariant } from "../../TOOLS/Invariant";
+import { claudeDirFor } from "../../TOOLS/Paths";
 
 const HOME = process.env.HOME ?? homedir();
-const SKILL = join(HOME, `.claude/skills/${PRIVATE_SKILL_NAMES.home}`);
-const CACHE_DIR = join(HOME, ".claude/LIFEOS/MEMORY/_HOUSE");
+const SKILL = join(claudeDirFor(process.env, HOME), `skills/${PRIVATE_SKILL_NAMES.home}`);
+const CACHE_DIR = join(claudeDirFor(process.env, HOME), "LIFEOS/MEMORY/_HOUSE");
 const LATEST = join(CACHE_DIR, "latest.json");
 
 /** A device CLI the home skill does not carry: that system was never set up here. */

@@ -14,6 +14,7 @@
 
 import { parseEnv } from "../../../LIFEOS/TOOLS/Env.ts";
 import { getEnvPath } from "../../../LIFEOS/TOOLS/Paths.ts";
+import { ledgeredFetch } from "../../../LIFEOS/TOOLS/lib/YouTubeQuota.ts";
 
 export type SourceName = "youtube" | "github" | "web" | "extra";
 
@@ -52,8 +53,11 @@ type Collector = (topic: string, env: Env, perSource: number) => Promise<Item[]>
 const DAY = 86_400_000;
 const iso = (msAgo: number) => new Date(Date.now() - msAgo).toISOString();
 
+/** YouTube Data API calls through here are recorded in the YouTube quota ledger; other URLs pass through unrecorded. */
+const ytFetch = ledgeredFetch("Pareto/Collect", "apikey");
+
 async function getJson(url: string, init?: RequestInit): Promise<any> {
-  const r = await fetch(url, init);
+  const r = await ytFetch(url, init);
   if (!r.ok) throw new Error(`${r.status} ${(await r.text()).slice(0, 200)}`);
   return r.json();
 }

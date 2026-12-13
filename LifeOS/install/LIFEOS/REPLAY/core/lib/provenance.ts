@@ -9,6 +9,7 @@
  *   - a row or transcript line naming a tenant of the multi-tenant app other than the home tenant (the
  *     principal's own company) is withheld;
  *   - a line naming a consulting project path is withheld (config switch, on by default);
+ *   - a row naming a listed customer (consulting.names) as a whole word, in any case, is withheld;
  *   - anything else is kept.
  * Object keys are scanned like values, since data keyed by a tenant or a path names it.
  * A session withheld whole stays withheld for every row of it, before or after the row
@@ -36,8 +37,8 @@ function invariant(condition: unknown, message: string): asserts condition {
 }
 
 /** Why something was withheld. Codes only: a reason never names the tenant or the path it matched. */
-export type WithholdReason = "consulting_project" | "consulting_path" | "other_tenant" | "uninspectable" | "customer_class";
-export const WITHHOLD_REASONS: readonly WithholdReason[] = ["consulting_project", "consulting_path", "other_tenant", "uninspectable", "customer_class"] as const;
+export type WithholdReason = "consulting_project" | "consulting_path" | "consulting_name" | "other_tenant" | "uninspectable" | "customer_class";
+export const WITHHOLD_REASONS: readonly WithholdReason[] = ["consulting_project", "consulting_path", "consulting_name", "other_tenant", "uninspectable", "customer_class"] as const;
 
 export type Decision =
   | { action: "keep" }
@@ -51,6 +52,8 @@ interface Compiled {
   cwd: RegExp[];
   folder: RegExp[];
   text: RegExp[];
+  /** One regex over every listed customer name, or none when the list is empty. */
+  name: RegExp | null;
   tenantToken: RegExp;
   rowFields: Set<string>;
   apps: Set<string>;
@@ -84,10 +87,13 @@ function compile(config: ProvenanceConfig): Compiled {
   const home = pats.filter((p) => p.startsWith("~/")).map((p) => pathSource(p.slice(2), "", textSeg, esc));
   const abs = pats.filter((p) => !p.startsWith("~/")).map((p) => pathSource(p, "", textSeg, esc));
   const alts = [...(home.length ? [`(?<![A-Za-z0-9_.-])(?:${home.join("|")})`] : []), ...(abs.length ? [`(?<![A-Za-z0-9._~/-])(?:${abs.join("|")})`] : [])];
+  // A name matches as a whole word in any case: no letter, digit or _ on either side; inner whitespace may be any run.
+  const names = (config.consulting.names ?? []).map((n) => esc(n.trim()).replace(/\s+/g, "\\s+"));
   const compiled: Compiled = {
     cwd: pats.map((p) => new RegExp(`^${pathSource(p, "(?:/Users/[^/]+|/home/[^/]+|/root|~)", "[^/]", esc)}(?:/.*)?$`, "i")),
     folder: pats.map((p) => new RegExp(`^${pathSource(p, "(?:-(?:Users|home)-[A-Za-z0-9-]+?|-root)", "[A-Za-z0-9-]", encode)}(?:-.*)?$`, "i")),
     text: alts.length ? [new RegExp(`(?:${alts.join("|")})(?![A-Za-z0-9._-])`, "i")] : [],
+    name: names.length ? new RegExp(`(?<![\\p{L}\\p{N}_])(?:${names.join("|")})(?![\\p{L}\\p{N}_])`, "iu") : null,
     // No vector section: the token never matches, and the other sets are empty.
     tenantToken: v ? new RegExp(`(?<![A-Za-z0-9_])${esc(v.tenant_id_prefix)}(${v.slug_pattern})(?![A-Za-z0-9_])`, "g") : /(?!)/g,
     rowFields: new Set(v?.row_fields ?? []),
@@ -223,6 +229,8 @@ export function decide(input: unknown, config: ProvenanceConfig): Decision {
   if (config.consulting.withhold_lines_naming_paths && texts.some((t) => c.text.some((re) => re.test(t)))) {
     return { action: "withhold", reason: "consulting_path", scope: "row" };
   }
+  const name = c.name;
+  if (name && texts.some((t) => name.test(t))) return { action: "withhold", reason: "consulting_name", scope: "row" };
   return { action: "keep" };
 }
 

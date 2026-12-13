@@ -6,7 +6,7 @@ evals:
     falsifier: "the reviewer finds a CUT or MERGE recommendation removes a required safety, tool, or output contract"
 metadata:
   short-description: "Audit AI instructions for over-prompting, redundancy, contradictions, and unnecessary scaffolding. Use RedTeam for logical attacks on ideas."
-version: 1.0.4.1
+version: 1.0.4.2
 description: Audits any AI instruction set for over-prompting by asking whether a smarter model would make each rule unnecessary, then classifies every rule from CUT to KEEP. USE WHEN BLE, bitter lesson, audit setup, over-prompting, trim instructions, dead weight, simplify setup, clean up CLAUDE.md. NOT FOR attacking logical flaws in ideas (RedTeam).
 ---
 

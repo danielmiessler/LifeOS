@@ -14,6 +14,11 @@ export interface ProvenanceConfig {
     cwd_patterns: string[];
     /** Withhold a line whose text names a consulting path, even in a non-consulting session. */
     withhold_lines_naming_paths: boolean;
+    /**
+     * Customer names: a row whose text or keys name one, as a whole word and in any case, is withheld (#3100). It
+     * covers a name that travels with no path (a session name, a task field, a commit message). Absent means none.
+     */
+    names?: string[];
   };
   /** Optional: an install with no multi-tenant app omits it, and then no tenant rule runs. */
   vector?: {
@@ -47,7 +52,11 @@ export function parseProvenanceConfig(raw: unknown): ProvenanceConfig {
   if (v !== undefined && (!v || typeof v !== "object")) fail("vector must be an object when present");
   if (!strings(c.cwd_patterns)) fail("consulting.cwd_patterns must be a string array");
   for (const p of c.cwd_patterns as string[]) if (!p.startsWith("/") && !p.startsWith("~/")) fail(`pattern ${p} must start with / or ~/`);
-  const consulting = { cwd_patterns: [...c.cwd_patterns], withhold_lines_naming_paths: c.withhold_lines_naming_paths !== false };
+  if (c.names !== undefined && !strings(c.names)) fail("consulting.names must be a string array");
+  const names = ((c.names ?? []) as string[]).map((n) => n.trim());
+  // A one-character name would withhold every row holding that letter as a word, so a name has at least two.
+  for (const n of names) if (n.length < 2) fail(`consulting.names entry ${JSON.stringify(n)} must be at least two characters`);
+  const consulting = { cwd_patterns: [...c.cwd_patterns], withhold_lines_naming_paths: c.withhold_lines_naming_paths !== false, names };
   if (v === undefined) return { consulting };
   for (const k of ["home_tenant_id", "home_tenant_slug", "tenant_id_prefix", "slug_pattern"]) if (typeof v[k] !== "string" || !v[k]) fail(`vector.${k} must be a non-empty string`);
   for (const k of ["apps", "row_fields", "known_other_tenants", "schema_identifiers", "fixture_slugs"]) if (!strings(v[k])) fail(`vector.${k} must be a string array`);

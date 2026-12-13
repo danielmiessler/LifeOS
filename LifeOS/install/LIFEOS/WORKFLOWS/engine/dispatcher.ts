@@ -20,7 +20,9 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renam
 import { dirname, join } from "node:path";
 import { invariant } from "../../TOOLS/Invariant.ts";
 import { loadDefinitionFile, type DefinitionV2, type TriggerV2 } from "./format.ts";
-import { admit, readMachine, type MachineState } from "./admission.ts";
+import { admit, dueMs, MAX_HOLD_MS, readMachine, type MachineState, type RunningWorkflow } from "./admission.ts";
+import { handOffLocalLease, leasesPath, LOCAL_LEASE_ENV, pidAlive, readLiveLocalLeases, releaseLease, tryAcquireLocal, type LocalLease } from "../../FLEET/lib/leases.ts";
+import { startSampler } from "../../TOOLS/MachinePressure.ts";
 import { ClaimView, readLedger, readLedgerSlice, writeFileAtomic, type LedgerRecord } from "./ledger.ts";
 import { isGloballyPaused } from "./pause.ts";
 import { artifactsRoot, DEFINITION_SUFFIX, definitionsDir, ledgerPath, pathForName } from "./paths.ts";
@@ -32,7 +34,8 @@ import { readStepValues } from "./store.ts";
 import { runDeadlineMs } from "./deadline.ts";
 import { latestStartMs, SPREAD_MAX_MS, startOffsetMs } from "./stagger.ts";
 import { FALLBACK_AFTER_MS, LEASE_MAX, TICK_STALE_MS, configuredClock, readClockState, syncIfChanged, writeClockState, type ClockClient, type Outcome } from "./cloud-clock.ts";
-import { checkHeartbeat, droppedEvent, emitFailureStreaks, emitOnce, overLimitEvent, refusedEvent, runEvent, waitedEvent, writeHeartbeat } from "./vigil-emit.ts";
+import { rotateLedgerIfDue } from "./ledger-rotate.ts";
+import { checkHeartbeat, clearRefusals, droppedEvent, emitFailureStreaks, emitOnce, emitRunEvent, noteRefusal, overLimitEvent, refusedEvent, waitedEvent, writeHeartbeat } from "./vigil-emit.ts";
 import { closeDeadRuns } from "./workflow-ops.ts";
 import { dispatcherStateDir, holdScheduledFire } from "./failing-hold.ts";
 import { recordEvent } from "./events.ts";
@@ -52,7 +55,8 @@ export interface DispatchDeps {
   bun: string;
   /** Extra environment for spawned runs; the channel is forced to headless after it. */
   env: Record<string, string>;
-  spawn: (argv: string[], env: Record<string, string>, timeoutMs: number) => Promise<SpawnResult>;
+  spawn: (argv: string[], env: Record<string, string>, timeoutMs: number, onSpawn?: (pid: number) => void) => Promise<SpawnResult>;
+  localLeasePath?: string;
   /** Jobs this process cleared to start and has not finished; they count as running. */
   inflight: Set<string>;
   /** serve: where the last pass stopped reading the ledger, so each pass parses only what was appended since. */
@@ -87,16 +91,67 @@ export function belowInteractive(argv: string[], platform: NodeJS.Platform = pro
   return [...nice, ...argv];
 }
 
-async function defaultSpawn(argv: string[], env: Record<string, string>, timeoutMs: number): Promise<SpawnResult> {
-  const proc = Bun.spawn(belowInteractive(argv), { env, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
-  const timer = setTimeout(() => proc.kill(), timeoutMs);
-  try {
-    const [stdout] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
-    return { code: await proc.exited, stdout };
-  } finally {
-    clearTimeout(timer);
+/** After a run's time is up: how long its processes get to stop on SIGTERM before SIGKILL, and how long a pipe a survivor holds open is waited on after that. */
+export const KILL_GRACE_MS = 5_000;
+
+/** Every process below `root` in a parent-pid table, nearest first. */
+export function descendantsOf(rows: ReadonlyArray<{ pid: number; ppid: number }>, root: number): number[] {
+  const kids = new Map<number, number[]>();
+  for (const r of rows) kids.set(r.ppid, [...(kids.get(r.ppid) ?? []), r.pid]);
+  const out: number[] = [];
+  for (let i = -1; i < out.length; i++) for (const kid of kids.get(i < 0 ? root : out[i]!) ?? []) if (kid !== root && !out.includes(kid)) out.push(kid);
+  return out;
+}
+
+function processTable(): Array<{ pid: number; ppid: number }> {
+  const r = Bun.spawnSync(["ps", "-A", "-o", "pid=,ppid="], { stdout: "pipe", stderr: "ignore", timeout: 5_000 });
+  if (r.exitCode !== 0) return [];
+  return r.stdout.toString().split("\n").flatMap(line => {
+    const [pid, ppid] = line.trim().split(/\s+/).map(Number);
+    return Number.isInteger(pid) && Number.isInteger(ppid) ? [{ pid: pid!, ppid: ppid! }] : [];
+  });
+}
+
+function signalAll(pids: number[], signal: NodeJS.Signals): void {
+  for (const pid of pids) {
+    try { process.kill(pid, signal); } catch { /* already gone */ }
   }
 }
+
+/**
+ * Runs `argv` and, once `timeoutMs` is up, stops the run's whole process tree, not only the CLI: the descendants are
+ * noted before the parent is signalled (killing it would hand them to init), everything gets SIGTERM, anything still alive
+ * after `graceMs` gets SIGKILL, and a pipe a survivor still holds is given up on after one more `graceMs` (issue 3167).
+ */
+export async function spawnWithDeadline(argv: string[], env: Record<string, string>, timeoutMs: number, graceMs: number = KILL_GRACE_MS, onSpawn?: (pid: number) => void): Promise<SpawnResult> {
+  const proc = Bun.spawn(belowInteractive(argv), { env, stdout: "pipe", stderr: "pipe", stdin: "ignore" });
+  try { onSpawn?.(proc.pid); }
+  catch (error) {
+    proc.kill("SIGKILL");
+    await proc.exited;
+    throw error;
+  }
+  let escalate: ReturnType<typeof setTimeout> | undefined;
+  let giveUp: ((r: SpawnResult) => void) | undefined;
+  const abandoned = new Promise<SpawnResult>(resolve => { giveUp = resolve; });
+  const timer = setTimeout(() => {
+    const tree = [proc.pid, ...descendantsOf(processTable(), proc.pid)];
+    signalAll(tree, "SIGTERM");
+    escalate = setTimeout(() => {
+      signalAll(tree, "SIGKILL");
+      setTimeout(() => giveUp?.({ code: null, stdout: "" }), graceMs);
+    }, graceMs);
+  }, timeoutMs);
+  try {
+    const drained = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]).then(async ([stdout]) => ({ code: await proc.exited, stdout }));
+    return await Promise.race([drained, abandoned]);
+  } finally {
+    clearTimeout(timer);
+    clearTimeout(escalate);
+  }
+}
+
+const defaultSpawn: DispatchDeps["spawn"] = (argv, env, timeoutMs, onSpawn) => spawnWithDeadline(argv, env, timeoutMs, KILL_GRACE_MS, onSpawn);
 
 export function defaultDeps(overrides: Partial<DispatchDeps> = {}): DispatchDeps {
   const ledger = overrides.ledger ?? ledgerPath();
@@ -229,12 +284,36 @@ export async function submit(deps: DispatchDeps, defs: Map<string, Loaded>, job:
       || claimed.has(job.occurrence_key);
     if (known) return "duplicate";
     if (scheduled && holdScheduledFire({ stateDir: deps.stateDir, scheduleDir: scheduleStateDir(deps.ledger), runs: snapshot.runs, workflow: job.workflow, hash: entry.hash, occurrenceKey: job.occurrence_key, now })) return "held";
-    const decision = decide({
-      running: activeCount(deps, job.workflow, claimed, queue),
-      queued: queue.filter(j => j.workflow === job.workflow && j.state === "waiting").length,
+    const capacity = (q: Job[]) => decide({
+      running: activeCount(deps, job.workflow, claimed, q),
+      queued: q.filter(j => j.workflow === job.workflow && j.state === "waiting").length,
       max_concurrent_runs: entry.def.max_concurrent_runs,
       queue_size: entry.def.queue_size,
     });
+    const skipRow = (key: string, reason: "coalesced_while_held" | "replaced_by_on_demand" = "coalesced_while_held") => {
+      const dir = scheduleStateDir(deps.ledger);
+      mkdirSync(dir, { recursive: true });
+      appendFileSync(join(dir, "skipped.jsonl"), `${JSON.stringify({ schema: 1, workflow: job.workflow, trigger: "schedule", occurrence_key: key, at: now.toISOString(), reason, recorded_at: now.toISOString() })}\n`);
+    };
+    const heldByLimit = queue.filter(j => j.workflow === job.workflow && j.over_limit_since !== undefined);
+    const onDemand = !scheduled || job.occurrence_key.startsWith("once:");
+    // ISC-1403, ISC-1398: while one run of this workflow waits for the Mac, a later scheduled occurrence folds into it,
+    // whatever the workflow's capacity, so a long hold never stacks duplicates; that one run still runs on recovery.
+    if (!onDemand && heldByLimit.length) { skipRow(job.occurrence_key); return "drop"; }
+    let decision = capacity(queue);
+    // ISC-1405: an on-demand run of a workflow whose scheduled run the limit is holding. A one-shot with no input is that
+    // same run, earlier, so it takes the held run's place (running both would repeat its side effects); an event or
+    // follow-on run carries input of its own, so it starts beside the held run, which is never evicted for it.
+    let queueNow = queue;
+    if (onDemand && heldByLimit.length) {
+      const without = queue.filter(j => !heldByLimit.includes(j));
+      const same = job.occurrence_key.startsWith("once:") && job.input === undefined && heldByLimit.every(j => j.input === undefined);
+      if (same) {
+        for (const j of heldByLimit) skipRow(j.occurrence_key, "replaced_by_on_demand");
+        queueNow = without;
+        decision = capacity(without);
+      } else if (decision === "drop") decision = capacity(without);
+    }
     if (decision === "drop" && opts.skipWhenFull) {
       // A missed_run: skip schedule whose previous run is still going: the per-workflow timers never started an overlapping
       // run either (launchd does not), so this is the recorded skip it always was, not a dropped run with an alert.
@@ -242,19 +321,12 @@ export async function submit(deps: DispatchDeps, defs: Map<string, Loaded>, job:
       appendFileSync(join(opts.skipWhenFull, "skipped.jsonl"), `${JSON.stringify({ schema: 1, workflow: job.workflow, trigger: "schedule", occurrence_key: job.occurrence_key, at: now.toISOString(), reason: "still_running", recorded_at: now.toISOString() })}\n`);
       return "drop";
     }
-    if (decision === "drop" && scheduled && queue.some(j => j.workflow === job.workflow && j.over_limit_since !== undefined)) {
-      // ISC-1403: its one run is waiting for the Mac to recover, so this occurrence is a recorded skip, not a dropped run with an alert.
-      const dir = scheduleStateDir(deps.ledger);
-      mkdirSync(dir, { recursive: true });
-      appendFileSync(join(dir, "skipped.jsonl"), `${JSON.stringify({ schema: 1, workflow: job.workflow, trigger: "schedule", occurrence_key: job.occurrence_key, at: now.toISOString(), reason: "machine_over_limit", recorded_at: now.toISOString() })}\n`);
-      return "drop";
-    }
     if (decision === "drop") {
       appendDropped(deps.ledger, { workflow: job.workflow, occurrence_key: job.occurrence_key, trigger: job.trigger, data_class: entry.def.data_class, runs_on: entry.def.runs_on, at: now, reason: "max_concurrent_runs full and queue at queue_size" });
       emitOnce(droppedEvent(job.workflow, job.occurrence_key, entry.def.alert, job.trigger, now));
       return "drop";
     }
-    writeQueue(deps.stateDir, [...queue, { ...job, id: randomUUID(), enqueued_at: now.toISOString(), state: decision === "start" ? "ready" : "waiting" }]);
+    writeQueue(deps.stateDir, [...queueNow, { ...job, id: randomUUID(), enqueued_at: now.toISOString(), state: decision === "start" ? "ready" : "waiting" }]);
     return decision;
   });
 }
@@ -273,16 +345,24 @@ function parseReport(stdout: string): { run_id?: string; refused?: string; error
 }
 
 /** Starts one cleared job by spawning the CLI, then emits its single Vigil event once the ledger line exists (ISC-141, 143). */
-async function runJob(deps: DispatchDeps, defs: Map<string, Loaded>, job: Job): Promise<void> {
+async function runJob(deps: DispatchDeps, defs: Map<string, Loaded>, job: Job, lease: LocalLease | undefined, leasePath: string): Promise<void> {
   const entry = defs.get(job.workflow)!;
   // The run's own budget, the same one the runner holds its claim to; a fixed 30 min killed longer runs before their ledger line (ISC-321).
   const timeout = runDeadlineMs(entry.def) + 60_000;
-  const before = existsSync(deps.ledger) ? statSync(deps.ledger).size : 0;
+  let before: number;
   let result: SpawnResult;
   try {
-    result = await deps.spawn(runArgv(deps, job), childEnv(deps), timeout);
+    before = statSync(deps.ledger, { throwIfNoEntry: false })?.size ?? 0;
+    const env = childEnv(deps);
+    if (lease) env[LOCAL_LEASE_ENV] = lease.id;
+    else delete env[LOCAL_LEASE_ENV];
+    result = await deps.spawn(runArgv(deps, job), env, timeout, lease ? pid => handOffLocalLease(lease, pid, leasePath) : undefined);
   } finally {
     deps.inflight.delete(flightKey(job.workflow, job.occurrence_key));
+    if (lease) {
+      try { releaseLease(lease.id, leasePath); }
+      catch (e) { console.error(`dispatcher: release of ${job.workflow}'s local lease failed: ${e instanceof Error ? e.message : String(e)}`); }
+    }
   }
   const report = parseReport(result.stdout);
   const mine = (r: LedgerRecord) => r.workflow === job.workflow && r.occurrence_key === job.occurrence_key && r.status !== ("dropped" as string);
@@ -290,20 +370,28 @@ async function runJob(deps: DispatchDeps, defs: Map<string, Loaded>, job: Job): 
   const now = deps.now();
   if (record) {
     // Record successful runs in the ledger and store. The outbox only needs events that Vigil routes (ISC-141).
-    if (record.status !== "succeeded") emitOnce(runEvent(record, entry.def.alert, job.trigger, now));
+    if (record.status !== "succeeded") emitRunEvent(record, entry.def.alert, job.trigger, now);
+    clearRefusals(job.workflow);
   } else if (report.refused !== "duplicate-occurrence") {
-    emitOnce(refusedEvent(job.workflow, job.occurrence_key, report.refused ?? `exit ${result.code}, no ledger line`, entry.def.alert, job.trigger, now));
+    const reason = report.refused ?? `exit ${result.code}, no ledger line`;
+    emitOnce(refusedEvent(job.workflow, job.occurrence_key, reason, entry.def.alert, job.trigger, now));
+    // Refusals leave no ledger row, so the failure streak never counts them; a workflow that keeps being refused texts once (discussion 3186).
+    noteRefusal(job.workflow, reason, now);
   }
 }
 
+const workflowLeaseItem = (key: string): string => `workflow:${key}`;
+
 /** The workflow of every run going on the Mac: the ones this process started and every live claim, a hand-started run or one that outlived a dispatcher restart included. */
-function runningWorkflows(deps: DispatchDeps, now: Date): string[] {
-  const out: string[] = [];
-  for (const k of deps.inflight) out.push(k.split("\x00")[0]);
+function runningWorkflows(deps: DispatchDeps, defs: Map<string, Loaded>, now: Date): RunningWorkflow[] {
+  const out: RunningWorkflow[] = [];
+  for (const k of deps.inflight) out.push({ workflow: k.split("\x00")[0], leaseItem: workflowLeaseItem(k) });
   for (const claim of new ClaimView(deps.ledger).read()) {
-    if (deps.inflight.has(flightKey(claim.workflow, claim.occurrence_key))) continue;
+    const key = flightKey(claim.workflow, claim.occurrence_key);
+    if (deps.inflight.has(key)) continue;
+    if (defs.get(claim.workflow)?.def.resource === "heavy" && claim.pid !== undefined && !pidAlive(claim.pid)) continue;
     const deadline = claim.deadline_at ? Date.parse(claim.deadline_at) : Date.parse(claim.at) + 30 * 60_000;
-    if (Number.isFinite(deadline) && deadline > now.getTime()) out.push(claim.workflow);
+    if (Number.isFinite(deadline) && deadline > now.getTime()) out.push({ workflow: claim.workflow, leaseItem: workflowLeaseItem(key) });
   }
   return out;
 }
@@ -312,6 +400,7 @@ function runningWorkflows(deps: DispatchDeps, now: Date): string[] {
 export async function drain(deps: DispatchDeps, defs: Map<string, Loaded>, opts: { wait?: boolean } = {}): Promise<number> {
   // ISC-123: while the fleet is paused nothing starts; queued jobs stay queued until `workflow resume --all`.
   if (isGloballyPaused(deps.ledger)) return 0;
+  const leasePath = deps.localLeasePath ?? leasesPath();
   let started = 0;
   for (;;) {
     // Parse the claims outside the lock only when a waiting job will need them; a lock-free queue read is a hint, never a decision.
@@ -334,12 +423,17 @@ export async function drain(deps: DispatchDeps, defs: Map<string, Loaded>, opts:
       let ready = queue.filter(j => j.state === "ready" && defs.has(j.workflow) && !held(j));
       // ISC-609..612: a job the Mac cannot take yet stays in the queue as ready, unchanged, and the next pass asks again.
       let overdue: ReturnType<typeof admit>["overdue"] = [];
-      let dropped: Job[] = [];
       let over: ReturnType<typeof admit>["over"] = null;
+      const released: Job[] = [];
+      const localLeases = new Map<Job, LocalLease>();
+      let runningHeavy: string[] = [];
       if (ready.length) {
         const asked = ready;
+        const running = runningWorkflows(deps, defs, now);
+        runningHeavy = running.filter(r => defs.get(r.workflow)?.def.resource === "heavy").map(r => r.leaseItem);
+        const heavyLeases = ready.some(j => defs.get(j.workflow)?.def.resource === "heavy") ? readLiveLocalLeases(leasePath) : undefined;
         const admission = admit({
-          ready, running: runningWorkflows(deps, now), now: now.getTime(),
+          ready, running, heavyLeases, now: now.getTime(),
           policy: workflow => {
             const d = defs.get(workflow)?.def;
             return d ? { resource: d.resource, alert: d.alert, underLoad: d.under_load, missedRun: d.triggers.some(t => enabled(t) && (t.type === "schedule" || t.type === "interval") && t.missed_run === "once") ? "once" : "skip" } : undefined;
@@ -348,7 +442,6 @@ export async function drain(deps: DispatchDeps, defs: Map<string, Loaded>, opts:
         });
         ready = admission.start;
         overdue = admission.overdue;
-        dropped = admission.dropped;
         over = admission.over;
         deps.admissionHeld = admission.held.length;
         // ISC-1398/1399: a job the limit holds is marked with when that began and looked at again in a minute, so its
@@ -356,26 +449,39 @@ export async function drain(deps: DispatchDeps, defs: Map<string, Loaded>, opts:
         const overHeld = new Set(admission.held.filter(h => h.reason === "over").map(h => h.job));
         for (const j of asked) {
           if (overHeld.has(j)) { j.over_limit_since ??= now.toISOString(); j.not_before = new Date(now.getTime() + OVER_RECHECK_MS).toISOString(); }
-          else delete j.over_limit_since;
-        }
-        if (dropped.length) {
-          const dir = scheduleStateDir(deps.ledger);
-          mkdirSync(dir, { recursive: true });
-          for (const j of dropped) appendFileSync(join(dir, "skipped.jsonl"), `${JSON.stringify({ schema: 1, workflow: j.workflow, trigger: "schedule", occurrence_key: j.occurrence_key, at: now.toISOString(), reason: "machine_over_limit", recorded_at: now.toISOString() })}\n`);
+          else if (j.over_limit_since !== undefined) { delete j.over_limit_since; released.push(j); }
         }
       } else deps.admissionHeld = 0;
       // ISC-322: of the held starts now due, only the earliest starts; the rest move a gap apart and stay queued on disk.
       const due = ready.filter(j => j.not_before !== undefined).sort((a, b) => Date.parse(a.not_before!) - Date.parse(b.not_before!));
       due.slice(1).forEach((j, i) => { j.not_before = new Date(now.getTime() + (i + 1) * START_GAP_MS).toISOString(); });
       if (due.length > 1) ready = ready.filter(j => j.not_before === undefined || j === due[0]);
-      invariant(ready.every(j => j.state === "ready" && queue.includes(j)), "Only a ready job from the queue starts, and every job admission held stays queued");
-      writeQueue(deps.stateDir, queue.filter(j => !ready.includes(j) && !dropped.includes(j)));
+      // ISC-1404: released runs a full kind still holds come due after the ones starting, a gap apart, so this loop cannot start them together.
+      released.filter(j => !due.includes(j)).forEach((j, i) => { j.not_before = new Date(now.getTime() + (Math.max(1, due.length) + i) * START_GAP_MS).toISOString(); });
+      try {
+        // Admission uses a snapshot. Fleet or another dispatcher may have taken the slot since that read.
+        ready = ready.filter(j => {
+          if (defs.get(j.workflow)?.def.resource !== "heavy") return true;
+          const lease = tryAcquireLocal(workflowLeaseItem(flightKey(j.workflow, j.occurrence_key)), process.pid, { path: leasePath, running: runningHeavy });
+          if (lease) { localLeases.set(j, lease); return true; }
+          deps.admissionHeld = (deps.admissionHeld ?? 0) + 1;
+          const waited_ms = released.includes(j) ? 0 : Math.max(0, now.getTime() - dueMs(j, now.getTime()));
+          overdue = overdue.filter(o => o.job !== j);
+          if (waited_ms > MAX_HOLD_MS) overdue.push({ job: j, waited_ms, reason: "limit", starts: false });
+          return false;
+        });
+        invariant(ready.every(j => j.state === "ready" && queue.includes(j)), "Only a ready job from the queue starts, and every job admission held stays queued");
+        writeQueue(deps.stateDir, queue.filter(j => !ready.includes(j)));
+      } catch (error) {
+        for (const lease of localLeases.values()) releaseLease(lease.id, leasePath);
+        throw error;
+      }
       for (const j of ready) deps.inflight.add(flightKey(j.workflow, j.occurrence_key));
-      return { ready, overdue, over, dropped: dropped.length, waiting: queue.filter(j => j.over_limit_since !== undefined && !dropped.includes(j)).length };
+      return { ready, localLeases, overdue, over, waiting: queue.filter(j => j.over_limit_since !== undefined).length };
     });
     // ISC-1400: one Vigil event an hour while the limit holds scheduled runs; a failed notice never stops the pass.
-    if (batch.over && (batch.waiting || batch.dropped)) {
-      try { emitOnce(overLimitEvent(batch.waiting, batch.dropped, batch.over, deps.now())); }
+    if (batch.over && batch.waiting) {
+      try { emitOnce(overLimitEvent(batch.waiting, batch.over, deps.now())); }
       catch (e) { console.error(`dispatcher: over-limit event: ${e instanceof Error ? e.message : String(e)}`); }
     }
     // ISC-611: one Vigil event for each job that waited past its limit; a failed notice never stops the pass.
@@ -388,7 +494,7 @@ export async function drain(deps: DispatchDeps, defs: Map<string, Loaded>, opts:
     }
     if (!batch.ready.length) return started;
     started += batch.ready.length;
-    const runs = batch.ready.map(job => runJob(deps, defs, job)
+    const runs = batch.ready.map(job => runJob(deps, defs, job, batch.localLeases.get(job), leasePath)
       .catch(e => console.error(`dispatcher: ${job.workflow} ${job.occurrence_key}: ${e instanceof Error ? e.message : String(e)}`))
       // serve: a freed slot is used at once, not at the next minute, while a ready job is being held for admission.
       .then(() => (opts.wait === false && deps.admissionHeld ? drain(deps, deps.defs ?? defs, { wait: false }).then(() => undefined, e => console.error(`dispatcher: drain after a finished run: ${e instanceof Error ? e.message : String(e)}`)) : undefined)));
@@ -459,6 +565,18 @@ export async function tick(deps: DispatchDeps = defaultDeps(), opts: { schedules
     deps.streakScannedAt = deps.now().getTime();
     try { emitFailureStreaks(readLedger(deps.ledger).records.filter(r => defs.has(r.workflow)), deps.now()); }
     catch (e) { say("failure streaks", e); }
+  }
+
+  // ERR-20261211-043958-e0c4: rows past the ledger's retention move to its archive, at most once a day (ledger-rotate.ts).
+  // Every offset into the ledger moves down by the bytes removed, this pass's own read offset included.
+  if (opts.schedules) {
+    try {
+      const rotated = rotateLedgerIfDue(deps.ledger, deps.now());
+      if (rotated && rotated.shift > 0) {
+        if (deps.ledgerOffset !== undefined) deps.ledgerOffset = deps.ledgerOffset >= rotated.shift ? deps.ledgerOffset - rotated.shift : undefined;
+        console.error(`dispatcher: archived ${rotated.archivedRows} ledger row(s) to ${rotated.archive}${rotated.capped ? " (more next pass)" : ""}`);
+      }
+    } catch (e) { say("ledger rotation", e); }
   }
 
   // ISC-312: the one Mac clock, first in the pass so nothing earlier can starve it. Every enabled local workflow's time
@@ -713,6 +831,8 @@ function reportUnloadable(deps: DispatchDeps, defs: Map<string, Loaded>): void {
 function engineMtime(): number {
   let newest = 0;
   for (const f of readdirSync(import.meta.dir)) if (f.endsWith(".ts") && !f.endsWith(".test.ts")) newest = Math.max(newest, statSync(join(import.meta.dir, f)).mtimeMs);
+  // The machine sampler this job runs lives outside engine/ (Vigil ISA F33); a change to it restarts the job too.
+  try { newest = Math.max(newest, statSync(join(import.meta.dir, "..", "..", "TOOLS", "MachinePressure.ts")).mtimeMs); } catch { /* absent in a test copy */ }
   return newest;
 }
 
@@ -725,7 +845,11 @@ export async function serve(deps: DispatchDeps = defaultDeps(), opts: { passes?:
   const sleep = opts.sleep ?? ((ms: number) => Bun.sleep(ms));
   const version = opts.codeVersion ?? engineMtime;
   const startedWith = version();
+  // Vigil ISA F33 (ISC-1439): this long-lived job also writes the one machine reading every consumer reads. Tests pass
+  // opts.passes and never start it.
+  const stopSampler = opts.passes === undefined ? startSampler() : () => {};
   let passes = 0;
+  try {
   for (;;) {
     try {
       await tick(deps, { schedules: true, wait: false });
@@ -752,6 +876,7 @@ export async function serve(deps: DispatchDeps = defaultDeps(), opts: { passes?:
       }
     }
   }
+  } finally { stopSampler(); }
 }
 
 

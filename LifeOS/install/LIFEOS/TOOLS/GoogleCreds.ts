@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.1.1
+ * @version 1.0.1.2
  * GoogleCreds.ts — the ONE Google OAuth credential resolver.
  *
  * A shared resolver lets interactive tools and background jobs use the same
@@ -47,15 +47,53 @@ function isMailboxCred(v: unknown): v is GoogleCreds {
   return typeof o.client_id === "string" && typeof o.client_secret === "string" && typeof o.refresh_token === "string";
 }
 
-/** Every file in the credentials dir that parses as a usable mailbox credential. */
-export function listMailboxCreds(): string[] {
-  const dir = GOOGLE_DIR();
+/**
+ * Scopes that let a token search and read mail. `gmail.metadata` alone is not one: Gmail refuses `q=` on it
+ * ("Metadata scope does not support 'q' parameter"), so a token holding only that (a Drive-purpose grant, say)
+ * cannot do a mailbox's job.
+ */
+export const MAIL_READ_SCOPES: ReadonlySet<string> = new Set([
+  "https://mail.google.com/",
+  "https://www.googleapis.com/auth/gmail.readonly",
+  "https://www.googleapis.com/auth/gmail.modify",
+]);
+
+/**
+ * The scopes Google granted this credential's refresh token, as GoogleMailboxAuth recorded them from the token
+ * response (`scope`, space-separated). Null when the file carries no such record (credentials minted before it did).
+ */
+export function recordedScopes(v: unknown): string[] | null {
+  if (typeof v !== "object" || v === null) return null;
+  const s = (v as Record<string, unknown>).scope;
+  return typeof s === "string" ? s.split(/\s+/).filter(Boolean) : null;
+}
+
+/**
+ * False only on positive evidence: the credential records the scopes its token was granted and none of them reads
+ * mail. A credential with no record stays a mailbox, so a real mailbox that fails still fails loudly downstream.
+ */
+export function grantsMailRead(v: unknown): boolean {
+  const scopes = recordedScopes(v);
+  return scopes === null || scopes.some((s) => MAIL_READ_SCOPES.has(s));
+}
+
+/**
+ * True unless the file at `path` is a credential whose own recorded scopes cannot read mail. An unreadable or
+ * malformed file is kept (true), so the caller that tries it reports the failure instead of skipping it silently.
+ */
+export function credentialFileReadsMail(path: string): boolean {
+  try { return grantsMailRead(JSON.parse(readFileSync(path, "utf8"))); } catch { return true; }
+}
+
+/** Every file in the credentials dir that parses as a usable mailbox credential whose token can read mail. */
+export function listMailboxCreds(dir: string = GOOGLE_DIR()): string[] {
   if (!existsSync(dir)) return [];
   const out: string[] = [];
   for (const name of readdirSync(dir)) {
     if (!name.endsWith(".json") || NOT_A_MAILBOX.test(name)) continue;
     try {
-      if (isMailboxCred(JSON.parse(readFileSync(join(dir, name), "utf8")))) out.push(join(dir, name));
+      const parsed: unknown = JSON.parse(readFileSync(join(dir, name), "utf8"));
+      if (isMailboxCred(parsed) && grantsMailRead(parsed)) out.push(join(dir, name));
     } catch { /* unreadable or not JSON — not a candidate */ }
   }
   return out.sort();

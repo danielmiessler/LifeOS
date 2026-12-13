@@ -12,7 +12,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { ArrowRight, ClipboardCopy, PowerOff, Search, type LucideIcon } from "lucide-react";
 import { useApi } from "@/lib/api";
-import { currentNavItem, moduleForPath, navGroups, navLabel, type NavItem } from "@/lib/palette/nav-manifest";
+import { aliasLabel, currentNavItem, moduleForPath, navGroups, navLabel, type NavItem } from "@/lib/palette/nav-manifest";
 import { openPalette } from "@/lib/palette/events";
 import { PageHeader, PageShell, Panel } from "@/components/ui/chrome";
 
@@ -20,6 +20,42 @@ import { PageHeader, PageShell, Panel } from "@/components/ui/chrome";
 export function offModuleLabel(pathname: string, modules: Record<string, boolean> | null | undefined): string | undefined {
   const hit = moduleForPath(pathname);
   return hit && modules?.[hit.module] === false ? hit.label : undefined;
+}
+
+/** Why a module reads off, as /api/config/modules reports it beside the on/off map (public issue #3303). */
+export type ModuleOffReason = "config" | "backend-missing" | "startup-error";
+
+/** The reported reason for this page's module, or undefined when the answer carries none (an older Pulse, an unknown value). */
+export function offModuleReason(pathname: string, reasons: Record<string, unknown> | null | undefined): ModuleOffReason | undefined {
+  const hit = moduleForPath(pathname);
+  const reason = hit ? reasons?.[hit.module] : undefined;
+  return reason === "config" || reason === "backend-missing" || reason === "startup-error" ? reason : undefined;
+}
+
+/** The heading and the plain sentence the switched-off page states for each reason; no reason keeps the general wording. */
+export function offReasonCopy(label: string, reason: ModuleOffReason | undefined): { heading: string; body: string } {
+  switch (reason) {
+    case "config":
+      return {
+        heading: `${label} is switched off here`,
+        body: "Nothing is wrong. This page is switched off in this install's Pulse settings, so it stays out of the menus. Everything else in Pulse works as usual, and the page fills in from your own data as soon as it is turned on.",
+      };
+    case "backend-missing":
+      return {
+        heading: `${label} is not part of this install`,
+        body: "This page is switched on, but this install does not have the files or tool it reads from, so Pulse leaves it off and out of the menus. Everything else in Pulse works as usual, and the page fills in once what it needs is installed.",
+      };
+    case "startup-error":
+      return {
+        heading: `${label} did not start`,
+        body: "This page is switched on, but it failed to start the last time Pulse started, so Pulse left it off and out of the menus. Pulse's log says what went wrong. Everything else in Pulse works as usual.",
+      };
+    default:
+      return {
+        heading: `${label} is not part of this install`,
+        body: "Nothing is wrong. This page is simply not switched on here, so it stays out of the menus. Everything else in Pulse works as usual, and the page fills in from your own data as soon as it is turned on.",
+      };
+  }
 }
 
 /** The prompt that asks the reader's assistant to turn a page on: the technical steps live here, never in the page's words. */
@@ -93,12 +129,13 @@ export function Step({ n, title, children }: { n: number; title: string; childre
 export function followedFrom(search: string, label: string): string | undefined {
   const from = new URLSearchParams(search).get("from");
   if (!from || !/^[a-z0-9-]+$/.test(from)) return undefined;
-  const hit = moduleForPath("/" + from)?.label ?? currentNavItem("/" + from)?.label;
+  const hit = aliasLabel("/" + from) ?? moduleForPath("/" + from)?.label ?? currentNavItem("/" + from)?.label;
   const name = hit ? navLabel(hit) : undefined;
   return name && name !== label ? name : undefined;
 }
 
-export function ModuleOff({ label, icon, description, siblings = [], from }: { label: string; icon?: LucideIcon; description?: string; siblings?: NavItem[]; from?: string }) {
+export function ModuleOff({ label, icon, description, siblings = [], from, reason }: { label: string; icon?: LucideIcon; description?: string; siblings?: NavItem[]; from?: string; reason?: ModuleOffReason }) {
+  const copy = offReasonCopy(label, reason);
   return (
     <PageShell>
       <div data-module-off="" className="flex flex-col gap-8 min-w-0">
@@ -116,10 +153,9 @@ export function ModuleOff({ label, icon, description, siblings = [], from }: { l
               <PowerOff className="w-3.5 h-3.5" strokeWidth={1.6} aria-hidden />
               Switched off
             </span>
-            <h2 className="text-[22px] leading-snug font-normal text-halo">{label} is not part of this install</h2>
-            <p className="text-[15px] leading-relaxed text-ash max-w-[60ch]">
-              Nothing is wrong. This page is simply not switched on here, so it stays out of the menus. Everything else in
-              Pulse works as usual, and the page fills in from your own data as soon as it is turned on.
+            <h2 className="text-[22px] leading-snug font-normal text-halo">{copy.heading}</h2>
+            <p data-module-off-reason={reason ?? ""} className="text-[15px] leading-relaxed text-ash max-w-[60ch]">
+              {copy.body}
             </p>
           </Panel>
           <Panel variant="crystal" className="flex flex-col gap-4 min-w-0 h-full">
@@ -171,12 +207,12 @@ export function ModuleOff({ label, icon, description, siblings = [], from }: { l
 
 export function ModuleGate({ children }: { children: React.ReactNode }) {
   const pathname = usePathname() ?? "/";
-  const { data } = useApi<{ modules?: Record<string, boolean> } | null>("/api/config/modules");
+  const { data } = useApi<{ modules?: Record<string, boolean>; reasons?: Record<string, unknown> } | null>("/api/config/modules");
   const label = offModuleLabel(pathname, data?.modules);
   // Read after mount: the static export has no query string at build time.
   const [search, setSearch] = useState("");
   useEffect(() => setSearch(window.location.search), [pathname]);
   if (!label) return <>{children}</>;
   const item = currentNavItem(pathname);
-  return <ModuleOff label={label} icon={item?.icon} description={item?.description} siblings={siblingPages(pathname, data?.modules)} from={followedFrom(search, label)} />;
+  return <ModuleOff label={label} icon={item?.icon} description={item?.description} siblings={siblingPages(pathname, data?.modules)} from={followedFrom(search, label)} reason={offModuleReason(pathname, data?.reasons)} />;
 }

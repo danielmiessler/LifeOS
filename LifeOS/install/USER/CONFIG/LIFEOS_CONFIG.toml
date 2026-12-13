@@ -25,8 +25,8 @@ display_name = ""
 color = "#3B82F6"
 
 [da.voices.main]
-voice_id = "21m00Tcm4TlvDq8ikWAM"  # ElevenLabs voice_id (public default; the Interview sets yours); voice stays off until ELEVENLABS_API_KEY is set
-voice_name = "Rachel"
+voice_id = "EXAVITQu4vr4xnSDxMaL"  # ElevenLabs voice_id (public default, a premade voice every plan can use; the Interview sets yours); voice stays off until ELEVENLABS_API_KEY is set
+voice_name = "Sarah"
 volume = 1.0                       # playback volume, 0 to 1.0
 
 [integrations.cloudflare]
@@ -44,6 +44,12 @@ recommendation_openai_consent = false   # Share conversation excerpts for Errata
 start_in_config_root = false       # Start Claude in the config root unless --local is passed.
 subscription_only = false          # Remove ANTHROPIC_API_KEY from Claude's environment for subscription login.
 update_with_git = false            # This config root is a LifeOS source checkout; 'lifeos update' refuses and says to use git.
+
+[prompt_processing]
+followup_model = true              # false: follow-up prompts keep the session's tab title and make no model request for the current task.
+
+[micro_integrity]
+# writable_prefixes = ["LIFEOS/DOCUMENTATION/"]   # set: the doc sync writes only docs under these config-root paths and flags the rest; unset: any unprotected doc.
 
 [paths]
 # user_dir and projects_dir are resolved by LifeosConfig.ts. The values below are

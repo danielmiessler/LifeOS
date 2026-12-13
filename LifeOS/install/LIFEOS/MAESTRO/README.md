@@ -18,7 +18,7 @@ In Maestro, open Settings, then Providers, then Claude Code, and set the custom 
 
 ## What it does on each spawn
 
-- Attaches `LIFEOS/CONSTITUTION.md` with `--append-system-prompt-file`. Maestro's own inline system prompt is folded into the same temporary file after the LifeOS rules, so `claude` sees one system-prompt flag only.
+- Attaches `LIFEOS/CONSTITUTION.md` and the agent card, composed into one temporary file, with `--append-system-prompt-file`. Maestro's own inline system prompt is folded into the same file after them, so `claude` sees one system-prompt flag only.
 - Drops `--dangerously-skip-permissions` and `--allow-dangerously-skip-permissions`. Permissions then come from your `settings.json`.
 - Removes `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from the child environment, so work bills to your subscription.
 - Turns background tasks back on and sets `CLAUDE_CODE_WORKFLOWS=1`.
@@ -43,4 +43,4 @@ The output should show `--append-system-prompt-file` and no skip flag.
 
 ## What it reads and writes
 
-It reads `CONSTITUTION.md`. When Maestro passes its own prompt it writes a merged copy to a private temporary directory (mode 0600) and removes it when the agent exits. It writes nothing else.
+It reads `CONSTITUTION.md` and the agent card. When it attaches them it writes the composed copy to a private temporary directory (mode 0600) and removes it when the agent exits. It writes nothing else.

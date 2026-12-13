@@ -1,5 +1,5 @@
 /**
- * @version 1.0.9.2
+ * @version 1.0.9.3
  * outbound-shapes.ts — the fixed list of Bash shapes that send, publish, deploy,
  * push, or touch secrets, and the shell parser that finds each command's words.
  * It only classifies: nothing here holds, asks about or refuses a call. Two
@@ -58,6 +58,9 @@ export const OUTBOUND_SHAPES: ReadonlyArray<[RegExp, string]> = [
   // `cf` is optional) and translates `secret put` to `workers secrets update`.
   [/(^|[\s;&|])(?:bunx\s+)?cf(?:@\S+)?\s+(?:deploy|(?:pages|previews|workers\s+triggers)\s+deploy|builds\s+create|workers\s+(?:secrets|versions\s+create|deployments\s+create)|d1\s+(?:query|raw|import|migrations\s+apply|time-travel\s+restore)|(?:kv\s+(?:keys|bulk)|r2\s+objects)\s+(?:put|delete)|(?:[\w-]+\s+){1,3}(?:delete|bulk-delete))\b/, "cf deploy/secret/write"],
   [/(?:CfEnv|Airlock)\.ts\s+(?:cf\s+)?(?:secret\b|(?:deploy|(?:pages|previews|workers\s+triggers)\s+deploy|builds\s+create|workers\s+(?:secrets|versions\s+create|deployments\s+create)|d1\s+(?:query|raw|import|migrations\s+apply|time-travel\s+restore)|(?:kv\s+(?:keys|bulk)|r2\s+objects)\s+(?:put|delete)|(?:[\w-]+\s+){1,3}(?:delete|bulk-delete))\b)/, "Airlock deploy/secret/write"],
+  // #3084 admitted one rulesets call through Airlock (a zone's redirect rules); its update form is a live write.
+  [/(?:CfEnv|Airlock)\.ts\s+(?:cf\s+)?rulesets\b[^\n]*\bphases\s+update\b/, "Airlock redirect-rules write"],
+  [/(^|[\s;&|])(?:bunx\s+)?cf(?:@\S+)?\s+rulesets\b[^\n]*\bphases\s+update\b/, "cf redirect-rules write"],
   [/(^|[\s;&|])gh\s+(?:issue|pr|release|repo|discussion)\s+(?:create|comment|close|edit|merge|delete|reopen|label|transfer)\b/, "gh write"],
   [/(^|[\s;&|])gh\s+api\b[^\n]*(?:-X\s*(?:POST|PUT|PATCH|DELETE)|--method\s+(?:POST|PUT|PATCH|DELETE)|-f\s|-F\s|--input\b)/i, "gh api write"],
   // Match send and publish tools by name so detection works across installations

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0.7
+ * @version 1.0.0.8
  * ApiLane.ts — Astra and Fable over pay-per-token API, for a capped subscription window only.
  *
  * WHY: Astra rides the ChatGPT plan through `codex exec` and
@@ -88,6 +88,8 @@ export interface LaneResult {
   error?: string;
   /** Why the vendor stopped early, when it says so (a token cap eaten by reasoning, a filter). */
   incompleteReason?: string;
+  /** Set when the vendor declined to answer (Anthropic `stop_reason: "refusal"`): `category=<name>`, or `category=unknown`. */
+  refusal?: string;
 }
 
 export interface RunOptions {
@@ -140,6 +142,10 @@ export async function run(lane: Lane, opts: RunOptions): Promise<LaneResult> {
     });
     recordModelUse(spec.model, out.outputTokens);
     const priced = { ...out, costUsd: row.costUsd };
+    // A decline arrives as HTTP 200 and bills its usage; it is a failure, never a short answer (public issue #3176).
+    if (priced.refusal) {
+      return { ...priced, ok: false, error: `${spec.model} refused the request (${priced.refusal}) and billed ${row.outputTokens} output tokens ($${row.costUsd.toFixed(5)}); no answer was returned.` };
+    }
     if (!priced.text) {
       return { ...priced, ok: false, error: `${spec.model} billed ${row.outputTokens} output tokens ($${row.costUsd.toFixed(5)}) and returned no text${out.incompleteReason ? ` — ${out.incompleteReason}` : ""}. On a reasoning model the token cap is spent on reasoning first; raise --max-tokens.` };
     }
@@ -203,10 +209,13 @@ const callAnthropic: Caller = async (spec, key, opts, doFetch, timeoutMs) => {
   });
   const payload = (await res.json().catch(() => ({}))) as any;
   if (res.status !== 200) return refusal(spec, `Anthropic ${res.status}: ${String(payload?.error?.message ?? "").slice(0, 200)}`);
-  const text: string = (payload.content ?? []).map((c: any) => c?.text ?? "").join("").trim();
+  const refused = payload.stop_reason === "refusal";
+  // A refusal can carry partial text; it is dropped so the caller never reads it as a finished answer.
+  const text: string = refused ? "" : (payload.content ?? []).map((c: any) => c?.text ?? "").join("").trim();
   const u = payload.usage ?? {};
   return {
     ok: true, lane: spec.lane, vendor: spec.vendor, model: spec.model, text,
+    ...(refused ? { refusal: `category=${String(payload.stop_details?.category ?? "unknown")}` } : {}),
     inputTokens: Number(u.input_tokens ?? 0) + Number(u.cache_read_input_tokens ?? 0),
     outputTokens: Number(u.output_tokens ?? 0),
     cachedInputTokens: Number(u.cache_read_input_tokens ?? 0),

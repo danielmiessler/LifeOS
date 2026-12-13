@@ -58,6 +58,8 @@ export const GLYPHS = {
   doc: g(0xf15c, "#7dcfff"), pen: g(0xf040, "#f97316"), check: g(0xf00c, "#22c55e"), cross: g(0xf00d, "#ef4444"),
   // The doctrine mark (ISA 20261025-doctrine-mark): a judge's gavel, drawn with the docs marks above.
   doctrine: g(0xf0e3, "#bb9af7"),
+  // The repo sync mark (LIFEOS/TOOLS/lib/IsaSync.ts, 2026-12-10): a git branch. The ISA mark is the word ISA.
+  repo: g(0xe725, "#e0af68"),
 } as const satisfies Record<string, Glyph>;
 
 export type GlyphName = keyof typeof GLYPHS;

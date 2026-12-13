@@ -36,9 +36,10 @@
  * Exit codes: 0 ok, 1 error (missing key, API failure, empty response)
  *
  * @author LifeOS System
- * @version 1.0.0.6
+ * @version 1.0.0.7
  */
 
+import "./LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { readFileSync } from 'fs'
 import { join } from 'path'
 import { CROSS_VENDOR } from './models';

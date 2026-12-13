@@ -2,7 +2,7 @@
 last_updated: 2026-10-16T00:00:00.000Z
 last_updated_by: da
 convention: lifeos-freshness-v1
-version: 1.0.4.6
+version: 1.0.4.7
 ---
 
 # Hill Climbing — the one loop LifeOS runs
@@ -116,7 +116,6 @@ Sections 2 to 12 show the loop on one output. The same loop runs at every level 
 
 | Level | The ideal state lives in | Climbed by | Measured and watched by |
 |---|---|---|---|
-| Life | TELOS: goals and ideal-state rows | Projects, Workflows, nudges to the principal | `ideal-reconcile`, Vigil |
 | Task | The task's ISA | One Algorithm run | Assay, the ISA gates |
 | Output | The ask, or the skill's standing checks | The skill that made it | Assay's receipt, judgment layer |
 

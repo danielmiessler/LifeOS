@@ -1,6 +1,9 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.9.1
+ * @version 1.0.9.2
+ * 1.9.1 (2026-12-12, public PR #3293): TruffleHog v3 has no --verify flag, so passing one stopped every
+ *   scan. A plain scan now passes --no-verification and stays local; --verify lets TruffleHog check found
+ *   credentials with their providers, its own default.
  * 1.9.0 (2026-10-14): --verbose no longer prints Redacted or
  *   ExtraData. Human output and --json share one allowlist (safeFinding): file, line, detector,
  *   decoder, verified. ExtraData carries credential material and personal account metadata.
@@ -36,7 +39,7 @@
 ## Options
 - --verbose: Show detailed information about each finding
 - --json: Output results in JSON format
-- --verify: Attempt to verify if credentials are active
+- --verify: Check found credentials with their providers (a plain scan stays local and checks nothing remotely)
 
 ## What it detects
 - API keys (OpenAI, AWS, GitHub, Stripe, etc.)
@@ -276,7 +279,6 @@ async function main() {
   const targetDir = process.argv[2] || process.cwd();
   const verbose = process.argv.includes('--verbose');
   const jsonOutput = process.argv.includes('--json');
-  const verify = process.argv.includes('--verify');
 
   if (!existsSync(targetDir)) {
     console.error(`❌ Directory not found: ${targetDir}`);
@@ -292,10 +294,11 @@ async function main() {
   }
 
   try {
-    const options = [];
-    if (verify) {
-      options.push('--verify');
-    }
+    // TruffleHog v3 has no `--verify` flag (passing one stops the scan with "unknown long flag", public
+    // PR #3293) and verifies found credentials with their providers by default. A plain scan stays local
+    // (--no-verification); only --verify lets TruffleHog send candidates to providers to check them.
+    const verify = process.argv.includes('--verify');
+    const options: string[] = verify ? [] : ['--no-verification'];
 
     // Unbounded by design: a full-tree scan's duration scales with the tree, and the caller owns the clock.
     const output = await runTruffleHog(targetDir, options, jsonOutput);

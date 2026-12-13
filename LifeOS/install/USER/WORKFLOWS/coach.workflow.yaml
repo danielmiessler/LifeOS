@@ -1,0 +1,31 @@
+# coach: the com.lifeos.coach launchd job as a workflow, same command and cadence (public discussion #3116, @glitchking1337:
+# a stock install could not clear "runs outside Workflows" for the shipped scheduled jobs).
+# Ships paused, so nothing you have not chosen runs, and an install that still has the launchd job never runs the work twice.
+# Switch it on: bun LIFEOS/TOOLS/Services.ts install --only coach --yes (resumes this workflow, registers it with the
+# dispatcher and retires the com.lifeos.coach launchd job). Validate: bun LIFEOS/WORKFLOWS/workflow.ts validate coach
+version: 2
+name: coach
+description: "Daily at midnight, review corrections and feedback and queue improvement proposals on the Pulse upgrades page. Moved from the com.lifeos.coach launchd job."
+runs_on: local
+enabled: false
+paused:
+  since: "2026-12-12T00:00:00Z"
+  until: "by design: shipped off; Services.ts install --only coach --yes switches it on and retires the launchd job"
+triggers:
+  - type: manual
+  - type: schedule
+    cron: "0 0 * * *"
+    timezone: principal
+    missed_run: once
+steps:
+  run:
+    kind: command
+    description: "bun LIFEOS/TOOLS/CoachReview.ts run --headless, headless; the step reports {ok}."
+    side_effects: [ read, write ]
+    timeout_ms: 3600000
+    env: [ VIGIL_STATE_DIR, LIFEOS_DIR, CLAUDE_CONFIG_DIR ]
+    # System directories come first so a binary planted in a user-writable bin directory cannot shadow a system tool (as in derivedsync).
+    argv: [ sh, -c, 'export LIFEOS_NOTIFICATION_CHANNEL=headless PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; root="${LIFEOS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS}"; cd "$root/.." && { bun "$root/TOOLS/CoachReview.ts" run --headless; } 1>&2 && echo ''{"ok":true}''' ]
+    output: { type: object, required: [ ok ], properties: { ok: { type: boolean } } }
+concurrency: 1
+result: { $ref: steps.run.output }

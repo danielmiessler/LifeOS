@@ -7,7 +7,7 @@
  * adds nothing because launchd fires no polls while asleep, and an awake but idle Mac adds
  * nothing because appFocus writes no event once input has been idle (adapters/appFocus.ts).
  *
- * FALLBACK: app-focus needs macOS `osascript`, so on every other platform it yields
+ * FALLBACK: app-focus needs macOS `lsappinfo`, so on every other platform it yields
  * nothing and the whole time model reads zero while capture reports healthy. When a
  * day has no focus time, time is derived from claude-session cadence instead — the
  * signal that IS present everywhere. It is labelled as derived in the block itself,

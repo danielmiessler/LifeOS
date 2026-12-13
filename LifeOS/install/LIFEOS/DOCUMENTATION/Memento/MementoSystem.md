@@ -1,7 +1,7 @@
 ---
 title: Memento
 convention: lifeos-freshness-v1
-version: 1.0.0.2
+version: 1.0.0.3
 ---
 
 # Memento
@@ -46,7 +46,7 @@ Pointer kinds: `call-record:<path under MEMORY>`, `session:<uuid>` (a Claude Cod
 
 ## Writers
 
-One sync (`bun LIFEOS/MEMENTO/Memento.ts sync`, run hourly by the `memento-sync` workflow) writes whatever is due:
+One sync writes whatever is due:
 
 | Channel | Becomes an episode when | Summary from |
 |---|---|---|

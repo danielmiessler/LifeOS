@@ -1,4 +1,5 @@
 import {paletteEntries} from '../Observability/src/lib/palette/nav-manifest';
+import {PRIVATE_MODULES} from '../lib/private-modules';
 // ⌘1-⌘3 open the pages every install has: Home, Today and Life.
 const pageShortcuts:Record<string,string>={'/':'⌘1','/today':'⌘2','/life':'⌘3'};
 export const pages=paletteEntries.map(p=>({
@@ -8,9 +9,10 @@ export const pages=paletteEntries.map(p=>({
   module:p.module,
 }));
 // PULSE.toml [modules] switched off hide their tabs and palette pages here as they do in the web header
-// (use-enabled-modules.ts), with the same fail-open rule: no map, or a page with no module key, stays visible.
+// (use-enabled-modules.ts), with the same fail-open rule: no map, or a page with no module key, stays visible, except a page
+// backed by a private module, which waits for the map because a public install never has it (public issue #3301).
 export type ModuleMap=Record<string,boolean>;
-export function pageEnabled(page:{module?:string},modules:ModuleMap|null){return !modules||!page.module||modules[page.module]!==false;}
+export function pageEnabled(page:{module?:string},modules:ModuleMap|null){if(!page.module)return true;if(!modules)return !PRIVATE_MODULES.has(page.module);return modules[page.module]!==false;}
 export function enabledPages<T extends {module?:string}>(list:readonly T[],modules:ModuleMap|null){return list.filter(p=>pageEnabled(p,modules));}
 // The /api/config/modules body, or null for anything that is not {modules:{name:boolean}}.
 export function parseModules(body:unknown):ModuleMap|null{

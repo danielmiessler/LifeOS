@@ -234,7 +234,23 @@ export function evalJudgeAgreement(samples: EvalJudgeSample[], question: string)
 }
 
 /** The principal-derived right/wrong labels on a caller's question: those already in the store, and the ones the join would add that are not written yet. */
-export type OutcomeLabels = { stored: Array<Pick<Label, "id" | "verdict" | "truth">>; pending: Array<Pick<LabelInput, "verdict" | "truth"> & { id: string }> };
+export type OutcomeLabels = { stored: Array<Pick<Label, "id" | "verdict" | "truth" | "probability" | "engine" | "ts">>; pending: Array<Pick<LabelInput, "verdict" | "truth" | "probability" | "engine" | "ts"> & { id: string }> };
+
+/**
+ * Store-labelled ground truth as sweepable rows (#3097): each principal right/wrong label that records the engine's
+ * probability, with its true class. A label with no `truth` takes it from the verdict: "right" means the engine's own
+ * call (noulValue of its probability) was the true class, "wrong" the other one. A label with no probability is not a row.
+ */
+export function labelTuneRows(caller: string, question: string, labels: OutcomeLabels): ComparisonLine[] {
+  const ids = new Set<string>();
+  return [...labels.stored, ...labels.pending].flatMap((l) => {
+    if ((l.verdict !== "right" && l.verdict !== "wrong") || typeof l.probability !== "number" || !Number.isFinite(l.probability) || ids.has(l.id)) return [];
+    ids.add(l.id);
+    const engineYes = noulValue(l.probability).verdict === "yes";
+    const positive = l.truth ? l.truth === "pass" : l.verdict === "right" ? engineYes : !engineYes;
+    return [{ timestamp: l.ts ?? "", caller, question, session: "labels", turn: l.id, model: l.engine ?? "unknown", jev_value: l.probability, keyword_verdict: positive }];
+  });
+}
 
 /** Read only. Stored: principal right/wrong labels for caller.question. Pending: what deriveJoinedLabels yields for it that is not in the store yet. */
 export function outcomeLabels(caller: string, question: string, opts: { path?: string; receiptsDir?: string } = {}): OutcomeLabels {
@@ -1073,13 +1089,28 @@ export async function main(argv: string[]): Promise<number> {
     // A question tune cannot sweep is recorded with its reason, never passed over in silence: an empty result for a
     // caller whose labels live in the LabelStore read like an empty window (public issue #2869, @drpaulobernardy).
     const skipped: Array<{ question: string; skipped: string }> = [];
+    // A question with no ledger has its ground truth in the LabelStore: the principal's right/wrong labels are read and
+    // their agreement reported, so a store-labelled caller never comes back empty. Labels that record the engine's
+    // probability (#3097) are swept like ledger rows; when none does, the skip says exactly that.
+    const labels: Array<{ question: string } & OutcomeAgreement> = [];
     for (const [question, truth] of Object.entries(cfg.ground_truth)) {
       if (cfg.corrective[question]) { skipped.push({ question, skipped: "corrective" }); continue; }
       if (!truth) { skipped.push({ question, skipped: "no ground truth" }); continue; }
-      if (!truth.ledger) { skipped.push({ question, skipped: "no comparison ledger (labels live in the LabelStore; tune does not read it yet)" }); continue; }
-      const matched = joinGroundTruth(caller, question, window, comparisons, since);
-      const comparisonRows = comparisonRowsInWindow(caller, question, comparisons, since);
-      const unmatched = comparisonRows.filter((row) => !hasMatchingShadow(row, question, window)).length;
+      let matched: ComparisonLine[], unmatched: number;
+      if (!truth.ledger) {
+        const stored = outcomeLabels(caller, question);
+        const agreement = outcomeAgreement(stored);
+        labels.push({ question, ...agreement });
+        matched = labelTuneRows(caller, question, stored);
+        unmatched = agreement.n - matched.length;
+        if (matched.length === 0) {
+          skipped.push({ question, skipped: `no comparison ledger: its ground truth is the LabelStore (${agreement.n} principal right/wrong labels, agreement reported under labels), and none of them records the engine's probability, so no cut can be swept` });
+          continue;
+        }
+      } else {
+        matched = joinGroundTruth(caller, question, window, comparisons, since);
+        unmatched = comparisonRowsInWindow(caller, question, comparisons, since).filter((row) => !hasMatchingShadow(row, question, window)).length;
+      }
       for (const model of new Set(matched.map((row) => row.model))) {
         const modelRows = matched.filter((row) => row.model === model);
         const points = sweepThresholds(modelRows, step);
@@ -1116,10 +1147,11 @@ export async function main(argv: string[]): Promise<number> {
       }
     }
     if (json) {
-      console.log(JSON.stringify({ caller, days, questions, skipped }));
+      console.log(JSON.stringify({ caller, days, questions, skipped, labels }));
       return 0;
     }
     for (const skip of skipped) console.log(`caller=${caller} question=${skip.question} skipped: ${skip.skipped}`);
+    for (const l of labels) for (const line of formatOutcomeAgreement(`caller=${caller} question=${l.question}`, l)) console.log(line);
     for (const result of questions) {
       const sep = result.separation;
       console.log(`caller=${caller} question=${result.question} model=${result.model} matched rows=${result.rows}`);

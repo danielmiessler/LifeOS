@@ -1,5 +1,5 @@
 ---
-version: 1.0.16.4
+version: 1.0.16.5
 ---
 
 # Helm — the LifeOS Terminal (Optional)
@@ -16,7 +16,7 @@ version: 1.0.16.4
 
 **Rex is the Helm terminal.** It keeps every session alive in a background server whether a window shows it or not, so it needs no workspace layer, and its sidebar carries each Claude session's status directly. Helm on Rex is three Lua files (`rex/`): the Helm chord set, two floating panes, and an `init.lua` that keeps the launcher's startup prompt flag in Rex's resume rule (so a session started with `k` comes back after a Rex server restart, [Session Restore](../Sessions/SessionRestore.md)) and reads your own `rex.local.lua` last. The status icons come from LifeOS hooks and appear in any Rex, with or without the Helm config.
 
-**Rex is the main system, and you are free to use something else.** Rex is the terminal LifeOS is run in day to day, and Fleet uses it as the session layer on the principal's other machines (`Fleet/FleetSystem.md` § Rex, the session layer). None of it is required. T3 Code, Ghostty or kitty with herdr (both ship here as Helm layers), tmux or a terminal of your own all run LifeOS; what changes is only what that terminal can draw, such as the status row for each session.
+**Helm is optional.** Fleet checks for Rex on the coordinator before offering Rex sessions on workers. LifeOS also runs in T3 Code, tmux or another terminal. The Ghostty and kitty options use herdr for workspaces.
 
 Rex is a beta app with no Homebrew cask, so the installer never fetches it, and the plain install stays on Ghostty: Ghostty supplies the window, the Tokyo Night Storm theme, the fonts and the keyboard protocol that carries `cmd` chords to herdr, and herdr owns sessions, tabs, panes and agent state. Kitty is the second fallback, and its remote-control socket also lets LifeOS hooks paint state onto kitty's own tabs outside herdr. All three can sit side by side; § Ghostty and kitty lists what only kitty does.
 
@@ -108,13 +108,15 @@ Rex names things differently from herdr: a herdr workspace is a Rex session, a h
 
 What stays with Ghostty and kitty: the herdr sidebar rows below, the Hammerspoon `helm_keys.lua` and `ghostty_links.lua` modules, and the kitty tab painting. On Rex, the status hooks write to Rex's own sidebar instead (§ Rex session status).
 
+For delegated runs, `bun LIFEOS/TOOLS/AgentPanes.ts open` in a Rex block starts a separate Show work session. Its overview tracks agents and each transcript opens in a background tab. Close that session in Rex to stop watching early.
+
 ## Herdr inside Helm
 
 This section applies on Ghostty and kitty; Rex keeps sessions itself (§ Helm on Rex).
 
 [Herdr](https://herdr.dev) is a terminal workspace manager for coding agents: its own sidebar of sessions, agent-state detection, a persistent server. It is where sessions run: every Ghostty window opens straight into herdr (in kitty, run `herdr`), and you work from there. Bare `herdr` launches the TUI or attaches to the server that is already running.
 
-**Herdr is the window onto everything running (2026-10-04).** Its job in LifeOS is to show, without being asked, the live state of whatever work is in flight: a session, a workflow run, an ISA climb, a skill fanning out agents, a delegate. It is a view, never a capability. Thinking stays in the skills and agents that already do it (Council, RedTeam, the second-opinion lanes); herdr only makes their progress visible, and the panes are where the principal can step in. So the rule for any new long-running work is that it reports its state into the sidebar through the shared token path (`report-metadata`, one writer per token, below), and the sidebar shows it without knowing what kind of work it is. Visibility comes with the work, never as a per-skill feature added afterwards. Driving herdr by hand (scripting panes, chaining toasts, babysitting output) is the anti-pattern this rule exists to prevent; the agent that needs those mechanics uses them itself.
+**On the optional herdr backend**, integrations can send workspace status to the sidebar with `report-metadata`. Rex has its own status protocol and needs no herdr process.
 
 The terminal and herdr would both claim the same keys, so the terminal hands them over. On Ghostty the config unbinds every herdr chord outright (§ Ghostty and kitty). On kitty, two pieces make it work:
 
@@ -214,11 +216,11 @@ Two kitty 0.48.2 quirks shape it. A bare `load-config` kills the bar, so every a
 
 ## Splash — the launch card
 
-Every new shell in Ghostty or kitty prints Helm's launch card, centred to the pane. Its main piece is a block HELM banner sized to the screen: up to 62% of the pane's columns and a third of its rows, so it is seven rows on a laptop pane and grows to fifteen or more on a large display. It is built on the LifeOS logo's grid: the logo's ascent climbs in from the left in muted royal, navy and pale blues, its tallest column is the H's left stem, and E, L and M follow as solid letters half a block apart, in a quiet steel-blue to lavender with a dim scanline through each row, ending on an underscore cursor in the Helm cursor colour, the one bright mark on the card. Under it, a blank row apart, sit the tagline and a short panel: the agents herdr is running (working, done, idle), the workspace, tab and pane counts, and up to two workspaces agents are working in with their ISA progress. Last are the terminal, herdr and Helm versions and the 24-hour time.
+The interactive shell layer prints Helm's launch card, centred to the pane. Its main piece is a block HELM banner sized to the screen: up to 62% of the pane's columns and a third of its rows, so it is seven rows on a laptop pane and grows to fifteen or more on a large display. It is built on the LifeOS logo's grid: the logo's ascent climbs in from the left in muted royal, navy and pale blues, its tallest column is the H's left stem, and E, L and M follow as solid letters half a block apart, in a quiet steel-blue to lavender with a dim scanline through each row, ending on an underscore cursor in the Helm cursor colour, the one bright mark on the card. Under it, a blank row apart, sit the tagline and a short panel. With the optional herdr backend, the panel shows the agents herdr is running (working, done, idle), the workspace, tab and pane counts, and up to two workspaces agents are working in with their ISA progress. Last are the terminal, herdr and Helm versions and the 24-hour time.
 
 The card is about the terminal and what is working in it. The LifeOS banner that opens a session (`k`, `LIFEOS/TOOLS/Banner.ts`) is about the life: it carries the DA and the LifeOS versions and counts. Neither repeats the other.
 
-Everything is read at run time from the install, and anything missing drops off the card, so a machine without herdr running shows the banner, the versions and the date. It renders in about 70 ms, reading herdr through its CLI, with a short reveal on a pane tall enough to redraw in place: the blocks rise into place in climb order, up the ascent and on through H E L M, each flashing pale and settling to its colour, with the scanlines and the cursor landing last, as the panel writes in. The panel stays a fixed seven rows at most whatever the banner's size; panes narrower than about 50 columns drop the banner and keep the panel with H E L M as text.
+Everything is read at run time from the install, and anything missing drops off the card, so a Rex session or a machine without herdr running shows the banner, the versions and the date. It renders in about 70 ms, reading herdr through its CLI, with a short reveal on a pane tall enough to redraw in place: the blocks rise into place in climb order, up the ascent and on through H E L M, each flashing pale and settling to its colour, with the scanlines and the cursor landing last, as the panel writes in. The panel stays a fixed seven rows at most whatever the banner's size; panes narrower than about 50 columns drop the banner and keep the panel with H E L M as text.
 
 `zsh/splash.zsh` decides when it prints and `LIFEOS/TOOLS/HelmSplash.ts` draws it. It prints in every new interactive shell, so each new herdr pane, tab or workspace shows it. A new Ghostty window that reattaches to a running herdr session starts no shell, so it shows the session as it was. It never prints in a non-interactive shell or a `zsh -c` wrapper, which is what Ghostty's own `command` line runs.
 
@@ -239,10 +241,10 @@ It deliberately does not load secrets. Sourcing `~/.claude/.env` from an rc file
 | `cmd+shift+k` | New LifeOS session: brings Helm forward, `cmd+t` (a herdr session when herdr has focus), types the launch command |
 | `cmd+ctrl+k` | The same, then starts dictation when the [Dictation](../Dictation/DictationSystem.md) module is loaded |
 | `f18` | The same as `cmd+ctrl+k`, for a foot pedal or macro key that sends F18 |
-| `cmd+shift+m` | Mute or unmute the DA's voice through Pulse (`/voice/mute`), for calls and recordings |
-| `cmd+shift+v` | Toggle [voice mode](../VoiceMode/VoiceMode.md) in the focused session (only while Ghostty or kitty is frontmost) |
+| `cmd+shift+m` | Mute or unmute the DA's voice through Pulse (`/voice/mute`), for calls and recordings; every session's status line shows 🔇 MUTED while it is on |
+| `cmd+shift+v` | Toggle [voice mode](../VoiceMode/VoiceMode.md) in the focused session (only while a Helm terminal, Ghostty, Rex or kitty, is frontmost) |
 
-Set `LIFEOS_LAUNCH = "k"` (or any command) in `init.lua` before the require to change what a new session types. The new-session hotkeys always open the session in `LIFEOS_TERMINAL` (`"ghostty"` by default, or `"kitty"`), whichever terminal is in front; the voice-mode hotkey is live in either. The Dictation setup adds its own module (Right Ctrl+J) the same way; see [Setup/Dictation.md](../Setup/Dictation.md).
+Set `LIFEOS_LAUNCH = "k"` (or any command) in `init.lua` before the require to change what a new session types. The new-session hotkeys always open the session in `LIFEOS_TERMINAL` (`"ghostty"`, `"rex"` or `"kitty"`), whichever terminal is in front; the voice-mode hotkey is live in any of them. With no setting, Rex is used when Helm is installed on it (`~/.config/rex` links to Helm's `rex/` layer); a Ghostty or kitty Helm that merely has Rex installed keeps its terminal. The Dictation setup adds its own module (Right Ctrl+J) the same way; see [Setup/Dictation.md](../Setup/Dictation.md).
 
 ## Rex session status
 

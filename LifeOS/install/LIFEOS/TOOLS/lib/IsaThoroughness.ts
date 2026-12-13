@@ -9,7 +9,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { checkText, floorWarnings, frontmatterMap, h2Sections, parseLadder } from "../IsaLadder";
+import { checkText, floorWarnings, frontmatterMap, isaH2Sections, parseLadder } from "../IsaLadder";
 import { isaBody, parseIsaClaimsText } from "./IsaClaims";
 import { parseTestStrategyText } from "./IsaTestStrategy";
 import { parseAsks } from "../IsaAsks";
@@ -68,7 +68,7 @@ function contentWords(s: string): string[] {
 /** Body lines of every H2 section whose title matches, in order. */
 function sectionText(text: string, title: RegExp): string {
   const body = isaBody(text);
-  return h2Sections(body).filter((s) => title.test(s.title)).map((s) => body.slice(s.contentStart, s.end)).join("\n");
+  return isaH2Sections(body).filter((s) => title.test(s.title)).map((s) => body.slice(s.contentStart, s.end)).join("\n");
 }
 
 /** Backticked tokens that look like file paths: a slash, and an extension or a trailing slash, with no placeholders. */

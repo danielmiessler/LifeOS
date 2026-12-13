@@ -594,7 +594,7 @@ export function hooksRedirect(tree: string, gitArgs: string[] = []): { effective
   return { effective, origin, fix };
 }
 
-function cmdInstallHook(): void {
+async function cmdInstallHook(): Promise<void> {
   invariant(existsSync(HOOK_SRC_PRE_COMMIT), `hook source missing at ${HOOK_SRC_PRE_COMMIT}`);
   invariant(existsSync(HOOK_SRC_COMMIT_MSG), `hook source missing at ${HOOK_SRC_COMMIT_MSG}`);
   const hooksDir = join(REPO_ROOT, ".git", "hooks");
@@ -626,21 +626,30 @@ function cmdInstallHook(): void {
   writeAtomic(commitMsgDst, commitMsgBody, 0o755);
   console.log(`✓ installed ${commitMsgDst}`);
 
-  // Install pre-commit and pre-push in every private tree: this repo and the USER data repo behind
-  // LIFEOS/USER. pre-commit's env and gitleaks checks apply to both; its SYSTEM leak scan runs only
-  // where LIFEOS/TOOLS/githooks/StagedLeakScan.ts exists under the tree's top level.
-  const prePushSrc = join(REPO_ROOT, "LIFEOS", "TOOLS", "githooks", "pre-push");
-  invariant(existsSync(prePushSrc), `hook source missing at ${prePushSrc}`);
-  const prePushBody = readFileSync(prePushSrc, "utf8");
-  invariant(prePushBody.includes("lifeos-pre-push"), "pre-push hook source must carry the lifeos-pre-push marker");
+  // Install pre-commit in every private tree: this repo and the USER data repo behind LIFEOS/USER.
+  // pre-commit's env and gitleaks checks apply to both; its SYSTEM leak scan runs only where
+  // LIFEOS/TOOLS/githooks/StagedLeakScan.ts exists under the tree's top level.
   for (const tree of checkTrees) {
     invariant(existsSync(join(tree, ".git", "hooks")), `${tree}/.git/hooks missing`);
-    for (const [name, body] of [["pre-commit", preCommitBody], ["pre-push", prePushBody]] as const) {
-      const dst = join(tree, ".git", "hooks", name);
-      writeAtomic(dst, body, 0o755);
-      console.log(`✓ installed ${dst}`);
-    }
+    const dst = join(tree, ".git", "hooks", "pre-commit");
+    writeAtomic(dst, preCommitBody, 0o755);
+    console.log(`✓ installed ${dst}`);
   }
+
+  // pre-push goes through the installer's own path (public issue #3285): it renders the checker path for a relocated
+  // tree, backs up an older LifeOS guard, and leaves a pre-push hook that is not the LifeOS guard untouched.
+  // The specifier is computed so the Workflows bundle of this module never pulls in the installer.
+  const installAll = join(import.meta.dir, "..", "..", "skills", "LifeOS", "Tools", "InstallAll.ts");
+  invariant(existsSync(installAll), `installer missing at ${installAll}`);
+  const { installPushGuard } = (await import(installAll)) as typeof import("../../skills/LifeOS/Tools/InstallAll");
+  let failed = 0;
+  for (const t of installPushGuard(REPO_ROOT, true)) {
+    const where = t.hook ?? t.tree;
+    if (t.action === "installed" || t.action === "refreshed" || t.action === "current") console.log(`✓ ${t.action} ${where}`);
+    else if (t.action === "foreign" || t.action === "skipped") console.error(`! pre-push ${t.action} at ${where}: ${t.detail}`);
+    else { failed++; console.error(`✗ pre-push ${t.action} at ${where}: ${t.detail ?? "no detail"}`); }
+  }
+  if (failed) process.exitCode = 1;
 }
 
 // ── main ────────────────────────────────────────────────────────────────────
@@ -654,7 +663,7 @@ if (import.meta.main) {
     case "unseal": cmdUnseal(force); break;
     case "status": process.exitCode = cmdStatus(); break;
     case "export-identity": cmdExportIdentity(yes); break;
-    case "install-hook": cmdInstallHook(); break;
+    case "install-hook": cmdInstallHook().catch((e: Error) => die(e.message)); break;
     case "has": process.exitCode = cmdHas(rest.filter((a) => !a.startsWith("--"))); break;
     case "keys": cmdKeys(); break;
     case "run": process.exitCode = cmdRun(rest); break;

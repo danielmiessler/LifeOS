@@ -62,6 +62,7 @@ Coordinates are pixels in the frame (default 1920x1080; the frame must be at lea
 | `insightScale` | Multiply insight type on top of `typeScale` (0.5–3, default 1). Start at about 1.7 for a figure read at phone width and preview at its published size |
 | `insightMarks` | Set to `false` to omit the wrapping asterisks from insights in figures that use plain copy (default `true`) |
 | `strokeScale`, `typeScale` | Multiply stroke weight and type size (0.5–3). Deck slides read from the back of a room at about 1.8 and 1.5; full-width 21:9 panoramas want stroke about 2.6 |
+| `fonts` | Per-diagram font faces, the same shape as `DiagramFonts.json` (§ Fonts): `{ "title": { "path": "…", "style": "normal" }, "label": { "path": "…", "weight": 700 } }`. A role named here replaces that role's face from the install file for this diagram only; other roles keep the install face, so one install can draw for several brands without swapping the file |
 | `ghost` | Opacity of the underdrawing, a faint copy of the finished diagram the ink draws over (0–0.4, default 0.13; 0 turns it off). It keeps the first frame, exports and the loop seam from ever being blank. At 0.2 the seam check read the underdrawing's text as overlapping the ink and refused the render with `content_overlap` (2026-11-28) |
 
 ## Fonts
@@ -72,7 +73,7 @@ Coordinates are pixels in the frame (default 1920x1080; the frame must be at lea
 { "title": { "path": "~/Library/Fonts/<serif italic>.otf", "style": "italic" }, "subtitle": { "path": "…" }, "label": { "path": "…", "weight": 700 }, "insight": { "path": "…", "weight": 700 }, "signature": { "path": "…" } }
 ```
 
-A missing role uses a generic family. A configured file that is missing fails the build by name. A `.ttc` collection does not embed; extract the face first: `fonttools ttLib -y <index> <file.ttc> -o <face>.ttf`.
+The title is drawn in the face's own `style` (`normal` unless the config says `italic`), so an upright display face stays upright. A spec's `fonts` field layers over this file role by role. A missing role uses a generic family. A configured file that is missing fails the build by name. A `.ttc` collection does not embed; extract the face first: `fonttools ttLib -y <index> <file.ttc> -o <face>.ttf`.
 
 ## Palette
 

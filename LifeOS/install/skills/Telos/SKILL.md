@@ -6,7 +6,7 @@ evals:
     falsifier: "the principal rejects an update as inaccurate, unauthorized, or inconsistent with the intended goals"
 metadata:
   short-description: "Read or update personal TELOS goals, beliefs, and strategies; analyze project dependencies and alignment. Use Interview for conversational state refresh."
-version: 1.0.3.6
+version: 1.0.3.7
 description: Personal TELOS reads and updates goals, beliefs, narratives, and strategies with timestamped backups; Project TELOS analyzes .md/.csv directories for dependencies, bottlenecks, and alignment; StateDelta shows current state against ideal state as a terminal read and a shared visual; CourseCorrect gives a superintelligent verdict on what to start, stop and double down on from TELOS, real activity and where the world is heading. USE WHEN Telos, sd, state delta, current vs ideal state, how far am I from my ideal state, what should I be doing that I'm not, what should I stop doing, course correct, am I working on the right things, life goals, projects, dependencies, update TELOS, narrative points, McKinsey report, dashboard, what am I wrong about, life frames, mental models. NOT FOR conversational constitutional review (Interview).
 ---
 
@@ -71,7 +71,7 @@ The split-file taxonomy below is the canonical file list, and the Update tool's 
 Point the skill at a project directory (named project, explicit path, or common location). The analysis covers every `.md`/`.csv` file in the target tree (e.g. `~/Projects/<your-org-tree>`), with no required structure and no fixed file list:
 
 ```bash
-find $TARGET_DIR -type f \( -name "*.md" -o -name "*.csv" \)
+fd --hidden --no-ignore --case-sensitive --type f --glob '*.{md,csv}' "$TARGET_DIR"
 ```
 
 Deliver in whatever format was asked: markdown report (Mermaid diagrams), interactive web dashboard, JSON export, or executive summary.

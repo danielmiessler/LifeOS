@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0.4
+ * @version 1.0.0.5
  * StripeMrrSnapshot.ts — pull live MRR from Stripe and write the local snapshot
  * that StateEvidence's money domain reads (StateEvidence itself is local-files-
  * only by design, so the network leg lives here).
@@ -19,6 +19,7 @@
  * liveness marks it stale rather than mistaking it for a live signal.
  */
 
+import "./LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { existsSync, readFileSync, writeFileSync, renameSync } from "fs";
 import { join } from "path";
 import { homedir } from "node:os";

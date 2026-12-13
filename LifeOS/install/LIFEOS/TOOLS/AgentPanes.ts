@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * AgentPanes.ts — show this session's subagents live in herdr, the way herdr's own demo shows agents.
+ * AgentPanes.ts — watch this session's subagents in Rex or the optional herdr backend.
  *
  * The `-sw` (show work) option runs `open` before its first dispatch. Any run that delegates may use it the same way.
  *
@@ -9,14 +9,15 @@
  *   follow <agent-<id>.jsonl>               draw one agent like Claude Code's transcript, report it to herdr's sidebar
  *   close  [--session ID]                   close the show-work workspace `open` made for this session
  *
- * Each `follow` pane reports itself to herdr as an agent (`pane report-agent`, source `lifeos:showwork`), so the
+ * Rex runs one tab per agent without taking focus. Close the session in Rex to end it early.
+ * In herdr each `follow` pane reports itself as an agent (`pane report-agent`, source `lifeos:showwork`), so the
  * sidebar lists it with its state, model and current tool, and herdr's done notifications and `agent wait` work.
  * Agents fill tabs two at a time, side by side, each tab named for its agents.
  *
  * Sources (read-only): <projects>/<key>/<session>/subagents/agent-<id>.{jsonl,meta.json} for Agent spawns, and
  * <session>/subagents/workflows/<run>/{agent-<id>.*,journal.jsonl} for Workflow agents.
  *
- * Every process it starts runs inside a herdr pane, so closing the workspace stops it; nothing detaches. `watch` exits
+ * Every process it starts runs inside a terminal pane, so closing the workspace stops it. `watch` exits
  * after --idle-min minutes with no running agent, and `follow` keeps its finished screen for --linger-min minutes.
  */
 
@@ -25,6 +26,7 @@ import { join, dirname } from "node:path";
 import { homedir } from "node:os";
 import { getClaudeDir } from "./Paths";
 import { principalTimezone } from "./lib/Timezone";
+import { invariant } from "./Invariant";
 
 // ── pure model ──────────────────────────────────────────────────────────────
 
@@ -451,7 +453,7 @@ function arg(argv: string[], name: string): string | undefined {
 
 function requireHerdr(): void {
   if (process.env.HERDR_ENV !== "1") {
-    console.error("AgentPanes: not inside a herdr pane (HERDR_ENV!=1); nothing opened.");
+    console.error("AgentPanes needs a Rex block or a herdr pane. Nothing opened.");
     process.exit(2);
   }
 }
@@ -483,10 +485,41 @@ function watchCommand(session: string, ws: string, pane: string, idle: string, f
     `--idle-min ${shellQuote(idle)} --first-tab ${firstTab}`;
 }
 
+/** Keep transcripts and labels out of shell source. Only the dedicated watcher starts followers. */
+export function rexWatchArgs(session: string, idle: string, existing?: string): string[] {
+  const label = "Show work·" + session;
+  const watch = ["--shell=none", "--", process.execPath, SELF, "watch", "--session", session, "--rex", "--workspace", label, "--idle-min", idle];
+  return existing
+    ? ["run", "--session", existing, "--focus=false", "--label", "Overview", ...watch]
+    : ["new", label, "--window", "Overview", ...watch];
+}
+
+export function rexFollowArgs(workspace: string, title: string, file: string): string[] {
+  return ["run", "--session", workspace, "--focus=false", "--label", oneLine(title, 40),
+    "--shell=none", "--", process.execPath, SELF, "follow", file];
+}
+
+function rex(args: string[]): string {
+  invariant(args[0] === "ls" || args[0] === "new" || args[0] === "run", "show work can only list or create Rex terminals");
+  const p = Bun.spawnSync(["rex", "--autostart=false", ...args], { timeout: 5000, stderr: "pipe" });
+  if (!p.success) throw new Error("Rex show work failed: " + p.stderr.toString().trim());
+  return p.stdout.toString();
+}
+
 function cmdOpen(argv: string[]): void {
-  requireHerdr();
   const session = sessionArg(argv);
   const idle = arg(argv, "--idle-min") ?? "20";
+  if (process.env.REX_BLOCK) {
+    const label = "Show work·" + session;
+    const sessions = JSON.parse(rex(["ls", "--json"])).sessions;
+    const mine = sessions.filter((s: { label: string }) => s.label === label);
+    if (mine.length > 1) throw new Error("Ambiguous Rex show-work session");
+    const existing = mine[0]?.session_id;
+    if (!existing || !watcherAlive(session)) rex(rexWatchArgs(session, idle, existing));
+    console.log(JSON.stringify({ workspace: label, reused: !!existing }));
+    return;
+  }
+  requireHerdr();
   const spaces = herdr(["workspace", "list"])?.result?.workspaces ?? [];
   const existing = spaces.find((w: any) => ownsWorkspace(w.label ?? "", session));
   if (existing) {
@@ -536,11 +569,14 @@ function placePane(ws: string, tabs: Map<number, AgentTab>, k: number, type: str
 async function cmdWatch(argv: string[]): Promise<void> {
   const session = sessionArg(argv);
   const ws = arg(argv, "--workspace")!;
+  const inRex = argv.includes("--rex");
+  invariant(!inRex || ws === "Show work·" + session, "Rex watcher needs its dedicated session");
   const idleMs = Number(arg(argv, "--idle-min") ?? "20") * 60_000;
   // A restarted watcher places its agents after the tabs an earlier one filled.
   const offset = 2 * (Math.max(1, Number(arg(argv, "--first-tab") ?? "1")) - 1);
   const p = painter(true);
   const pidFile = watcherPidFile(session);
+  invariant(session.length > 0 && process.pid > 0, "watcher must identify a session and process");
   writeFileSync(pidFile, String(process.pid));
   process.on("exit", () => {
     process.stdout.write("\x1b[?25h");
@@ -573,11 +609,13 @@ async function cmdWatch(argv: string[]): Promise<void> {
       const type = meta.agentType ?? "agent";
       const task = meta.description ?? a.id;
       try {
-        const pane = placePane(ws, tabs, placed + offset, type);
-        // The pane exists now, so the next agent goes to the next cell even if starting this one fails.
-        placed++;
-        herdr(["pane", "run", pane, `bun ${shellQuote(SELF)} follow ${shellQuote(a.jsonl)}`]);
-        herdr(["pane", "rename", pane, oneLine(`${type}: ${task}`, 40)]);
+        if (inRex) rex(rexFollowArgs(ws, `${type}: ${task}`, a.jsonl));
+        else {
+          const pane = placePane(ws, tabs, placed + offset, type);
+          placed++;
+          herdr(["pane", "run", pane, `bun ${shellQuote(SELF)} follow ${shellQuote(a.jsonl)}`]);
+          herdr(["pane", "rename", pane, oneLine(`${type}: ${task}`, 40)]);
+        }
       } catch (e) {
         console.error(String(e));
       }
@@ -668,7 +706,7 @@ async function cmdFollow(argv: string[]): Promise<void> {
   const meta = readMeta(metaPath);
   const type = meta.agentType ?? "agent";
   const task = meta.description ?? id;
-  const pane = process.env.HERDR_PANE_ID;
+  const pane = process.env.REX_BLOCK ? undefined : process.env.HERDR_PANE_ID;
 
   const screen = new PinnedScreen();
   const tail = new Tail(file);
@@ -744,6 +782,10 @@ async function cmdFollow(argv: string[]): Promise<void> {
 }
 
 function cmdClose(argv: string[]): void {
+  if (process.env.REX_BLOCK) {
+    console.log("Close the Show work·" + sessionArg(argv) + " session in Rex to stop watching.");
+    return;
+  }
   requireHerdr();
   const session = sessionArg(argv);
   const spaces = herdr(["workspace", "list"])?.result?.workspaces ?? [];

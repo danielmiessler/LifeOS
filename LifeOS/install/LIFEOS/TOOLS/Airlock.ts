@@ -39,10 +39,11 @@ import { parseReviewFlags } from "./Review";
 import { deployTarget, prebuiltFingerprint, trackedDirReview } from "./lib/DeployScope";
 import { consumeGrant, grantLine, requestGrant } from "./lib/WaiverGrant";
 import { DEFAULT_OBSERVABILITY, loadPrivateWorkers, observabilityAfterDeploy, readConfigObservability } from "./Observability";
-import { cfExitForCaller, containsLiveOutcome, currentLiveHead, deleteOutcome, deleteVerifyCall, verifyTarget, configWorkerName, declaredSecretNames, evaluatedWorkerName, DEPLOYED_BUT_CHECK_FAILED, PROBES_AWAITING_EVIDENCE, probeOutcome, retryReason, socialCardOutcome, THROTTLED, withConfirmForce } from "./AirlockChecks";
+import { rulesetsRefusal, cfExitForCaller, containsLiveOutcome, currentLiveHead, deleteOutcome, deleteVerifyCall, verifyTarget, configWorkerName, declaredSecretNames, evaluatedWorkerName, DEPLOYED_BUT_CHECK_FAILED, PROBES_AWAITING_EVIDENCE, probeOutcome, retryReason, socialCardOutcome, THROTTLED, withConfirmForce } from "./AirlockChecks";
 import { appNameFor, recordDeploy, recordDeployPhase, type DeployOutcome } from "./ReplayAppRows";
 import { INITIAL_DEPLOY_PHASE, NEXT_PHASE_AFTER_LAP } from "./lib/DeployInFlight";
 import { readVersion } from "./ReleaseRecord";
+import { applyCredentials, credentialNames } from "./lib/AirlockCredentials";
 import { BEFORE_AIRLOCK, deployBudgetS, deployCommandElapsedS, parsePs, slowDeploy, slowDeployLine } from "./AirlockBudget";
 import { afterScopedRecheck, recheckScope, shedOf, shedOutcome } from "./AirlockStage";
 import { probeTimeoutMs, ledgerProbeMs, codeVersionBehind, curlRowCount, isaRowsChangedSince, openCriteria, isUnresolved, markerHostFrom, jsonBlock, parseDeployments, restore, rollBack, rowId, sameDeployment, stagedDeploy, type DeployedVersion, type ProbeRun, type StageDeps, type StageResult } from "./AirlockStage";
@@ -57,13 +58,14 @@ const ALLOWED_VERBS = new Set([
   "deploy", "build", "auth", "workers", "d1", "kv", "r2", "queues", "pages",
   "dns", "zones", "observability", "vectorize", "analytics", "cache", "secret",
   "zero-trust", // Access only; narrowed to access/organizations-list below
+  "rulesets", // the zone's Single Redirect phase only (get|update, -z required); narrowed below (public #3084)
   "observability-default", // the account observability default: runs Observability.ts, not cf
   "workers-crashes", // hourly Worker crash counts, one fixed read-only analytics query: runs WorkerCrashes.ts, not cf
 ]);
 
-// Only these env keys cross into the subprocess. Adding more here means
-// expanding the trust surface — keep this tight.
-const NEEDED_KEYS = ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID"];
+// Only the token and account id cross into the subprocess, under these two names. Adding more here means
+// expanding the trust surface — keep this tight. A project may read them from its own CLOUDFLARE_* pair
+// (airlock.json, public discussion #3082); the default pair is unchanged.
 
 function parseEnvFile(path: string): Record<string, string> {
   let raw: string;
@@ -182,6 +184,14 @@ if (verb === "zero-trust") {
   }
 }
 
+// rulesets is admitted for one call (public #3084): read or replace the zone's Single Redirect phase entrypoint
+// (www → apex and the like), with the zone named on the call. WAF, transform, cache, single-rule edits and
+// account-level rulesets stay out (AirlockChecks.rulesetsRefusal).
+if (verb === "rulesets") {
+  const refusal = rulesetsRefusal(args);
+  if (refusal) fail(refusal);
+}
+
 // Every deploy gets the independent code review first (LIFEOS/TOOLS/Review.ts). Only exit 0
 // deploys. Exit 1 is a blocker, uncommitted files in the deploy dir, or a reviewer outage;
 // any other exit (no git repo, git error, crash) also stops the deploy unless --waive-blockers
@@ -273,7 +283,8 @@ const LIFEOS_DIR = resolve(import.meta.dir, "..");
 // Release record: every deploy ships code its
 // version and CHANGELOG already record. Pure git, runs before the review so an unrecorded
 // deploy stops in a second. LIFEOS_RELEASE_RECORD_WAIVE="<reason>" deploys anyway only with the principal's grant
-// for this folder at this head (WaiverGrant, predeploy-review ISC-60), and the reason goes to the deploy ledger.
+// for this folder at this head (WaiverGrant, predeploy-review ISC-60), and the reason goes to the deploy ledger; without
+// it the stop names the prepare command and asks the principal nothing (ISC-100).
 // Where a deploy's time goes, phase by phase: printed at the end, kept in the
 // deploy ledger, and written to AIRLOCK_TIMINGS_FILE when a caller wants them in its own record.
 const phaseTimes: Record<string, number> = {};
@@ -327,7 +338,10 @@ if (isDeploy && !args.includes("--dry-run")) {
   const recordSubject = { dir: trackedAncestor(process.cwd()), head: spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim() || "none" };
   if (record.status === 0) releaseRecordNote = "ok";
   else if (waive && consumeGrant("release-record", recordSubject)) { releaseRecordNote = `waived: ${waive}`; console.error(`Airlock: release record not current; deploying on LIFEOS_RELEASE_RECORD_WAIVE (${waive}).`); }
-  else fail(`deploy stopped: the release record above does not cover this code. Run the prepare command it names, then deploy again.${waive ? " LIFEOS_RELEASE_RECORD_WAIVE needs the principal's grant." : ""} To deploy without a record, show the principal "${grantLine("release-record", requestGrant("release-record", recordSubject, `deploy without a release record: ${basename(recordSubject.dir)}`))}"; the principal's "y" grants one deploy with LIFEOS_RELEASE_RECORD_WAIVE="<reason>".`);
+  // ISC-100: a missing record is the agent's chore, never the principal's question; the grant line is printed only when
+  // the agent has already named an emergency with LIFEOS_RELEASE_RECORD_WAIVE.
+  else if (!waive) fail(`deploy stopped: the release record above does not cover this code. Run the prepare command the check above names (bun ${resolve(LIFEOS_DIR, "TOOLS", "ReleaseRecord.ts")} prepare <repo> --notes "<what shipped>", with --isc in a repo with an ISA), then deploy again. This is not a question for the principal: do not ask them.`);
+  else fail(`deploy stopped: the release record above does not cover this code. Run the prepare command it names, then deploy again. LIFEOS_RELEASE_RECORD_WAIVE needs the principal's grant: show the principal "${grantLine("release-record", requestGrant("release-record", recordSubject, `deploy without a release record: ${basename(recordSubject.dir)}`))}"; the principal's "y" grants one deploy with LIFEOS_RELEASE_RECORD_WAIVE="<reason>".`);
 }
 // ISC-70: Before review, ensure HEAD includes the live commit so deploy cannot discard live changes.
 if (isDeploy) {
@@ -370,15 +384,16 @@ const reviewWaivers = { ...(allowDirty !== undefined ? { allowDirty } : {}), ...
 
 const envFile = parseEnvFile(ENV_PATH);
 const childEnv: Record<string, string> = { ...(process.env as Record<string, string>) };
-for (const key of NEEDED_KEYS) {
-  if (envFile[key]) childEnv[key] = envFile[key];
-}
-if (!childEnv.CLOUDFLARE_API_TOKEN) fail(`no CLOUDFLARE_API_TOKEN in ${ENV_PATH}`);
+const credNames = credentialNames(process.cwd());
+if ("error" in credNames) fail(credNames.error);
+applyCredentials(childEnv, envFile, credNames);
+if (credNames.custom) console.error(`Airlock: this project's airlock.json names ${credNames.token} and ${credNames.account}.`);
+if (!childEnv.CLOUDFLARE_API_TOKEN) fail(`no ${credNames.token} in ${ENV_PATH}`);
 
 // `observability-default audit|apply` is the account-wide observability default (Observability.ts).
 // It calls the script-settings API, which cf has no command for, with the same master token.
 if (verb === "observability-default") {
-  if (!childEnv.CLOUDFLARE_ACCOUNT_ID) fail(`no CLOUDFLARE_ACCOUNT_ID in ${ENV_PATH}`);
+  if (!childEnv.CLOUDFLARE_ACCOUNT_ID) fail(`no ${credNames.account} in ${ENV_PATH}`);
   const tool = resolve(import.meta.dir, "Observability.ts");
   const r = spawnSync("bun", [tool, ...args.slice(1)], { stdio: "inherit", env: childEnv });
   process.exit(r.status ?? 2);
@@ -387,7 +402,7 @@ if (verb === "observability-default") {
 // `workers-crashes [--hours N]` is Bunker's crash read (WorkerCrashes.ts): one fixed analytics query, no
 // query text from the caller, so this verb cannot be used to send the token anywhere else.
 if (verb === "workers-crashes") {
-  if (!childEnv.CLOUDFLARE_ACCOUNT_ID) fail(`no CLOUDFLARE_ACCOUNT_ID in ${ENV_PATH}`);
+  if (!childEnv.CLOUDFLARE_ACCOUNT_ID) fail(`no ${credNames.account} in ${ENV_PATH}`);
   const tool = resolve(import.meta.dir, "WorkerCrashes.ts");
   const r = spawnSync(process.execPath, [tool, ...args.slice(1)], { stdio: "inherit", env: childEnv });
   process.exit(r.status ?? 2);

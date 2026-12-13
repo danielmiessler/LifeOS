@@ -15,6 +15,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { invariant } from "../../TOOLS/Invariant";
 import { defaultClaudeDir } from "../../TOOLS/Paths";
+import { firstSecretShape } from "../../../hooks/lib/egress-shapes";
 import { agyHome, agyRunsRoot } from "../../TOOLS/lib/AgyHome";
 import { credentialReadDenies } from "../../TOOLS/lib/Sandbox";
 import { STATE_STALE_S } from "./check";
@@ -24,8 +25,9 @@ import { CREDENTIAL_NAMES, ENV_TEMPLATE, PRIVATE_PATHS } from "../jobs/run";
 import type { FleetState, Machine, MachineState, Transport } from "./types";
 
 export type WorkerHost = { name: string; ssh: string };
-/** Which harness a worker run is: codex (F11) or Claude Code (F16, inside the OS sandbox claude-play.ts sets up). */
-export type WorkerRunner = "codex" | "claude";
+/** Which harness a worker run is: codex (F11), Claude Code (F16, inside the OS sandbox claude-play.ts sets up), or a heavy
+ *  shell command a busy coordinator sends out (F30, lib/command.ts, inside the same sandbox). */
+export type WorkerRunner = "codex" | "claude" | "command";
 export type HostPick = { ok: true; host: WorkerHost; why: string } | { ok: false; reason: string };
 /** A run this coordinator already placed on a machine (lib/leases.ts): the machine and what the run is counted as taking. */
 export type PlacedRun = { host: string; cores: number; ramGb: number; at: string };
@@ -66,9 +68,19 @@ export function workerRefusal(row: Machine | undefined, m: MachineState | undefi
   if (m.trouble) return `is in trouble (${m.trouble.detail}); new runs wait until a check reads it clear`;
   if (!m.capabilities.jobs) return `takes no jobs (${m.capabilities.why.jobs ?? "unknown"})`;
   if (runner === "claude") return claudeRefusal(m);
+  if (runner === "command") return commandRefusal(m);
   if (!m.facts?.tools.codex) return "has no codex installed";
   if (!m.facts.logins.codex) return "has codex signed out; sign it in on that machine (codex login --device-auth)";
   if (!m.facts.codexSandbox?.confines) return `cannot sandbox a codex run (${m.facts.codexSandbox?.reason ?? "not probed yet; run fleet check"})`;
+  return null;
+}
+
+/** Why a machine that is up and takes jobs cannot take a heavy command (ISC-1500): it needs bun and the OS sandbox claude-play.ts uses. Pure. */
+function commandRefusal(m: MachineState): string | null {
+  const f = m.facts;
+  if (!f?.tools.bun) return "has no bun installed";
+  if (f.os === "macos" && !f.tools.sandboxExec) return "cannot sandbox a command (no sandbox-exec)";
+  if (f.os === "linux" && !f.bwrapOk) return "cannot sandbox a command (" + (f.tools.bwrap ? "bubblewrap is refused" : "no bubblewrap") + ")";
   return null;
 }
 
@@ -88,7 +100,7 @@ function claudeRefusal(m: MachineState): string | null {
  * so runs that start together spread across idle machines before any machine takes a second; it says why none
  * qualify. Pure given its inputs.
  */
-export function pickWorkerHost(want: string, o: { roster?: Machine[]; state?: FleetState | null; nowMs?: number; runner?: WorkerRunner; placed?: PlacedRun[]; size?: { cores: number; ramGb: number } } = {}): HostPick {
+export function pickWorkerHost(want: string, o: { roster?: Machine[]; state?: FleetState | null; nowMs?: number; runner?: WorkerRunner; placed?: PlacedRun[]; size?: { cores: number; ramGb: number }; os?: "macos" | "linux" } = {}): HostPick {
   const roster = o.roster ?? loadRoster().machines;
   const state = o.state === undefined ? loadState() : o.state;
   const byName = new Map((state?.machines ?? []).map((m) => [m.name, m]));
@@ -104,7 +116,9 @@ export function pickWorkerHost(want: string, o: { roster?: Machine[]; state?: Fl
   const room = (r: Machine) => roomFor(byName.get(r.name), on(r), o.size);
   const full = (r: Machine) => { const m = byName.get(r.name); return (m?.facts?.cores || m?.facts?.ramGb) && room(r) < 1 ? "has no room for another run" : null; };
   // A manual-only machine is used only when named (ISC-263).
-  const why = (r: Machine) => refusal(r) ?? (r.prefer === "manual" ? "is manual-only; name it to use it" : null) ?? full(r);
+  // A run that must see the coordinator's own OS (Fleet ISC-1509) skips machines on another one.
+  const osWhy = (r: Machine) => (o.os && byName.get(r.name)?.facts?.os !== o.os ? `is not ${o.os}` : null);
+  const why = (r: Machine) => refusal(r) ?? osWhy(r) ?? (r.prefer === "manual" ? "is manual-only; name it to use it" : null) ?? full(r);
   // Less-often machines only when no other has room; then ISC-246's spread (fewest runs placed), with a preferred machine
   // Use preference to break ties after comparing capacity so a preferred machine does not receive every run.
   const less = (r: Machine) => (r.prefer === "less" ? 1 : 0);
@@ -113,7 +127,7 @@ export function pickWorkerHost(want: string, o: { roster?: Machine[]; state?: Fl
     .sort((a, b) => less(a) - less(b) || on(a).length - on(b).length || pref(a) - pref(b) || room(b) - room(a) || a.name.localeCompare(b.name));
   if (!eligible.length) {
     const reasons = roster.filter((r) => !r.self).map((r) => `${r.name} ${why(r)}`);
-    return { ok: false, reason: `no fleet machine can take a ${runner === "claude" ? "Claude Code" : "codex"} run: ${reasons.join("; ") || "none enrolled"}` };
+    return { ok: false, reason: `no fleet machine can take a ${runner === "claude" ? "Claude Code" : runner === "command" ? "heavy command" : "codex"} run: ${reasons.join("; ") || "none enrolled"}` };
   }
   const best = eligible[0]!;
   const n = on(best).length;
@@ -137,7 +151,7 @@ export function privateTreeRefusal(dir: string, roots: string[] = privateRoots()
   }
   return null;
 }
-function privateRoots(): string[] {
+export function privateRoots(): string[] {
   const out: string[] = [];
   for (const p of [join(lifeosDir(), ".."), join(lifeosDir(), "USER"), join(lifeosDir(), "MEMORY"), defaultClaudeDir(homedir()), join(homedir(), ".config", "LIFEOS")]) {
     try { out.push(realpathSync(p)); } catch { /* absent on this install */ }
@@ -228,6 +242,26 @@ export const CLAUDE_PLAY_FILE = join(import.meta.dir, "..", "jobs", "claude-play
 /** The box-side Rex view of a run (F19): the play script starts it; the run never depends on it (ISC-236). */
 export const VIEW_FILE = join(import.meta.dir, "..", "jobs", "rex-view.ts");
 
+/** The doctrine a run carries, by name in the run's context folder and path in the install (Agents ISC-1124, Fleet ISC-1128). */
+export const CONTEXT_FILES = [["CONSTITUTION.md", "LIFEOS/CONSTITUTION.md"], ["PREFERENCES.md", "LIFEOS/USER/CONFIG/PREFERENCES.md"]] as const;
+
+/**
+ * The Constitution and the Preferences as they stand in the install right now, for one run to carry. A file the install
+ * lacks is left out. A file holding anything secret-shaped stops the run before a byte travels (Fleet ISC-1129). Pure
+ * but for reading the two files.
+ */
+export function contextFiles(root: string = join(lifeosDir(), "..")): { name: string; bytes: Uint8Array }[] {
+  const out: { name: string; bytes: Uint8Array }[] = [];
+  for (const [name, rel] of CONTEXT_FILES) {
+    let text: string;
+    try { text = readFileSync(join(root, rel), "utf8"); } catch { continue; }
+    const shape = firstSecretShape(text);
+    if (shape) throw new Error(`${rel} holds something shaped like a secret (${shape}); no run carries it to a Fleet machine until it is moved out`);
+    out.push({ name, bytes: new TextEncoder().encode(text) });
+  }
+  return out;
+}
+
 export type Staged = { host: WorkerHost; id: string; shipped: string[]; stayed: Manifest["stay"]; bytes: number; runner?: WorkerRunner };
 
 /**
@@ -256,6 +290,8 @@ export async function stage(o: { host: WorkerHost; id: string; cwd: string; prom
       must(put, "copying the task folder");
     } finally { rmSync(dirname(listFile), { recursive: true, force: true }); }
     must(await pipe(t, o.host, `d=${d}; cat > "$d/prompt.txt"`, new TextEncoder().encode(o.prompt)), "writing the brief");
+    // The doctrine, copied from the install at this moment, read-only, and gone with the run folder (Fleet ISC-1128).
+    for (const f of contextFiles()) must(await pipe(t, o.host, `set -e; umask 077; d=${d}; mkdir -p "$d/context"; cat > "$d/context/${f.name}"; chmod 0400 "$d/context/${f.name}"`, f.bytes), `writing ${f.name}`);
     must(await pipe(t, o.host, `d=${d}; cat > "$d/play.ts"`, readFileSync(claude ? CLAUDE_PLAY_FILE : PLAY_FILE)), "writing the supervisor");
     must(await pipe(t, o.host, `d=${d}; cat > "$d/view.ts"`, readFileSync(VIEW_FILE)), "writing the Rex view");
   } catch (e) {
@@ -266,7 +302,7 @@ export async function stage(o: { host: WorkerHost; id: string; cwd: string; prom
 }
 
 /** What the coordinator asks of one codex run on a box. `net: "local"` is CodexProgress's `--net local`. */
-export type RemoteSpec = { model: string; effort: string; sandbox: string; net?: "off" | "local"; title?: string };
+export type RemoteSpec = { model: string; effort: string; sandbox: string; net?: "off" | "local"; title?: string; /** The machine's fleet name: the label of its Rex group (ISC-1559). */ group?: string };
 
 /**
  * The paths a run on a box may not read (ISC-1118): everything a run on this machine is kept from
@@ -290,7 +326,7 @@ export function playCommand(id: string, spec: RemoteSpec): string {
 
 /** Spawns the remote run as a detached local process (the ssh), stdin held open, so CodexProgress supervises it like a local child. */
 export function spawnRemote(staged: Staged, spec: RemoteSpec, transport: Transport = sshTransport) {
-  const { argv, env } = transport(staged.host, playCommand(staged.id, spec));
+  const { argv, env } = transport(staged.host, playCommand(staged.id, { ...spec, group: spec.group ?? staged.host.name }));
   return spawn(argv[0]!, argv.slice(1), { stdio: ["pipe", "pipe", "pipe"], detached: true, env: { ...process.env, ...env } });
 }
 

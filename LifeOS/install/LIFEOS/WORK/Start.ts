@@ -284,9 +284,9 @@ const q = (s: string): string => {
   return `'${s}'`;
 };
 
-/** The shell line the new tab runs: the launcher, quiet, with the first prompt in a file; then a shell stays. */
+/** The shell line the new tab runs: the launcher with the first prompt in a file; then a shell stays. */
 export function launchCommand(root: string, promptFile: string): string {
-  return `bun ${q(join(root, "LIFEOS", "TOOLS", "lifeos.ts"))} --quiet --first-prompt-file ${q(promptFile)}; exec zsh -i`;
+  return `bun ${q(join(root, "LIFEOS", "TOOLS", "lifeos.ts"))} --first-prompt-file ${q(promptFile)}; exec zsh -i`;
 }
 
 export async function groupSession(rex: RexRunner, label: string, root: string): Promise<string> {

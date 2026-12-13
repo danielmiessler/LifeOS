@@ -1,0 +1,15 @@
+{
+  "extends": "./Observability/tsconfig.json",
+  "compilerOptions": {
+    "incremental": false,
+    "plugins": []
+  },
+  "include": [
+    "pulse.ts",
+    "run-job.ts",
+    "setup.ts"
+  ],
+  "exclude": [
+    "**/node_modules"
+  ]
+}

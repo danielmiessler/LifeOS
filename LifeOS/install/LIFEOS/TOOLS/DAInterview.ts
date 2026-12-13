@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 /**
- * @version 1.0.3.11
+ * @version 1.0.3.12
  * DAInterview.ts -- Interactive CLI wizard for creating DA identities
  *
  * Usage:
@@ -27,6 +27,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
+import { readTextLf } from "./lib/Eol"; // public issue #3246, @chris-wickes
 
 // ── Paths ────────────────────────────────────────────────────────────────────
 // Resolve relative to this script's own location. Script ships at
@@ -686,7 +687,7 @@ function loadExistingIdentity(daDir: string): Partial<InterviewData> | null {
   const mdPath = join(daDir, "DA_IDENTITY.md");
   if (!existsSync(mdPath)) return null;
 
-  const fullContent = readFileSync(mdPath, "utf-8");
+  const fullContent = readTextLf(mdPath);
   // Extract YAML frontmatter (between leading "---\n" and the next "\n---\n").
   // Field-extraction regexes below run against the frontmatter slice only.
   if (!fullContent.startsWith("---\n")) return null;

@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0.2
- * ParkedReplay — give back the reviewer memory writes that ledger drift or a failed write refused.
+ * @version 1.0.0.3
+ * ParkedReplay — give back the reviewer memory writes that ledger drift, a stale base, an erosion guard or a failed write refused.
  *
  *   bun LIFEOS/TOOLS/ParkedReplay.ts [--dry-run] [--since ISO]
  *
@@ -57,7 +57,7 @@ function writeState(s: ReplayState): void {
   writeFileSync(STATE, JSON.stringify(s, null, 2) + "\n", "utf8");
 }
 
-/** Parked reviewer memory sets that EDRIFT or EWRITE_FAILED refused, newest last. */
+/** Parked reviewer memory sets that EDRIFT, ESTALE_BASE, ESUSPECT_EROSION or EWRITE_FAILED refused, newest last. */
 function parkedDriftItems(): Parked[] {
   return existsSync(PARKED) ? parseParked(readFileSync(PARKED, "utf8")) : [];
 }
@@ -65,8 +65,10 @@ function parkedDriftItems(): Parked[] {
 /**
  * The replayable rows of reviewer-failed-items.jsonl: memory sets refused by EDRIFT, or by EWRITE_FAILED (a write the
  * boundary or the disk refused, such as every Windows write before its path fixes), so a set parked for a cause that has
- * since cleared is given back too. The reviewer never parks a guard refusal (ESUSPECT_EROSION, ESTALE_BASE), and every
- * replay goes back through setEntries and its checks. Public issue #2774, @AmanzioJW.
+ * since cleared is given back too. The reviewer parks a guard refusal as well (ESTALE_BASE: the file changed between its
+ * read and its write; ESUSPECT_EROSION: the set would have net-dropped entries), because the same set carries new entries
+ * that no later review will redo; the guard refused the set, never its additions. Every replay goes back through
+ * setEntries and its checks. Public issues #2774, @AmanzioJW, and #3252.
  */
 export function parseParked(text: string): Parked[] {
   const out: Parked[] = [];
@@ -75,7 +77,7 @@ export function parseParked(text: string): Parked[] {
     let row: { ts?: string; type?: string; error?: string; item?: { actor?: string; op?: string; entries?: unknown } };
     try { row = JSON.parse(line); } catch { continue; }
     const rel = FILE_FOR[row.item?.actor ?? ""];
-    if (row.type !== "memory" || row.item?.op !== "set" || !rel || !/EDRIFT|^EWRITE_FAILED\b/.test(row.error ?? "")) continue;
+    if (row.type !== "memory" || row.item?.op !== "set" || !rel || !/EDRIFT|ESTALE_BASE|ESUSPECT_EROSION|^EWRITE_FAILED\b/.test(row.error ?? "")) continue;
     if (!Array.isArray(row.item.entries) || typeof row.ts !== "string") continue;
     out.push({ key: sha256(line), ts: row.ts, rel, entries: row.item.entries.filter((e): e is string => typeof e === "string") });
   }

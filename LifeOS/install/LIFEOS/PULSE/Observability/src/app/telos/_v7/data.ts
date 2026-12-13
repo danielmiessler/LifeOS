@@ -18,7 +18,8 @@ export interface Dimension {
   /** Measured progress 0..100, or null when nothing measures the dimension (drawn as a dash). */
   cur: number | null;
   ideal: number;
-  velo: number;
+  /** Percentage points per month, or null when no history exists to measure it from (nothing is drawn, never "steady"). */
+  velo: number | null;
   color: string;
 }
 

@@ -83,7 +83,7 @@ It provisions nothing and fails on anything missing. Success is a list of check 
 ```
 ✓ deps ok
 ✓ serif: normal + italic (default: Source Serif 4)
-✓ hyperframes 0.10.15 (provisioned on first render)
+✓ hyperframes <the pinned version> (provisioned on first render)
 ✓ ffmpeg ok
 ✓ ffprobe ok
 ✓ whisper ok

@@ -7,7 +7,10 @@
  *
  * The manifest (USER/SECURITY/AUDIT/finders.json) names one finder per Achilles source. A finder either runs
  * here (`mode: run`), runs on its own clock (`continuous`), runs by hand (`manual`), or is not built yet
- * (`unbuilt`); every mode but `run` is reported as skipped with its reason, so coverage is never overstated.
+ * (`unbuilt`). A continuous finder counts as ran when its workflow (`workflow`, else its id) last finished
+ * succeeded within `max_age_h` (26 by default) by the workflow run ledger; every other non-`run` finder, and a
+ * continuous one whose clock stopped or failed, is reported as skipped with its reason, so coverage is never
+ * overstated (public discussion #3148).
  *
  * The report (USER/SECURITY/AUDITS/<date>-<time>-<run>.md, private) opens on one exposure line, then open
  * findings per estate and life risk with the finder coverage behind each count, the finders, the unanswerable
@@ -19,13 +22,14 @@
  */
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadRegistry, type AchillesEntry } from "./Achilles";
 import { loadSources, tree as riskTree } from "../CASSANDRA/Cassandra";
 import { invariant } from "./Invariant";
 import { getClaudeDir } from "./Paths";
 import { emitVigilEvent, type VigilEvent } from "./lib/VigilOptional";
+import { ledgerPath } from "../WORKFLOWS/engine/paths";
 
 const CLAUDE = getClaudeDir();
 const SECURITY = join(CLAUDE, "LIFEOS/USER/SECURITY");
@@ -35,7 +39,63 @@ const MODES = ["run", "continuous", "manual", "unbuilt"] as const;
 /** A finder may read, write the Achilles registry, or open a ticket or send a note to the principal. Never anything that changes a target. */
 export const ALLOWED_EFFECTS = new Set(["read", "write", "ticket", "notify-principal"]);
 
-export interface Finder { id: string; source: string; mode: (typeof MODES)[number]; run?: string[]; reason?: string; side_effects: string[]; timeout_s?: number }
+export interface Finder { id: string; source: string; mode: (typeof MODES)[number]; run?: string[]; reason?: string; side_effects: string[]; timeout_s?: number;
+  /** Continuous only: the workflow whose runs are this finder's clock (default: the finder id). */
+  workflow?: string;
+  /** Continuous only: how old the last successful run may be and still count as ran (default 26 hours). */
+  max_age_h?: number }
+/** The last finished run of a workflow, as the run ledger records it. */
+export interface WorkflowRun { status: string; finished_at: string }
+export type LastRun = (workflow: string, notBefore: Date) => WorkflowRun | null;
+const DEFAULT_MAX_AGE_H = 26;
+
+/**
+ * The last finished run of `workflow` in the run ledger, read from the end (the ledger is append-only and large).
+ * Stops once a chunk starts before `notBefore`: an older run could not count anyway.
+ */
+export function lastWorkflowRun(workflow: string, notBefore: Date, ledger: string = ledgerPath()): WorkflowRun | null {
+  if (!existsSync(ledger)) return null;
+  const needle = `"workflow":${JSON.stringify(workflow)}`;
+  const fd = openSync(ledger, "r");
+  try {
+    const CHUNK = 4 * 1024 * 1024;
+    let end = fstatSync(fd).size, carry = "";
+    while (end > 0) {
+      const start = Math.max(0, end - CHUNK);
+      const buf = Buffer.alloc(end - start);
+      readSync(fd, buf, 0, buf.length, start);
+      const lines = (buf.toString("utf8") + carry).split("\n");
+      carry = start > 0 ? lines.shift() ?? "" : "";
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i]!;
+        if (!line.includes(needle)) continue;
+        try {
+          const row = JSON.parse(line) as { workflow?: unknown; status?: unknown; finished_at?: unknown };
+          if (row.workflow === workflow && typeof row.status === "string" && typeof row.finished_at === "string") return { status: row.status, finished_at: row.finished_at };
+        } catch { /* a torn line is not a run */ }
+      }
+      const first = /"started_at":"([^"]+)"/.exec(lines[0] ?? "");
+      if (first && Date.parse(first[1]!) < notBefore.getTime()) return null;
+      end = start;
+    }
+    return null;
+  } finally { closeSync(fd); }
+}
+
+/** A continuous finder's result: ran when its workflow last finished succeeded within the window, else skipped as before. */
+export function continuousResult(f: Finder, lastRun: LastRun, now: Date): FinderResult {
+  const maxAgeH = f.max_age_h ?? DEFAULT_MAX_AGE_H;
+  const workflow = f.workflow ?? f.id;
+  const r = lastRun(workflow, new Date(now.getTime() - maxAgeH * 3_600_000));
+  const at = r ? Date.parse(r.finished_at) : NaN;
+  const ageH = (now.getTime() - at) / 3_600_000;
+  if (r && r.status === "succeeded" && Number.isFinite(at) && ageH >= 0 && ageH <= maxAgeH) {
+    return { id: f.id, mode: f.mode, status: "ran", detail: `continuous: workflow ${workflow} succeeded ${Math.round(ageH * 10) / 10}h ago`, ms: 0 };
+  }
+  const why = !r ? `no finished run of workflow ${workflow} in the last ${maxAgeH}h` : r.status !== "succeeded" ? `workflow ${workflow} last finished ${r.status}` : `workflow ${workflow} last succeeded over ${maxAgeH}h ago`;
+  return { id: f.id, mode: f.mode, status: "skipped", detail: `continuous: ${f.reason} (${why})`, ms: 0 };
+}
+
 export interface Manifest { finders: Finder[] }
 export interface FinderResult { id: string; mode: Finder["mode"]; status: "ran" | "failed" | "skipped"; detail: string; ms: number }
 export type Exec = (argv: string[], timeoutMs: number) => { code: number; out: string; err: string };
@@ -48,6 +108,15 @@ export interface AuditInputs { entries: AchillesEntry[]; estate: EstateRow[]; li
   cover?: { covered: number; legs: number; hot: string[]; uncovered: string[] };
   previous: AuditSummary | null }
 
+/**
+ * Why there is nothing to run: no finders manifest at `path`. An install that never copied the starter manifest gets
+ * this one plain line instead of an ENOENT stack (#3099). Null when the manifest exists.
+ */
+export function missingManifest(path = MANIFEST): string | null {
+  if (existsSync(path)) return null;
+  return `no finders manifest at ${path}: nothing to run. Copy the starter finders.json from the release's USER/SECURITY/AUDIT/ folder there (bun skills/LifeOS/Tools/ScaffoldUser.ts --apply copies missing starter files), then list your own finders in it.`;
+}
+
 export function loadManifest(path = MANIFEST): Manifest {
   const m = JSON.parse(readFileSync(path, "utf8")) as Manifest;
   invariant(Array.isArray(m.finders) && m.finders.length > 0, `manifest at ${path} has no finders`);
@@ -56,6 +125,7 @@ export function loadManifest(path = MANIFEST): Manifest {
     invariant(!!f.id && !ids.has(f.id), `manifest: finder id ${f.id} missing or repeated`);
     ids.add(f.id);
     invariant((MODES as readonly string[]).includes(f.mode), `manifest: ${f.id} mode must be one of ${MODES.join("|")}`);
+    invariant(f.max_age_h === undefined || (Number.isFinite(f.max_age_h) && f.max_age_h > 0), `manifest: ${f.id} max_age_h must be a positive number of hours`);
     invariant(f.mode === "run" ? Array.isArray(f.run) && f.run.length > 0 : !!f.reason?.trim(), `manifest: ${f.id} needs ${f.mode === "run" ? "a run argv" : "a reason"}`);
     invariant(Array.isArray(f.side_effects) && f.side_effects.every((s) => ALLOWED_EFFECTS.has(s)), `manifest: ${f.id} side effects must be read, write or ticket — a finder never touches a target`);
   }
@@ -64,8 +134,9 @@ export function loadManifest(path = MANIFEST): Manifest {
 
 export const planRun = (m: Manifest): string[] => m.finders.map((f) => f.id);
 
-export function runFinders(m: Manifest, exec: Exec): FinderResult[] {
+export function runFinders(m: Manifest, exec: Exec, o: { lastRun?: LastRun; now?: Date } = {}): FinderResult[] {
   return m.finders.map((f) => {
+    if (f.mode === "continuous") return continuousResult(f, o.lastRun ?? ((w, nb) => lastWorkflowRun(w, nb)), o.now ?? new Date());
     if (f.mode !== "run") return { id: f.id, mode: f.mode, status: "skipped", detail: `${f.mode}: ${f.reason}`, ms: 0 };
     const t0 = Date.now();
     let r: { code: number; out: string; err: string };
@@ -322,6 +393,12 @@ if (import.meta.main) {
   const json = args.includes("--json");
   const print = (o: Record<string, unknown>, text: string) => console.log(json ? JSON.stringify(o) : text);
   const usage = "security-audit: run [--dry-run] [--json] | start | finder <id> | report   (all take --json)";
+  const missing = cmd && cmd !== "start" ? missingManifest() : null;
+  if (missing) {
+    if (json) console.log(JSON.stringify({ ok: false, reason: "no-manifest", manifest: MANIFEST }));
+    console.error(`security-audit: ${missing}`);
+    process.exit(2);
+  }
   switch (cmd) {
     case "run": {
       if (args.includes("--dry-run")) { const m = loadManifest(); print({ ok: true, planned: planRun(m), run_now: m.finders.filter((f) => f.mode === "run").map((f) => f.id) }, planRun(m).join("\n")); break; }

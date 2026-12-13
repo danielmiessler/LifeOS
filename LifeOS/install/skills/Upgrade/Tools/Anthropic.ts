@@ -64,7 +64,7 @@ interface Source {
   note?: string;
   site?: string;          // human-facing page (feeds): shown instead of raw feed url
   link_pattern?: string;  // indexes: regex matching post URLs on the index page
-  max_links?: number;     // indexes: how many matching links one page may yield (default 25; a docs llms.txt needs hundreds)
+  max_links?: number;     // indexes and feeds: how many links or items one fetch may yield (default 25 for an index, 10 for a feed)
 }
 
 interface Sources {
@@ -569,7 +569,7 @@ function decodeXml(s: string): string {
     .replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
 }
 
-function parseFeed(xml: string, max = 10): { title: string; link: string; date: string }[] {
+export function parseFeed(xml: string, max = 10): { title: string; link: string; date: string }[] {
   const items: { title: string; link: string; date: string }[] = [];
   const isAtom = /<entry[\s>]/.test(xml) && !/<item[\s>]/.test(xml);
   const blocks = isAtom
@@ -593,10 +593,11 @@ function parseFeed(xml: string, max = 10): { title: string; link: string; date: 
   return items;
 }
 
-async function fetchFeed(source: Source, state: State, onFailure: FetchFailure): Promise<Update[]> {
+export async function fetchFeed(source: Source, state: State, onFailure: FetchFailure = warnFetchFailure): Promise<Update[]> {
   try {
     const response = await fetchChecked(source.url!, { 'User-Agent': 'LifeOS-Upgrade-Monitor' });
-    const items = parseFeed(await response.text(), 10);
+    // The cap is the source's: a feed that posts more than 10 items between runs would otherwise drop the oldest unseen ones.
+    const items = parseFeed(await response.text(), source.max_links ?? 10);
     if (items.length === 0) return [];
 
     const stateKey = `feed_${source.name.toLowerCase().replace(/\s+/g, '_')}`;

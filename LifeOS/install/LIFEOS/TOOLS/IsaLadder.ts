@@ -90,17 +90,11 @@ function ladderProse(body: string): string {
 
 type H2Section = { title: string; start: number; end: number; contentStart: number };
 
-/** The historical H2 boundaries the ISA upgrade, thoroughness and template tools read. */
-export function h2Sections(body: string): H2Section[] {
-  const masked = body.replace(/^(```|~~~)[^\n]*\n[\s\S]*?^\1[^\n]*$/gm, (b) => b.replace(/[^\n]/g, " "));
-  const re = /^##[ \t]+([^\n]+)$/gm;
-  const heads: Omit<H2Section, "end">[] = [];
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(masked))) heads.push({ title: m[1]!.trim(), start: m.index, contentStart: m.index + m[0].length + 1 });
-  return heads.map((h, i) => ({ ...h, end: heads[i + 1]?.start ?? body.length }));
-}
-
-/** H2 sections of the body, in order, with offsets into the original body. */
+/**
+ * H2 sections of the body, in order, with offsets into the original body. The one H2 reader: the upgrade, thoroughness
+ * and template tools read it too, so a heading inside a four-backtick fence is text for every one of them (public
+ * discussion #3087, @drpaulobernardy).
+ */
 export function isaH2Sections(body: string): H2Section[] {
   const heads = isaSections(body).filter((h) => h.level === 2);
   return heads.map((h, i) => ({ title: h.title, start: h.start, contentStart: h.bodyStart, end: heads[i + 1]?.start ?? body.length }));

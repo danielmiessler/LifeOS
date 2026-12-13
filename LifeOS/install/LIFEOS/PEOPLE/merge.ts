@@ -116,7 +116,7 @@ export function phoneKey(phone: string): string | null {
  * a household shares a landline, so a shared number alone cannot identify one entity (ISA absence-1).
  */
 export function namesCompatible(a: string, b: string, orgCard = false): boolean {
-  const norm = (x: string) => (x ?? "").toLowerCase().replace(/[^a-z0-9 ]+/g, " ").replace(/\s+/g, " ").trim();
+  const norm = (x: string) => (x ?? "").normalize("NFC").toLowerCase().replace(/[^\p{L}\p{N} ]+/gu, " ").replace(/\s+/g, " ").trim();
   const na = norm(a), nb = norm(b);
   if (!na || !nb) return false;
   if (na === nb || na.includes(nb) || nb.includes(na)) return true;
@@ -601,7 +601,7 @@ export function mergeAll(inputs: MergeInputs = {}): PersonRecord[] {
     const roll = combineRollups(ids.flatMap((x) => rolls.get(x) ?? []));
     if (roll) d.interactions = roll;
     // The stored rollup stands in only when there is no ledger to count from; with one, a person whose events all
-    // moved to someone else has none left (ISC-113.2: one family member kept the other's email count after the split).
+    // moved to someone else has none left (ISC-113.2: after a split, one person kept the other's email count).
     else if (primary?.interactions && events.length === 0) d.interactions = primary.interactions;
 
     d.class = deriveClass(d);

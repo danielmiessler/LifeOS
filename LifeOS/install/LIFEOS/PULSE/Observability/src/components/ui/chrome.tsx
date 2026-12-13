@@ -216,9 +216,9 @@ export function PanelHeader({
   return (
     <div className={cn("pulse-section-header flex flex-wrap items-baseline gap-x-2.5 gap-y-1.5 mb-3 min-w-0", className)}>
       {Icon && <Icon className="w-4 h-4 text-pewter shrink-0 self-center" strokeWidth={1.6} />}
-      <span className="font-sans text-[17px] leading-[22px] font-bold tracking-[0.01em] text-halo min-w-0">
+      <h2 className="m-0 font-sans text-[17px] leading-[22px] font-bold tracking-[0.01em] text-halo min-w-0">
         {title}
-      </span>
+      </h2>
       {ask !== false && <SectionAsk label={ask ?? title} />}
       {meta && <span className={cn("font-mono text-[12px] text-pewter", !actions && "ml-auto")}>{meta}</span>}
       {actions && <div className="ml-auto flex flex-wrap items-center gap-2 min-w-0">{actions}</div>}

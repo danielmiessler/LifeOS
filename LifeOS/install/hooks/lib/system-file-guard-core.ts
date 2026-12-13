@@ -1,5 +1,7 @@
 /**
- * @version 1.0.6.4
+ * @version 1.0.7.0
+ * 2026-12-12 (public #3107): hashWords reads every script: NFC-normalized letters, marks and digits of any alphabet, so non-Latin
+ * text yields words for the leak scan. ASCII text gives exactly the words it gave before; DeriveDenyHashes uses the same words.
  * 2026-11-06 (public PR #2575, @JuckZ): every Windows spelling of a path is judged in its canonical form (device
  * prefix off, 8.3 short names expanded from the disk, trailing dots and the default stream dropped), and one with no
  * canonical form is SYSTEM, never out of tree. POSIX paths take exactly the old route.
@@ -460,12 +462,12 @@ export function loadHashContext(
  * these words; an n-gram is its words joined by one space. A value the producer hashes is therefore
  * always a token the scan can generate, whatever spaces or punctuation it carries.
  */
-export const HASH_WORD_RE = /[a-z0-9'’-]+/g;
+export const HASH_WORD_RE = /[\p{L}\p{M}\p{N}'’-]+/gu;
 /** The longest phrase (in words) a derived filter may declare; longer values hash their first this-many words. */
 export const MAX_PHRASE_WORDS = 8;
 
 export function hashWords(text: string): string[] {
-  return text.toLowerCase().match(HASH_WORD_RE) ?? [];
+  return text.normalize("NFC").toLowerCase().match(HASH_WORD_RE) ?? [];
 }
 
 /**

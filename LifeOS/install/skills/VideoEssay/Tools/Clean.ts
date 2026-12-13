@@ -4,7 +4,7 @@ import { basename, extname, join } from "node:path";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
 import { alignWords } from "./Align.ts";
 import { PARAGRAPH_SPANS_FILE, argValue, ensureDir, isNarrator, isSynthesizedNarrator, readJson, resolveRunDir, runPaths, sha256, spansFromWords, VOICE_TARGET_LUFS, VOICE_TRUE_PEAK, writeJson, type ParagraphSpan, type ParagraphSpansRecord, type Post, type RunMeta, type Word } from "./Lib.ts";
-import { checkThreads } from "../../../LIFEOS/TOOLS/CpuBudget.ts";
+import { transcribe } from "./Transcribe.ts";
 
 /**
  * The tight-cut engine an install provides for a recorded reading; Clean reads only these fields of its plan.
@@ -211,19 +211,14 @@ export async function matchParagraphLevels(input: string, output: string, spans:
   return { target, paragraphs, rangeBefore: rangeOf(paragraphs, "lufs"), rangeAfter: rangeOf(paragraphs, "after") };
 }
 
-/** whisper word timings for a file, cached beside it by the file's hash. */
+/** Word timings for a recording (Transcribe.ts), cached beside it by the file's hash. */
 async function transcribeWords(wav: string, dir: string): Promise<{ words: Word[]; duration: number }> {
-  const out = ensureDir(join(dir, `.level-whisper-${sha256(readFileSync(wav)).slice(0, 12)}`));
-  const json = join(out, `${basename(wav, extname(wav))}.json`);
-  if (!existsSync(json)) {
-    const r = await capture(["whisper", wav, "--threads", String(checkThreads()), "--model", "small.en", "--language", "en", "--word_timestamps", "True", "--output_format", "json", "--output_dir", out, "--fp16", "False", "--verbose", "False"]);
-    invariant(r.code === 0 && existsSync(json), `whisper failed on ${wav}: ${r.err.slice(-300)}`);
-  }
-  const transcript = readJson<{ segments: { words?: { word: string; start: number; end: number }[] }[] }>(json);
+  const t = await transcribe(wav, { outDir: join(dir, ".level-whisper"), words: true });
+  console.log(`transcribed ${basename(wav)} with ${t.engine} ${t.model} in ${t.seconds}s${t.cached ? " (cached)" : ""}`);
   const probe = await capture(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", wav]);
   const duration = Number(probe.out.trim());
   invariant(probe.code === 0 && duration > 0, `cannot read the duration of ${wav}`);
-  return { words: transcript.segments.flatMap((s) => s.words ?? []).map((w) => ({ w: w.word.trim(), s: w.start, e: w.end })), duration };
+  return { words: t.words, duration };
 }
 
 /**

@@ -14,11 +14,14 @@
  * That policy is the caller's to apply before running this: the tool cannot tell a public film from a
  * private cut, does not read PREFERENCES.md, and uploads every path it is given.
  */
+import "../../../LIFEOS/TOOLS/LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { CROSS_VENDOR } from "../../../LIFEOS/TOOLS/models.ts";
 import { getClaudeDir } from "../../../LIFEOS/TOOLS/Paths.ts";
 import { agyCall, noteKeyCall } from "../../../LIFEOS/TOOLS/lib/AgyCall.ts";
+import { geminiApiTokens, keyBlockedReason, type PlanFailure, type Tokens } from "../../../LIFEOS/TOOLS/lib/WorkerRun.ts";
+import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
 
 const API = "https://generativelanguage.googleapis.com";
 
@@ -70,26 +73,37 @@ export async function watch(path: string, outDir?: string): Promise<string> {
   const out = join(outDir ?? dirname(path), basename(path).replace(/(\.[^.]+)?$/, "-watch.md"));
   // The plan first (Router ISA F36): the same model on the Antigravity plan watches and hears the file; the key only when it cannot.
   const plan = await agyCall({ caller: "WatchFilm", model: CROSS_VENDOR.gemini, level: "high", prompt: WATCH_PROMPT, files: [path] });
-  if (plan.served) { writeFileSync(out, plan.text); return out; }
-  noteKeyCall("WatchFilm", CROSS_VENDOR.gemini, plan.reason);
+  const text = plan.served ? plan.text : await watchOnKey(path, plan);
+  invariant(text.length > 0, "the film watch has an answer to save");
+  writeFileSync(out, text);
+  return out;
+}
+
+async function watchOnKey(path: string, plan: PlanFailure): Promise<string> {
+  const blocked = keyBlockedReason(plan);
+  if (blocked) throw new Error(blocked);
   const key = apiKey();
   if (!key) throw new Error("GOOGLE_API_KEY is not set in the canonical .env");
   const H = { "x-goog-api-key": key };
-  const f = await upload(path, H);
+  const started = Date.now();
+  let tokens: Tokens | null = null;
+  let uploaded: string | undefined;
   try {
+    const f = await upload(path, H);
+    uploaded = f.name;
     const r = await fetch(`${API}/v1beta/models/${CROSS_VENDOR.gemini}:generateContent`, {
       method: "POST",
       headers: { ...H, "Content-Type": "application/json" },
       body: JSON.stringify({ contents: [{ parts: [{ file_data: { mime_type: "video/mp4", file_uri: f.uri } }, { text: WATCH_PROMPT }] }] }),
     });
     const j = (await r.json()) as any;
+    tokens = geminiApiTokens(j.usageMetadata);
     const text: string | undefined = j.candidates?.[0]?.content?.parts?.map((p: any) => p.text ?? "").join("");
     if (!r.ok || !text) throw new Error(`generateContent HTTP ${r.status}: ${JSON.stringify(j).slice(0, 300)}`);
-    const out = join(outDir ?? dirname(path), basename(path).replace(/(\.[^.]+)?$/, "-watch.md"));
-    writeFileSync(out, text);
-    return out;
+    return text;
   } finally {
-    await fetch(`${API}/v1beta/${f.name}`, { method: "DELETE", headers: H }).catch(() => undefined);
+    if (uploaded) await fetch(`${API}/v1beta/${uploaded}`, { method: "DELETE", headers: H }).catch(() => undefined);
+    noteKeyCall("WatchFilm", CROSS_VENDOR.gemini, plan.code, plan.reason, Date.now() - started, tokens);
   }
 }
 

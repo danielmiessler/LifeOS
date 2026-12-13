@@ -22,9 +22,9 @@
 
 import { existsSync, mkdirSync, renameSync, rmSync, watch } from "fs";
 import { basename, dirname, join } from "path";
-import { homedir } from "os";
 import { LEGS, appendEvents, eventsPath, isContentType, profileFor, readState, setTypeEvent } from "../../TOOLS/Conveyor/Ledger";
 import { CONTENT_TYPE_KEYS, typeCatalog } from "../../TOOLS/Conveyor/ContentTypes";
+import { getLifeosDir } from "../../TOOLS/Paths";
 
 const MODULE = "content";
 const STAGES = ["inbox", "prep", "produce", "review", "publishing", "done"] as const;
@@ -171,7 +171,7 @@ function deleteItem(id: string): Response {
 
   // 3. Artifacts (audio, transcript, derivatives).
   const artifacts = join(
-    process.env.LIFEOS_DIR || join(homedir(), ".claude", "LIFEOS"),
+    getLifeosDir(),
     "MEMORY", "STATE", "content-pipeline", "artifacts", id,
   );
   try {

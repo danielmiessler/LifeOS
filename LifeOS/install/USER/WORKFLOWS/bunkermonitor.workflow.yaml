@@ -1,0 +1,32 @@
+# bunkermonitor: the com.lifeos.bunkermonitor launchd job as a workflow, same command and cadence (public discussion #3116, @glitchking1337:
+# a stock install could not clear "runs outside Workflows" for the shipped scheduled jobs).
+# Ships paused, so nothing you have not chosen runs, and an install that still has the launchd job never runs the work twice.
+# Switch it on: bun LIFEOS/TOOLS/Services.ts install --only bunkermonitor --yes (resumes this workflow, registers it with the
+# dispatcher and retires the com.lifeos.bunkermonitor launchd job). Validate: bun LIFEOS/WORKFLOWS/workflow.ts validate bunkermonitor
+version: 2
+name: bunkermonitor
+description: "Every 15 minutes, re-run every Bunker app's ISA test-strategy probes and email on a green-to-red or red-to-green change. Moved from the com.lifeos.bunkermonitor launchd job."
+runs_on: local
+destination: "email to you through your configured mail channel"
+enabled: false
+paused:
+  since: "2026-12-12T00:00:00Z"
+  until: "by design: shipped off; Services.ts install --only bunkermonitor --yes switches it on and retires the launchd job"
+triggers:
+  - type: manual
+  - type: interval
+    minutes: 15
+    missed_run: skip
+steps:
+  run:
+    kind: command
+    description: "bun LIFEOS/PULSE/Bunker/bin/bunker.ts monitor, headless; the step reports {ok}."
+    side_effects: [ read, write, outbound ]
+    recipient: principal
+    timeout_ms: 3600000
+    env: [ VIGIL_STATE_DIR, LIFEOS_DIR, CLAUDE_CONFIG_DIR ]
+    # System directories come first so a binary planted in a user-writable bin directory cannot shadow a system tool (as in derivedsync).
+    argv: [ sh, -c, 'export LIFEOS_NOTIFICATION_CHANNEL=headless PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; root="${LIFEOS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS}"; cd "$root/.." && { bun "$root/PULSE/Bunker/bin/bunker.ts" monitor; } 1>&2 && echo ''{"ok":true}''' ]
+    output: { type: object, required: [ ok ], properties: { ok: { type: boolean } } }
+concurrency: 1
+result: { $ref: steps.run.output }

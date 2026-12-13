@@ -1,5 +1,7 @@
 # Run
 
+**Contents:** Ideal State · Anti-criteria · Inputs · Tool contract · Output format
+
 Take one topic from "what's out there" to one report: what people used to think, what the mainstream thinks now, and where the people ahead of the curve are heading.
 
 ## Ideal State

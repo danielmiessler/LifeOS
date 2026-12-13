@@ -1,5 +1,5 @@
 ---
-version: 1.0.1.2
+version: 1.0.2.0
 convention: lifeos-freshness-v1
 status: partial
 ---
@@ -23,12 +23,7 @@ named for the shield.
 
 ## Triage
 
-Every high or critical Vigil event of kind `security` that reports a touch (a canary
-touch, a tripwire) gets looked at before you have to. An event the vulnerability
-registry emits about one of its own findings is left with the registry, which already
-keeps the entry, the ticket and the text for it; triage takes one only when it names
-a resource it can check. Vigil's tick hands each alarm to the
-`aegis-triage` workflow as the Workflows event `vigil.security`, once per alarm id.
+Every high or critical Vigil event of kind `security` that reports a touch (a canary touch, a tripwire) gets looked at before you have to. An event from any source that names no resource triage can check keeps its own Vigil routing and opens no incident; triage takes an alarm only when it names a resource it can check: a decoy R2, D1 or KV, a canary tripwire's bait, or the canary's decoy mailbox or Cloudflare account audit log, each named by its own alert id.
 The workflow runs `bun LIFEOS/AEGIS/Triage.ts run`, which reads only our own records
 for anything that touched the alarm's resource in the hour before it:
 
@@ -104,10 +99,7 @@ After it there is exactly one incident store.
 
 ## Drills
 
-A playbook that has never run is a hope. Each playbook has a dry run, and the
-`aegis-drill` workflow runs every dry run monthly with every write, rotation and
-send stubbed. The drill records which steps it exercised and which can only be
-proven by a real run (a vendor revoke, the master token roll, fleet propagation).
+A playbook that has never run is a hope. Each playbook has a dry run, and the `aegis-drill` workflow will run every dry run monthly with every write, rotation and send stubbed. The drill records which steps it exercised and which can only be proven by a real run (a vendor revoke, the master token roll, fleet propagation).
 The drill runner refuses to start if any step is unstubbed, and the emergency
 trigger phrases are never passed to a headless run. A failed drill writes one Vigil
 event naming the playbook and the step.
@@ -116,9 +108,9 @@ Cassandra reads each playbook's last drill and last real run. A drill alone show
 risk's respond leg as `rehearsed`, never as proven; a real run that closes an
 incident shows it as proven on that date.
 
-## Pulse `/ir`
+## Pulse `/ir` (planned)
 
-The page reads `GET /api/aegis` and never writes:
+Not built yet: no Pulse module serves `/ir` or `GET /api/aegis`, and the release ships neither, so both answer 404 today. Until the page exists, open incidents are read from Vigil (`../Vigil/VigilSystem.md` § Incidents). The page, once built, reads `GET /api/aegis` and never writes:
 
 - open incidents, security first, with id, kind, state, age, linked risk and the running playbook's last step;
 - routine probe incidents grouped by source;
@@ -157,8 +149,8 @@ never look covered.
 | Achilles | a weakness found during an incident is registered there with a `risk_ref` that rolls up to the incident's risk |
 | Atlas | `census estate exposed` gives each named asset's blast radius, attached to the record |
 | Replay | every playbook start, step and close writes a row |
-| Workflows | `aegis-triage` runs triage on each `vigil.security` event, and its ledger is triage's first record; `aegis-drill` runs the monthly drills |
-| Pulse | `/ir` reads `GET /api/aegis` |
+| Workflows | `aegis-drill` (planned) will run the monthly drills |
+| Pulse | `/ir` will read `GET /api/aegis` (planned; not built) |
 
 ## Open question
 

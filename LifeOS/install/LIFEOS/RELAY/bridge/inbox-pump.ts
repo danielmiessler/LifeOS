@@ -32,6 +32,10 @@ export interface InboxPumpOptions {
   rememberSettled?: number;
 }
 
+/** A handler's turn rejects with this when the event's work was not made safe (a call's record could not be written):
+ *  the event is then left unacked, so the Worker keeps it and hands it to the bridge again at the next connect. */
+export class KeepEvent extends Error {}
+
 const DRAIN = Symbol("drain");
 
 export class InboxPump {
@@ -76,8 +80,10 @@ export class InboxPump {
     // An event the bridge cannot read is acked at once (it settles with no turns), or it would replay forever.
     try { turns = this.o.handle(event); }
     catch (e) { this.o.log("loop_error", { error: String(e).slice(0, 500) }); }
-    const done = Promise.allSettled(turns).then(() => {
+    const done = Promise.allSettled(turns).then((results) => {
       this.inFlight.delete(id);
+      // Not acked and not remembered: the Worker still holds it, and a replay runs it again.
+      if (results.some(r => r.status === "rejected" && r.reason instanceof KeepEvent)) { this.o.log("inbox_event_kept", { event: id }); return; }
       this.remember(id);
       this.o.link.ack(id);
     });

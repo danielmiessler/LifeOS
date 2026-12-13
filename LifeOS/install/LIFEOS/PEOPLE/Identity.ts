@@ -17,6 +17,7 @@ import { statSync } from "node:fs";
 import { handlesOf, loadValidRings, normalizeHandle, OUTSIDE, ringFile, ringOfPerson, RINGS, ringsDir, type Ring, type RingPolicy } from "../RINGS/policy.ts";
 import { contactsVersion, loadRecords } from "./query.ts";
 import type { PersonRecord } from "./types.ts";
+import { fold } from "./NamedIndex.ts";
 
 export const UNKNOWN_ID = "unknown";
 
@@ -136,6 +137,28 @@ function personOf(id: string, ids: Set<string>, hits: PersonRecord[], ix: Index)
 
 /** Resolve one handle against a directory given whole; used by tests and one-off callers. */
 export const resolveHandle = (raw: string, dir: Directory): Person | undefined => resolveIn(raw, indexOf(dir));
+
+// ── a declared name ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/** Spaces collapsed, accents and case folded, so "Ana  Pérez" and "ana perez" are one spelling. */
+const declaredSpelling = (s: string): string => fold(s.trim().replace(/\s+/g, " "));
+
+/** The one human the principal declared by exactly this name or nickname, with the name their record carries.
+ *  Only a declared spelling counts: no fragment, word-order or similarity match, and two humans sharing it is
+ *  ambiguous, never a guess (public discussion #3174, @MatiasBarboza). Organizations are not people. */
+export function declaredPerson(name: string, ix: Index): { ok: true; id: string; name: string } | { ok: false; reason: "not found" | "ambiguous" } {
+  const want = declaredSpelling(name);
+  if (!want) return { ok: false, reason: "not found" };
+  const humans = new Set<string>();
+  for (const r of ix.byId.values()) {
+    if (r.isOrganization) continue;
+    if ([r.name, r.nickname].some(n => typeof n === "string" && declaredSpelling(n) === want)) humans.add(canonicalId(r.id, ix));
+  }
+  if (humans.size !== 1) return { ok: false, reason: humans.size ? "ambiguous" : "not found" };
+  const id = [...humans][0]!;
+  const recorded = ix.byId.get(id)?.name?.trim();
+  return recorded ? { ok: true, id, name: recorded } : { ok: false, reason: "not found" };
+}
 
 // ── the live directory ──────────────────────────────────────────────────────────────────────────────────────────
 

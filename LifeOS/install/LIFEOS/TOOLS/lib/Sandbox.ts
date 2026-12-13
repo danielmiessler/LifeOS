@@ -24,6 +24,14 @@ import { agyHome, signInFile } from "./AgyHome";
 export const SANDBOX_EXEC = "/usr/bin/sandbox-exec";
 /** Exit code a refused run reports: the sandbox could not be applied, so nothing ran. */
 export const SANDBOX_UNAVAILABLE_CODE = 126;
+/**
+ * No confined run starts a GUI app: the exec of any app bundle's main program is refused. Inside a profile that cannot
+ * reach launch services such a program aborts at start and macOS puts a crash dialog on the screen; inside one that
+ * can, it opens a window on the user's desktop. Programs inside a framework still run (the system Python is a
+ * Python.app inside Python.framework). lib/gemini-worker.sb ends on the same line; Sandbox.guiapp.test.ts holds the
+ * two together.
+ */
+export const GUI_APP_EXEC_DENY = '(deny process-exec* (require-all (regex #"\\.app/Contents/MacOS/") (require-not (regex #"\\.framework/"))))';
 
 export interface SandboxProfileOptions {
   /** Directories no confined write may touch. Default: bunInstallRoots() for this process and home. */
@@ -127,6 +135,7 @@ export function sandboxProfile(writableRoots: string[], home: string, opts: Sand
     // After the allow: Seatbelt takes the last matching rule, so no scratch root can re-open the Bun install.
     `(deny file-write* ${bun.map((p) => `(subpath ${lit(p)})`).join(" ")})`,
     `(deny file-read* ${creds.subpath.map((p) => `(subpath ${lit(p)})`).join(" ")} ${creds.literal.map((p) => `(literal ${lit(p)})`).join(" ")} (regex #"/\\.env") (regex #"/credentials\\.env$"))`,
+    GUI_APP_EXEC_DENY,
   ].join("\n");
 }
 

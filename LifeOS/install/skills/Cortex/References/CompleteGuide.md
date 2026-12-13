@@ -475,8 +475,8 @@ Flag patterns: `--limit N` · `--since YYYY-MM-DD` · `--json | jq '.results[0]'
 | Source | Command |
 |---|---|
 | Git history, when code changed | `git log --oneline --all --grep="<keyword>" \| head -10` and `git log --name-only --oneline \| grep -i "<keyword>"` |
-| Learnings and patterns | `grep -rl "<keyword>" ~/.claude/LIFEOS/MEMORY/LEARNING/` |
-| Agent output captures | `grep -rl "<keyword>" ~/.claude/LIFEOS/MEMORY/RESEARCH/` |
+| Learnings and patterns | `rg -l --hidden --no-ignore "<keyword>" ~/.claude/LIFEOS/MEMORY/LEARNING/` |
+| Agent output captures | `rg -l --hidden --no-ignore "<keyword>" ~/.claude/LIFEOS/MEMORY/RESEARCH/` |
 | Multi-session progress files | `grep -l "<keyword>" ~/.claude/LIFEOS/MEMORY/STATE/progress/*.json` |
 
 Search variants of the topic (status line, statusline, status-line). Order matches most recent first, each with its date, type (session, ISA, learning, research, commit) and path. After the synthesis, offer a deep dive: named artifacts read in full, the transcript of a specific conversation, or the commits, and a learning entry when the issue keeps recurring.

@@ -19,7 +19,9 @@ export function captureStdin(state: State): void {
   const flag = state.cache.path("sl-capture");
   if (mtime(flag) === 0) return;
   const payload = state.cache.path("sl-payload.json");
-  writeFileSync(payload, state.rawInput, { mode: 0o600 });
+  // Remove whatever sits there first (a symlink included) and create the file fresh, so the write never follows a link.
+  rmSync(payload, { force: true });
+  writeFileSync(payload, state.rawInput, { mode: 0o600, flag: "wx" });
   chmodSync(payload, 0o600);
   rmSync(flag, { force: true });
 }

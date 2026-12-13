@@ -54,6 +54,23 @@ T=$(mktemp -d 2>/dev/null || mktemp -d -t fleetpatch) || exit 3
 trap 'rm -rf "$T"' EXIT
 trap 'rm -rf "$T"; exit 129' HUP INT TERM
 if sudo -n true >/dev/null 2>&1; then S=1; echo "FLEET_SUDO yes"; else S=0; echo "FLEET_SUDO no"; fi
+# A command under the macOS step's one time limit (ISC-1132): a stuck softwareupdate once held every nightly patch of a
+# Mac open for good, so nothing after it ever ran. Past the limit it and its children are stopped, as root where the
+# login can, and 124 comes back. The end is read from a file, since a login cannot signal-test a root process.
+under() { for k in $(pgrep -P "$1"); do echo "$k"; under "$k"; done; }
+stop() { if [ "$S" = 1 ]; then sudo -n kill "$1" $(under "$w"); else kill "$1" $(under "$w"); fi >/dev/null 2>&1; }
+bounded() {
+  [ "$(date +%s)" -lt "$E" ] || return 124
+  rm -f "$T/rc"
+  ( "$@"; echo $? >"$T/rc" ) &
+  w=$!
+  while [ ! -s "$T/rc" ] && [ "$(date +%s)" -lt "$E" ]; do sleep 1; done
+  if [ -s "$T/rc" ]; then return "$(cat "$T/rc")"; fi
+  stop -TERM; i=0
+  while [ ! -s "$T/rc" ] && [ "$i" -lt 10 ]; do sleep 1; i=$((i+1)); done
+  [ -s "$T/rc" ] || stop -KILL
+  return 124
+}
 case "$(uname -s)" in
 Darwin)
   if command -v brew >/dev/null 2>&1; then
@@ -62,7 +79,11 @@ Darwin)
       if brew upgrade >"$T/bg" 2>&1; then echo "FLEET_PKG brew ok $n"; else echo "FLEET_PKG brew fail $n brew upgrade failed"; fi
     else echo "FLEET_PKG brew fail 0 brew update failed"; fi
   else echo "FLEET_PKG brew none 0"; fi
-  if ! softwareupdate --list </dev/null >"$T/sl" 2>&1; then echo "FLEET_PKG macos fail 0 softwareupdate --list failed"
+  L="$FLEET_MACOS_LIMIT"; [ -n "$L" ] || L=900
+  E=$(($(date +%s)+L))
+  bounded softwareupdate --list </dev/null >"$T/sl" 2>&1; c=$?
+  if [ "$c" = 124 ]; then echo "FLEET_PKG macos fail 0 softwareupdate --list timed out"
+  elif [ "$c" != 0 ]; then echo "FLEET_PKG macos fail 0 softwareupdate --list failed"
   else
   # Any item with an Action (restart, shut down) waits for the principal; only action-free items install.
   awk '/^\* Label: /{ if (l != "") print (r ? "R" : "N") "\t" l; l = substr($0, 10); r = 0; next } /Action: [A-Za-z]/ && !/Action: none/{ r = 1 } END { if (l != "") print (r ? "R" : "N") "\t" l }' "$T/sl" >"$T/items"
@@ -71,9 +92,11 @@ Darwin)
   if [ "$nn" = 0 ]; then echo "FLEET_PKG macos ok 0"
   elif [ "$S" = 1 ]; then
     grep '^N' "$T/items" | cut -f2- | while IFS= read -r label; do
-      sudo -n softwareupdate --install "$label" --agree-to-license </dev/null >"$T/si" 2>&1 || touch "$T/bad"
+      bounded sudo -n softwareupdate --install "$label" --agree-to-license </dev/null >"$T/si" 2>&1; c=$?
+      if [ "$c" = 124 ]; then touch "$T/slow"; elif [ "$c" != 0 ]; then touch "$T/bad"; fi
     done
-    if [ -f "$T/bad" ]; then echo "FLEET_PKG macos fail $nn softwareupdate --install failed"; else echo "FLEET_PKG macos ok $nn"; fi
+    if [ -f "$T/slow" ]; then echo "FLEET_PKG macos fail $nn softwareupdate --install timed out"
+    elif [ -f "$T/bad" ]; then echo "FLEET_PKG macos fail $nn softwareupdate --install failed"; else echo "FLEET_PKG macos ok $nn"; fi
   else echo "FLEET_PKG macos blocked $nn no passwordless sudo for this login"; fi
   fi
   ;;
@@ -96,26 +119,35 @@ Linux)
 *) echo "FLEET_PKG apt none 0" ;;
 esac
 # The harness CLIs installed in bun's global store here (ISC-110): each to the newest release a day old, whatever this
-# machine's bunfig excludes. It runs after the OS updates, so a stalled registry cannot hold them up. A harness counts
-# as this machine's own only when the manifest lists it in a group bun installs (read by bun itself, so no other key
+# machine's bunfig excludes. The version is picked here and named, never left to @latest: under an age gate bun also
+# steps back past releases published close together, which once held codex two minor versions behind and would have
+# moved a current machine back (ISC-1131). bun still holds the named version to the same 24 hours. It runs after the OS
+# updates, so a stalled registry cannot hold them up. A harness counts as this machine's own only when the manifest lists it in a group bun installs (read by bun itself, so no other key
 # and no stray folder counts) and its package is in the store. bun add also fills in anything those groups list, so a
 # harness listed but missing fails the step rather than being installed (ISC-111). The store is bun's own: the
 # directory BUN_INSTALL_GLOBAL_DIR names when this login sets one, else the default.
 G="$BUN_INSTALL_GLOBAL_DIR"; [ -n "$G" ] || G="$HOME/.bun/install/global"
 if command -v bun >/dev/null 2>&1 && [ -f "$G/package.json" ]; then
+  R="$FLEET_REGISTRY"; [ -n "$R" ] || R=https://registry.npmjs.org
+  # Prints pkg@version when a newer day-old stable release exists, nothing when this machine is current; fails unread.
+  pick() { bun -e 'const [r,p,h]=process.argv.slice(1);const m=await (await fetch(r+"/"+p)).json();const l=m["dist-tags"].latest,o=Bun.semver.order,c=Date.now()-86400000;const v=Object.keys(m.versions).filter(x=>Date.parse(m.time[x])<=c&&o(x,l)<=0&&(l.includes("-")||!x.includes("-"))&&!m.versions[x].deprecated).sort(o).pop();if(!v)process.exit(1);if(!h||o(v,h)>0)console.log(p+"@"+v)' "$R" "$1" "$(hver "$1")" 2>/dev/null; }
   hver() { bun -e 'console.log(require(process.argv[1]).version||"")' "$G/node_modules/$1/package.json" 2>/dev/null; }
   if ! deps=$(bun -e 'const m=require(process.argv[1]);const d={...m.dependencies,...m.devDependencies,...m.optionalDependencies};for(const p of ["@anthropic-ai/claude-code","@openai/codex"])if(d[p])console.log(p)' "$G/package.json" 2>/dev/null); then
     echo "FLEET_PKG harness fail 0 bun's global manifest could not be read; nothing was updated"
   else
     set --
-    miss=""
+    miss=""; unread=""
     for p in @anthropic-ai/claude-code @openai/codex; do
       case "$deps" in *"$p"*)
-        if [ -f "$G/node_modules/$p/package.json" ]; then set -- "$@" "$p@latest"; else miss="$miss $p"; fi ;;
+        if [ -f "$G/node_modules/$p/package.json" ]; then
+          if v=$(pick "$p"); then [ -z "$v" ] || set -- "$@" "$v"; else unread=1; fi
+        else miss="$miss $p"; fi ;;
       esac
     done
     if [ -n "$miss" ]; then echo "FLEET_PKG harness fail 0 listed in bun's global manifest but not installed:$miss; nothing was updated"
-    elif [ "$#" -gt 0 ]; then
+    elif [ -n "$unread" ]; then echo "FLEET_PKG harness fail 0 no day-old release could be read from the registry; nothing was updated"
+    elif [ "$#" = 0 ]; then [ -z "$deps" ] || echo "FLEET_PKG harness ok 0"
+    else
       c0=$(hver @anthropic-ai/claude-code); x0=$(hver @openai/codex)
       if bun add -g --minimum-release-age=86400 --minimum-release-age-excludes=@fleet/none "$@" </dev/null >"$T/bh" 2>&1; then
         n=0

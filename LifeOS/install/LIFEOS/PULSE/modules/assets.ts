@@ -17,12 +17,12 @@ import { PRIVATE_SKILL_NAMES } from "../../TOOLS/CodeDataBoundary.ts";
  * never writes to any source (Anti-criterion ISC).
  */
 import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { scaffoldOnly } from "../lib/scaffold";
+import { getClaudeDir } from "../../TOOLS/Paths";
 
 const MODULE_NAME = "assets";
-const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+const CLAUDE_DIR = getClaudeDir();
 const GEAR_PATH = join(CLAUDE_DIR, "LIFEOS", "USER", "GEAR.md");
 // The network skill's memory directory; null when no skill fills the network role on this install.
 const NETWORK_DIR = PRIVATE_SKILL_NAMES.network ? join(CLAUDE_DIR, "LIFEOS", "MEMORY", PRIVATE_SKILL_NAMES.network) : null;

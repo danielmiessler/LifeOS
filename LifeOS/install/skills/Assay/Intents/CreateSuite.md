@@ -61,7 +61,7 @@ pass_threshold: 0.75        # regression gates on pass^k, capability on mean
 # model under test: the carrier, chosen by the router (LIFEOS/ROUTER/EvalRoute.ts);
 # agent_level: high         # only to test one Claude tier on purpose (Compare arms use it)
 # judge: omit both keys for the calibrated-cheap default (the earned record's measured level, else high);
-# judge_model: sol         # alias/id, resolved via JudgeLevel.ts, capped at high
+# judge_model: astra       # alias/id, resolved via JudgeLevel.ts, capped at high
 trials: 3
 cases:
   - id: descriptive_name

@@ -1,6 +1,6 @@
 ---
 last_updated: 2026-10-13
-version: 1.0.4.20
+version: 1.0.4.21
 ---
 
 # LifeOS Configuration

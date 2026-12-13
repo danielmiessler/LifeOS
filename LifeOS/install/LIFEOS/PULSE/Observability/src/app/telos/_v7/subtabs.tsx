@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import type { Telos } from "./data";
-import { BandSampleMark } from "./sample-context";
+import { BandSampleMark, useTelosSample } from "./sample-context";
 import { FoldPreview, useBandFold } from "./glow";
 
 // Subordinate tabs — warm, sentence-led.
@@ -35,9 +35,30 @@ export function Spark({ points, color='var(--accent)' }: SparkProps) {
 
 type SubtabId = string;
 
+/**
+ * The band on the reader's own TELOS when nothing records the corners yet (public issue #3307): no source stores each area's
+ * current value, ideal or monthly change, so it says so quietly instead of leaving the page or inventing a figure.
+ */
+export function CornersNotTracked() {
+  return (
+    <section className="subtabs" data-corners-untracked="">
+      <header className="band-head">
+        <div>
+          <h2 className="band-title">The corners of life</h2>
+          <p className="band-sub">Each area reports back to one of the six.</p>
+        </div>
+      </header>
+      <p className="muted">Not tracked yet. Nothing in this setup records where each area stands, its ideal or how it moves month to month, so this stays empty until something does.</p>
+    </section>
+  );
+}
+
 export function SubTabs({ telos }: SubTabsProps) {
   const [picked, setActive] = useState<SubtabId | null>(null);
   const fold = useBandFold();
+  const sample = useTelosSample();
+  // The shipped sample carries its own corners; the reader's own TELOS with none gets the quiet note.
+  if (telos.subtabs.length === 0) return sample ? null : <CornersNotTracked />;
   const active = picked ?? telos.subtabs[0]?.id;
   const tab = telos.subtabs.find(t=>t.id===active);
   const dim = telos.dimensions.find(d=>d.id===tab?.dim);

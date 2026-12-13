@@ -6,24 +6,75 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { homedir } from "node:os";
 import { SNAPSHOT_PATH, type AssetObs, type CollectResult, type Collector, type EdgeObs } from "../Store";
+import { getClaudeDir } from "../../../TOOLS/Paths";
 
 const API = "https://api.cloudflare.com/client/v4";
 
 /** Token, or null when there is no .env / no token in it (absent source). */
 export function token(): string | null {
-  const envPath = join(homedir(), ".claude/.env");
+  const envPath = join(getClaudeDir(), ".env");
   if (!existsSync(envPath)) return null;
   const env = readFileSync(envPath, "utf8");
   const m = env.match(/^CLOUDFLARE_API_TOKEN=["']?([^"'\n]+)/m);
   return m ? m[1] : null;
 }
 
+/** Cloudflare's answer, with any status, to a token that lacks a permission (it sends this one as a 503). Final, not an outage. */
+const CF_MISSING_PERMISSION = 10001;
+
 /** A failed CF listing call. Carries the status, the page and the API error codes so a caller can tell "R2 not enabled" from an outage. */
 export class CfError extends Error {
   constructor(public path: string, public status: number, public page: number, public codes: number[]) {
-    super(`CF ${path} -> ${status}`);
+    super(`CF ${path} -> ${status}${codes.includes(CF_MISSING_PERMISSION) ? " (the token lacks this permission; Cloudflare sends 503 for it)" : ""}`);
+  }
+}
+
+/**
+ * How many times a CF API call is tried and how long it waits between tries. Exported so a test can record the waits
+ * instead of sleeping them.
+ */
+export const CF_RETRY: { tries: number; baseMs: number; maxWaitMs: number; sleep: (ms: number) => Promise<void> } = {
+  tries: 3,
+  baseMs: 1000,
+  maxWaitMs: 30_000,
+  sleep: (ms) => Bun.sleep(ms),
+};
+
+/** True when a non-OK answer carries CF error code 10001, read from the JSON error list (never a substring of the body). */
+async function missingPermission(res: Response): Promise<boolean> {
+  const body = (await res.clone().json().catch(() => null)) as { errors?: Array<{ code?: unknown }> } | null;
+  return (body?.errors ?? []).some((e) => e?.code === CF_MISSING_PERMISSION);
+}
+
+/**
+ * fetch, tried up to CF_RETRY.tries times on a 429, a 5xx or a network error. The waits are baseMs, then three times
+ * that, and so on; a Retry-After header wins, capped at maxWaitMs. A 4xx is final, and so is a 5xx carrying code 10001
+ * (a missing permission). Cloudflare answers routine 503/504s on per-zone routes and DNS lookups; without a retry each
+ * one turned a whole Atlas run PARTIAL. What still fails after the last try is returned (or thrown) as before, so the
+ * callers' partial-run handling is unchanged. Ported from public PR #3159 (item 2), @photomohsen.
+ */
+export async function fetchRetry(
+  url: string,
+  init: RequestInit,
+  o: { fetchImpl?: typeof fetch; sleep?: (ms: number) => Promise<void> } = {},
+): Promise<Response> {
+  const doFetch = o.fetchImpl ?? fetch;
+  const sleep = o.sleep ?? CF_RETRY.sleep;
+  for (let attempt = 1; ; attempt++) {
+    let res: Response | null = null;
+    try {
+      res = await doFetch(url, init);
+    } catch (error) {
+      if (attempt >= CF_RETRY.tries) throw error;
+    }
+    if (res) {
+      if (res.ok || attempt >= CF_RETRY.tries) return res;
+      if (res.status !== 429 && res.status < 500) return res;
+      if (await missingPermission(res)) return res;
+    }
+    const after = Number(res?.headers.get("retry-after"));
+    await sleep(Number.isFinite(after) && after > 0 ? Math.min(after * 1000, CF_RETRY.maxWaitMs) : CF_RETRY.baseMs * 3 ** (attempt - 1));
   }
 }
 
@@ -32,7 +83,7 @@ export async function cf(path: string, tok: string, extra?: Record<string, strin
   let page = 1;
   for (;;) {
     const sep = path.includes("?") ? "&" : "?";
-    const res = await fetch(`${API}${path}${sep}per_page=50&page=${page}`, {
+    const res = await fetchRetry(`${API}${path}${sep}per_page=50&page=${page}`, {
       headers: { Authorization: `Bearer ${tok}`, ...extra },
     });
     if (!res.ok) {
@@ -56,7 +107,7 @@ export async function cf(path: string, tok: string, extra?: Record<string, strin
 
 /** Single-object GET (settings, subdomain, schedules). Returns null on any non-OK. */
 export async function cfOne(path: string, tok: string): Promise<any | null> {
-  const res = await fetch(`${API}${path}`, { headers: { Authorization: `Bearer ${tok}` } });
+  const res = await fetchRetry(`${API}${path}`, { headers: { Authorization: `Bearer ${tok}` } });
   if (!res.ok) return null;
   const body = (await res.json()) as { success: boolean; result: unknown };
   return body.success ? body.result : null;

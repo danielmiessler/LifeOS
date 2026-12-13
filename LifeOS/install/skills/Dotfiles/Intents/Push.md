@@ -134,14 +134,13 @@ On a finding: unstage the file (`git reset <file>`), remove the secret from the 
 
 ### 8. Create Commit
 
-The heredoc is unquoted so the date and the staged file list expand into the message:
+Commit exactly what is staged, step 6's removals included, through `CommitOwn.ts --staged` (public PR #3162, @hjbrandt). The LifeOS commit guard refuses a plain `git commit` here: it cannot resolve a repo given as `$DOTFILES_DIR`, so it counts it as the private tree. Naming the paths to a plain `git commit -- <paths>` passes the guard but takes each path from disk, which puts back a sensitive file step 6 took out of the index; `--staged` takes the index as it is. The `cd` comes first because a new command can start in the config root, where the staged list would be another session's; with the variable unset the step stops before anything runs.
 
 ```bash
-git commit -F - <<EOF
-Update dotfiles $(date +%Y-%m-%d)
-
-$(git diff --cached --name-only | sed 's/^/- /')
-EOF
+cd "${DOTFILES_DIR:?run the Config command first}" || exit 1
+git diff --cached --name-only -z | xargs -0 bun ~/.claude/LIFEOS/TOOLS/CommitOwn.ts --staged \
+  -m "Update dotfiles $(date +%Y-%m-%d)" \
+  -m "$(git diff --cached --name-only | sed 's/^/- /')" --
 ```
 
 ### 9. Final Safety Check

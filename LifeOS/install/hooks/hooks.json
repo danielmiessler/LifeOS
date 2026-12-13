@@ -18,6 +18,15 @@
             "type": "command"
           }
         ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bun $HOME/.claude/hooks/BashRewrite.hook.ts"
+          }
+        ]
       }
     ],
     "PostToolUse": [

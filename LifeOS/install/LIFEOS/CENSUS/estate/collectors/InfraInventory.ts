@@ -6,10 +6,10 @@
 
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { homedir } from "node:os";
 import type { AssetObs, CollectResult, Collector, EdgeObs } from "../Store";
+import { getClaudeDir } from "../../../TOOLS/Paths";
 
-const INVENTORY = join(homedir(), ".claude/LIFEOS/USER/CUSTOMIZATIONS/WORKFLOWS/Shared/infra-inventory.ts");
+const INVENTORY = join(getClaudeDir(), "LIFEOS/USER/CUSTOMIZATIONS/WORKFLOWS/Shared/infra-inventory.ts");
 
 export const infraInventory: Collector = {
   name: "infra-inventory",

@@ -1,4 +1,5 @@
 import { PRIVATE_SKILL_NAMES } from "../../TOOLS/CodeDataBoundary.ts";
+import { claudeDirFor } from "../../TOOLS/Paths";
 // The UniFi client is a private skill (network skill). Only its TYPE is imported statically (erased at
 // runtime); the implementation loads dynamically behind an existsSync guard so a public install,
 // which has no such file, gets an empty camera inventory instead of a dead module.
@@ -47,7 +48,7 @@ export function parseThermostats(raw: string) {
 async function readThermostats() {
   // The thermostats are read through the home skill's thermostat tool, which talks Matter to each device
   // (no Shortcut, works with the screen locked). A machine without the tool never set thermostats up; a failed read is "not connected".
-  const tool = join(process.env.HOME ?? "", ".claude", "skills", PRIVATE_SKILL_NAMES.home, "thermostat.ts");
+  const tool = join(claudeDirFor(process.env, process.env.HOME ?? ""), "skills", PRIVATE_SKILL_NAMES.home, "thermostat.ts");
   if (!existsSync(tool)) return { ok: false, configured: false, reason: "No thermostats are set up on this machine.", thermostats: [] };
   const proc = Bun.spawn(["bun", tool, "status", "--json"], { stdout: "pipe", stderr: "pipe", env: { ...process.env, LIFEOS_HOUSE_NOKICK: "1" } });
   const timer = setTimeout(() => proc.kill(), 45000);

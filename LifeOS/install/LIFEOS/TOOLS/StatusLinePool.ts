@@ -926,7 +926,10 @@ export interface FleetInput { at: number; hosts: { host: string; reach: boolean;
    *  ISC-93): work on the machine itself and skiffs out from it; null when its read failed, absent with no fresh reading. */
   runs?: { ship: number; skiff: number; mode?: string; gpuPct?: number;
     jobs?: { kind: string; label: string; gpu?: boolean; pct?: number; startedAt?: string }[];
-    skiffs?: { label: string | null; startedAt?: string }[] } | null }[] }
+    skiffs?: { label: string | null; startedAt?: string }[] } | null;
+  /** The runs Fleet placed on it that are still out, from the use rows of every session (STATUSLINE/producers/LocalHosts.ts
+   *  withFleetOut, Fleet ISA ISC-1551); absent with none. */
+  placed?: { kind: string; label: string; startedAt?: string; mine?: boolean }[] }[] }
 /** One machine's load: 1-minute load average and its share of the cores, memory in use and its share of RAM. */
 export interface FleetLoadIn { load1: number; cpuPct: number; memUsedGb: number; memPct: number;
   /** Memory in use on the cards themselves, where they have their own (Fleet ISA ISC-96). */
@@ -1233,22 +1236,51 @@ export function midCut(label: string, n: number): string {
  * `Idle` when there is nothing; `Read failed` when the machine's read failed; `--` with no fresh reading. The forms
  * shed ages, then fold every job after the first into `+N`; skiffs never fold. The last form is what fitRunning cuts.
  */
-export function runningForms(runs: FleetHostIn["runs"], loaded: string[], degraded: boolean, nowMs: number, obfuscate = false): Piece[][] {
+export function runningForms(runs: FleetHostIn["runs"], loaded: string[], degraded: boolean, nowMs: number, obfuscate = false, placed: NonNullable<FleetHostIn["placed"]> = []): Piece[][] {
   const Q = FL_COLOR.quiet, dot: Piece = { text: " · ", color: Q };
   const join = (items: Piece[][]): Piece[] => items.flatMap((it, i) => (i ? [dot, ...it] : it));
   const tail: Piece[][] = [];
   if (loaded.length) tail.push([{ text: `${loaded.join("+")} loaded`, color: FL_COLOR.model }]);
   if (degraded) tail.push([{ text: "degraded", color: FL_COLOR.warn }]);
-  if (runs === null) return [join([[{ text: "Read failed", color: FL_COLOR.warn }], ...tail])];
-  if (!runs) return [tail.length ? join(tail) : [{ text: "--", color: Q }]];
-  const jobs = [...(runs.jobs ?? [])].sort((a, b) => Number(!!b.gpu) - Number(!!a.gpu) || (b.pct ?? 0) - (a.pct ?? 0));
+  // What Fleet placed here and is still out (ISC-1551), ahead of anything the process read lists: Fleet knows it the
+  // moment it starts, and the read can miss it. A skiff is left to the read while there is one, which already draws it.
+  const outRuns = placed.filter((p) => !readShowsSkiff(p, runs));
+  const placedText = (p: (typeof placed)[number]): string => {
+    if (p.kind === "worker") {
+      const cut = p.label.lastIndexOf("/"), lane = cut >= 0 ? p.label.slice(cut + 1) : "", slug = cut >= 0 ? p.label.slice(0, cut) : p.label;
+      return obfuscate ? lane || "worker" : lane ? `${lane} ${slug}` : slug || "worker";
+    }
+    return obfuscate || !p.label || p.label === p.kind ? p.kind : `${p.kind} ${p.label}`;
+  };
+  const out = (p: (typeof placed)[number], age: boolean): Piece[] => {
+    // A run out is often seconds old, and the session row's chip counts those seconds, so this does too.
+    const secs = p.startedAt ? Math.round((nowMs - Date.parse(p.startedAt)) / 1000) : NaN;
+    // A start up to a minute ahead of this clock (lib/use.ts allows the skew) reads as just started.
+    const a = !age ? "" : secs < 60 ? `${Math.max(0, secs)}s` : runAge(p.startedAt, nowMs);
+    return [{ text: placedText(p), color: (p.mine ? B : "") + FL_PLACED }, ...(a ? [{ text: ` ${a}`, color: Q }] : [])];
+  };
+  const failed: Piece[][] = runs === null ? [[{ text: "Read failed", color: FL_COLOR.warn }]] : [];
+  if (!runs && outRuns.length === 0) return [failed.length ? join([...failed, ...tail]) : tail.length ? join(tail) : [{ text: "--", color: Q }]];
+  // With no read, or a failed one, the runs out still shed by the same forms as a read row, the failure kept beside them.
+  if (!runs) {
+    const lead0 = (age: boolean): Piece[][] => outRuns.map((p) => out(p, age));
+    const rest = outRuns.length > 1 ? [[{ text: `+${outRuns.length - 1}`, color: Q }]] : [];
+    const forms0 = [join([...lead0(true), ...failed, ...tail]), join([...lead0(false), ...failed, ...tail]), join([...lead0(true).slice(0, 1), ...rest, ...failed, ...tail]),
+      join([...lead0(false).slice(0, 1), ...rest, ...failed, ...tail]), join([...lead0(false).slice(0, 1), ...rest, ...failed])];
+    const seen0 = new Set<string>();
+    return forms0.filter((f) => { const k = f.map((p) => p.text).join(""); return seen0.has(k) ? false : (seen0.add(k), true); });
+  }
   // A reading that carries only counts (written before ISC-102) still says how many.
-  const unnamed = runs.ship - jobs.length;
+  const unnamed = runs.ship - (runs.jobs ?? []).length;
+  // A worker run is its machine's agent process: named once, as the run.
+  const hasWorker = outRuns.some((p) => p.kind === "worker");
+  const jobs = [...(runs.jobs ?? [])].filter((j) => !(hasWorker && j.kind === "agent")).sort((a, b) => Number(!!b.gpu) - Number(!!a.gpu) || (b.pct ?? 0) - (a.pct ?? 0));
   const job = (j: (typeof jobs)[number], age: boolean): Piece[] => {
     const c = j.gpu ? FL_COLOR.gpuJob : FL_COLOR.ship, a = age ? runAge(j.startedAt, nowMs) : "";
     return [{ text: obfuscate ? (RUN_KIND_WORD[j.kind] ?? "Job") : j.label, color: c }, ...(j.gpu ? [{ text: " gpu", color: T.magenta }] : []), ...(a ? [{ text: ` ${a}`, color: Q }] : [])];
   };
-  const more = (n: number): Piece[][] => (n > 0 ? [[{ text: jobs.length ? `+${n}` : `${n} native job${n === 1 ? "" : "s"}`, color: jobs.length ? Q : FL_COLOR.ship }]] : []);
+  const named = outRuns.length + jobs.length;
+  const more = (n: number): Piece[][] => (n > 0 ? [[{ text: named ? `+${n}` : `${n} native job${n === 1 ? "" : "s"}`, color: named ? Q : FL_COLOR.ship }]] : []);
   const skiff = (age: boolean): Piece[][] => {
     if (runs.skiff <= 0) return [];
     const one = runs.skiff === 1 ? runs.skiffs?.[0] : undefined;
@@ -1256,10 +1288,11 @@ export function runningForms(runs: FleetHostIn["runs"], loaded: string[], degrad
     const a = age ? runAge(one.startedAt, nowMs) : "";
     return [[{ text: `${one.label && !obfuscate ? `${one.label} ` : ""}skiff`, color: FL_COLOR.skiff }, ...(a ? [{ text: ` ${a}`, color: Q }] : [])]];
   };
-  if (jobs.length === 0 && unnamed <= 0 && runs.skiff <= 0) return [tail.length ? join(tail) : [{ text: "Idle", color: Q }]];
-  const full = (age: boolean) => join([...jobs.map((j) => job(j, age)), ...more(unnamed), ...skiff(age), ...tail]);
-  const folded = (age: boolean) => join([...jobs.slice(0, 1).map((j) => job(j, age)), ...more(Math.max(0, jobs.length - 1) + Math.max(0, unnamed)), ...skiff(false), ...tail]);
-  const bare = join([...jobs.slice(0, 1).map((j) => job(j, false)), ...more(Math.max(0, jobs.length - 1) + Math.max(0, unnamed)), ...skiff(false)]);
+  if (named === 0 && unnamed <= 0 && runs.skiff <= 0) return [tail.length ? join(tail) : [{ text: "Idle", color: Q }]];
+  const lead = (age: boolean): Piece[][] => [...outRuns.map((p) => out(p, age)), ...jobs.map((j) => job(j, age))];
+  const full = (age: boolean) => join([...lead(age), ...more(unnamed), ...skiff(age), ...tail]);
+  const folded = (age: boolean) => join([...lead(age).slice(0, 1), ...more(Math.max(0, named - 1) + Math.max(0, unnamed)), ...skiff(false), ...tail]);
+  const bare = join([...lead(false).slice(0, 1), ...more(Math.max(0, named - 1) + Math.max(0, unnamed)), ...skiff(false)]);
   const seen = new Set<string>();
   return [full(true), full(false), folded(true), folded(false), bare].filter((f) => { const k = f.map((p) => p.text).join(""); return seen.has(k) ? false : (seen.add(k), true); });
 }
@@ -1290,6 +1323,13 @@ export const FL_TROUBLE = { memory: "Low memory", disk: "Low disk", overloaded: 
 export const FL_MINE = "\x1b[48;2;30;64;175m\x1b[1;38;2;219;234;254m";
 /** Its header dot (ISC-1126), so the collapsed view shows which machines are this session's too. */
 export const FL_MINE_DOT = "◉";
+/**
+ * Whether a placed run is already drawn by the machine's own read (ISC-1551): only a skiff, and only while that read
+ * counts a skiff out. A skiff the read has not caught yet (it is up to a minute old) is drawn and counted as a run out.
+ */
+export const readShowsSkiff = (p: { kind: string }, runs: FleetHostIn["runs"]): boolean => p.kind === "skiff" && !!runs && runs.skiff > 0;
+/** A run Fleet placed on a machine (ISC-1551): the FLEET chip's blue as a text colour, so the Fleet area and the session row say it the same way. */
+export const FL_PLACED = "\x1b[38;2;96;165;250m";
 
 export function fleetHostChips(fleet: FleetInput | null, local: LocalHostsInput | null, nowMs: number, obfuscate = false, mine: ReadonlySet<string> = new Set()): ChipData[] {
   if (!fleet || fleet.hosts.length === 0) return [];
@@ -1362,10 +1402,10 @@ export function fleetHostChips(fleet: FleetInput | null, local: LocalHostsInput 
     // A struggling machine says what it is short of in place of what it runs: it takes no new work until a check reads
     // it clear, and that is the one thing to know about it (Fleet ISA ISC-250).
     if (troubled) { add("now", `${troubleWord} · no new work`, FL_COLOR.down); return done(); }
-    const forms = runningForms(h.runs, loaded, degraded, nowMs, obfuscate);
+    const forms = runningForms(h.runs, loaded, degraded, nowMs, obfuscate, h.placed);
     cells.push({ piece: { text: forms[0]!.map((p) => p.text).join(""), color: Q }, keep: keep("now"), kind: "now", fit: (w) => fitRunning(forms, w) });
     // A busy machine's name is bold, so it is found in one look.
-    if (h.runs && (h.runs.ship > 0 || h.runs.skiff > 0) && !mine.has(h.host)) lead[lead.length - 3] = { ...lead[lead.length - 3]!, color: B + FL_COLOR.name };
+    if (((h.runs && (h.runs.ship > 0 || h.runs.skiff > 0)) || (h.placed?.length ?? 0) > 0) && !mine.has(h.host)) lead[lead.length - 3] = { ...lead[lead.length - 3]!, color: B + FL_COLOR.name };
     return done();
   });
 }
@@ -1417,14 +1457,22 @@ export function fleetChip(fleet: FleetInput | null, local: LocalHostsInput | nul
   // What the whole fleet is running now (ISC-93), first after the dots and the last figure to give way: the up machines
   // with a fresh activity read, summed. No fresh read draws no count, never a zero.
   const read = up.filter((h) => h.runs);
-  if (read.length > 0) {
-    const ship = read.reduce((n, h) => n + h.runs!.ship, 0), skiff = read.reduce((n, h) => n + h.runs!.skiff, 0);
+  // The runs Fleet placed and still has out (ISC-1552), counted whether or not a machine's process read is fresh. A skiff
+  // the read already counts stays in the read's figure, and a worker's agent process is the run itself, never a native job too.
+  const outN = up.reduce((n, h) => n + (h.placed ?? []).filter((p) => !readShowsSkiff(p, h.runs)).length, 0);
+  if (read.length > 0 || outN > 0) {
+    const native = (h: FleetHostIn): number => {
+      const worker = (h.placed ?? []).some((p) => p.kind === "worker");
+      return h.runs!.ship - (worker ? (h.runs!.jobs ?? []).filter((j) => j.kind === "agent").length : 0);
+    };
+    const ship = read.reduce((n, h) => n + Math.max(0, native(h)), 0), skiff = read.reduce((n, h) => n + h.runs!.skiff, 0);
     // Pulse's own Running now line (ISC-108): `N native jobs · M skiffs out`, a zero part quiet, `Nothing running` for none.
     const Qh = FL_COLOR.quiet;
-    const parts: Piece[] = ship === 0 && skiff === 0 ? [{ text: "Nothing running", color: Qh }] : [
+    const counts: Piece[] = read.length === 0 ? [] : ship === 0 && skiff === 0 ? (outN ? [] : [{ text: "Nothing running", color: Qh }]) : [
       { text: `${ship} native job${ship === 1 ? "" : "s"}`, color: ship ? FL_COLOR.ship : Qh }, { text: " · ", color: Qh },
       { text: `${skiff} skiff${skiff === 1 ? "" : "s"} out`, color: skiff ? FL_COLOR.skiff : Qh },
     ];
+    const parts: Piece[] = outN === 0 ? counts : [{ text: `${outN} run${outN === 1 ? "" : "s"} out`, color: B + FL_PLACED }, ...(counts.length ? [{ text: " · ", color: Qh }, ...counts] : [])];
     specs.unshift({ piece: { text: parts.map((p) => p.text).join(""), color: FL_COLOR.quiet }, keep: 10, kind: "runs", parts });
   }
   return head(fleet.hosts.map((h): Openness => (isUp(h) ? "open" : "out")), specs, [[{ text: `${count} up`, color: tone }], [{ text: count, color: tone }]], up.length > 0 ? "open" : "out",

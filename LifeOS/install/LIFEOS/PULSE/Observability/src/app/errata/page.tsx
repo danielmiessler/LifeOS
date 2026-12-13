@@ -16,6 +16,8 @@ import {
   COMPLAINTS_PATH, DEFAULT_RANGE, STORY_PATH, ErrataView, RangePicker, applyVerdict, parseRange, rangePhrase, rangeQuery, sendVerdict, shareSentence,
   type ComplaintRow, type ComplaintsPayload, type Range, type StoryRead,
 } from "./ErrataView";
+import { ASSAY_PATH, ChecksPanel, type AssayRead } from "./ChecksPanel";
+import { postAction } from "@/app/workflows/v2/controls-model";
 
 const POLL_MS = 60_000;
 
@@ -43,6 +45,18 @@ export default function ErrataPage() {
   // The clock is read after mount, never while rendering: the prerendered page and its first client render must agree.
   const [now, setNow] = useState<number | null>(null);
   useEffect(() => { setNow(Date.now()); const t = setInterval(() => setNow(Date.now()), POLL_MS); return () => clearInterval(t); }, []);
+  // Whether complaints became checks (Pulse ISA ISC-1483): Assay's read, which takes up to a minute after Pulse starts.
+  const assay = useApi<AssayRead>(ASSAY_PATH, { refetchInterval: POLL_MS, staleTime: 30_000 });
+  const [landBusy, setLandBusy] = useState(false);
+  const [landNote, setLandNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const onLand = async () => {
+    const run = assay.data?.misses?.state === "ok" ? assay.data.misses.landRun : null;
+    if (!run) return;
+    setLandBusy(true);
+    const r = await postAction("/api/workflows/run", { workflow: run, input: {} });
+    setLandBusy(false);
+    setLandNote(r.ok ? { ok: true, text: "Started. Each complaint whose drafted check fires on its output lands as a shadow check; this rereads within 15 minutes." } : { ok: false, text: r.reason ?? "The run was refused." });
+  };
   const [busy, setBusy] = useState<string | null>(null);
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
 
@@ -84,7 +98,8 @@ export default function ErrataPage() {
         } />
       <RangePicker range={range} now={shownNow} onChange={setRange} />
       {data ? (
-        <ErrataView key={path} data={data} now={shownNow!} busy={busy} rowErrors={rowErrors} onVerdict={onVerdict} story={story.data} range={range} sampled={!!sample} sample={sample} />
+        <ErrataView key={path} data={data} now={shownNow!} busy={busy} rowErrors={rowErrors} onVerdict={onVerdict} story={story.data} range={range} sampled={!!sample} sample={sample}
+          checks={sample ? undefined : <ChecksPanel read={assay.data} busy={landBusy} note={landNote} onLand={() => void onLand()} />} />
       ) : (
         <QuietState tone={isError ? "warn" : "quiet"} icon={<MessageSquareWarning className="w-4 h-4" />}
           title={isError ? "Pulse did not answer with the complaint record" : "Reading where every complaint stands"}

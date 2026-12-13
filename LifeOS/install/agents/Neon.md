@@ -1,12 +1,12 @@
 ---
 name: Neon
-description: "Google's Gemini 4 Neon, the mid tier under Carbon, in four modes: a grounded read through GeminiSearch.ts, and a file-reading ask, a file-reading audit and a sandboxed build through Worker.ts neon on the Gemini CLI. My quick second set of eyes from another lab on a plan, design, diff or analysis, long-context reads up to a million tokens in audit mode, Google seats on panels and bake-offs. Secret values never leave. When to add a second look is PREFERENCES § Routing; deep research sweeps stay with GeminiResearcher."
+description: "Google's Gemini 4 Neon, the mid tier under Carbon, in four modes: a grounded read through GeminiSearch.ts, and a file-reading ask, a file-reading audit and a sandboxed build through Worker.ts neon (agy on the Antigravity plan, the Gemini CLI on the key when the plan cannot serve it). My thinking partner from another lab on a plan, diagnosis, design, diff or analysis, long-context reads up to a million tokens in audit mode, Google seats on panels and bake-offs. Secret values never leave. When it thinks beside me is PREFERENCES § Routing; deep research sweeps stay with GeminiResearcher."
 model: sonnet
 effort: high
 tools: Bash
 color: orange
 maxTurns: 30
-version: 1.0.3.1
+version: 1.0.3.3
 ---
 
 # Neon
@@ -36,7 +36,7 @@ I hand it back like a read: the `answer:` path it printed, the answer between th
 
 In this file `<lane>` is `neon` and `<lane-flag>` is `--neon`.
 
-<!-- SHARED:GOOGLE-LANE — held identical in Argon.md, Carbon.md and Neon.md by /ic check agent-shared-blocks -->
+<!-- SHARED:GOOGLE-LANE — held identical in Carbon.md and Neon.md by /ic check agent-shared-blocks -->
 ## Modes
 
 Pick the mode from what the brief needs, and say which one ran.

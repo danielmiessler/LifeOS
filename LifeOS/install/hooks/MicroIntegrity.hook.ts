@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0.8
+ * @version 1.0.0.9
  * MicroIntegrity.hook.ts — per-turn doc sync (Stop, async)
  *
  * After a turn that wrote files in ~/.claude or the USER tree, finds the docs that name those files and brings
@@ -20,7 +20,8 @@ import { readHookInput } from "./lib/hook-io";
 import { isDesktopChannel } from "./lib/notification-channel";
 import { lifeosPath, systemTreeDir } from "./lib/paths";
 import { transcriptToolCalls } from "./lib/transcript-evidence";
-import { callsSince, microIntegrity, makeInfer, readCursor, withLock, writeCursor, writeState, SESSION_ID } from "./lib/micro-integrity";
+import { callsSince, microIntegrity, makeInfer, readCursor, withLock, writeCursor, writeState, writablePrefixesFromConfig, SESSION_ID } from "./lib/micro-integrity";
+import { lifeosConfigPath, loadLifeosConfig } from "../LIFEOS/TOOLS/LifeosConfig";
 
 async function main(): Promise<void> {
   if (!isDesktopChannel()) return;
@@ -60,6 +61,7 @@ async function main(): Promise<void> {
       const check = await microIntegrity(session, calls, {
         roots: { claude, user },
         stateDir,
+        writablePrefixes: writablePrefixesFromConfig(loadLifeosConfig, () => { try { return readFileSync(lifeosConfigPath(), "utf8"); } catch { return null; } }),
         infer: makeInfer(inference),
         commit: (paths, message, repo) => commitOwn(paths, [message], repo),
       }, redact);

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.4.28
+ * @version 1.0.4.29
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -27,6 +27,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  */
 
 import { readFileSync, existsSync, writeFileSync, mkdirSync, renameSync } from "fs";
+import { readTextLf, toLf } from "./lib/Eol"; // public issue #3246, @chris-wickes
 import { join, dirname } from "path";
 import { readTelosFreshness, readStateFreshness, sectionSlug, legacyTelosFilePath, daysBetween, type SectionFreshness } from "./TelosFreshness";
 import { homedir } from "node:os";
@@ -48,7 +49,7 @@ const USER_DIR = join(LIFEOS_DIR, "USER");
 const TELOS_DIR = join(USER_DIR, "TELOS");
 const TELOS_PATH = join(TELOS_DIR, "TELOS.md");
 const DA_NAME = getDAName();
-const TELOS_CONTENT = existsSync(TELOS_PATH) ? readFileSync(TELOS_PATH, "utf-8") : "";
+const TELOS_CONTENT = existsSync(TELOS_PATH) ? readTextLf(TELOS_PATH) : "";
 const futureDay = TELOS_CONTENT.match(/^##[ \t]+((?:\d{4}[ \t]+[—-][ \t]+)?A Day in the Life with a Digital Assistant)[ \t]*$/im)?.[1];
 
 // ─── Deferred setup (installer ISA ISC-90) ───
@@ -375,6 +376,7 @@ function markdownCompleteness(content: string, penalty: number): number {
 export const SECTION_BODY_RE = /^#{2,4}\s+.+\n([\s\S]*?)(?=^#{2,4}|(?![\s\S]))/gm;
 // Shipped bootstrap templates mark themselves in frontmatter; see scoreFile.
 export function hasTemplateProvenance(content: string): boolean {
+  content = toLf(content);
   if (!content.startsWith("---\n")) return false;
   const end = content.indexOf("\n---", 4);
   return end > 0 && /^provenance:\s*template\b/m.test(content.slice(4, end));
@@ -427,7 +429,7 @@ function extractSectionBody(target: RegistryTarget, sections: Map<string, string
   const legacyPath = legacyTelosFilePath(slug, TELOS_PATH);
   if (legacyPath) {
     try {
-      const raw = readFileSync(legacyPath, "utf-8");
+      const raw = readTextLf(legacyPath);
       // Strip frontmatter so a file carrying only `---\nlast_updated: ...\n---`
       // reads as empty rather than as content.
       const body = raw.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "");
@@ -470,7 +472,7 @@ export function scoreFile(target: RegistryTarget): Target {
     return result;
   }
 
-  const content = readFileSync(target.path, "utf-8");
+  const content = readTextLf(target.path);
   result.content_length = content.length;
 
   // A JSON config is complete when it parses to an object and every required key

@@ -2,7 +2,7 @@
 name: Brand
 metadata:
   short-description: "Refresh public bios, profiles, READMEs, and brand messaging across your sites and profiles from one surface inventory."
-version: 1.0.2.0
+version: 1.0.2.1
 evals:
   deterministic:
     - command: "bun skills/Brand/Tools/Check.ts"
@@ -22,7 +22,7 @@ A person's brand is spread across a dozen public surfaces that drift out of sync
 ## Ideal State
 
 - Every surface a run touches says what the principal is focused on now, as read from the USER inventory and source-of-truth files at run time, never from memory or this skill.
-- Nothing goes public under the principal's name before they have seen the rendered result and approved that one surface. The one exception is the fact class an UpdateSite run ships on the principal's own command (a name, link, number, date, status or list row checkable against a named source); words in their voice always wait.
+- Nothing goes public under the principal's name before they have seen the rendered result and approved that one surface. The one exception is the fact class an UpdateSite run ships on the principal's own command (an in-place update to a name, link, number, date or status, checkable against a named source); words in their voice, and any choice of what a page includes, always wait.
 - Every run ends with a table in its run ISA naming each surface or idea, what changed and the evidence, including what was left unswept or rejected.
 - A missing or invalid `Surfaces.md` stops the run at `Check.ts` with a pointer to `Setup.md`; no surface is ever swept from guesses.
 

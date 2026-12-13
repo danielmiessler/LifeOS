@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.3.2
- * GeminiProgress.ts — supervised Gemini CLI (`gemini -p`) run for the Google worker lanes (Neon, Carbon, Argon).
+ * @version 1.0.3.4
+ * GeminiProgress.ts — supervised Gemini CLI (`gemini -p`) run for the Google worker lanes (Neon, Carbon).
  *
  * The Google counterpart of CodexProgress.ts, with the same result contract, so `Worker.ts wait` and
  * `Worker.ts check-handback` read a Gemini run exactly as they read a codex run. Under MEMORY/WORK/<slug>/:
@@ -35,37 +35,38 @@
  *
  * Usage:
  *   Google worker lanes require macOS Seatbelt.
- *   bun GeminiProgress.ts --slug <slug> --cwd <absolute dir> --agent <Name> --lane <neon|carbon|argon>
+ *   bun GeminiProgress.ts --slug <slug> --cwd <absolute dir> --agent <Name> --lane <neon|carbon>
  *     [--sandbox workspace-write|read-only] [--reasoning-effort low|medium|high|xhigh] [--timeout-ms N] [--prompt <text>]
  * The prompt is read from stdin when --prompt is omitted.
  */
 
 import "./LoadSecrets";
+import { withAgentCard } from "./StartupContext";
 import { spawn } from "node:child_process";
 import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeSync } from "node:fs";
-import { recordWorkerRun, geminiTokens } from "./lib/WorkerRun";
+import { addTokens, recordWorkerRun, geminiTokens, keyBlockedReason, type PlanFailure, type WorkerRun } from "./lib/WorkerRun";
 import { dirname, join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import process from "node:process";
-import { CROSS_VENDOR } from "./models";
+import { CROSS_VENDOR, isRetiredArgonModel } from "./models";
 import { cacheDir } from "./lib/CacheDir";
 import { recordModelUse } from "./lib/ModelUse";
 import { confinedSlugDir, runFiles, runBinding, stampBinding, resolveWorkDir, extraWritableDirs, type RunBinding } from "./CodexProgress";
 import { assertSafeDestination, openPrivateAppend, UnsafeDestinationError, writeFileNoFollow } from "./lib/NoFollowWrite";
-import { WRAP_UP_PROMPT, wrapUpPlan, closingLimitMs, answerIsPartial, limitReason, stoppedReason, isTransient, worthRetry } from "./lib/WrapUp";
+import { WRAP_UP_PROMPT, wrapUpPlan, closingLimitMs, answerIsPartial, limitReason, stoppedReason, planWithRetry } from "./lib/WrapUp";
 // The profiles and the agy environment live in a module that loads no secret (Router R366); re-exported for callers and tests.
 import { workerProfile, agyProfile, agyEnv, darwinUserCacheDir } from "./lib/AgySandbox";
-import { AGY_CONVERSATION_ID, AGY_DENIED_NOTICE, agyNotServed, agyOwnText, agyUnavailable, parseAgyJson } from "./lib/AgyOutput";
+import { AGY_CONVERSATION_ID, AGY_DENIED_NOTICE, agyNotServed, agyOwnText, agyUnavailable, hasAnswer, parseAgyJson } from "./lib/AgyOutput";
 export { AGY_CONVERSATION_ID, AGY_DENIED_NOTICE, agyNotServed, agyOwnText, agyUnavailable, parseAgyJson };
 export { workerProfile, agyProfile, agyEnv, darwinUserCacheDir };
 
-export const GEMINI_LANES = ["neon", "carbon", "argon"] as const;
+export const GEMINI_LANES = ["neon", "carbon"] as const;
 export type GeminiLane = (typeof GEMINI_LANES)[number];
 const LEVELS = new Set(["low", "medium", "high", "xhigh"]);
 /** Google documents xhigh only for Neon and Hydrogen; anything else asked for xhigh runs at high. */
 const XHIGH_OK = new Set<GeminiLane>(["neon"]);
 
-export type GeminiArgs = { slug: string; cwd: string | undefined; agent: string; lane: GeminiLane; model: string; sandbox: "workspace-write" | "read-only"; effort: string; timeoutMs: number; prompt: string | undefined; framing: "worker" | "none"; style?: string; outputSchema?: string };
+export type GeminiArgs = { slug: string; cwd: string | undefined; agent: string; lane: GeminiLane; model: string; sandbox: "workspace-write" | "read-only"; effort: string; timeoutMs: number; prompt: string | undefined; framing: "worker" | "none"; style?: string; outputSchema?: string; planModel?: string };
 
 /** Parse the helper's flags. Throws on anything unknown or malformed. Pure. */
 export function parseGeminiArgs(argv: string[]): GeminiArgs {
@@ -83,21 +84,62 @@ export function parseGeminiArgs(argv: string[]): GeminiArgs {
     else if (flag === "--prompt") a.prompt = v;
     else if (flag === "--style") a.style = v;
     else if (flag === "--framing") { if (v !== "worker" && v !== "none") throw new Error("--framing must be worker or none"); a.framing = v; }
+    // Harness model usage ISC-10: one exact plan model id (an Orchestrator, say) instead of the lane's own, for head-to-heads. It has no key fallback.
+    else if (flag === "--plan-model") { if (!/^[a-z0-9][a-z0-9.-]*$/.test(v)) throw new Error("--plan-model must be an exact plan model id from agy models"); a.planModel = v; }
     else if (flag === "--output-schema") { if (!v.startsWith("/") || !existsSync(v)) throw new Error("--output-schema must be an absolute path to an existing JSON Schema file"); a.outputSchema = v; }
     else throw new Error(`unknown flag ${flag}`);
   }
-  if (!a.slug || !/^[A-Za-z0-9._-]+$/.test(a.slug)) throw new Error("--slug is required: letters, numbers, dot, underscore, hyphen");
-  if (!a.agent || !/^[A-Za-z][A-Za-z0-9_-]*$/.test(a.agent)) throw new Error("--agent is required: a plain name");
+  // The same limits the run record holds (lib/WorkerRun.ts), so a run that starts can always write its row (Router R460).
+  if (!a.slug || !/^[A-Za-z0-9._-]{1,200}$/.test(a.slug)) throw new Error("--slug is required: up to 200 letters, numbers, dots, underscores or hyphens");
+  if (!a.agent || !/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(a.agent)) throw new Error("--agent is required: a plain name of up to 64 characters");
   if (!a.lane) throw new Error("--lane is required");
   if (!Number.isInteger(a.timeoutMs) || (a.timeoutMs as number) <= 0) throw new Error("--timeout-ms must be a positive integer");
+  if (a.planModel && isRetiredArgonModel(a.planModel)) throw new Error("--plan-model " + a.planModel + " is retired");
   const model = CROSS_VENDOR[a.lane];
   if (!model) throw new Error(`CROSS_VENDOR.${a.lane} is not set in models.ts`);
-  return { ...(a as GeminiArgs), model };
+  return { ...(a as GeminiArgs), model: a.planModel ?? model };
+}
+
+/**
+ * Harness model usage ISC-10: a Carbon build runs on Orchestrator (Carbon) (a planner plus an
+ * executor) when the plan lists it. In the 2026-12-09 head-to-head on four hidden-test build tasks, Orchestrator (Carbon)
+ * passed all four in 82–160 s while Carbon at high took 271–275 s and hit the 8-minute limit twice; Orchestrator (Argon)
+ * passed all four and was served by the plan, where single Argon was unavailable. Neon builds stay on the single model (perfect and
+ * never timed out), reads stay single-model, and an explicit --plan-model wins. Pure.
+ */
+export const BUILD_ORCHESTRATOR: Partial<Record<GeminiLane, string>> = { carbon: "gemini-pro-orchestrator" };
+export function buildOrchestrator(args: Pick<GeminiArgs, "lane" | "sandbox" | "planModel">, ids: readonly string[] | null, level: PlanLevel): { id: string; level: PlanLevel } | null {
+  if (args.planModel || args.sandbox !== "workspace-write") return null;
+  const id = BUILD_ORCHESTRATOR[args.lane];
+  return id && ids?.includes(id) ? { id, level } : null;
 }
 
 /** The effort asked for and, when the run went lower, a plain note saying so, so a lowered level is never silent (Harness model usage ISA ISC-21). Pure. */
 export function loweredNote(asked: string, ran: string): { effort_asked: string; level_note?: string } {
   return { effort_asked: asked, ...(asked !== ran ? { level_note: `asked for ${asked}; this model runs at most ${ran} here, so it ran at ${ran}` } : {}) };
+}
+
+/**
+ * One line of agy's `--output-format stream-json` as an events-file note, or null for a line that adds nothing (Harness
+ * model usage ISA ISC-9): `init` names the conversation, a finished step names its type, tool and state, and `result`
+ * names how the run ended. Text deltas are left out; the answer is in the final file. Pure.
+ */
+export function agyStreamNote(line: string): Record<string, unknown> | null {
+  if (!line.startsWith("{")) return null;
+  let e: { event?: string; conversation_id?: unknown; step_update?: Record<string, unknown>; result?: Record<string, unknown> };
+  try { e = JSON.parse(line); } catch { return null; }
+  if (e.event === "init") return { type: "agy.init", conversation_id: typeof e.conversation_id === "string" ? e.conversation_id : null };
+  if (e.event === "step_update" && e.step_update) {
+    const s = e.step_update;
+    if (s.state !== "DONE" && s.state !== "ERROR") return null;
+    const err = (s.tool_info as { error?: { message?: unknown } } | undefined)?.error?.message;
+    return { type: "agy.step", step: s.step_index ?? null, step_type: s.step_type ?? null, tool: s.tool_name ?? null, state: s.state, seconds: s.duration_seconds ?? null, ...(typeof err === "string" ? { error: err.slice(0, 300) } : {}) };
+  }
+  if (e.event === "result" && e.result) {
+    const r = e.result;
+    return { type: "agy.result", status: r.status ?? null, finish_reason: r.finish_reason ?? r.stop_reason ?? null, error: typeof r.error === "string" ? r.error.slice(0, 300) : null };
+  }
+  return null;
 }
 
 /** The thinking level the API-key run asks for: the levels Google documents for each model. Pure. */
@@ -192,6 +234,7 @@ export function apiKeyLaunch(
 /** The workers' own Antigravity home (lib/AgyHome.ts, shared with AgyCall and the status line's plan row). */
 export { agyHome } from "./lib/AgyHome";
 import { agyHome, closeRunHome, makeRunHome, reportSignedOut, signedInLaunch } from "./lib/AgyHome";
+import { agyHasSignIn } from "./lib/AgyCall";
 import { notServed, planCatalog, planModelFor, type PlanLevel } from "./lib/AgyCatalog";
 
 /** agy's model id for a lane at a thinking level: the level is part of the name (gemini-4-neon-high). Pure. */
@@ -231,7 +274,7 @@ export function agyArgv(model: string, prompt: string, framing: "worker" | "none
   const body = promptFile ? `Your full brief is in the file ${promptFile}. Read all of it first, then ${framing === "none" ? "answer it" : "carry it out"}.` : prompt;
   const styled = style ? `${body}\n\nAnswer style: ${style}` : body;
   const text = framing === "none" ? styled : `${styled}\n\n${tail}`;
-  return ["--model", model, "--output-format", "json", "--print-timeout", "0", "--settings", AGY_SESSION_SETTINGS, ...AGY_HEADLESS_FLAGS, ...(schemaFile ? ["--json-schema", schemaFile] : []), ...(conversation ? ["--conversation", conversation] : []), `-p=${text}`];
+  return ["--model", model, "--output-format", "stream-json", "--print-timeout", "0", "--settings", AGY_SESSION_SETTINGS, ...AGY_HEADLESS_FLAGS, ...(schemaFile ? ["--json-schema", schemaFile] : []), ...(conversation ? ["--conversation", conversation] : []), `-p=${text}`];
 }
 
 
@@ -293,7 +336,7 @@ function watchChild(child: ReturnType<typeof spawn>, pidFile: string): (sig: Nod
 }
 
 /** `commit` writes the final file and the run's records. Main calls it once, on the result that stands, so a run tried twice leaves one row. */
-type PlanResult = { served: true; line: string; code: number; verdict: "success" | "error" | "timeout"; reason?: string; commit: () => void } | { served: false; reason: string };
+type PlanResult = { served: true; line: string; exitCode: number; commit: () => void } | ({ served: false; commit?: () => void; line?: string } & PlanFailure);
 
 /** Stops the child that is running now. One helper runs one child at a time; main's signal handler calls this. */
 let stopChild: ((sig: NodeJS.Signals) => void) | null = null;
@@ -308,23 +351,23 @@ export function stoppedLine(signal: string, durationMs: number, paths: { eventsF
   return JSON.stringify({ verdict: "error", exit_code: null, events_file: paths.eventsFile, final_file: paths.finalFile, duration_ms: durationMs, final_message: "", model, reason: stoppedReason(signal, durationMs) });
 }
 
-type AgyTokens = NonNullable<ReturnType<typeof parseAgyJson>["tokens"]>;
-const addTokens = (a: AgyTokens | null, b: AgyTokens | null): AgyTokens | null => (!a ? b : !b ? a : { input: a.input + b.input, cached_input: a.cached_input + b.cached_input, output: a.output + b.output, reasoning_output: a.reasoning_output + b.reasoning_output });
-
 /** One run on the Antigravity plan under Seatbelt, or why the plan cannot serve it. Never runs agy unconfined. */
 async function runAgy(args: GeminiArgs, paths: RunPaths, dir: string, prompt: string, level: string, note: Note, promptPath: string, budgetMs: number = args.timeoutMs): Promise<PlanResult> {
-  const bin = Bun.which("agy") ?? join(homedir(), ".local", "bin", "agy");
-  try { realpathSync(bin); } catch { return { served: false, reason: "agy (Antigravity's CLI) is not installed" }; }
-  // ISC-1: a lane model the plan does not serve (Argon since Google made it Enterprise-only) goes to its fallback at once.
+  // ISC-1: a lane model the plan does not serve goes to its fallback at once,
+  // asked before agy's own presence so a machine without agy still sends such a model to its key path.
   const catalog = await planCatalog();
-  const planned = planModelFor(args.model, level as PlanLevel, catalog?.ids ?? null);
-  if (!planned) return { served: false, reason: notServed(args.model, catalog) ?? `the plan does not serve ${args.model}` };
+  const planned = buildOrchestrator(args, catalog?.ids ?? null, level as PlanLevel) ?? planModelFor(args.model, level as PlanLevel, catalog?.ids ?? null);
+  if (!planned) return { served: false, code: "model-not-on-plan", reason: notServed(args.model, catalog) ?? `the plan does not serve ${args.model}` };
+  const bin = Bun.which("agy") ?? join(homedir(), ".local", "bin", "agy");
+  try { realpathSync(bin); } catch { return { served: false, code: "not-installed", reason: "agy (Antigravity's CLI) is not installed" }; }
   level = planned.level;
   const persistent = agyHome();
-  mkdirSync(persistent, { recursive: true, mode: 0o700 });
   // R367: this run works in a throwaway copy of the workers' home, where agy may write its own bin; it is deleted after.
   let home: string;
-  try { home = makeRunHome(persistent); } catch (e) { return { served: false, reason: `the run's throwaway home could not be made: ${String(e).slice(0, 160)}` }; }
+  try {
+    mkdirSync(persistent, { recursive: true, mode: 0o700 });
+    home = makeRunHome(persistent);
+  } catch (e) { return { served: false, code: "setup-failed", reason: `the run's throwaway home could not be made: ${String(e).slice(0, 160)}` }; }
   closeHome = () => closeRunHome(home, persistent);
   let tmp: string | undefined;
   try {
@@ -355,7 +398,14 @@ async function runAgy(args: GeminiArgs, paths: RunPaths, dir: string, prompt: st
     const endGroup = watchChild(child, paths.pidFile);
     const chunks: Buffer[] = [];
     let sandboxRefused = false, stdoutEnded = false, errText = "";
-    child.stdout.on("data", (b: Buffer) => { chunks.push(b); });
+    let pending = "";
+    // ISC-9: each finished step goes to the events file as it happens, so a long run shows its progress and a stopped one shows how far it got.
+    child.stdout.on("data", (b: Buffer) => {
+      chunks.push(b);
+      pending += b.toString("utf8");
+      let nl: number;
+      while ((nl = pending.indexOf("\n")) >= 0) { const n = agyStreamNote(pending.slice(0, nl)); pending = pending.slice(nl + 1); if (n) note({ ...n, ts: new Date().toISOString() }); }
+    });
     child.stdout.once("end", () => { stdoutEnded = true; });
     child.stderr.on("data", (b: Buffer) => { const t = b.toString(); if (/sandbox_apply|sandbox-exec:/.test(t)) sandboxRefused = true; errText = (errText + t).slice(-65_536); note({ type: "agy.stderr", text: t.slice(0, 4000) }); });
     let timedOut = false;
@@ -380,9 +430,9 @@ async function runAgy(args: GeminiArgs, paths: RunPaths, dir: string, prompt: st
   const { code, sandboxRefused } = first;
   let parsed = parseAgyJson(first.stdout);
   // agy's structured answer is the run's final message when there is one; the prose answer stays in the events file.
-  if (schemaFile && parsed.structured !== undefined) parsed = { ...parsed, message: JSON.stringify(parsed.structured) };
+  if ((schemaFile || !parsed.message.trim()) && parsed.structured !== undefined) parsed = { ...parsed, message: JSON.stringify(parsed.structured) };
   // A turn that ended well just as the early stop fired is a finished run, not one that ran out of time.
-  const timedOut = first.timedOut && !(code === 0 && !parsed.error && parsed.message.trim().length > 0);
+  const timedOut = first.timedOut && !(code === 0 && !parsed.error && hasAnswer(parsed));
   const why = agyNotServed(parsed, first.stdout, first.errText);
   // Agents ISA ISC-155: a run stopped at its limit is asked, in the same conversation, for what it had found.
   let partial = false;
@@ -393,25 +443,34 @@ async function runAgy(args: GeminiArgs, paths: RunPaths, dir: string, prompt: st
     const closing = parseAgyJson(last.stdout);
     partial = !last.timedOut && !closing.error && closing.message.trim().length > 0;
     note({ type: "agy.wrapup.finished", exit_code: last.code, timed_out: last.timedOut, answered: partial, error: closing.error, ts: new Date().toISOString() });
-    if (partial) parsed = { message: closing.message, error: null, tokens: addTokens(parsed.tokens, closing.tokens), conversation: parsed.conversation };
+    if (partial) parsed = { ...closing, tokens: addTokens(parsed.tokens, closing.tokens), conversation: parsed.conversation };
   }
   // Text a stopped turn left behind is still only what the run had by its limit, and is marked as that.
   partial = answerIsPartial(timedOut ? "timeout" : "", parsed.message, partial);
   try { unlinkSync(paths.pidFile); } catch { /* gone */ }
-  if (why && !timedOut) { reportSignedOut(why); return { served: false, reason: why }; }
   const durationMs = Date.now() - startMs;
   note({ type: "agy.run.finished", exit_code: code, duration_ms: durationMs, output_tokens: parsed.tokens?.output ?? 0, error: parsed.error, ...(partial ? { partial: true } : {}) });
-  const verdict = timedOut ? "timeout" : code === 0 && parsed.message && !parsed.error ? "success" : "error";
-  const reason = verdict === "timeout" ? limitReason(args.timeoutMs, partial) : verdict !== "error" ? undefined : sandboxRefused && typeof code === "number" && code !== 0 ? `Seatbelt could not start (sandbox-exec exited ${code}); agy did not run, and it never runs unconfined` : (parsed.error ?? `agy exited ${code} with no final message`);
-  const line = JSON.stringify({ verdict, exit_code: timedOut ? null : code, events_file: paths.eventsFile, final_file: paths.finalFile, duration_ms: durationMs, final_message: parsed.message, model: args.model, observed_model: model, thinking_level: level, runner: "agy", ...loweredNote(args.effort, level), ...(partial ? { partial: true } : {}), ...(reason ? { reason } : {}), co_authored_by: coAuthorTrailer(args.model) });
+  const verdict = timedOut ? "timeout" : code === 0 && hasAnswer(parsed) && !parsed.error ? "success" : "error";
+  let failure: PlanFailure | null = null;
+  if (verdict === "timeout") failure = { code: "timeout", reason: limitReason(args.timeoutMs, partial) };
+  else if (verdict === "error") {
+    if (sandboxRefused && typeof code === "number" && code !== 0) failure = { code: "sandbox", reason: `Seatbelt could not start (sandbox-exec exited ${code}); agy did not run, and it never runs unconfined` };
+    else if (why) failure = why;
+    else if (parsed.error !== null) failure = { code: parsed.errorCode, reason: parsed.error };
+    else if (!hasAnswer(parsed)) failure = { code: "no-answer", reason: `agy exited ${code} with no final message` };
+    else failure = { code: "agy-error", reason: `agy exited ${code}` };
+  }
   const final = parsed;
   const commit = (): void => {
     writeRunArtifact(paths.finalFile, final.message);
     recordModelUse(args.model, final.tokens?.output ?? 0, process.env, level);
-    const recorded = recordWorkerRun({ agent: args.agent, lane: args.lane, runner: "agy", model: args.model, observed_model: model, effort: level, sandbox: args.sandbox, slug: args.slug, cwd: dir, verdict, exit_code: timedOut ? null : code, duration_ms: durationMs, tokens: final.tokens });
+    const recorded = recordWorkerRun({ agent: args.agent, lane: args.lane, runner: "agy", model: args.model, observed_model: model, effort: level, sandbox: args.sandbox, slug: args.slug, cwd: dir, verdict, exit_code: timedOut ? null : code, duration_ms: durationMs, tokens: final.tokens, ...(failure ? { reason: failure.code } : {}) });
     if (recorded !== "recorded" && !recorded.startsWith("skipped")) console.error(`GeminiProgress: worker-run row ${recorded}`);
   };
-  return { served: true, line, code: verdict === "success" ? 0 : 1, verdict, ...(reason ? { reason } : {}), commit };
+  const line = JSON.stringify({ verdict, exit_code: timedOut ? null : code, events_file: paths.eventsFile, final_file: paths.finalFile, duration_ms: durationMs, final_message: parsed.message, model: args.model, observed_model: model, thinking_level: level, runner: "agy", ...loweredNote(args.effort, level), ...(partial ? { partial: true } : {}), ...(failure ? { reason: failure.reason } : {}), co_authored_by: coAuthorTrailer(args.model) });
+  // A run that ran and failed keeps its own result line (events, final file, runner), so a stop on the key gate reads as that run's error.
+  if (verdict === "error" && failure) return { served: false, ...failure, commit, line };
+  return { served: true, line, exitCode: verdict === "success" ? 0 : 1, commit };
   } finally {
     removeRunTmp(tmp);
     closeHome = null;
@@ -423,23 +482,10 @@ function removeRunTmp(path: string | undefined): void {
   if (path) try { rmSync(path, { recursive: true, force: true }); } catch { /* the OS clears it */ }
 }
 
-/**
- * Agents ISA ISC-159: a passing service error earns one more run on the plan, with the time that is left. An agy that
- * died without printing its result is the same case: there is nothing to read, and the next start usually works.
- * The second run's result stands, whatever it is.
- */
-export async function planWithRetry<T extends { served: boolean; verdict?: string; reason?: string | null }>(run: (budgetMs?: number) => Promise<T>, timeoutMs: number, elapsedMs: () => number, note: (reason: string, leftMs: number) => void): Promise<T> {
-  const first = await run();
-  if (!(first.served && first.verdict === "error" && (isTransient(first.reason) || first.reason === "agy printed no JSON"))) return first;
-  const left = timeoutMs - elapsedMs();
-  if (!worthRetry(timeoutMs, left)) return first;
-  note(first.reason ?? "", left);
-  return run(left);
-}
-
 export default async function main(argv: string[]): Promise<number> {
   let resultFile: string | null = null, binding: RunBinding | null = null;
   let eventsFd: number | undefined, runTmp: string | undefined;
+  let keyRun: WorkerRun | undefined, keyStartMs = 0;
   try {
     const args = parseGeminiArgs(argv);
     binding = runBinding(args.slug, args.agent, Date.now());
@@ -461,6 +507,8 @@ export default async function main(argv: string[]): Promise<number> {
       try { closeHome?.(); } catch { /* the next run's sweep removes it */ }
       // A result this helper already wrote stands; only a run with none gets the stopped line.
       if (!resultWritten) { try { finish(stoppedLine(sig, Date.now() - helperStart, paths, args.model), outFile, bound); } catch { /* the exit code still says it failed */ } }
+      // process.exit skips main's finally, so a key run cut short leaves its row here (Router R451).
+      if (keyRun) { try { recordWorkerRun({ ...keyRun, verdict: "stopped", duration_ms: Date.now() - keyStartMs }); } catch { /* the stopped line already says it ended */ } }
       process.exit(1);
     };
     // Kept on for every signal, not just the first: a second one must not end the helper before its result is written.
@@ -481,21 +529,34 @@ export default async function main(argv: string[]): Promise<number> {
     });
     const workDir = resolveWorkDir(args.cwd, args.sandbox);
     if (workDir.ok === false) { finish(JSON.stringify({ verdict: "refused", reason: workDir.reason }), resultFile, binding); return 2; }
-    const prompt = await readPrompt(args.prompt);
-    if (!prompt) throw new Error("no prompt provided; pass --prompt or pipe it on stdin");
+    const asked = await readPrompt(args.prompt);
+    if (!asked) throw new Error("no prompt provided; pass --prompt or pipe it on stdin");
+    const prompt = withAgentCard(asked); // every model this runs is told the system's context and tools (Agents ISC-1124)
     const eventStream = eventsFd = openPrivateAppend(paths.eventsFile, { root: slugDir });
     const note: Note = event => { writeSync(eventStream, `${JSON.stringify(event)}\n`); };
     // The plan first: agy on the Antigravity subscription. Only a run the plan cannot serve falls through to the API key.
+    const persistent = agyHome();
     const plan = await planWithRetry(
       // The plan's own list decides the level on agy (ISC-21): a level the plan serves runs as asked, xhigh on Carbon included if Google adds it.
       (budgetMs) => runAgy(args, paths, workDir.dir, prompt, args.effort, note, promptPath, budgetMs),
       args.timeoutMs, () => Date.now() - helperStart,
-      (reason, left) => note({ type: "agy.retry", reason, left_ms: left, ts: new Date().toISOString() }),
+      {
+        hasSignIn: () => agyHasSignIn(persistent),
+        reportSignedOut: (reason) => reportSignedOut(reason, persistent),
+        note: ({ code, reason }, left) => note({ type: "agy.retry", code, reason, left_ms: left, ts: new Date().toISOString() }),
+      },
     );
-    if (plan.served) { plan.commit(); finish(plan.line, resultFile, binding); return plan.code; }
-    note({ type: "agy.fallback", reason: plan.reason, ts: new Date().toISOString() });
+    if (plan.served) { plan.commit(); finish(plan.line, resultFile, binding); return plan.exitCode; }
+    const blocked = keyBlockedReason(plan);
+    if (blocked || args.planModel) {
+      plan.commit?.();
+      if (plan.line) { finish(plan.line, resultFile, binding); return 1; }
+      finish(JSON.stringify({ verdict: "unavailable", reason: blocked ?? `[${plan.code}] ${plan.reason}; an exact plan model has no key fallback` }), resultFile, binding);
+      return 2;
+    }
     const apiKey = process.env.GOOGLE_API_KEY ?? "";
-    if (!apiKey) { finish(JSON.stringify({ verdict: "unavailable", reason: `${plan.reason}, and GOOGLE_API_KEY is not set` }), resultFile, binding); return 2; }
+    if (!apiKey) { plan.commit?.(); finish(JSON.stringify({ verdict: "unavailable", reason: `${plan.reason}, and GOOGLE_API_KEY is not set` }), resultFile, binding); return 2; }
+    note({ type: "agy.fallback", code: plan.code, reason: plan.reason, ts: new Date().toISOString() });
 
     const settingsDir = cacheDir("lifeos-gemini-homes", `${args.agent.toLowerCase()}-${args.slug}`, ".gemini");
     const home = dirname(settingsDir);
@@ -503,7 +564,6 @@ export default async function main(argv: string[]): Promise<number> {
     writeRunArtifact(join(settingsDir, "settings.json"), JSON.stringify(scratchSettings(args.model, level), null, 2));
     note({ type: "gemini.run.started", model: args.model, thinking_level: level, sandbox: args.sandbox, cwd: workDir.dir, ts: new Date().toISOString() });
 
-    const startMs = Date.now();
     const gemini = Bun.which("gemini");
     if (!gemini) throw new Error("gemini is not on PATH");
     // The run's own scratch directory, removed when the child is gone.
@@ -512,12 +572,14 @@ export default async function main(argv: string[]): Promise<number> {
       gemini, targetDir: realpathSync(workDir.dir), homeDir: realpathSync(home), tmpDir: runTmp, cacheDir: darwinUserCacheDir(),
       writableDirs: extraWritableDirs(workDir.dir, args.sandbox).map((d) => realpathSync(d)),
     });
+    // The Gemini CLI has no schema flag, so on this path the schema rides the prompt (ISC-20).
+    const schemaLine = args.outputSchema ? `\n\nEnd with your final answer as one JSON value that follows this JSON Schema, and nothing after it:\n${readFileSync(args.outputSchema, "utf8")}` : "";
+    keyStartMs = Date.now();
     const child = spawn(launch.argv[0] as string, launch.argv.slice(1), { cwd: workDir.dir, env: { ...childEnv(home, apiKey, process.env, launch.profileName), ...launch.env } as NodeJS.ProcessEnv, detached: true, stdio: ["pipe", "pipe", "pipe"] });
+    keyRun = { agent: args.agent, lane: args.lane, runner: "gemini", model: args.model, observed_model: args.model, effort: level, sandbox: args.sandbox, slug: args.slug, cwd: workDir.dir, verdict: "error", exit_code: null, duration_ms: 0, tokens: null, reason: plan.code };
     const killGroup = watchChild(child, paths.pidFile);
     // A child that dies at once (sandbox-exec refusing the policy) closes stdin under the write: that is reported below, never thrown.
     child.stdin.on("error", () => { /* the exit code and stderr say why */ });
-    // The Gemini CLI has no schema flag, so on this path the schema rides the prompt (ISC-20).
-    const schemaLine = args.outputSchema ? `\n\nEnd with your final answer as one JSON value that follows this JSON Schema, and nothing after it:\n${readFileSync(args.outputSchema, "utf8")}` : "";
     child.stdin.end((args.style ? `${prompt}\n\nAnswer style: ${args.style}` : prompt) + schemaLine);
     // Bytes are joined before they are decoded, so a character split across two chunks is never corrupted in the saved answer.
     const chunks: Buffer[] = [];
@@ -537,16 +599,14 @@ export default async function main(argv: string[]): Promise<number> {
     const stdout = Buffer.concat(chunks).toString("utf8");
     try { unlinkSync(paths.pidFile); } catch { /* gone */ }
 
-    const durationMs = Date.now() - startMs;
+    const durationMs = Date.now() - keyStartMs;
     const parsed = parseCliJson(stdout, args.model);
+    const verdict = timedOut ? "timeout" : code === 0 && parsed.message ? "success" : "error";
+    keyRun = { ...keyRun, verdict, exit_code: timedOut ? null : code, duration_ms: durationMs, tokens: geminiTokens(parsed.stats, args.model) };
     note({ type: "gemini.run.finished", exit_code: code, duration_ms: durationMs, output_tokens: parsed.outputTokens, error: parsed.error });
     writeRunArtifact(paths.finalFile, parsed.message);
     recordModelUse(args.model, parsed.outputTokens, process.env, level);
-    const verdict = timedOut ? "timeout" : code === 0 && parsed.message ? "success" : "error";
     const reason = verdict === "timeout" ? limitReason(args.timeoutMs, false) : verdict !== "error" ? undefined : sandboxRefused ? `Seatbelt could not start (sandbox-exec exited ${code}); gemini did not run, and it never runs unconfined` : (parsed.error ?? (parsed.message ? `gemini exited ${code}` : `gemini exited ${code} with no final message`));
-    // Router R320: one Replay row per run, so usage, place and outcome are in the one record.
-    const recorded = recordWorkerRun({ agent: args.agent, lane: args.lane, runner: "gemini", model: args.model, observed_model: args.model, effort: level, sandbox: args.sandbox, slug: args.slug, cwd: workDir.dir, verdict, exit_code: timedOut ? null : code, duration_ms: durationMs, tokens: geminiTokens(parsed.stats, args.model) });
-    if (recorded !== "recorded" && !recorded.startsWith("skipped")) console.error(`GeminiProgress: worker-run row ${recorded}`);
     finish(JSON.stringify({ verdict, exit_code: timedOut ? null : code, events_file: paths.eventsFile, final_file: paths.finalFile, duration_ms: durationMs, final_message: parsed.message, model: args.model, observed_model: args.model, thinking_level: level, runner: "gemini-api", ...loweredNote(args.effort, level), plan_fallback: plan.reason, ...(reason ? { reason } : {}), co_authored_by: coAuthorTrailer(args.model) }), resultFile, binding);
     return verdict === "success" ? 0 : 1;
   } catch (e) {
@@ -561,6 +621,11 @@ export default async function main(argv: string[]): Promise<number> {
   } finally {
     if (eventsFd !== undefined) closeSync(eventsFd);
     removeRunTmp(runTmp);
+    // Router R320: one row after the key run, including when writing its artifacts failed.
+    if (keyRun) {
+      const recorded = recordWorkerRun({ ...keyRun, duration_ms: keyRun.duration_ms || Date.now() - keyStartMs });
+      if (recorded !== "recorded" && !recorded.startsWith("skipped")) console.error(`GeminiProgress: worker-run row ${recorded}`);
+    }
   }
 }
 

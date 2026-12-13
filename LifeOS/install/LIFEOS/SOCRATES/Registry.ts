@@ -9,11 +9,11 @@
  */
 
 import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { invariant } from "../TOOLS/Invariant";
+import { getClaudeDir } from "../TOOLS/Paths";
 
-const CLAUDE = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+const CLAUDE = getClaudeDir();
 export const QUESTIONS_DIR = process.env.SOCRATES_QUESTIONS_DIR ?? join(CLAUDE, "LIFEOS/USER/SOCRATES/questions");
 
 export const DOMAINS = ["security", "financial", "infra", "ownership", "operations", "health", "content", "prediction", "personal"] as const;

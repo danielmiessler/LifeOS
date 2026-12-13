@@ -99,7 +99,7 @@ const MAX_SENTENCE = 300;
 
 const straighten = (s: string): string => s.replace(/[‘’ʼ]/g, "'").replace(/[“”]/g, '"');
 export function normalizeWant(text: string): string {
-  return straighten(text).toLowerCase().replace(/[^a-z0-9' ]+/g, " ").replace(/'/g, "").replace(/\s+/g, " ").trim();
+  return straighten(text).normalize("NFC").toLowerCase().replace(/[^\p{L}\p{N}' ]+/gu, " ").replace(/'/g, "").replace(/\s+/g, " ").trim();
 }
 export const wantId = (text: string): string => `W-${createHash("sha256").update(normalizeWant(text)).digest("hex").slice(0, 8)}`;
 

@@ -4,13 +4,12 @@ Content posted to LinkedIn.
 
 ## Ideal State
 
-- The post is live on LinkedIn within the 3,000-character limit, written as markdown and converted by the adapter to what LinkedIn can render per the conversion table below.
+- The post text is at most 3,000 characters (LinkedIn's limit), written as markdown and converted by the adapter to what LinkedIn can render per the conversion table below.
 - With `house_style = true` in Config.md, every post carries the house styling: a bold hook line (`**…**`, usually the first sentence), `# Header` lines for sectioned posts, one bold element for short posts, and 0–2 emoji. With the key absent or `false` (the default), the author's markdown is converted as written and nothing is added.
 - When the user provided actual written prose, it is posted with the words verbatim, with only minor line-break formatting if needed for readability and hashtags only if they ask for them.
 - Rough notes or bullet points are never posted or expanded here: they go to a copywriting skill for drafting, and only the approved draft comes back to post, because Broadcast does not write copy (SKILL.md § Ideal State).
 - Text in the principal's voice carries a passing `VoiceJudge.ts <file> --short --linkedin` record before it is sent: the send gate admits a LinkedIn post or edit only on that record, whose casual-register check reads whether the post sounds like the author talking rather than an explainer or a press release.
 - Several images go out as one multi-image post in the order given: 2–20 items, GIFs included, each inside 8 MB and a GIF inside 250 frames. A thread from another platform arrives as that one post, its visuals already converted by the copywriting skill's cross-post package, and the files post exactly as packaged.
-- A post with a URL and no media shows LinkedIn's link-preview card for that URL, with the target page's `og:image` as its thumbnail and the raw URL gone from the body.
 
 ## Anti-criteria
 
@@ -32,6 +31,13 @@ bun ~/.claude/skills/Broadcast/Tools/Broadcast.ts post \
 - **Link-card fetches reach public addresses only.** The page and its `og:image` both go through `LIFEOS/TOOLS/lib/SafeFetch.ts`: each URL and each redirect hop (at most 5) is resolved and refused when it lands on a loopback, private, link-local or reserved address. A refused page posts a card with no preview metadata, and a refused image posts the card with no thumbnail. Neither stops the post, and stderr names the refusal.
 - **Editing a live post:** `bun src/index.ts edit --urn urn:li:share:<id> --file post.md [--dry-run]` replaces the text in place; the card or media stays, and bold, italic, headers and mention tags render as they do on a new post. Post URNs are in `LIFEOS/MEMORY/STATE/Broadcast-<date>.jsonl`.
 - Auth (60-day token, automated renewal) is in the Auth intent.
+
+### After sending
+
+These hold once the post is live; they are checked on the live post, never on the text before it is sent.
+
+- The post is live on LinkedIn.
+- A post with a URL and no media shows LinkedIn's link-preview card for that URL, with the target page's `og:image` as its thumbnail and the raw URL gone from the body.
 
 ## Gotchas
 

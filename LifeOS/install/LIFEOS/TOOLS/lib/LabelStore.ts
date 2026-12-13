@@ -72,16 +72,38 @@ export type Label = {
   /** The scored calibration run and judge chain this right/wrong observation belongs to. */
   calibration_run?: string;
   calibration_chain?: string;
+  /** On a check label: the engine's probability that the check passes (Glance p(met)) on the case it judged, so tune can sweep a cut from labels (#3097). */
+  probability?: number;
+  /** On a check label from a compiled intent criterion: intentCriterionKey of the bullet it judged (#3094, #3095), so the label stays with that bullet. */
+  criterion?: string;
   note?: string;
   by: string;
 };
 /** `id` is optional and additive: a caller that derives a stable id makes its write idempotent (an existing id is returned, never appended again). */
 export type LabelInput = Omit<Label, "v" | "id" | "ts"> & { ts?: string; id?: string };
 
-export type LabelQuery = { caller: string; question: string } | {
+/** `criterion` narrows either key to labels filed on that one intent criterion; a label with another or no criterion is not counted (#3094, #3095). */
+export type LabelQuery = { caller: string; question: string; criterion?: string } | {
   check_id: string;
   calibration?: { run: string; chain: string };
+  criterion?: string;
 };
+
+/** The shape of an intent criterion key: `<skill>/<intent>#<16 hex of the bullet text>`. */
+export const CRITERION_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[0-9a-f]{16}$/;
+/** The profile note naming the criterion key of one asked Glance check: `criterion:<check id>=<key>`. */
+export const CRITERION_NOTE = "criterion:";
+
+/**
+ * The per-criterion label key of one intent bullet (#3094, #3095): the skill, the intent and a hash of the bullet's text with
+ * case and runs of whitespace folded. It moves with the bullet, never with its position, and a reworded bullet is a new key.
+ */
+export function intentCriterionKey(skill: string, intent: string, bullet: string): string {
+  const text = bullet.replace(/\s+/g, " ").trim().toLowerCase();
+  const key = `${skill}/${intent}#${createHash("sha256").update(text).digest("hex").slice(0, 16)}`;
+  invariant(CRITERION_RE.test(key), `intent criterion key ${key} must name skill/intent#hash`);
+  return key;
+}
 
 export function labelStorePath(): string {
   if (process.env.LIFEOS_LABEL_STORE) return process.env.LIFEOS_LABEL_STORE;
@@ -112,6 +134,8 @@ export function addLabel(input: LabelInput, opts: { path?: string } = {}): Label
       (input.verdict === "right" || input.verdict === "wrong"),
     "a calibration observation binds its run and chain to a right/wrong check verdict");
   }
+  if (input.probability !== undefined) invariant(input.kind === "check" && Number.isFinite(input.probability) && input.probability >= 0 && input.probability <= 1, "probability is set only on a check label, as a number in [0, 1]");
+  if (input.criterion !== undefined) invariant(input.kind === "check" && CRITERION_RE.test(input.criterion), "criterion is set only on a check label, as an intentCriterionKey");
   const engine = input.engine ?? (input.kind === "check" && input.caller && input.question ? stampedEngine(input.receipt_id, input.caller) : undefined);
   const path = opts.path ?? labelStorePath();
   const label: Label = {
@@ -126,6 +150,8 @@ export function addLabel(input: LabelInput, opts: { path?: string } = {}): Label
     ...(input.from_label ? { from_label: input.from_label } : {}),
     ...(engine ? { engine } : {}),
     ...(input.calibration_run ? { calibration_run: input.calibration_run, calibration_chain: input.calibration_chain } : {}),
+    ...(input.probability !== undefined ? { probability: input.probability } : {}),
+    ...(input.criterion ? { criterion: input.criterion } : {}),
     ...(input.note?.trim() ? { note: input.note.trim() } : {}),
     by: input.by,
   };
@@ -261,6 +287,7 @@ export function labelsFor(q: LabelQuery, opts: { path?: string; source?: LabelSo
 }
 
 function matchesQuery(label: Label, q: LabelQuery): boolean {
+  if (q.criterion !== undefined && label.criterion !== q.criterion) return false;
   if (!("check_id" in q)) return label.caller === q.caller && label.question === q.question;
   return label.check_id === q.check_id && (!q.calibration ||
     (label.calibration_run === q.calibration.run && label.calibration_chain === q.calibration.chain));
@@ -352,7 +379,7 @@ export const PROOF_GLANCE_QUESTION = "intent";
 
 export type CheckCall = "pass" | "fail";
 /** One check's own call in one boundary run. Glance-tier calls carry the caller and question earnedStatus is asked with. */
-export type RecordedCheck = { check: string; call: CheckCall; tier: ProofTier | null; caller?: string; question?: string };
+export type RecordedCheck = { check: string; call: CheckCall; tier: ProofTier | null; caller?: string; question?: string; probability?: number; criterion?: string };
 /** One boundary run of one artifact's bytes, as the join reads it. `engine` is the receipt's `evaluators.glance`: the engine its glance-tier calls came from. */
 export type RecordedRun = { receipt_id: string; sha256: string; ran_at: string; run_id: string | null; checks: RecordedCheck[]; engine?: string | null };
 
@@ -371,6 +398,9 @@ export function recordedChecks(receipt: Pick<ProofReceipt, "profile" | "findings
   // Glance checks the run asked (Proof's `glance:<id>` notes): they ran even when no bare id names them, and a pass among them is a Glance call.
   const glanceAsked = new Set(profile.filter((p) => p.startsWith(GLANCE_NOTE)).map((p) => p.slice(GLANCE_NOTE.length)).filter((id) => BARE_CHECK_ID.test(id)));
   const ran = new Set([...profile.filter((p) => BARE_CHECK_ID.test(p)), ...glanceAsked]);
+  // The criterion key each asked intent check was filed under (Proof's `criterion:<id>=<key>` notes, #3094).
+  const criteria = new Map(profile.filter((p) => p.startsWith(CRITERION_NOTE)).map((p) => p.slice(CRITERION_NOTE.length).split("=")).filter((kv) => kv.length === 2 && CRITERION_RE.test(kv[1]!)).map((kv) => [kv[0]!, kv[1]!] as const));
+  const crit = (id: string): { criterion?: string } => (criteria.has(id) ? { criterion: criteria.get(id)! } : {});
   const owner = (id: string): string => (ran.has(id) ? id : [...ran].find((p) => id.startsWith(`${p}:`)) ?? id);
   const byCheck = new Map<string, ProofFinding[]>();
   for (const f of receipt.findings ?? []) {
@@ -382,11 +412,12 @@ export function recordedChecks(receipt: Pick<ProofReceipt, "profile" | "findings
   for (const [check, fs] of byCheck) {
     const decisive = fs.find((f) => f.severity === "fail" || (f.severity === "flag" && f.unsure !== true));
     if (!decisive) continue; // unavailable or unsure only: the check made no call
-    out.push({ check, call: "fail", tier: decisive.tier, ...glanceKey(decisive) });
+    const p = decisive.probability;
+    out.push({ check, call: "fail", tier: decisive.tier, ...glanceKey(decisive), ...(typeof p === "number" && Number.isFinite(p) ? { probability: p } : {}), ...crit(check) });
   }
   for (const check of ran) {
     if (byCheck.has(check)) continue;
-    out.push(glanceAsked.has(check) ? { check, call: "pass", tier: "glance", caller: PROOF_GLANCE_CALLER, question: PROOF_GLANCE_QUESTION } : { check, call: "pass", tier: null });
+    out.push(glanceAsked.has(check) ? { check, call: "pass", tier: "glance", caller: PROOF_GLANCE_CALLER, question: PROOF_GLANCE_QUESTION, ...crit(check) } : { check, call: "pass", tier: null });
   }
   const judge = judgeCall(profile);
   if (judge) out.push(judge);
@@ -460,6 +491,7 @@ export function joinPrincipalVerdict(principal: Label, run: RecordedRun): Array<
       id: joinedLabelId(run.sha256, c.check, principal.verdict as "pass" | "fail"), ts: principal.ts, source: "principal", kind: "check",
       check_id: c.check, ...(c.caller && c.question ? { caller: c.caller, question: c.question, engine: str(run.engine) ? run.engine : "unknown" } : {}),
       receipt_id: run.receipt_id, artifact_sha256: run.sha256, verdict, truth, from_label: principal.id,
+      ...(c.probability !== undefined ? { probability: c.probability } : {}), ...(c.criterion ? { criterion: c.criterion } : {}),
       note: `joined: principal ${principal.verdict} x check said ${c.call} in run ${run.run_id ?? run.ran_at}`,
       by: principal.by,
     });

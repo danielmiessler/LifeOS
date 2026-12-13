@@ -2,7 +2,7 @@
 metadata:
   short-description: "Back up, restore, and sync shell, editor, and terminal dotfiles with a private repository, with secret scanning before pushes."
 name: Dotfiles
-version: 1.0.2.3
+version: 1.0.3.0
 evals:
   manual:
     reason: "GitHub's real visibility answer and a restore onto a live home directory need the real private repository and machine; exercising them as a test could overwrite live state."
@@ -91,7 +91,7 @@ Sets `$timestamp` and a fresh `$backup_dir` that no earlier backup uses (two bac
 ```bash
 timestamp=$(date +%Y%m%d_%H%M%S)
 backup_ok=1
-mkdir -p "$DOTFILES_BACKUPS" && backup_dir=$(mktemp -d "$DOTFILES_BACKUPS/$timestamp.XXXXXX") || { backup_dir=""; backup_ok=0; }
+mkdir -p "$DOTFILES_BACKUPS" && backup_dir=$(mktemp -d "$DOTFILES_BACKUPS/$timestamp.XXXXXX") || { echo "STOP: cannot create a backup folder in $DOTFILES_BACKUPS"; exit 1; }
 [ -n "$backup_dir" ] && mkdir -p "$backup_dir/.config" || backup_ok=0
 if [ -f ~/.zshrc ]; then
     if cp ~/.zshrc "$backup_dir/.zshrc"; then echo "✅ Backed up .zshrc"; else echo "❌ .zshrc backup failed"; backup_ok=0; fi

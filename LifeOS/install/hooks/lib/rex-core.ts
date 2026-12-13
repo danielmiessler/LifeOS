@@ -20,13 +20,19 @@ import { invariant, InvariantViolation } from '../../LIFEOS/TOOLS/Invariant';
 import { stripVoiceTags } from '../../LIFEOS/TOOLS/VoiceTags';
 import { getLifeosDir } from './paths';
 import { getNotificationChannel } from './notification-channel';
+import { harnessFromEnv } from '../../LIFEOS/TOOLS/LiveSessions';
 
 export type RexState = 'idle' | 'working' | 'done' | 'blocked' | 'error' | 'clear';
 export type RexKind = 'permission' | 'question' | 'auth';
 export type RexReport = { state: RexState; kind?: RexKind; msg?: string; id?: string; title?: string; progress?: number };
 
 const STATES: readonly RexState[] = ['idle', 'working', 'done', 'blocked', 'error', 'clear'];
-const APP = 'claude-code';
+/** The program key Rex draws the row's icon from: the harness these hooks run under. The Codex
+ * door runs the same hooks (LIFEOS_HARNESS=codex), so a fixed 'claude-code' put Claude's icon on
+ * Codex rows (ISC-160). Pure. */
+export function rexApp(env: NodeJS.ProcessEnv = process.env): string {
+  return harnessFromEnv(env) === 'codex' ? 'codex' : 'claude-code';
+}
 /** Rex's sidebar row is narrow and Rex MAY shorten; past this the text is noise. */
 export const MSG_MAX = 140;
 const BLOCK_RE = /^block:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -56,7 +62,7 @@ export function rexStatusSequence(report: RexReport): string {
   if (report.id) pairs.push(`id=${report.id}`);
   if (report.state === 'blocked' && report.kind) pairs.push(`kind=${report.kind}`);
   if (report.state !== 'clear') {
-    if (!report.id) pairs.push(`app=${APP}`);
+    if (!report.id) pairs.push(`app=${rexApp()}`);
     if (!report.id && report.progress !== undefined) {
       invariant(Number.isInteger(report.progress) && report.progress >= 0 && report.progress <= 100, `Rex progress out of range: ${report.progress}`);
       pairs.push(`progress=${report.progress}`);

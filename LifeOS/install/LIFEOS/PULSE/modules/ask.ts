@@ -74,7 +74,6 @@ const BASE_VIEW_SOURCES: Record<string, string[]> = {
   "/gear": ["/api/assets"],
   "/growth": ["/api/life/growth"],
   "/hillclimb": ["/api/hillclimb"],
-  "/assay": ["/api/assay"],
   "/state": ["/api/ideal-state/lanes"],
   "/home-security": ["/api/homesecurity"],
   "/hooks": ["/api/wiki/hooks"],

@@ -32,6 +32,7 @@ import { invariant } from "../Invariant.ts";
 import { getClaudeDir, getLifeosDir } from "../Paths.ts";
 import { GATE_ENV_OVERRIDES, PIPELINES, PRODUCER, gateEnvProblem, intentPipeline, recoveryTool, shellWord as shq } from "./RenderProvenance.ts";
 import { openPrivateAppend, writeFileNoFollow } from "./NoFollowWrite.ts";
+import { TYPE_PROFILE_PREFIX, UNCLASSIFIED, loadTypeCatalog, typeSuite, type Catalog } from "../Conveyor/Catalog.ts";
 
 /** The original receipt schema id. Existing receipts carry it; legacy writers may still write it. */
 export const RECEIPT_SCHEMA = "proof-receipt/1";
@@ -807,6 +808,23 @@ function presentVerdict(f: Freshness): PresentVerdict {
 export const VIDEO_EVAL_EVALUATOR = "video-eval";
 /** File extensions that make an artifact a video for this rule (a receipt of kind "video" counts too). */
 export const VIDEO_EXTENSION = /\.(mp4|mov|m4v|webm|mkv|avi)$/i;
+
+/**
+ * True when the file's first bytes are a video container (an ISO media `ftyp` box, Matroska/WebM, or RIFF AVI),
+ * whatever its name, so a renamed video is still held to the video rule. False when unreadable or not a video.
+ */
+export function sniffVideo(path: string | null | undefined): boolean {
+  if (!path) return false;
+  try {
+    const fd = openSync(path, "r");
+    const b = Buffer.alloc(12);
+    try { readSync(fd, b, 0, 12, 0); } finally { closeSync(fd); }
+    // An ISO media file is a video unless its major brand is a still image (HEIF, AVIF) or audio only (M4A, M4B, M4P).
+    if (b.toString("latin1", 4, 8) === "ftyp") return !["heic", "heix", "hevc", "heim", "heis", "mif1", "msf1", "avif", "avis", "M4A ", "M4B ", "M4P "].includes(b.toString("latin1", 8, 12));
+    if (b[0] === 0x1a && b[1] === 0x45 && b[2] === 0xdf && b[3] === 0xa3) return true;
+    return b.toString("latin1", 0, 4) === "RIFF" && b.toString("latin1", 8, 12) === "AVI ";
+  } catch { return false; }
+}
 /**
  * Where the bytes are going. handoff: shown to the principal. upload-private: a private YouTube upload (unmeasured is
  * admitted with a printed line). public: an upload or publish to public or unlisted (unmeasured is refused).
@@ -906,16 +924,75 @@ export function videoOptOutProblem(r: Pick<ProofReceipt, "opt_outs">, paths: (st
 }
 
 /** The command that writes a video's eval receipt: Run.ts eval on the exact file, with the intent it was made for. */
-export function videoEvalCommand(file: string, intent?: string | null): string {
+export function videoEvalCommand(file: string, intent?: string | null, type?: string | null): string {
   const legacyPrefix = "~/.claude/";
   const intentArg = !intent ? "<intent.md>" : intent.startsWith(legacyPrefix) ? recoveryTool(intent.slice(legacyPrefix.length))
     : intent.startsWith("~/") ? "~/" + shq(intent.slice(2)) : shq(intent);
-  return `bun ${recoveryTool("skills/VideoEssay/Tools/Run.ts")} eval --video ${shq(resolve(file))} --intent ${intentArg}`;
+  const typeArg = type === undefined ? "" : ` --type ${type ? shq(type) : "<type id from USER/BUSINESS/YouTubeVideoTypes.md>"}`;
+  return `bun ${recoveryTool("skills/VideoEssay/Tools/Run.ts")} eval --video ${shq(resolve(file))} --intent ${intentArg}${typeArg}`;
+}
+
+// ── Video types (ISA 20261211-video-system-unify F5) ──
+
+/** The catalog type a VideoEval receipt names (its `video-type:<ID>` profile line), or null when it names none. Pure. */
+export function receiptVideoType(r: Pick<ProofReceipt, "profile"> | null): string | null {
+  const lines = (r?.profile ?? []).filter((x) => x.startsWith(TYPE_PROFILE_PREFIX));
+  return lines.length === 1 ? lines[0].slice(TYPE_PROFILE_PREFIX.length) : null;
+}
+
+/**
+ * Why a video receipt fails its type, or null. It must name exactly one type; the type must be a row of the catalog
+ * as it reads now, not retired, and not review-only past a hand-off; and every check the row binds must have run on
+ * these bytes and passed (an unearned judged flag is admitted, as everywhere). The suite is recomputed from the
+ * catalog, never read from the receipt, so a must-have bound after the receipt was written refuses it. Pure.
+ */
+export function videoTypeProblem(r: ProofReceipt, catalog: Catalog, boundary: ReleaseBoundary): string | null {
+  const named = (r.profile ?? []).filter((x) => x.startsWith(TYPE_PROFILE_PREFIX));
+  if (named.length > 1) return `the receipt names ${named.length} video types (${named.join(", ")}); a render is one type`;
+  const id = receiptVideoType(r);
+  if (!id) return `the receipt names no video type, so it is ${UNCLASSIFIED}: no row of the catalog (USER/BUSINESS/YouTubeVideoTypes.md) held it to its must-haves, and an unclassified video is not released`;
+  const row = catalog.rows.find((x) => x.id === id);
+  if (!row) return `the receipt's type ${id} is not in the catalog as it reads now`;
+  if (row.status === "retired") return `${id} is a retired type; nothing is released as it`;
+  if (row.status === "review-only" && boundary !== "handoff") return `${id} is review-only: it is made to be read here and never uploaded`;
+  // A route makes only its own rows' types: an intent a row names as its Route cannot carry another row's type.
+  const intent = receiptIntent(r);
+  const rel = intent ? intentRelPath(intent) : null;
+  const owners = rel ? catalog.rows.filter((x) => x.status !== "retired" && x.routes.includes(rel)) : [];
+  if (owners.length && !owners.includes(row)) return `the receipt says ${id}, but it was measured under ${rel}, which makes ${owners.map((x) => x.id).join(", ")}`;
+  const missing = typeSuite(row).filter((check) => {
+    const s = profileStatuses(r.profile ?? [], check);
+    return !(s.length === 1 && (s[0].status === "pass" || s[0].status === "flag"));
+  });
+  if (missing.length) return `${id} requires ${missing.join(", ")}, which this receipt did not run and pass (${missing.map((c) => `${c}: ${profileStatuses(r.profile ?? [], c).map((s) => s.status).join("/") || "not run"}`).join("; ")})`;
+  return null;
 }
 
 /** The command that writes the Proof receipt a release gate reads for a file that is not a video. */
-export function proofCommandFor(file: string, boundary: ReleaseBoundary): string {
-  return `bun ${recoveryTool("skills/Assay/Tools/Proof.ts")} run --artifact ${shq(resolve(file))} --destination ${boundary === "handoff" ? "handoff" : "publish"}`;
+export function proofCommandFor(file: string, boundary: ReleaseBoundary, intent?: string | null): string {
+  const intentArg = intent ? ` --intent ${shq(resolve(intent))}` : "";
+  return `bun ${recoveryTool("skills/Assay/Tools/Proof.ts")} run --artifact ${shq(resolve(file))}${intentArg} --destination ${boundary === "handoff" ? "handoff" : "publish"}`;
+}
+
+/**
+ * Why a receipt is not bound to `required`, or null: it must name that intent file as its ideal state, at the revision
+ * the file has now. Used for a release that requires a skill's intent (assay ISA ISC-1477, F-bound). Reads the intent file.
+ */
+export function requiredIntentProblem(r: ProofReceipt | null, required: string): string | null {
+  const want = resolve(required);
+  const got = receiptIntent(r);
+  if (!got) return `the receipt names no intent; this release requires one measured against ${intentRelPath(want) ?? want}`;
+  if (resolve(got) !== want) return `the receipt was measured against ${intentRelPath(got) ?? got}, not ${intentRelPath(want) ?? want}, which this release requires`;
+  if (!existsSync(want)) return `the intent this release requires is gone: ${want}`;
+  const now = createHash("sha256").update(readFileSync(want)).digest("hex");
+  if (r && isAssayReceipt(r) && r.ideal_state.kind === "isa" && r.ideal_state.revision !== now) return `the intent ${intentRelPath(want) ?? want} changed since the receipt was written (revision ${r.ideal_state.revision.slice(0, 12)}… ≠ now ${now.slice(0, 12)}…)`;
+  // The path alone can be recorded by --isa; only a run that compiled the intent's own checks counts (Sol audit 2026-12-10).
+  const source = r && isAssayReceipt(r) ? (r.ideal_state as { source?: unknown }).source : undefined;
+  const profile = r?.profile ?? [];
+  if (source !== "intent" || !profile.some((p) => p.startsWith("intent:")) || profile.some((p) => p.startsWith("intent-fallback:"))) {
+    return `the receipt names ${intentRelPath(want) ?? want} but its checks were not compiled from that intent (run Proof with --intent)`;
+  }
+  return null;
 }
 
 /** The command that re-renders a video of `intent`'s pipeline (RenderProvenance.PRODUCER), or every pipeline's when the intent names none. */
@@ -998,13 +1075,13 @@ export interface ReleaseAdmission {
  * public boundary. Admitted with a line: open unearned flags, an unmeasured receipt below public, switch-offs.
  * Gates call releaseAdmission, which hands in VideoEval's intent parser; this rule never re-measures bytes (VideoRecheck does).
  */
-export function admitReceipt(v: PresentVerdict, o: { name: string; artifact: string | null; boundary: ReleaseBoundary; video?: boolean; intentDisables?: IntentDisablesParser }): ReleaseAdmission {
+export function admitReceipt(v: PresentVerdict, o: { name: string; artifact: string | null; boundary: ReleaseBoundary; video?: boolean; intentDisables?: IntentDisablesParser; requiredIntent?: string | null; videoTypes?: Catalog | null }): ReleaseAdmission {
   const r = v.receipt;
-  const video = o.video ?? (VIDEO_EXTENSION.test(o.artifact ?? o.name) || r?.kind === "video");
+  const video = o.video ?? (VIDEO_EXTENSION.test(o.artifact ?? o.name) || r?.kind === "video" || sniffVideo(o.artifact));
   const file = o.artifact ?? o.name;
   const intent = receiptIntent(r);
-  const fix = video ? videoEvalCommand(file, intent) : null;
-  const proof = proofCommandFor(file, o.boundary);
+  const fix = video ? videoEvalCommand(file, intent, o.videoTypes ? receiptVideoType(r) : undefined) : null;
+  const proof = proofCommandFor(file, o.boundary, o.requiredIntent);
   // The routes every refusal below names: measure these exact bytes again, or fix what failed and make new bytes.
   const remeasure = video ? `evaluate these exact bytes: ${fix}` : `check these exact bytes: ${proof}`;
   const remake = video
@@ -1024,12 +1101,21 @@ export function admitReceipt(v: PresentVerdict, o: { name: string; artifact: str
         ? [`evaluate these exact bytes with their judges on: ${fix}`]
         : [`evaluate under an intent of this video's own pipeline whose ## Evals switch off only what ProofReceipt VIDEO_SWITCH_OFF_ALLOWLIST allows it: ${videoEvalCommand(file, null)}`]);
     }
+    // The type rule, on every install that keeps a catalog: the gate recomputes the type's suite from it.
+    if (o.videoTypes) {
+      const typeBad = videoTypeProblem(r, o.videoTypes, o.boundary);
+      if (typeBad) return no(typeBad, [`evaluate these exact bytes as the type they are, which runs that type's checks: ${videoEvalCommand(file, intent, receiptVideoType(r))}`]);
+    }
   } else if (evaluators !== null && !evaluators.includes("proof") && !evaluators.includes(VIDEO_EVAL_EVALUATOR)) {
     return no("the receipt came from the critique alone; no code-tier check ran on these bytes", [`check these exact bytes with the code tier: ${proof}`]);
+  } else if (o.requiredIntent) {
+    const bind = requiredIntentProblem(r, o.requiredIntent);
+    if (bind) return no(bind, [`check these exact bytes against that intent: ${proof}`]);
   }
   if (v.unmeasured && o.boundary === "public") {
     return no("the receipt is unmeasured: no ideal-state check passed, and nothing unmeasured goes public or unlisted", video
       ? [remeasure]
+      : o.requiredIntent ? [`check these exact bytes against that intent: ${proof}`]
       : [`check these exact bytes against what was asked: bun ${recoveryTool("skills/Assay/Tools/Proof.ts")} run --artifact ${shq(resolve(file))} --ask <the ask, as a file> --destination publish`]);
   }
   const off = (r?.opt_outs ?? []).filter((x) => x?.kind === "intent-switch-off").map((x) => x.selector);
@@ -1258,13 +1344,13 @@ function versionCommand(ids: readonly string[]): string {
  * admitReceipt decides. Every refusal carries `clear`, the routes that clear it. `checkVersions` stands in for
  * VideoEval's current check versions (tests).
  */
-export async function releaseAdmission(o: { artifact: string | null; sha256: string; boundary: ReleaseBoundary; name?: string; video?: boolean; dir?: string; budgetMs?: number; checkVersions?: CheckVersions | null }): Promise<ReleaseAdmission> {
+export async function releaseAdmission(o: { artifact: string | null; sha256: string; boundary: ReleaseBoundary; name?: string; video?: boolean; dir?: string; budgetMs?: number; checkVersions?: CheckVersions | null; requiredIntent?: string | null }): Promise<ReleaseAdmission> {
   const artifact = o.artifact ? resolve(o.artifact) : null;
   const name = o.name ?? (artifact ? basename(artifact) : o.sha256.slice(0, 12));
-  const video = o.video ?? (VIDEO_EXTENSION.test(artifact ?? name));
+  const video = o.video ?? (VIDEO_EXTENSION.test(artifact ?? name) || sniffVideo(artifact));
   const file = artifact ?? name;
   const refuse = (reason: string, receipt: ProofReceipt | null = null, clear?: string[]): ReleaseAdmission => {
-    const a = admitReceipt({ ok: false, reason, receipt, flags: [] }, { name, artifact, boundary: o.boundary, video });
+    const a = admitReceipt({ ok: false, reason, receipt, flags: [] }, { name, artifact, boundary: o.boundary, video, requiredIntent: o.requiredIntent });
     return clear ? { ...a, clear } : a;
   };
   const sameAgain = "then run the same command again";
@@ -1307,7 +1393,7 @@ export async function releaseAdmission(o: { artifact: string | null; sha256: str
       const judgedOpen = top.open.filter((x) => x.judged).map((x) => x.check);
       const freshEval = `${evalNow} --fresh${judgedOpen.length ? ` (run it twice: ${judgedOpen.join(", ")} ${judgedOpen.length > 1 ? "are judged checks" : "is a judged check"}, and a judged failure clears only on ${JUDGED_PASSES_TO_CLEAR} fresh passes under the current version)` : ""}`;
       const clear: string[] = [];
-      if (!video) clear.push(`fix what ${checks} caught in ${file}, then check the new bytes: ${proofCommandFor(file, o.boundary)}`);
+      if (!video) clear.push(`fix what ${checks} caught in ${file}, then check the new bytes: ${proofCommandFor(file, o.boundary, o.requiredIntent)}`);
       else {
         clear.push(`fix what ${checks} caught and re-render with ${rerenderCommand(intent)}; the new bytes are measured fresh: ${evalNow}`);
         if (top.open.every((x) => x.standing === "same-version")) {
@@ -1320,9 +1406,10 @@ export async function releaseAdmission(o: { artifact: string | null; sha256: str
     }
     const cleared = failing.flatMap((x) => [...new Set(x.receipt.findings.filter((y) => y.severity === "fail").map((y) => findingCheckId(y.check)))]);
     // A receipt whose failures were cleared is never the one admitted: the newer-version pass is.
-    const wanted = (r: ProofReceipt) => !recordsFailure(r) && (!video || isVideoEvalReceipt(r));
+    const wanted = (r: ProofReceipt) => !recordsFailure(r) && (!video || isVideoEvalReceipt(r)) && (!o.requiredIntent || requiredIntentProblem(r, o.requiredIntent) === null);
     const own = artifact ? await mayPresentSha(artifact, o.sha256) : null;
-    let v: PresentVerdict | null = own && own.receipt && own.receipt.sha256 === o.sha256 && wanted(own.receipt) ? own : null;
+    // Under requiredIntent an own receipt that does not admit never masks a bound one that does (Sol audit 2026-12-10).
+    let v: PresentVerdict | null = own && own.receipt && own.receipt.sha256 === o.sha256 && wanted(own.receipt) && (!o.requiredIntent || own.ok) ? own : null;
     if (!v) {
       const pick = scan.receipts.filter((x) => wanted(x.receipt)).sort((a, b) => b.receipt.ran_at.localeCompare(a.receipt.ran_at))[0];
       if (pick) v = presentVerdict({ fresh: true, receipt: pick.receipt, reason: "sha256 match (by content)" });
@@ -1331,7 +1418,9 @@ export async function releaseAdmission(o: { artifact: string | null; sha256: str
     // VideoEval's intent parser, only when the receipt has an intent binding to check (it is a heavy module).
     const needsParser = video && v.ok && v.receipt !== null && (receiptIntent(v.receipt) !== null || (v.receipt.opt_outs ?? []).some((x) => x?.kind === "intent-switch-off"));
     const intentDisables = needsParser ? await loadIntentDisablesParser() : undefined;
-    const a = admitReceipt(v, { name, artifact, boundary: o.boundary, video, intentDisables });
+    // The video type catalog, read fresh at every gate (a malformed one throws, and the gate refuses below).
+    const videoTypes = video ? loadTypeCatalog() : null;
+    const a = admitReceipt(v, { name, artifact, boundary: o.boundary, video, intentDisables, requiredIntent: o.requiredIntent, videoTypes });
     if (!a.ok || cleared.length === 0) return a;
     // Admitted past an earlier failure: say which, so the hand-off names it.
     const note = `${name}: an earlier failure of ${[...new Set(cleared)].join(", ")} on these bytes was cleared by a pass under a changed version of the check, the version that runs now (${JUDGED_PASSES_TO_CLEAR} fresh passes for a judged check)`;

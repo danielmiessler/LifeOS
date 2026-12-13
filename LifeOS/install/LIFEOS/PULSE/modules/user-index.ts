@@ -31,6 +31,7 @@ import { readFileSync, writeFileSync, statSync, readdirSync, mkdirSync, existsSy
 import { join, relative, basename, dirname } from "path"
 import { homedir } from "node:os";
 import { dayKey } from "../../TOOLS/lib/Timezone"
+import { lifeosDirFor } from "../../TOOLS/Paths"
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
 for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -40,7 +41,7 @@ for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 
 
 const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
-const LIFEOS_DIR = process.env.LIFEOS_DIR || join(HOME, ".claude", "LIFEOS")
+const LIFEOS_DIR = lifeosDirFor(process.env, HOME)
 const USER_DIR = join(LIFEOS_DIR, "USER")
 const STATE_DIR = join(LIFEOS_DIR, "PULSE", "state")
 const INDEX_PATH = join(STATE_DIR, "user-index.json")
@@ -457,7 +458,8 @@ function buildIndex(): UserIndex {
     domain: [] as UserIndexEntry[],
     unknown: [] as UserIndexEntry[],
   }
-  for (const f of files) by_category[f.category].push(f)
+  // A user's own category value (`category: travel`, LifeOsSchema.md § 4) gets its own section (public PR #3294).
+  for (const f of files) (by_category[f.category] ??= []).push(f)
 
   // Domains — group by top-level directory
   const domainMap = new Map<string, UserIndexEntry[]>()

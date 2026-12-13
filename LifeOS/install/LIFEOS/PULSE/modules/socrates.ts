@@ -16,6 +16,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { getClaudeDir } from "../../TOOLS/Paths";
 
 const MODULE_NAME = "socrates";
 /** Resolved at use, so a test or an install that moves its state directory points the module elsewhere by environment. */
@@ -43,7 +44,7 @@ interface Payload extends Snapshot {
   domains: Array<{ domain: string; pass: number; fail: number; unknown: number; unanswerable: number }>;
 }
 
-const SCHEDULER_STATE = join(homedir(), ".claude/LIFEOS/MEMORY/STATE/scheduler-watch.json");
+const SCHEDULER_STATE = join(getClaudeDir(), "LIFEOS/MEMORY/STATE/scheduler-watch.json");
 
 /** The one cause this machine can name: launchd in on-demand-only mode (SchedulerWatch episode open). */
 function staleReason(): string | null {

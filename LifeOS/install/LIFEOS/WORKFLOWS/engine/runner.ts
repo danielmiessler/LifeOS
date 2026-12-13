@@ -59,6 +59,7 @@ import { isStorable, pruneStoreIfDue, readDefinitionSnapshot, saveDefinitionSnap
 import { artifactRefFields, isTriggerRef, readPromptFile, refsUnder, TRIGGER_INPUT_KEY } from "./format-rules.ts";
 import { checkBudget, recordRefusal } from "./budget.ts";
 import { failureReason } from "./failure-reason.ts";
+import { redact } from "../../TOOLS/lib/Boundary.ts";
 import { isStanding, standingFor, standingGap, standingNote } from "./standing.ts";
 import { evaluateRun, sampled, type EvalLine } from "./evaluate.ts";
 import { AwaitingHuman, claimResume, clearWaiting, listWaiting, parkRun, readAnswer, readWaiting, type CompletedStep } from "./human.ts";
@@ -75,6 +76,9 @@ import { DEADLINE_SLACK_MS, DEFAULT_COMMAND_TIMEOUT_MS, DEFAULT_HUMAN_WAIT_MS, r
 /** Larger outputs belong in a file the step names, not on stdout. */
 export const MAX_STDOUT_BYTES = 16 * 1024 * 1024;
 const STDERR_TAIL_BYTES = 4096;
+/** How much of a failed command's stdout is kept to say why it failed (ISC-359): a JSON result line fits whole. */
+const STDOUT_TAIL_BYTES = 16 * 1024;
+const stdoutTail = (bytes: Uint8Array): string => new TextDecoder().decode(bytes.byteLength > STDOUT_TAIL_BYTES ? bytes.subarray(bytes.byteLength - STDOUT_TAIL_BYTES) : bytes);
 const LEDGER_ERROR_CHARS = 300;
 
 /* ── Action contracts (manifests only; no implementation is imported) ───── */
@@ -246,7 +250,8 @@ export interface CommandOutcome {
 }
 
 export class CommandError extends Error {
-  constructor(message: string, readonly stderr: string) {
+  /** `stdout`: the tail of what the failed command printed on stdout (ISC-359); most tools name their failure there, as JSON. */
+  constructor(message: string, readonly stderr: string, readonly stdout: string = "") {
     super(message);
     this.name = "CommandError";
   }
@@ -320,6 +325,13 @@ function trackGroup(pgid: number): void {
         }
       }
     });
+    // ISC-364: a signal's default action ends the process without the "exit" event, so a runner stopped from outside
+    // (a caller's timeout, a logout, a service restart) left its step's process group running: the Pulse leak probe
+    // and its headless Chrome outlived 26 stopped runs on 2026-12-09 and 10. Exiting through process.exit runs the
+    // handler above first; the codes are the shell's (128 + the signal's number).
+    for (const [signal, code] of [["SIGTERM", 143], ["SIGINT", 130], ["SIGHUP", 129]] as const) {
+      process.on(signal, () => process.exit(code));
+    }
   }
   liveGroups.add(pgid);
 }
@@ -373,11 +385,11 @@ export async function runCommand(
       readTail(proc.stderr as ReadableStream<Uint8Array>, STDERR_TAIL_BYTES),
       exited,
     ]);
-    if (opts.signal?.aborted) throw new CommandError("Cancelled: the step timed out and the process was killed.", stderr);
+    if (opts.signal?.aborted) throw new CommandError("Cancelled: the step timed out and the process was killed.", stderr, stdoutTail(out.bytes));
     if (out.overflow) {
       throw new CommandError(`Printed more than ${MAX_STDOUT_BYTES} bytes on stdout; write large payloads to a file and return its path.`, stderr);
     }
-    if (code !== 0) throw new CommandError(`Exited with code ${code}.`, stderr);
+    if (code !== 0) throw new CommandError(`Exited with code ${code}.`, stderr, stdoutTail(out.bytes));
     const raw = new TextDecoder().decode(out.bytes).trim();
     // ISC-616: a step that declares no output may print nothing; its output is null. A declared output still needs JSON.
     if (!raw) {
@@ -387,7 +399,7 @@ export async function runCommand(
     try {
       return { value: JSON.parse(raw), stderr };
     } catch {
-      throw new CommandError(`Stdout is not one JSON value (${out.bytes.byteLength} bytes).`, stderr);
+      throw new CommandError(`Stdout is not one JSON value (${out.bytes.byteLength} bytes).`, stderr, stdoutTail(out.bytes));
     }
   } finally {
     kill();
@@ -500,6 +512,8 @@ export interface StepReport {
   timed_out?: boolean;
   /** Tail of a failed command's stderr, shown to the caller and never written to the ledger. */
   stderr?: string;
+  /** Tail of a failed command's stdout (ISC-359), shown to the caller and never written whole to the ledger. */
+  stdout?: string;
 }
 
 export interface RunReport {
@@ -708,6 +722,8 @@ async function executeRun(ctx: RunContext): Promise<RunReport> {
   const { def, runId, ledger, clock, opts } = ctx;
   const actions = ctx.actions ?? await resolveActions(def, opts.actionDirs);
   const stderrOf = new Map<string, string>();
+  /** The stdout tail of each failed command step (ISC-359): where the reason comes from when stderr is empty. */
+  const stdoutOf = new Map<string, string>();
   const costs = new Map<string, StepCost>(Object.entries(ctx.replay).flatMap(([id, c]) => (c.cost ? [[id, c.cost] as [string, StepCost]] : [])));
   const glanceOf = new Map<string, unknown>();
   const parked = new Map<string, string>();
@@ -816,7 +832,10 @@ async function executeRun(ctx: RunContext): Promise<RunReport> {
           try {
             return (await runCommand(argv, i, { cwd, signal, env, emptyIsNull: step.output === undefined })).value;
           } catch (error) {
-            if (error instanceof CommandError && error.stderr) stderrOf.set(step.id, error.stderr);
+            // ISC-1498: a failed command's tails go through the one redactor as they are caught, so the run report, the
+            // stored step values and the failure reason never hold a secret the command printed.
+            if (error instanceof CommandError && error.stderr) stderrOf.set(step.id, redact(error.stderr));
+            if (error instanceof CommandError && error.stdout) stdoutOf.set(step.id, redact(error.stdout));
             throw error;
           }
         });
@@ -958,6 +977,8 @@ async function executeRun(ctx: RunContext): Promise<RunReport> {
     if (spent) Object.assign(ledgerSteps[id], ledgerCost(spent));
     const stderr = stderrOf.get(id);
     if (stderr && s.status === "failed") steps[id].stderr = stderr;
+    const stdout = stdoutOf.get(id);
+    if (stdout && s.status === "failed") steps[id].stdout = stdout;
     const cost = costs.get(id);
     if (cost) steps[id].cost = cost;
     if (glanceOf.has(id)) steps[id].glance = glanceOf.get(id);
@@ -971,13 +992,14 @@ async function executeRun(ctx: RunContext): Promise<RunReport> {
   let reason: string | undefined;
   if (runStatus === "failed" || runStatus === "timed_out") {
     const failedIds = Object.keys(def.steps).filter(id => result.steps[id]?.status === "failed");
-    const cause = failedIds.find(id => stderrOf.has(id)) ?? failedIds[0];
+    const cause = failedIds.find(id => stderrOf.has(id)) ?? failedIds.find(id => stdoutOf.has(id)) ?? failedIds[0];
     const quotable = isStorable(def.data_class);
     reason = failureReason({
       error: (cause ? result.steps[cause]?.error : undefined) ?? result.error,
       stderr: cause && quotable ? stderrOf.get(cause) : undefined,
+      stdout: cause && quotable ? stdoutOf.get(cause) : undefined,
       timedOut: runStatus === "timed_out" || (cause !== undefined && ledgerSteps[cause]?.timed_out === true),
-      classOnly: !quotable ? (cause ? stderrOf.get(cause) ?? "" : "") : undefined,
+      classOnly: !quotable ? (cause ? `${stderrOf.get(cause) ?? ""}\n${stdoutOf.get(cause) ?? ""}` : "") : undefined,
     });
   }
   const record: LedgerRecord & { parent_run_id?: string; run_status?: RunOutcome } = {
@@ -1009,8 +1031,10 @@ async function executeRun(ctx: RunContext): Promise<RunReport> {
     const s = result.steps[id];
     if (!s || !timing.has(id) || ctx.replay[id]) continue;
     // ISC-282: an unattended run has no caller to read a failed command's stderr, so its tail is kept with the step's values.
-    const unattendedStderr = s.status === "failed" && ctx.trigger.type !== "manual" ? stderrOf.get(id) : undefined;
-    storeStepValues(store, runId, id, def.data_class, { input: inputs.get(id), output: s.output, ...(unattendedStderr ? { stderr: unattendedStderr } : {}) });
+    const unattended = s.status === "failed" && ctx.trigger.type !== "manual";
+    const unattendedStderr = unattended ? stderrOf.get(id) : undefined;
+    const unattendedStdout = unattended ? stdoutOf.get(id) : undefined;
+    storeStepValues(store, runId, id, def.data_class, { input: inputs.get(id), output: s.output, ...(unattendedStderr ? { stderr: unattendedStderr } : {}), ...(unattendedStdout ? { stdout: unattendedStdout } : {}) });
   }
   try {
     pruneStoreIfDue(store, clock().getTime());

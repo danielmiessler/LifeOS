@@ -293,6 +293,8 @@ const KIND_LABEL: Record<Kind, string> = {
   praise: "praise", question: "question", incident: "incident",
 };
 const MAX_SUMMARY = 6000;
+/** A LifeOS version as the install records it: two to four dotted numbers, an optional leading v. */
+const VERSION_SHAPE = /^v?\d{1,6}(?:\.\d{1,6}){1,3}$/;
 const MAX_TITLE = 80;
 
 export function sha256(text: string): string {
@@ -334,7 +336,11 @@ export function buildDraft(e: Erratum, opts: { summary?: string; env?: ScrubEnv;
   const details: string[] = [`- Kind: ${label}`];
   const component = e.context?.component ? keep(String(e.context.component)).replace(/\s+/g, " ") : "";
   if (component) details.push(`- Component: ${component}`);
-  const version = e.context?.version ? keep(String(e.context.version)).replace(/\s+/g, " ") : "";
+  // The version is the install's own string, not the person's words. A four-part version (major.minor.patch.build) has the shape of
+  // an IPv4 address, so the scrubber's ip rule turned it into <ip> (public issue #3309, @gjaworski86). A value that is
+  // only dotted numbers carries no personal data and passes as it is; anything else is scrubbed like the rest.
+  const rawVersion = e.context?.version ? String(e.context.version).trim() : "";
+  const version = VERSION_SHAPE.test(rawVersion) ? rawVersion : rawVersion ? keep(rawVersion).replace(/\s+/g, " ") : "";
   if (version) details.push(`- LifeOS version: ${version}`);
 
   const parts = [`## What happened\n\n${complaint || "(no text)"}`];

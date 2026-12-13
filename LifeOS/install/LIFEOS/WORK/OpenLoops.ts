@@ -262,10 +262,18 @@ async function workflowLoops(now: number): Promise<Loop[]> {
   return [...by].filter(([, n]) => n >= 3).map(([name, n]) => ({ id: `workflow:${name}`, kind: "workflow" as const, title: `${name} failed ${n} times in a day`, who: "a workflow that keeps failing", since: day(now), age_days: 0, move: "Read the last failed run, fix the cause, or pause it with a reason.", ref: `workflow runs ${name} --status failed` }));
 }
 
+/**
+ * The full sources in `Upgrades.ts budget` output. Only a row marked FULL counts: a budget-0 source prints PAUSED, a
+ * deliberate stop rather than a queue to empty, so it is never a loop (health triage F4). Pure.
+ */
+export function fullQueues(budgetOut: string): { source: string; open: number; budget: number }[] {
+  return budgetOut.split("\n").map((l) => l.match(/^(\S+)\s+(\d+) open\s+budget (\d+)\s+FULL\s*$/)).filter((m): m is RegExpMatchArray => !!m)
+    .map((m) => ({ source: m[1]!, open: Number(m[2]), budget: Number(m[3]) }));
+}
+
 async function queueLoops(now: number): Promise<Loop[]> {
   const out = await run(["bun", join(TOOLS, "Upgrades.ts"), "budget"]);
-  const full = out.split("\n").map((l) => l.match(/^(\S+)\s+(\d+) open\s+budget (\d+)\s+FULL/)).filter((m): m is RegExpMatchArray => !!m);
-  return full.map((m) => ({ id: `queue:upgrades:${m[1]}`, kind: "queue" as const, title: `Upgrades from ${m[1]}: ${m[2]} open against a budget of ${m[3]}`, who: "a full queue, so new findings cannot be filed", since: day(now), age_days: 0, move: "Decide or expire its open records.", ref: "Upgrades.ts stale" }));
+  return fullQueues(out).map((q) => ({ id: `queue:upgrades:${q.source}`, kind: "queue" as const, title: `Upgrades from ${q.source}: ${q.open} open against a budget of ${q.budget}`, who: "a full queue, so new findings cannot be filed", since: day(now), age_days: 0, move: "Decide or expire its open records.", ref: "Upgrades.ts stale" }));
 }
 
 export async function collect(now = Date.now()): Promise<Loop[]> {

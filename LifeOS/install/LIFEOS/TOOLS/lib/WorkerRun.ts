@@ -6,13 +6,26 @@
  * Stream `worker-run`, owned by this file. Observability never breaks the run it observes: every failure is
  * returned as a string, never thrown, except an InvariantViolation.
  *
- * @version 1.0.0.0
+ * @version 1.0.0.1
  */
 import { hostname } from "node:os";
 import { readFileSync } from "node:fs";
 import { invariant, InvariantViolation } from "../Invariant";
 
 export type Tokens = { input: number; cached_input: number; output: number; reasoning_output?: number };
+
+/** Why a run left the plan or was not served by it: the closed list a worker-run row may carry (Router R449). */
+export const REASON_CODES = ["signed-out", "tool-denied", "plan-limit", "model-not-on-plan", "file-too-large", "sandbox", "timeout", "schema-mismatch", "no-answer", "not-installed", "switched-off", "setup-failed", "agy-error", "key-only", "other"] as const;
+export type ReasonCode = (typeof REASON_CODES)[number];
+export type PlanFailure = { code: ReasonCode; reason: string };
+
+export function keyAllowed(code: ReasonCode): boolean {
+  return code === "model-not-on-plan" || code === "file-too-large" || code === "key-only" || code === "switched-off";
+}
+
+export function keyBlockedReason({ code, reason }: PlanFailure): string | null {
+  return keyAllowed(code) ? null : `[${code}] ${reason}; the key is not used for a model the plan serves`;
+}
 
 export type WorkerRun = {
   agent: string;            // Sol, Neon, Astra …
@@ -32,6 +45,8 @@ export type WorkerRun = {
   parent_run?: string | null;
   /** The Fleet machine the model ran on when it was not this one (Fleet ISA F11); absent means here. */
   host?: string;
+  /** Why a run left the plan for the API key, or why the plan did not serve it (Router R449). */
+  reason?: string;
 };
 
 const count = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.round(v) : 0);
@@ -62,6 +77,19 @@ export function geminiTokens(stats: unknown, model: string): Tokens | null {
   return { input: count(t.prompt), cached_input: count(t.cached), output: count(t.candidates) + count(t.thoughts), reasoning_output: count(t.thoughts) };
 }
 
+/** The usage from one generateContent response. Output includes the thinking share. */
+export function geminiApiTokens(usage: unknown): Tokens | null {
+  if (!usage || typeof usage !== "object") return null;
+  const t = usage as Record<string, unknown>;
+  return { input: count(t.promptTokenCount), cached_input: count(t.cachedContentTokenCount), output: count(t.candidatesTokenCount) + count(t.thoughtsTokenCount), reasoning_output: count(t.thoughtsTokenCount) };
+}
+
+/** Sum the usage reported by two turns or continuation hops. */
+export function addTokens(a: Tokens | null, b: Tokens | null): Tokens | null {
+  if (!a || !b) return a ?? b;
+  return { input: a.input + b.input, cached_input: a.cached_input + b.cached_input, output: a.output + b.output, reasoning_output: (a.reasoning_output ?? 0) + (b.reasoning_output ?? 0) };
+}
+
 /** The short machine name this run executed on ("desktop", "studio"). Pure over the OS. */
 export const machine = (): string => hostname().split(".")[0]!.toLowerCase();
 
@@ -70,6 +98,7 @@ export function workerRunRow(run: WorkerRun, env: Record<string, string | undefi
   invariant(typeof run.agent === "string" && run.agent.length > 0 && run.agent.length <= 64, "a worker run names its agent");
   invariant(typeof run.slug === "string" && run.slug.length > 0 && run.slug.length <= 200, "a worker run names its slug");
   invariant(Number.isFinite(run.duration_ms) && run.duration_ms >= 0, "duration is a non-negative number");
+  invariant(run.reason === undefined || (REASON_CODES as readonly string[]).includes(run.reason), "a worker run's reason is one of REASON_CODES, never free text");
   const session = env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_SESSION_ID || undefined;
   return {
     writer: `tool:${run.runner === "codex" || run.runner === "claude" ? "CodexProgress" : "GeminiProgress"}`,

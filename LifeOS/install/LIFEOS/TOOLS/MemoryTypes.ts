@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.3.28
+ * @version 1.0.3.29
  * MemoryTypes — frozen type registry for LifeOS's unified memory subsystem.
  *
  * LifeOS autonomic memory subsystem, F12.
@@ -374,8 +374,35 @@ const SLUG_RE = /[^a-z0-9]+/g;
 // Exported for LIFEOS/TOOLS/MemoryTypes.test.ts — the Unicode cases used to run
 // against a copy of this body, so reverting the NFKD fix here left them green.
 export function slugify(s: string): string {
-  // Strip diacritics first so "ação" → "acao", not "a-o" (public issue #2131, @drpaulobernardy).
+  // "ß" has no NFKD decomposition, so it used to fall to SLUG_RE and "Straße" became "stra-e";
+  // it folds to "ss" before anything else ("GROẞ" lowercases to "groß" first) (public issue #3038, @Darkloxer).
+  return slugOf(s.trim().toLowerCase().normalize("NFC").replace(/ß/g, "ss"));
+}
+
+/** The slugs a title got before ß folded to ss: the hash-suffixed one and the plain ASCII fold before that. */
+export function legacySlugs(s: string): string[] {
   const name = s.trim().toLowerCase().normalize("NFC");
+  if (!name.includes("ß")) return [];
+  const plain = name.normalize("NFKD").replace(/\p{M}/gu, "").replace(SLUG_RE, "-").replace(/^-+|-+$/g, "").slice(0, 64) || "untitled";
+  return [...new Set([slugOf(name), plain])].filter((old) => old !== slugify(s));
+}
+
+/**
+ * The note file for a title in dir. A title whose note already exists under a pre-#3038 slug keeps
+ * writing to that file, so folding ß to ss never splits one note across two files.
+ */
+export function notePath(dir: string, title: string): string {
+  const current = pathJoin(dir, `${slugify(title)}.md`);
+  if (existsSync(current)) return current;
+  for (const old of legacySlugs(title)) {
+    const legacy = pathJoin(dir, `${old}.md`);
+    if (existsSync(legacy)) return legacy;
+  }
+  return current;
+}
+
+function slugOf(name: string): string {
+  // Strip diacritics first so "ação" → "acao", not "a-o" (public issue #2131, @drpaulobernardy).
   const folded = name.normalize("NFKD").replace(/\p{M}/gu, "");
   const slug = folded.replace(SLUG_RE, "-").replace(/^-+|-+$/g, "");
   if (!/(?=[^\x00-\x7f])[\p{L}\p{N}]/u.test(folded)) return slug.slice(0, 64) || "untitled";
@@ -414,7 +441,7 @@ const _REGISTRY: Record<MemoryTypeName, TypeRegistryEntry> = {
     storage_path_resolver: (item) => {
       if (item.type !== "idea") throw new Error(`Type mismatch: expected 'idea', got '${(item as any).type}'`);
       if (!item.title) throw new Error("Idea item missing required 'title' field");
-      return pathJoin(KNOWLEDGE_DIR, "Ideas", `${slugify(item.title)}.md`);
+      return notePath(pathJoin(KNOWLEDGE_DIR, "Ideas"), item.title);
     },
     load_timing: "on-relevance",
     tier: "B",
@@ -427,7 +454,7 @@ const _REGISTRY: Record<MemoryTypeName, TypeRegistryEntry> = {
       if (!item.entity_type) throw new Error("Knowledge item missing required 'entity_type' field");
       if (!item.name) throw new Error("Knowledge item missing required 'name' field");
       const sub = entityTypeToSubdir(item.entity_type);
-      return pathJoin(KNOWLEDGE_DIR, sub, `${slugify(item.name)}.md`);
+      return notePath(pathJoin(KNOWLEDGE_DIR, sub), item.name);
     },
     load_timing: "on-relevance",
     tier: "B",

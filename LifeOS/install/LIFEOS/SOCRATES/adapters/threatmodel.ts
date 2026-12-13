@@ -22,9 +22,10 @@ import { join } from "node:path";
 import type { Adapter } from "./types";
 import type { AnswerInput } from "../Store";
 import type { Question } from "../Registry";
+import { getClaudeDir } from "../../TOOLS/Paths";
 
 const VERSION = "threatmodel/1.0.0";
-const CLAUDE = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+const CLAUDE = getClaudeDir();
 const dataDir = () => process.env.THREATMODEL_DATA_DIR ?? join(CLAUDE, "LIFEOS/USER/SECURITY/THREATMODEL");
 const snapshotPath = () => process.env.SOCRATES_ATLAS_SNAPSHOT ?? join(homedir(), ".local/state/lifeos/atlas/snapshot.json");
 

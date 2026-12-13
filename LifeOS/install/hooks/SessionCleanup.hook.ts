@@ -6,7 +6,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 }
 
 /**
- * @version 1.0.8.6
+ * @version 1.0.8.7
  * SessionCleanup.hook.ts - Mark Work Complete and Clear State (SessionEnd step)
  *
  * PURPOSE:
@@ -30,7 +30,9 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  * - Closes the work.json rows owned by this session UUID (phase=complete; the row of
  *   an ISA that still has open criteria keeps its phase)
  * - Resets: the terminal tab title and color to defaults
- * - Cleans: session-names.json entry, the tab label, the kitty env file, the live-session entry
+ * - Cleans: session-names.json entry, the tab label, the kitty env file
+ * - Ends the live-session entry: removed for /exit, /logout or /clear, otherwise kept restorable
+ *   with endedAt and endReason until it is pruned (public issue #3237)
  *
  * ORDER:
  * - Runs after WorkCompletionLearning's step (learning capture reads the state this clears).
@@ -46,7 +48,7 @@ import { readRegistry, writeRegistry, findArtifactPath, findActiveSessionByUUID,
 import { PHASE_TO_ASCENT } from '../LIFEOS/TOOLS/ascent';
 import { invariant, InvariantViolation } from '../LIFEOS/TOOLS/Invariant';
 import { claimsProgress, parseIsaClaimsText } from '../LIFEOS/TOOLS/lib/IsaClaims';
-import { pruneSessions, unregisterSession } from '../LIFEOS/TOOLS/LiveSessions';
+import { endSession, pruneSessions } from '../LIFEOS/TOOLS/LiveSessions';
 import { getLifeosDir, getClaudeDir } from "./lib/paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
@@ -364,12 +366,13 @@ function clearSessionWork(sessionId?: string): void {
 /**
  * The SessionEnd step: close the session's work (ISA frontmatter, work.json rows,
  * session-names and tab label entries), reset the terminal tab, and drop the
- * per-session kitty env file and live-session entry. SessionEndMaintenance.hook.ts
- * runs it right after WorkCompletionLearning's step. The tab reset, kitty cleanup and
- * unregister are each best effort; anything else unexpected throws to the caller,
- * which isolates the step.
+ * per-session kitty env file. The live-session entry is removed only when `reason` is a
+ * deliberate end (/exit, /logout, /clear); a closed tab or a reboot keeps it restorable
+ * (public issue #3237). SessionEndMaintenance.hook.ts runs it right after
+ * WorkCompletionLearning's step. The tab reset, kitty cleanup and registry end are each
+ * best effort; anything else unexpected throws to the caller, which isolates the step.
  */
-export function run(sessionId: string | undefined): void {
+export function run(sessionId: string | undefined, reason?: string): void {
   // Mark work as complete and clear state (clearSessionWork catches its own errors)
   clearSessionWork(sessionId);
 
@@ -384,7 +387,10 @@ export function run(sessionId: string | undefined): void {
   // Clean up per-session kitty env file (prevents unbounded file accumulation)
   if (sessionId) {
     cleanupKittySession(sessionId);
-    try { unregisterSession(sessionId); } catch { /* registry entry already gone */ }
+    try {
+      const ended = endSession(sessionId, reason);
+      console.error(`[SessionCleanup] live-session entry ${ended} (end reason: ${reason ?? 'none'})`);
+    } catch (err) { console.error(`⚠️ live-sessions end failed: ${err}`); }
     // Running-work watch M5: dead sessions past their restore window leave the registry, so every reader sees the living.
     try { pruneSessions(); } catch (err) { console.error(`⚠️ live-sessions prune failed: ${err}`); }
     console.error(`[SessionCleanup] Cleaned up kitty session: ${sessionId}`);

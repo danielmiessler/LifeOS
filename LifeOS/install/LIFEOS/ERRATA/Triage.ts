@@ -109,6 +109,14 @@ export function markExistingReports(dir: string): { marked: string[]; already: n
   return { marked, already };
 }
 
+/**
+ * How many separate reports a cluster holds: copies of the same text from the same source count once,
+ * so one misread prompt filed several times cannot reach the recurrence bar on its own (#2480). Pure.
+ */
+export function distinctReports(entries: Pick<Erratum, "source" | "complaint">[]): number {
+  return new Set(entries.map((e) => JSON.stringify([e.source, e.complaint.trim().replace(/\s+/g, " ").toLowerCase()]))).size;
+}
+
 function reportPathFor(store: ErrataStore, now: Date): string {
   return join(store.dir, "reports", `triage-${now.toISOString().slice(0, 10)}.md`);
 }
@@ -150,7 +158,7 @@ export function triage(store: ErrataStore, opts: TriageOptions = {}): TriageResu
   for (const [key, entries] of groups) {
     const [system, cls] = key.split("::");
     const anyFurious = entries.some((e) => e.enrichment!.how_upset === 3);
-    const qualifies = entries.length >= 2 || anyFurious;
+    const qualifies = distinctReports(entries) >= 2 || anyFurious;
 
     const tally = { true: 0, false: 0, null: 0 };
     for (const e of entries) {

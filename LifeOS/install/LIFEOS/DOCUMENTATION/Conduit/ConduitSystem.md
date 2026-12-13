@@ -2,7 +2,7 @@
 last_updated: 2026-10-13
 last_updated_by: da
 convention: lifeos-freshness-v1
-version: 1.0.4.10
+version: 1.0.4.11
 ---
 
 # Conduit — LifeOS's Sensory Layer
@@ -51,8 +51,6 @@ version: 1.0.4.10
 
 Only code lives in the code area; every byte Conduit captures lives under `USER/`.
 
-`gear-sync.json` and `gear-sync-state.json` belong to `LIFEOS/PULSE/Conduit/GearSync.ts`, which the weekly `gear-software-sync` workflow runs: it reads the daily records and rewrites only the fenced AUTOMATED usage table in `USER/GEAR.md`, and files one Upgrades proposal when the set of new, uninstalled or 90-day-unused apps changes. It captures nothing.
-
 ## Architecture
 
 ```
@@ -60,7 +58,7 @@ launchd (com.lifeos.conduit, every 120s)
       │  conduit capture
       ▼
 ┌─────────────── adapters (fault-isolated) ───────────────┐
-│ appFocus (osascript front app)                          │
+│ appFocus (lsappinfo front app)                         │
 │ git (new commits across configured repos)               │
 │ claudeSession (reads MEMORY/STATE/work-events.jsonl)    │
 │ github (opt-in: your commits and PRs through gh)        │
@@ -183,7 +181,7 @@ failed read never clobbers a good one. The tab reads the cached file; it never c
 
 > launchd gives jobs a minimal PATH that lacks `claude`, so the installer bakes the installer's PATH
 > into the plist (`EnvironmentVariables`) — otherwise the scheduled job `spawn ENOENT`s and falls back
-> forever. On Linux both installers write a `systemd --user` unit instead (`LIFEOS/TOOLS/lib/SystemdUser.ts`, same installer-PATH bake). The app-focus adapter is macOS-only (`osascript`); elsewhere rollup falls back to time derived from session cadence and labels it as derived.
+> forever. On Linux both installers write a `systemd --user` unit instead (`LIFEOS/TOOLS/lib/SystemdUser.ts`, same installer-PATH bake). The app-focus adapter is macOS-only (`lsappinfo`); elsewhere rollup falls back to time derived from session cadence and labels it as derived.
 
 ## Configuration (`USER/CONDUIT/config.json`)
 

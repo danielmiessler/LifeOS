@@ -460,8 +460,12 @@ export const preferencesRename: Migration = {
 /** The USER-relative path of the principal's config. */
 export const LIFEOS_CONFIG_REL = "CONFIG/LIFEOS_CONFIG.toml";
 
-/** The public default main voice, used when the shipped template cannot be read. Equal to the template's (a test holds them together). */
-export const PUBLIC_DEFAULT_MAIN_VOICE = { voiceId: "21m00Tcm4TlvDq8ikWAM", voiceName: "Rachel" } as const;
+/**
+ * The public default main voice, used when the shipped template cannot be read. Equal to the template's (a test holds them together).
+ * A premade voice, which every ElevenLabs plan can use through the API; the earlier default, the library voice Rachel,
+ * returns 402 on a free key (public issue #3288).
+ */
+export const PUBLIC_DEFAULT_MAIN_VOICE = { voiceId: "EXAVITQu4vr4xnSDxMaL", voiceName: "Sarah" } as const;
 
 /** The `[da.voices.main]` header line, alone on its line with an optional trailing comment. */
 const MAIN_VOICE_HEADER = /^[ \t]*\[[ \t]*da[ \t]*\.[ \t]*voices[ \t]*\.[ \t]*main[ \t]*\][ \t]*(?:#.*)?$/m;

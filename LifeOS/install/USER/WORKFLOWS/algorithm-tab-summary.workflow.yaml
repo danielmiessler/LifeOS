@@ -1,0 +1,50 @@
+# algorithm-tab-summary: the Pulse /algorithm explanations (Pulse ISA F9, ISC-56). It writes
+# MEMORY/STATE/algorithm-tab-summary.json and the /api/algorithm-tab GET only reads it. A pass asks the model only for a file
+# whose content hash moved and for the overview when the chain hash moved, so a quiet half hour costs nothing. The Pulse
+# Regenerate button and the tab's save routes run it with {"force":true}.
+# Public issue #3310: the docs and the tab named this workflow but the release did not ship it, so the tab stayed empty.
+# Ships paused, so no model call runs until you choose it. Switch it on:
+#   bun LIFEOS/WORKFLOWS/workflow.ts resume algorithm-tab-summary && bun LIFEOS/WORKFLOWS/engine/schedule-install.ts install algorithm-tab-summary
+# Validate: bun LIFEOS/WORKFLOWS/workflow.ts validate algorithm-tab-summary
+version: 2
+name: algorithm-tab-summary
+description: "Regenerate the Pulse Algorithm tab's file cards and overview when the files they describe change."
+runs_on: local
+enabled: false
+paused:
+  since: "2026-12-12T00:00:00Z"
+  until: "by design: shipped off; workflow.ts resume algorithm-tab-summary switches it on"
+# A first pass over every chain file is one low call per file plus one high call; the deadline keeps the dispatcher from
+# killing the run at its 30-minute default before the ledger line is written.
+deadline_ms: 3000000
+input:
+  type: object
+  properties:
+    force: { type: boolean }
+triggers:
+  - type: manual
+  - type: interval
+    minutes: 30
+    missed_run: skip
+steps:
+  regenerate:
+    kind: command
+    description: "bun LIFEOS/PULSE/modules/algorithm-tab.ts regenerate"
+    with: { input: { $ref: input } }
+    side_effects: [ read, write ]
+    timeout_ms: 2940000
+    env: [ LIFEOS_DIR, CLAUDE_CONFIG_DIR ]
+    argv: [ sh, -c, 'export LIFEOS_NOTIFICATION_CHANNEL=headless PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; root="${LIFEOS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS}"; cd "$root/.." && exec bun "$root/PULSE/modules/algorithm-tab.ts" regenerate' ]
+    output:
+      type: object
+      required: [ ok, files_written, files_failed, overview_written, overview_failed, chain_hash ]
+      properties:
+        ok: { type: boolean }
+        files_written: { type: array }
+        files_failed: { type: array }
+        overview_written: { type: boolean }
+        overview_failed: { type: boolean }
+        chain_hash: { type: string }
+        error: { type: string }
+result: { $ref: steps.regenerate.output }
+concurrency: 1

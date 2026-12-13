@@ -53,9 +53,9 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { commitOwn } from "../../TOOLS/CommitOwn.ts";
+import { getClaudeDir } from "../../TOOLS/Paths.ts";
 import { inference as runInference } from "../../TOOLS/Inference.ts";
 import { invariant } from "../../TOOLS/Invariant.ts";
 import { bumpVersion, compareVersions } from "../../TOOLS/Version.ts";
@@ -63,7 +63,8 @@ import { isLoopbackPeer } from "../lib.ts";
 import { callerRefusedResponse, moduleCallerRefusal } from "../lib/module-caller.ts";
 
 const MODULE_NAME = "algorithm-tab";
-const HOME = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+// The install root (CLAUDE_PLUGIN_ROOT, CLAUDE_CONFIG_DIR or LIFEOS_SKILLS_DIR), ~/.claude on a default install (public PR #3156, @photomohsen).
+const HOME = getClaudeDir();
 const LIFEOS_DIR = join(HOME, "LIFEOS");
 const ALGO_DIR = join(LIFEOS_DIR, "ALGORITHM");
 const STATE_PATH = join(LIFEOS_DIR, "MEMORY", "STATE", "algorithm-tab-summary.json");
@@ -73,6 +74,7 @@ const SUMMARY_WORKFLOW = "algorithm-tab-summary";
 /** Workflow definitions are the reader's own files; an install that never wrote this one has no summaries to refresh. */
 const summaryWorkflowDefinition = () => join(LIFEOS_DIR, "USER", "WORKFLOWS", SUMMARY_WORKFLOW + ".workflow.yaml");
 const SUMMARY_UNAVAILABLE = "Explanations are not set up on this install, so nothing writes them.";
+const SUMMARY_SWITCHED_OFF = "Explanations are switched off on this install, so nothing writes them yet.";
 
 const state: {
   running: boolean;
@@ -452,6 +454,14 @@ const summaryRunAlive = (): boolean => state.workflowRun !== null && state.workf
 /** True when the workflow runner and this install's own summary definition both exist. */
 const summaryAvailable = (): boolean => existsSync(WORKFLOW_CLI) && existsSync(summaryWorkflowDefinition());
 
+/** True when the summary definition says enabled: false, as the shipped one does until the reader switches it on (ISC-1556). */
+function summarySwitchedOff(): boolean {
+  try {
+    const def = Bun.YAML.parse(readFileSync(summaryWorkflowDefinition(), "utf8")) as { enabled?: unknown } | null;
+    return typeof def === "object" && def !== null && def.enabled === false;
+  } catch { return false; }
+}
+
 /* ── Git — arg-array spawn only, repo chosen from the file's REAL path ── */
 
 // The USER tree can be a symlink into a separate data repo; a commit for a file that resolves there lands in
@@ -594,7 +604,9 @@ async function compose(): Promise<unknown> {
     summary_available: summaryAvailable(),
     // Never set up (Pulse ISA F67): no overview was ever written and nothing on this install can write one. Filed under
     // `unavailable`, beside the rest of the answer, so only the overview part is ever sampled; the chain stays real.
-    ...(!store.overview && !summaryAvailable() ? { unavailable: { summary: { reason: SUMMARY_UNAVAILABLE } } } : {}),
+    // A shipped definition that is still switched off writes nothing until the reader turns it on (ISC-1556).
+    ...(!store.overview && !summaryAvailable() ? { unavailable: { summary: { reason: SUMMARY_UNAVAILABLE } } }
+      : !store.overview && summarySwitchedOff() ? { unavailable: { summary: { reason: SUMMARY_SWITCHED_OFF } } } : {}),
     generating: summaryRunAlive(),
     ...(Object.keys(errors).length ? { errors } : {}),
   };

@@ -26,6 +26,7 @@
  */
 
 import { existsSync, readFileSync } from "node:fs";
+import { agentCard } from "../TOOLS/StartupContext";
 import { join } from "node:path";
 
 export interface RenderOpts { installRoot: string; codexHome: string; daName: string }
@@ -70,7 +71,7 @@ export function contextRouter(o: RenderOpts): string {
 
 LifeOS lives at \`${o.installRoot}\`; this session starts with the shared system prompt and this router only. Nothing in \`USER/\` (the Preferences included), memory, projects, or skill bodies is preloaded.
 
-Before work, use \`bun LIFEOS/TOOLS/SystemContext.ts\` to load the live source that applies: \`constitution\` and \`preferences\` for consequential work (where everything lives is \`preferences\` § Context map); \`projects\` for a named project; \`telos\` for priorities or personal advice; \`architecture\` for LifeOS changes; and \`skill:<Name>\` before using a skill. When the skill is unknown, run \`SystemContext.ts search "<terms>" skills\`, then read that one full SKILL.md and its required dependencies. A source is not loaded until this command returns it.
+Before work, use \`bun LIFEOS/TOOLS/SystemContext.ts\` to load the live source that applies: \`constitution\` and \`preferences\` for consequential work (where everything lives is \`preferences\` § Context map); \`projects\` for a named project; \`telos\` for priorities or personal advice; \`architecture\` for LifeOS changes; and \`skill:<Name>\` before using a skill. When the skill is unknown, run \`SystemContext.ts search "<terms>" skills\`, then read that one full SKILL.md and its required dependencies. A source is not loaded until this command returns it: a long source comes in pages, so run each \`CONTINUED\` command it prints until a page ends with \`END SYSTEM CONTEXT\`.
 
 Codex hooks call the live LifeOS bridge through \`${o.codexHome}/hooks.json\`; a deny or block is authoritative. Use shell reads for Read/Grep/Glob and \`apply_patch\` for edits. The system prompt supplies the response format; echo only hook-fed memory or system lines.
 `;
@@ -93,9 +94,12 @@ export function routedImport(rel: string, abs: string, body: string): string {
 
 export function renderAgentsMd(o: RenderOpts): { text: string; imported: string[]; missing: string[] } {
   const sysPrompt = stripFrontmatter(readFileSync(join(o.installRoot, "LIFEOS", "CONSTITUTION.md"), "utf8")).trimEnd();
+  let card = "";
+  try { card = agentCard(o.installRoot); } catch { /* no agents doc in this install */ }
   const text = [
     sysPrompt,
     "",
+    ...(card ? [card, ""] : []),
     contextRouter(o).trimEnd(),
     "",
     `<!-- ── end LIFEOS-MANAGED · rendered ${new Date().toISOString()} · system-prompt + router ── -->`,

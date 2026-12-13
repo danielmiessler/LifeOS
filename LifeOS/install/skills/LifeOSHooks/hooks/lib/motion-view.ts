@@ -250,10 +250,11 @@ export function gradientBar(columns: number, fraction: number, shimmerAt: number
 
 export type Vendor = "anthropic" | "openai" | "google" | "xai";
 
+/** Each maker's brand colour (Router ISA R452): Claude clay, OpenAI white, the Gemini blue; xAI stays grey beside OpenAI's white. */
 export const VENDOR_COLOR: Record<Vendor, number> = {
-  anthropic: 0xff9e64,
-  openai: 0x73daca,
-  google: 0x7aa2f7,
+  anthropic: 0xd97757,
+  openai: 0xffffff,
+  google: 0x4796e3,
   xai: 0xa9b1d6,
 };
 

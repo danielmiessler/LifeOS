@@ -1,8 +1,14 @@
 {
-  "fetched": "2026-11-18T23:58:31.283Z",
+  "fetched": "2026-12-11T20:01:05.456Z",
   "source": "https://developers.openai.com/api/docs/pricing",
   "note": "Non-Anthropic $/MTok, standard (non-batch, non-fast) rates. Anthropic prices live in model-pricing.json, synced by ModelSync.",
   "models": {
+    "gpt-6.3-astra": {
+      "displayName": "GPT-6.3 Astra",
+      "input": 8,
+      "cachedInput": 0.4,
+      "output": 40
+    },
     "gpt-6.1-terra": {
       "displayName": "GPT-6.1 Terra",
       "input": 1,

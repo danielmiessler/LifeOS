@@ -23,10 +23,10 @@
  * and the commit records; it never opens a transcript or the Replay record. No file paths, no secrets in any payload beyond the repo tilde paths in meta.
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { principalTimezone } from "../../TOOLS/lib/Timezone";
 import { agentsView, projectMonths, type AgentsCache } from "../../TOOLS/VelocityAgents";
+import { getClaudeDir } from "../../TOOLS/Paths";
 
 const MODULE_NAME = "velocity";
 /** What every view says before the first collection has run. */
@@ -37,7 +37,7 @@ const DEEDS_UNSET = "No deeds or pull requests have been counted yet. Add a deed
 const WORKSHOP_UNSET = "No agent work has been read yet. Run the Velocity agents collector once to read your session transcripts.";
 /** A state file that exists but cannot be parsed: set up and broken, never "not set up". */
 const STATE_UNREADABLE = "The collected numbers could not be read. Press Recount now to write them again.";
-const CLAUDE_DIR = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+const CLAUDE_DIR = getClaudeDir();
 const LIFEOS_DIR = join(CLAUDE_DIR, "LIFEOS");
 const TOOL = join(LIFEOS_DIR, "TOOLS", "ShippingVelocity.ts");
 const DEFAULT_STATE_DIR = join(LIFEOS_DIR, "MEMORY", "STATE", "velocity");

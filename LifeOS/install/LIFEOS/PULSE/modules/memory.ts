@@ -68,9 +68,10 @@ import { homedir } from "node:os";
 import { SavedCopies } from "../lib/saved-copy";
 import { workerBuilder, type WorkerBuilder } from "../lib/worker-builder";
 import { vitals } from "../../TOOLS/MemoryVitals";
+import { claudeDirFor } from "../../TOOLS/Paths";
 
 const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();
-const CLAUDE = join(HOME, ".claude");
+const CLAUDE = claudeDirFor(process.env, HOME);
 const OBS_DIR = join(CLAUDE, "LIFEOS/MEMORY/OBSERVABILITY");
 
 const REVIEW_STATE = join(OBS_DIR, "review-state.json");

@@ -67,6 +67,30 @@ export function readiness(root: string, now: number): { value: number; age: stri
   return null;
 }
 
+/** A memory-health verdict older than this is no verdict: the check has stopped writing. */
+const HEALTH_FRESH_SEC = 24 * 3600;
+const HEALTH_STALE = "Memory health check stale";
+
+/**
+ * The actions of the newest memory-health report, or a stale flag when there is no fresh verdict: a last
+ * line that does not parse, or a report whose `ts` is missing, unreadable or older than a day. An empty
+ * log has nothing to go stale and stays quiet. A report with no `actions` array still draws its critical
+ * findings (public issue #3264).
+ */
+export function freshHealth(line: string | null, now: number): { actions: unknown[]; stale: boolean } {
+  if (!line?.trim()) return { actions: [], stale: false };
+  let report: Record<string, unknown>;
+  try { report = object(JSON.parse(line)); } catch { return { actions: [], stale: true }; }
+  const at = Date.parse(string(report.ts).replace(/\.\d+/, "")) / 1000;
+  if (!Number.isFinite(at) || now - at > HEALTH_FRESH_SEC) return { actions: [], stale: true };
+  if (Array.isArray(report.actions)) return { actions: report.actions, stale: false };
+  const findings = Array.isArray(report.findings) ? report.findings : [];
+  return {
+    actions: findings.map(object).filter((f) => f.severity === "critical").map((f) => ({ text: f.message ?? f.id, severity: "critical" })),
+    stale: false,
+  };
+}
+
 export function renderStateRow(state: State): string {
   const current = readJson(join(state.root, "USER", "STATE", "current.json"));
   if (current === null) return "\n";
@@ -91,10 +115,9 @@ export function renderStateRow(state: State): string {
   }
   let action = "", color: string = C.region, warning = "";
   // The append-only log can grow large. Read only its last line.
-  const healthLine = readLastLine(join(state.root, "MEMORY", "OBSERVABILITY", "memory-health.jsonl"));
-  let health: Record<string, unknown> = {};
-  try { health = object(JSON.parse(healthLine || "{}")); } catch { /* No usable final observation. */ }
-  for (const value of Array.isArray(health.actions) ? health.actions : []) {
+  const health = freshHealth(readLastLine(join(state.root, "MEMORY", "OBSERVABILITY", "memory-health.jsonl")), state.now);
+  if (health.stale) warning = HEALTH_STALE;
+  for (const value of health.actions) {
     const item = object(value), text = string(item.text).replace(/\x1b/g, "");
     if (!text) continue;
     if (item.severity === "critical") { if (!action) { action = text; color = rgb(239, 68, 68); } }

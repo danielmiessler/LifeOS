@@ -131,7 +131,7 @@ export const measured = (i: Item): boolean => (i.status === "met" || i.status ==
 export type Runner = (brief: string, cwd: string, slug: string) => Promise<{ text: string; model?: string }>;
 /** The reader's command line: read-only, isolated codex home, progress notices to a closed port. */
 export function runnerArgs(slug: string, cwd: string): string[] {
-  return [lifeosPath("TOOLS", "CodexProgress.ts"), "--slug", slug, "--cwd", cwd, "--agent", "Sol", "--lane", "sol", "--reasoning-effort", "high", "--sandbox", "read-only", "--codex-home", "isolated", "--timeout-ms", "480000", "--pulse-url", "http://127.0.0.1:9/notify"];
+  return [lifeosPath("TOOLS", "CodexProgress.ts"), "--slug", slug, "--cwd", cwd, "--agent", "Astra", "--lane", "astra", "--reasoning-effort", "high", "--sandbox", "read-only", "--codex-home", "isolated", "--timeout-ms", "480000", "--pulse-url", "http://127.0.0.1:9/notify"];
 }
 /** The reader's environment: no Claude session id (no session's ladder lights) and a dispatch id (no pane lists it). */
 export function runnerEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {

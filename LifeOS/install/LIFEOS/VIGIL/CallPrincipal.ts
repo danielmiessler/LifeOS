@@ -5,6 +5,9 @@
  */
 import { randomUUID } from "node:crypto";
 import { emit } from "./Emit";
+import { callsDir, newRecord, writeRecord } from "../RELAY/bridge/call-record.ts";
+import { loadLifeosConfig } from "../TOOLS/LifeosConfig.ts";
+import { principalTimezone } from "../TOOLS/lib/Timezone.ts";
 
 export const BRIDGE = "http://127.0.0.1:31337/api/voicellm/live";
 export type AttemptResult = "answered" | "voicemail" | "unknown" | "not_connected" | "failed" | "refused";
@@ -54,12 +57,31 @@ export async function callPrincipal(notice: string, o: { retry?: boolean } & Cal
 }
 
 /** The call's own row in the record: source vigil, so the tick stores and shows it and never routes it. */
-export function recordCall(report: CallReport, about: { key: string; what: string }): void {
+export function recordCall(report: CallReport, about: { key: string; what: string; notice?: string }): void {
   const last = report.attempts[report.attempts.length - 1]!;
+  // The DA's own memory of the call (ISC-1437): a refusal here never costs the Replay row below.
+  try { rememberCall(report, about); } catch (err) { console.error(`call memory refused: ${String(err).slice(0, 160)}`); }
   emit({
     id: randomUUID(), source: "vigil", ts: new Date().toISOString(), kind: "life", severity: report.reached ? "info" : "medium",
     title: report.reached ? `Called about ${about.what}` : `Call about ${about.what} did not reach him`,
     summary: report.attempts.map((a) => `attempt ${a.attempt}: ${a.result}`).join("; "),
     ref: about.key, url: null, privacy_class: "personal", dedup_key: `vigil:call:${about.key}:${last.result}`,
   });
+}
+
+/**
+ * ISC-1437: a call the DA placed is a conversation it remembers. Writes the same call record the phone line writes at
+ * hang-up (RELAY/bridge/call-record.ts), into the DA's calls folder, where Memento reads every record as an episode.
+ * The words spoken are the whole transcript, since nothing the principal says on a notice call is kept. Returns the path.
+ */
+export function rememberCall(report: CallReport, about: { key: string; what: string; notice?: string }, o: { dir?: string; now?: Date; tz?: string; da?: string } = {}): string | null {
+  if (!about.notice?.trim()) return null;
+  const now = o.now ?? new Date(), da = o.da ?? loadLifeosConfig().da.name;
+  const last = report.attempts[report.attempts.length - 1]!;
+  const stamp = `${String(now.getUTCHours()).padStart(2, "0")}:${String(now.getUTCMinutes()).padStart(2, "0")}`;
+  const rec = newRecord(`notice${randomUUID().replace(/-/g, "")}`, `${stamp} ${da}: ${about.notice.trim()}`, now, o.tz ?? principalTimezone(), o.dir ?? callsDir());
+  rec.title = `${da} called about ${about.what}`;
+  rec.summary = `- ${da} rang the principal about ${about.what} and said: "${about.notice.trim()}" ${report.reached ? "The call was picked up." : `It did not reach him (${last.result}).`}`;
+  writeRecord(rec);
+  return rec.path;
 }

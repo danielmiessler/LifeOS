@@ -174,9 +174,10 @@ const TERMINAL_APPS: ReadonlyArray<{ proc: string; name: string; app: string }> 
  * Which Helm terminal is running, read from the process table. Panes inside
  * herdr inherit the environment of whichever terminal started herdr's server,
  * so TERM_PROGRAM and KITTY_PID cannot say which terminal is in front now.
- * Ghostty is the Helm terminal, so it wins when both run.
+ * Rex identifies its own blocks. Only the optional Ghostty and kitty backends need discovery.
  */
 async function readTerminal(): Promise<CardData["terminal"]> {
+  if (process.env.REX_BLOCK || process.env.REX_SESSION) return { name: "REX", version: null };
   const out = await run(["pgrep", "-lx", "ghostty|kitty"]);
   if (!out) return null;
   const running = new Set(out.split("\n").map((l) => l.trim().split(/\s+/)[1]).filter(Boolean));
@@ -246,7 +247,9 @@ async function readFleet(): Promise<{ fleet: Fleet | null; version: string | nul
 }
 
 async function loadCardData(root: string): Promise<CardData> {
-  const [terminal, { fleet, version }] = await Promise.all([readTerminal(), readFleet()]);
+  const terminal = await readTerminal();
+  const withHerdr = terminal?.name !== "REX" && (terminal?.name === "GHOSTTY" || terminal?.name === "KITTY" || process.env.HERDR_ENV === "1");
+  const { fleet, version } = withHerdr ? await readFleet() : { fleet: null, version: null };
   return { terminal, herdrVersion: version, helmVersion: readHelmVersion(root), fleet };
 }
 

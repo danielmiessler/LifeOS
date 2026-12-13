@@ -47,6 +47,8 @@ export const label = (command: string): string => {
   return (arg ? `${first} ${arg.split("/").slice(-2).join("/")}` : first).slice(0, 80);
 };
 export const ownerText = (o: Owner): string => o.kind === "service" ? `service ${o.label}` : o.kind === "session" ? `live session${o.session ? ` ${o.session.slice(0, 8)}` : ""}` : o.kind === "dead-session" ? `dead session ${o.session.slice(0, 8)}` : o.kind === "terminal" ? `terminal ${o.tty}` : "nobody";
+/** A real controlling terminal: ps prints "??" for none on macOS and "?" on Linux, and "-" also means none (public PR #3158, @photomohsen). */
+export const hasTty = (tty: string | undefined): tty is string => !!tty && tty !== "?" && tty !== "??" && tty !== "-";
 export const age = (s: number): string => s >= 86400 ? `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h` : s >= 3600 ? `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m` : `${Math.floor(s / 60)}m`;
 
 /** Pure: the trees and findings from one process table, its CPU times, the launchd pid map and Vigil's verdicts. */
@@ -73,7 +75,7 @@ export function scan(input: { procs: Proc[]; cpu: Map<number, number>; services:
       if (exe(q.command) === "claude" && q !== p) return { kind: "session", session: p.session ?? pendingTag };
       if (q.session && q.claudePid === undefined) pendingTag ??= q.session;
       else if (q.session) return claudeLive(q.claudePid) ? { kind: "session", session: q.session } : { kind: "dead-session", session: q.session };
-      else if (pendingTag === null && q.tty && q.tty !== "??") return { kind: "terminal", tty: q.tty };
+      else if (pendingTag === null && hasTty(q.tty)) return { kind: "terminal", tty: q.tty };
       if (q.ppid <= 1) break;
     }
     return pendingTag !== null ? { kind: "dead-session", session: pendingTag } : { kind: "none" };

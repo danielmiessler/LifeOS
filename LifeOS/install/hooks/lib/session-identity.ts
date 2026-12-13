@@ -1,7 +1,7 @@
 /**
  * session-identity.ts — the ONE writer for a session's name and tab label.
  *
- * @version 1.0.4.1
+ * @version 1.0.4.2
  *
  * A session's identity lives in three places that every surface reads:
  *   - work.json row `sessionName`      — Pulse board, tab color
@@ -38,7 +38,7 @@ import {
   readTabState, setAscentTab, resolveSessionRow, readCanonicalName, tabTitleActivity,
   shortenNameToLabel, readSessionLabel,
 } from './tab-setter';
-import { updateSessionNameInWorkJson, clampSessionName } from './isa-utils';
+import { updateSessionNameInWorkJson, clampSessionName, releaseIsaSessionName, restoreIsaSessionName } from './isa-utils';
 import { ASCENT, ASCENT_STATES, type AscentState } from '../../LIFEOS/TOOLS/ascent';
 import { invariant } from '../../LIFEOS/TOOLS/Invariant';
 import { readMark, rexBlockId } from './rex-core';
@@ -460,6 +460,100 @@ export function markRenamed(sessionId: string, now: number, kind: RenameKind): v
 /** True once this piece of work has had its one rewording. */
 export function polishSpent(sessionId: string): boolean {
   return readRecalibrationState()[sessionId]?.polished === true;
+}
+
+// ── The turn bracket and held renames (ISA F17, 2026-12-10) ──────────────────
+// A message sent while a turn runs rides into that turn: it is no new piece of work, so it
+// neither sets the task on the tab nor asks about the name. And a name decided at a turn end is
+// held until the next prompt, the one moment Claude Code's own title can change too, so the
+// tab, the status line and that title switch together. Each session keeps its own small file,
+// so two sessions never write the same one.
+
+/** A turn left open this long lost its Stop (an interrupt) and no longer counts as running. */
+export const TURN_STALE_MS = 3 * 60 * 60 * 1000;
+const SESSION_FILE_ID = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/;
+const TURNS_DIR = () => lifeosPath('MEMORY', 'STATE', 'session-turns');
+const HELD_DIR = () => lifeosPath('MEMORY', 'STATE', 'session-name-held');
+
+function sessionFile(dir: string, sessionId: string): string | null {
+  return SESSION_FILE_ID.test(sessionId) ? join(dir, `${sessionId}.json`) : null;
+}
+function readJsonFile<T>(p: string | null): T | null {
+  if (!p || !existsSync(p)) return null;
+  try { return JSON.parse(readFileSync(p, 'utf-8')) as T; } catch { return null; }
+}
+function writeJsonFile(p: string, value: unknown): void {
+  mkdirSync(dirname(p), { recursive: true });
+  const tmp = p + '.tmp.' + process.pid;
+  writeFileSync(tmp, JSON.stringify(value), 'utf-8');
+  renameSync(tmp, p);
+}
+function removeFile(p: string | null): void {
+  if (!p) return;
+  try { require('fs').unlinkSync(p); } catch {}
+}
+
+/** A prompt arrived: mark the session's turn open. True when a turn was already running, so this
+ *  message was sent mid-turn. */
+export function openTurn(sessionId: string, now: number = Date.now()): boolean {
+  const p = sessionFile(TURNS_DIR(), sessionId);
+  if (!p) return false;
+  const prev = readJsonFile<{ openAt?: number }>(p);
+  const running = typeof prev?.openAt === 'number' && now - prev.openAt < TURN_STALE_MS;
+  if (!running) { try { writeJsonFile(p, { openAt: now }); } catch (err) { console.error(`[SessionIdentity] turn mark failed: ${err}`); } }
+  return running;
+}
+
+/** The turn ended (Stop). */
+export function closeTurn(sessionId: string): void {
+  removeFile(sessionFile(TURNS_DIR(), sessionId));
+}
+
+export interface HeldRename { name: string; judged: string; kind: RenameKind; modelKind: string | null; at: number }
+
+/** Keep a rename a turn end decided until the next prompt can show it everywhere at once. */
+export function holdRename(sessionId: string, held: HeldRename): boolean {
+  invariant(held.kind === 'moved' || held.kind === 'better', `held rename kind must be moved or better, got ${held.kind}`);
+  invariant(!!held.name.trim() && !!held.judged.trim(), 'a held rename names both the new and the judged name');
+  const p = sessionFile(HELD_DIR(), sessionId);
+  if (!p) return false;
+  writeJsonFile(p, held);
+  return true;
+}
+
+export function readHeldRename(sessionId: string): HeldRename | null {
+  return readJsonFile<HeldRename>(sessionFile(HELD_DIR(), sessionId));
+}
+
+/**
+ * Land a held rename, once. It is dropped when the stored name is no longer the one it judged
+ * (a /rename, an ISA binding or another check got there first) or the name is pinned. Returns the
+ * name now stored when it landed, else null.
+ */
+export function applyHeldRename(sessionId: string): string | null {
+  const p = sessionFile(HELD_DIR(), sessionId);
+  const held = readJsonFile<HeldRename>(p);
+  if (!held) return null;
+  removeFile(p);
+  if (typeof held.name !== 'string' || typeof held.judged !== 'string' || (held.kind !== 'moved' && held.kind !== 'better')) return null;
+  if (readRecalibrationState()[sessionId]?.pinned === true) return null;
+  if (readSessionNames()[sessionId] !== held.judged) return null;
+  const row = resolveSessionRow(sessionId);
+  const authored = !!row?.namedByIsa;
+  // The session left its ISA's work: the ISA's row lets go of the judged name first.
+  if (authored && !releaseIsaSessionName(sessionId, held.judged)) return null;
+  // Back on its ISA's work, the session takes the ISA's own spelling of the name.
+  const releasedName = row?.releasedName ?? null;
+  const isaSpelling = !!releasedName && releasedName.toLowerCase() === held.name.trim().toLowerCase();
+  const written = setSessionName(sessionId, isaSpelling ? releasedName! : held.name, { source: 'held-rename', ifCurrent: held.judged, ...(isaSpelling ? { disambiguate: false } : {}) });
+  if (written.skipped || !written.changed) {
+    if (authored && written.skipped !== 'changed' && written.name === held.judged) restoreIsaSessionName(sessionId, held.judged);
+    return null;
+  }
+  if (isaSpelling) restoreIsaSessionName(sessionId, written.name);
+  recordReplacedName(sessionId, held.judged, { reworded: held.modelKind === 'better', taking: written.name });
+  markRenamed(sessionId, Date.now(), held.kind);
+  return written.name;
 }
 
 /** A person named this session; recalibration leaves it alone from now on. */

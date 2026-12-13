@@ -36,6 +36,7 @@
 // (the principal), sequential turns — a second request while one is processing gets
 // 429 so the Shortcut can say "still thinking".
 
+import "../../TOOLS/LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { query } from "@anthropic-ai/claude-agent-sdk"
 import { buildLifeosContextBlock } from "../lib/lifeos-context"
 import { loadRemoteMcpServers, mcpStatusPromptLine } from "../lib/mcp-allowlist"
@@ -43,8 +44,9 @@ import { homedir } from "node:os";
 import { existsSync } from "node:fs";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { getDAName, getPrincipalName } from "../../../hooks/lib/identity";
+import { getClaudeDir } from "../../TOOLS/Paths";
 
-const CWD = `${homedir()}/.claude`
+const CWD = getClaudeDir()
 const IDLE_TIMEOUT_MS = 60 * 60 * 1000 // 60 min idle gap resets the SDK thread
 const SDK_TIMEOUT_MS = 50_000 // Shortcuts' Get Contents of URL times out ~60s; stay under it
 const MAX_TURNS = 10 // speed over depth — this is a spoken exchange, not a work session

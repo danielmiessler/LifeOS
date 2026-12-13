@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.3.8
+ * @version 1.0.3.9
  */
 // ISAGate.ts — the deterministic ISA structural gate.
 //
@@ -908,6 +908,10 @@ export function gateReport(isaPath: string): GateReport {
     code: "zero-recognized-claims", tier: "hard",
     message: `Zero criteria recognized despite non-zero progress or complete phase. ${recognized.diagnostics.map(d => `${d.code}: ${d.message}`).join("; ") || "No criterion-like lines found under recognized criteria headings."}`,
   });
+  // A criterion under a heading the parser skips is not counted; say so without failing the ISA (public discussion #3110).
+  for (const w of recognized.warnings) advisory.push({ code: w.code, tier: "advisory", message: w.message });
+  // The same for a Test Strategy table under a heading the parser skips: its rows run nowhere (public discussion #3110).
+  for (const w of parseTestStrategyDiagnostic(isaPath).warnings ?? []) advisory.push({ code: w.code, tier: "advisory", message: w.message });
 
   // ── HARD (structural, un-gameable) ────────────────────────────────────────
 

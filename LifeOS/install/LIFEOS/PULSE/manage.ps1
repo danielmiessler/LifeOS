@@ -45,7 +45,9 @@ switch ($Command.ToLower()) {
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
             -StartWhenAvailable -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
         Register-ScheduledTask -TaskName $taskName -Action $taskAction -Trigger $trigger -Settings $settings -Force | Out-Null
-        Write-Host "LifeOS Pulse installed (scheduled task '$taskName', runs at logon)"
+        # Start it now too, as manage.sh install does on macOS and Linux, so an install leaves Pulse running (discussion #2994).
+        Start-ScheduledTask -TaskName $taskName
+        Write-Host "LifeOS Pulse installed and started (scheduled task '$taskName', runs at logon)"
     }
 
     "uninstall" {

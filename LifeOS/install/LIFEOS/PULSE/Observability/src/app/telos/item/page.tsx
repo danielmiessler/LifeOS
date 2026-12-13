@@ -37,7 +37,7 @@ function findItem(telos: Telos, id: string): ItemDetail | null {
       facts: [
         { k: "current", v: fmtCur(d.cur) },
         { k: "ideal", v: String(d.ideal) },
-        { k: "velocity", v: `${d.velo}/mo` },
+        ...(d.velo === null ? [] : [{ k: "velocity", v: `${d.velo}/mo` }]),
       ],
       relations: [],
     };

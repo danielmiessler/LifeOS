@@ -131,7 +131,7 @@ export function makeRunDir(root: string, pid: number = process.pid): string {
 // ---- a sign-in the plan stops accepting is said out loud (Router R424) ----
 // No sandboxed run can write the sign-in or move the folders that hold it (lib/AgySandbox.ts, R423), so it changes only
 // when someone signs in. When agy refuses a home that holds a sign-in, the plan has stopped accepting it and every
-// Gemini call uses API-key billing from then on. Report the fallback once a day so the operator can restore sign-in.
+// Gemini call the plan serves stops from then on; the key is not used for it. Report the fallback once a day so the operator can restore sign-in.
 
 
 /** How the runners name a plan run agy refused for want of a sign-in. GeminiProgress.ts builds its reason from this, so the two cannot drift. */
@@ -144,7 +144,7 @@ export function signedOutEvent(why: string, now: Date = new Date()) {
   return {
     source: "router", ts: now.toISOString(), kind: "infra" as const, severity: "high" as const,
     title: "Gemini plan sign-in stopped working",
-    summary: `The Gemini workers' Antigravity sign-in is no longer accepted (${why.slice(0, 160)}). Gemini work pays the API key until the plan is signed in again.`,
+    summary: `The Gemini workers' Antigravity sign-in is no longer accepted (${why.slice(0, 160)}). Gemini work the plan serves stops until the plan is signed in again; the key is not used for it (Router R450).`,
     ref: "agy-sign-in", url: null, privacy_class: "personal" as const, dedup_key: `agy-sign-in:signed-out:${now.toISOString().slice(0, 10)}`,
   };
 }

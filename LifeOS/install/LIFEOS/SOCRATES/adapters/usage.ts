@@ -12,14 +12,14 @@
  */
 
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Adapter } from "./types";
 import type { AnswerInput } from "../Store";
 import type { Question } from "../Registry";
+import { getClaudeDir } from "../../TOOLS/Paths";
 
 const VERSION = "usage/1.0.0";
-const CLAUDE = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+const CLAUDE = getClaudeDir();
 const OBS = () => process.env.SOCRATES_USAGE_OBS_DIR ?? join(CLAUDE, "LIFEOS/MEMORY/OBSERVABILITY");
 const WINDOW_DAYS = 7;
 const STALE_DAYS = 2;

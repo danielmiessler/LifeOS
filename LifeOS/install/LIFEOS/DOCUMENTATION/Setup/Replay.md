@@ -1,5 +1,5 @@
 ---
-version: 1.0.0.3
+version: 1.0.0.4
 ---
 
 # Replay (the one record of what happened)
@@ -22,7 +22,7 @@ Every file lives in `LIFEOS/USER/STATVS/`. With none of them present, the local 
 |---|---|---|
 | `worker.json` | The D1 database (`d1.name`, `d1.id`) and `readers`, the emitter names allowed to read `GET /events`. `[]` allows none | Deploying the intake Worker |
 | `core-worker.json` | `r2.name`, the `control` database, and one `index` entry per month (`month`, `name`, `id`). A full month database gets a second entry for the same month with `"part": 2` | Deploying the core Worker |
-| `provenance.json` | Customer-exclusion rules: working folders (`consulting.cwd_patterns`) and tenant names whose rows are withheld whole | Deploying the core Worker, and every run of the shipper |
+| `provenance.json` | Customer-exclusion rules: working folders (`consulting.cwd_patterns`), customer names (`consulting.names`) and tenant names whose rows are withheld | Deploying the core Worker, and every run of the shipper |
 | `cutover.json` | `{ "dual_write": false }`. `true` makes the event writer also append to the record while a private log is being moved in | Only during a migration of one of your own logs |
 | `core-secrets.json.age` | Sealed JSON with `STATVS_CORE_URL`, `STATVS_CORE_TOKEN`, `STATVS_CORE_READ_TOKEN` and `STATVS_MASK_KEY` | Shipping rows and running the witness |
 | `core-verifier.txt` | The core Worker's checkpoint verifier key, one line | The witness |
@@ -31,7 +31,7 @@ Every file lives in `LIFEOS/USER/STATVS/`. With none of them present, the local 
 
 The installer copies `worker.json`, `core-worker.json`, `provenance.json` and `cutover.json` as starter files. If one is missing, `bun skills/LifeOS/Tools/ScaffoldUser.ts --apply` copies it and never overwrites a file you have edited.
 
-The starter `worker.json` and `core-worker.json` hold placeholder database ids, and both deploys refuse a placeholder and name the file to fix. The starter `provenance.json` withholds nothing. Before you ship any row, list your customer or consulting working folders in `consulting.cwd_patterns` (a pattern starting with `~/` matches any home folder; `*` stays inside one folder name and `**` crosses folders). Rows a pattern matches never leave the machine.
+The starter `worker.json` and `core-worker.json` hold placeholder database ids, and both deploys refuse a placeholder and name the file to fix. The starter `provenance.json` withholds nothing. Before you ship any row, list your customer or consulting working folders in `consulting.cwd_patterns` (a pattern starting with `~/` matches any home folder; `*` stays inside one folder name and `**` crosses folders). Rows a pattern matches never leave the machine. A customer name can also travel with no path at all, in a session name, a task field or a commit message, so list your customers' names in `consulting.names` as well: a row that names one as a whole word, in any case, is withheld with the reason `consulting_name`.
 
 ## Accounts and secrets
 

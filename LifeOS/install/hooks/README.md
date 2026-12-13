@@ -45,7 +45,7 @@ Since 2026-09-05 the hook system has two halves. The command hooks below are the
 
 **Standing rules as hooks (unit F7, 2026-09-05).** Rules a hook can check leave the prompt: the plugin refuses `npm`/`npx`, naming the `bun`/`bunx` form to run instead, and refuses a sweeping `git add -A`/`commit -a` in the private trees. The sweep continues rule by rule (next: `String.replace` inside a `bun -e` edit, `--no-verify`, `claude --bare`).
 
-**Split by capability, not preference.** A function hook owns what needs to draw, ask, remember within a session, call the model cheaply, see MCP calls, or run in a guaranteed order. A command hook owns events the plugin cannot see (SessionEnd, TaskCreated, ConfigChange, StopFailure), the Bash rewrites (`BashRewrite`: the rm guard and rtk, since auto mode refuses a command a function hook changed) and the one remaining security boundary that is a hook, `TextingGuard` (Relay's text interface, registered by the Relay bridge per text session). `PublicPushGate` and the `Safety` PermissionRequest leg were deleted 2026-10-24; git's `pre-push` hook and native permission rules replaced them.
+**Split by capability, not preference.** A function hook owns what needs to draw, ask, remember within a session, call the model cheaply, see MCP calls, or run in a guaranteed order. A command hook owns events the plugin cannot see (SessionEnd, TaskCreated, ConfigChange, StopFailure), the Bash rewrites (`BashRewrite`: the rm guard, rtk, the background-priority yield and the heavy-command route to Fleet, since auto mode refuses a command a function hook changed) and the one remaining security boundary that is a hook, `TextingGuard` (Relay's text interface, registered by the Relay bridge per text session). `PublicPushGate` and the `Safety` PermissionRequest leg were deleted 2026-10-24; git's `pre-push` hook and native permission rules replaced them.
 
 **The stamp.** At `session.start` the plugin writes `MEMORY/STATE/function-hooks/<session>.json` through `LIFEOS/TOOLS/HookBridge.ts`. `hooks/lib/function-hooks.ts#hookDrawn(sessionId)` reads it (7-day TTL, `STAMP_TTL_MS`). A stamp the bridge does not acknowledge is re-sent on each prompt until it is (public issue #2798, @glitchking1337). Five command hooks check it and go quiet on the thing the plugin now does — `MemoryTurnStart` (hands the 🧠/🩺 lines to the plugin through a per-session file instead of the model), `PostToolObserver` (skips the ⚙️ echo block), `ISASync` (skips the ascent-strip echo block), `FormatGate` (stops requiring the banner and the 🧠/⚙️ lines), `DriftReminder` (its contract line says the banner and lines are harness-drawn), `AgentInvocation` (the plugin logs start with the resolved model and stop from an agent poll). No stamp — the switch off, an older build, a module that failed to load — and every one of them behaves exactly as before. Liveness comes from the plugin itself, per session, never from the env switch: a module can fail to load with the switch set. **Capabilities (2026-09-05):** the hooks whose WORK moved into the plugin (the prompt composers, PromptProcessing, SatisfactionCapture, VoiceCompletion) read `hookCovers(sid, cap)` instead of the bare stamp. The bridge's `prompt-context` verb writes `caps` into the stamp the first time it runs, and only a module that calls it can (the `stamp` verb also writes `notices` when the module names it); a session still on an older module (the skills-dir plugin is not hot-reloaded) keeps its native path. The bare `hookDrawn` stays for the drawing hand-overs above, which every module version has done since 1.0.
 
@@ -180,6 +180,7 @@ The public install reads the manifest shipped as `LifeOS/install/hooks/hooks.jso
 |-------|---------|--------|-------------|-------|
 | `PreToolUse` | `Agent` | `AgentInvocation.hook.ts` | Default | No |
 | `PreToolUse` | `AskUserQuestion` | `TabState.hook.ts` | Default | No |
+| `PreToolUse` | `Bash` | `BashRewrite.hook.ts` | Default | No |
 | `PostToolUse` | `Agent` | `AgentInvocation.hook.ts` | Default | No |
 | `PostToolUse` | `AskUserQuestion` | `TabState.hook.ts` | 5 | No |
 | `PostToolUse` | All | `PostToolObserver.hook.ts` | 35 | No |
@@ -237,13 +238,14 @@ The public scripts below run through a dispatcher, Relay, or the LifeOSHooks plu
 
 | Module | Loaded by | Event | Purpose |
 |--------|-----------|-------|---------|
-| `LoadMemory.hook.ts` | `MemoryTurnStart.hook.ts` | UserPromptSubmit | Inject the standing-facts card as additional context (the hot-layer memory files in text sessions only), plus Memento's recent-conversations list and the open-matters roster (`<lifeos-matters>`) in terminal sessions |
+| `LoadMemory.hook.ts` | `MemoryTurnStart.hook.ts` | UserPromptSubmit | Inject the standing-facts card as additional context (the hot-layer memory files in text sessions only), plus Memento's recent-conversations list in terminal and text sessions, and the open-matters roster (`<lifeos-matters>`) in terminal sessions |
 | `MemoryDeltaSurface.hook.ts` | `MemoryTurnStart.hook.ts` | UserPromptSubmit | Make the autonomic memory loop visible: the 🧠 memory line and the memory-delta block |
 | `SystemChangeSurface.hook.ts` | `PostToolObserver.hook.ts` | PostToolUse | Surface this turn's changes to system files in the response |
 | `ISASync.hook.ts` | `PostToolObserver.hook.ts` | PostToolUse | Sync ISA frontmatter (`phase:`, `progress:`) to `work.json` and the KV push |
 | `CheckpointPerISC.hook.ts` | `PostToolObserver.hook.ts` | PostToolUse | Auto-commit a per-ISC durability checkpoint, staging only paths dirty at or after the ISA's `started`, and in the system repo leaving uncommitted any path the leak scan refuses |
 | `AtlasEventCapture.hook.ts` | `PostToolObserver.hook.ts` | PostToolUse | Mutation hints for the Atlas asset graph (deploys, DNS changes, tracked-asset edits) |
 | `KnowledgeWriteGuard.hook.ts` | `PostToolObserver.hook.ts` | PostToolUse | Advisory schema feedback the moment a `MEMORY/KNOWLEDGE/<Type>/<slug>.md` note is written; never blocks. Ported from public PR #1687, credit @elhoim |
+| `MindsRecord.hook.ts` | `PostToolObserver.hook.ts` | PostToolUse | Notes a `Skill` call of a thinking skill or an `Agent` call of Fable in the session's minds file, which the statusline draws as chips; returns nothing to the session |
 | `IsaCodeSyncGate.hook.ts` | `StopGates.hook.ts` | Stop | Block a turn that, judged by this session's own commits and named files checked against git, not by which tool did the work (peers' changes never count), changed ISA-governed code without updating that ISA, updated it without the change record (a Decisions row citing the Errata entry or `self-initiated`, a Test Strategy row for each new criterion), left a criterion it added unticked and unexplained, or left a commit unpushed unless an open release candidate holds that repo's push (ISASystem.md § Code sync) |
 | `DocSyncGate.hook.ts` | `StopGates.hook.ts` | Stop | Require a documentation update for substantive system changes |
 | `VerificationGate.hook.ts` | `StopGates.hook.ts` | Stop | Task-aware verification: hold a done-claiming reply that lacks evidence |
@@ -427,6 +429,7 @@ Located in `hooks/lib/`:
 | `containment-zones.ts` | Release-pipeline zone inventory | the release build (used at release time, not by runtime hooks) |
 | `learning-readback.ts` | Reads the Wisdom Frame principles (`MEMORY/WISDOM/FRAMES`) back into context at session start (`loadWisdomFrames`) | LoadContext.hook.ts (public issue #2725, @drpaulobernardy) |
 | `owned-hosts.ts` | Owned-host check (local/LAN hosts, owned domains) used to label past tool calls; classifies only | SecurityHarvest.ts |
+| `heavy-route-core.ts` | Decides whether a plain test or scan command goes to Fleet whatever the load, and builds the `MachineLoad.ts heavy` command that sends it | BashRewrite.hook.ts |
 
 > Note: there is no log-rotation lib — observability JSONLs are NOT auto-rotated today. Rotation is queued with the sensor-loop iteration. (The former log-rotation lib here was dead code with zero importers and was removed 2026-06-12.)
 
@@ -631,7 +634,7 @@ Replacement: native `permissions.deny` in `settings.json` (42 entries) + a singl
 
 ### 2026-04-19 — naming-context isolation
 
-`PromptProcessing.hook.ts` (then `SessionAnalysis.hook.ts`) `getRecentContext()` strips Assistant turns when `isFirstPrompt` is true. Algorithm scaffolding in assistant output (phase headers, agent names, SUMMARY lines) must never reach the first-prompt naming request. A name is rechecked later, at most every four minutes, on a prompt or at a turn's end (HookSystem.md, PromptProcessing § Name recheck).
+`PromptProcessing.hook.ts` (then `SessionAnalysis.hook.ts`) `getRecentContext()` strips Assistant turns when `isFirstPrompt` is true. Algorithm scaffolding in assistant output (phase headers, agent names, SUMMARY lines) must never reach the first-prompt naming request. A name is rechecked later, at most every four minutes, at a turn's end (HookSystem.md, PromptProcessing § Name recheck).
 
 ### Earlier — classifier split, then retirement
 

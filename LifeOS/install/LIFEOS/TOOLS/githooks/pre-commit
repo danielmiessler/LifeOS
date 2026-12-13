@@ -14,7 +14,8 @@ fail() {
 }
 
 list=$(mktemp "${TMPDIR:-/tmp}/lifeos-secrets-guard.XXXXXX") || fail "could not create a temp file to list the staged paths; refusing to commit unchecked."
-trap 'rm -f "$list"' EXIT
+tmpl=; report=
+trap 'rm -f "$list" ${tmpl:+"$tmpl"} ${report:+"$report"}' EXIT
 trap 'exit 1' HUP INT TERM
 
 # Classification is git's own pathspec matching over whole paths, so a filename boundary is never
@@ -38,13 +39,28 @@ fi
 
 # Secret-shaped values in any staged text file (cheap shape check, redacted output).
 # A leak exits 3; anything else non-zero means the scan did not complete.
+# The report is gitleaks' own, written through a template that names only file, line and rule, with --redact=100 on
+# top, so a refusal says what blocked it without ever carrying the value; both temp files go with the trap.
 command -v gitleaks >/dev/null 2>&1 ||
   fail "gitleaks is not on PATH, so the staged diff cannot be scanned for secret-shaped values; refusing to commit unchecked. Install it: brew install gitleaks"
-gitleaks protect --staged --no-banner --redact=100 --exit-code 3 >/dev/null 2>&1
+tmpl=$(mktemp "${TMPDIR:-/tmp}/lifeos-secrets-guard-tmpl.XXXXXX") || fail "could not create a temp file for the gitleaks report template; refusing to commit unchecked."
+report=$(mktemp "${TMPDIR:-/tmp}/lifeos-secrets-guard-report.XXXXXX") || fail "could not create a temp file for the gitleaks report; refusing to commit unchecked."
+printf '%s\n' '{{ range . }}    {{ .File }}:{{ .StartLine }}  {{ .RuleID }}' '{{ end }}' >"$tmpl" ||
+  fail "could not write the gitleaks report template; refusing to commit unchecked."
+gitleaks protect --staged --no-banner --redact=100 --exit-code 3 \
+  --report-format template --report-template "$tmpl" --report-path "$report" >/dev/null 2>&1
 rc=$?
 case $rc in
   0) ;;
-  3) fail "gitleaks found a secret-shaped value in the staged diff. Run: gitleaks protect --staged --redact=100" ;;
+  3)
+    echo "✗ lifeos-secrets-guard: gitleaks found a secret-shaped value in the staged diff; each finding (file:line  rule, values redacted):" >&2
+    if [ -s "$report" ]; then
+      grep -v '^[[:space:]]*$' "$report" >&2
+    else
+      echo "    (gitleaks wrote no finding lines; run: gitleaks protect --staged --redact=100)" >&2
+    fi
+    echo "  Move each value out of the file (secrets live in the sealed .env, read through LoadSecrets.ts), restage, and commit again." >&2
+    exit 1 ;;
   *) fail "gitleaks could not complete the staged scan (exit $rc); refusing to commit unchecked. Run: gitleaks protect --staged --redact=100" ;;
 esac
 

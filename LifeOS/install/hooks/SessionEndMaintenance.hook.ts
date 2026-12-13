@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0.1
+ * @version 1.0.0.2
  * SessionEndMaintenance.hook.ts — the one SessionEnd maintenance hook
  *
  * PURPOSE:
@@ -105,7 +105,7 @@ const withTranscript = (input: SessionEndInput): boolean => input.transcriptPath
 /** The eight steps, in run order. */
 export const STEPS: readonly MaintenanceStep[] = [
   { name: 'work-completion-learning', budgetMs: 2_000, runs: always, run: (i) => captureWorkLearning(i.sessionId) },
-  { name: 'session-cleanup', budgetMs: 2_000, runs: always, run: (i) => cleanupSession(i.sessionId) },
+  { name: 'session-cleanup', budgetMs: 2_000, runs: always, run: (i) => { const reason = i.raw?.reason; return cleanupSession(i.sessionId, isString(reason) ? reason : undefined); } },
   { name: 'usage-cache', budgetMs: 12_000, runs: always, run: () => handleUpdateCounts() },
   { name: 'arch-summary', budgetMs: 9_000, runs: withTranscript, run: () => handleRebuildArchSummary() },
   { name: 'memory-dir', budgetMs: 2_000, runs: withTranscript, run: () => handleMemoryDirIntegrity() },

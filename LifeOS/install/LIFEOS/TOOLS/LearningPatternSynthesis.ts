@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.7.27
+ * @version 1.0.7.28
  * LearningPatternSynthesis - Aggregate ratings into actionable patterns
  *
  * Analyzes the Errata ledger (replacement since 2026-09-20) to find recurring patterns
@@ -44,6 +44,7 @@ import {
   type ObservabilityCluster,
 } from "./RecurrenceLedger";
 import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { budgetRefusal } from "./Upgrades";
 import { bumpMemoryGeneration } from "./MemoryRetriever";
 import { invariant } from "./Invariant";
 import { ErrataStore } from "../ERRATA/Store";
@@ -93,6 +94,8 @@ interface Rating {
   sentiment_summary: string;
   confidence: number;
   comment?: string;
+  /** The enricher's `class` label (snake_case), when the row was enriched: frustrations group on it (#3295). */
+  theme?: string;
 }
 
 /** Errata ledger lines that did not parse, from the last loadRatings() call (public issue #2511, @drpaulobernardy). */
@@ -105,10 +108,13 @@ const NEGATIVE_KINDS: ReadonlySet<string> = new Set(["complaint", "correction", 
  * Errata rows → rating signals. An unrated correction or complaint (SatisfactionCapture writes them with no number,
  * and RecurrenceLedger leaves them to this path) enters as an implicit 1, so it reaches the deriver; a duplicate row
  * never counts twice (public issue #2842, @drpaulobernardy). Unrated praise is an implicit 10, as before.
+ * A `detected` row is the evidence projector's inference, never a complaint input (Errata Schema), and an unrated row the
+ * enricher read as no complaint at all (how_upset 0) is no frustration either (public issue #3295, @photomohsen).
  */
-export function ratingsFromErrata(rows: Pick<Erratum, "ts" | "rating" | "kind" | "status" | "complaint" | "context">[]): Rating[] {
+export function ratingsFromErrata(rows: Pick<Erratum, "ts" | "rating" | "kind" | "status" | "complaint" | "context" | "source" | "enrichment">[]): Rating[] {
   return rows.flatMap((e) => {
-    const unratedNegative = e.rating === null && NEGATIVE_KINDS.has(e.kind) && e.status !== "duplicate";
+    if (e.source === "detected") return [];
+    const unratedNegative = e.rating === null && NEGATIVE_KINDS.has(e.kind) && e.status !== "duplicate" && e.enrichment?.how_upset !== 0;
     if (e.rating === null && e.kind !== "praise" && !unratedNegative) return [];
     return [{
       timestamp: e.ts,
@@ -118,6 +124,7 @@ export function ratingsFromErrata(rows: Pick<Erratum, "ts" | "rating" | "kind" |
       sentiment_summary: e.complaint,
       confidence: 1,
       comment: e.complaint,
+      ...(typeof e.enrichment?.class === "string" && e.enrichment.class.trim() !== "" ? { theme: e.enrichment.class.trim() } : {}),
     }];
   });
 }
@@ -176,6 +183,23 @@ function detectPatterns(summaries: string[], patterns: Record<string, RegExp>): 
   return results;
 }
 
+/**
+ * Frustration groups: an enriched row files under the enricher's own `class` label, so the report names the failure
+ * class the enricher found rather than a generic keyword bucket; only a row with no class falls back to the keyword
+ * buckets (public issue #3295, @photomohsen). No hand-written theme list: the enricher's label is the theme.
+ */
+export function groupFrustrations(ratings: Rating[]): Map<string, string[]> {
+  const byClass = new Map<string, string[]>();
+  for (const r of ratings) {
+    if (!r.theme) continue;
+    const list = byClass.get(r.theme) ?? byClass.set(r.theme, []).get(r.theme)!;
+    list.push(r.sentiment_summary);
+  }
+  const unthemed = detectPatterns(ratings.filter((r) => !r.theme).map((r) => r.sentiment_summary), FRUSTRATION_PATTERNS);
+  for (const [k, v] of unthemed) byClass.set(k, [...(byClass.get(k) ?? []), ...v]);
+  return byClass;
+}
+
 function groupToPatternGroups(
   grouped: Map<string, string[]>,
   ratings: Rating[]
@@ -210,7 +234,7 @@ function groupToPatternGroups(
 // Analysis
 // ============================================================================
 
-function analyzeRatings(ratings: Rating[], period: string): SynthesisResult {
+export function analyzeRatings(ratings: Rating[], period: string): SynthesisResult {
   if (ratings.length === 0) {
     return {
       period,
@@ -233,11 +257,10 @@ function analyzeRatings(ratings: Rating[], period: string): SynthesisResult {
   const frustrationRatings = ratings.filter(r => r.rating <= 4);
   const successRatings = ratings.filter(r => r.rating >= 7);
 
-  const frustrationSummaries = frustrationRatings.map(r => r.sentiment_summary);
   const successSummaries = successRatings.map(r => r.sentiment_summary);
 
   // Detect patterns
-  const frustrationGroups = detectPatterns(frustrationSummaries, FRUSTRATION_PATTERNS);
+  const frustrationGroups = groupFrustrations(frustrationRatings);
   const successGroups = detectPatterns(successSummaries, SUCCESS_PATTERNS);
 
   const frustrations = groupToPatternGroups(frustrationGroups, frustrationRatings);
@@ -265,7 +288,9 @@ function analyzeRatings(ratings: Rating[], period: string): SynthesisResult {
   }
 
   if (recommendations.length === 0) {
-    recommendations.push("Continue current patterns - no major issues detected");
+    recommendations.push(frustrations.length === 0
+      ? "Continue current patterns - no major issues detected"
+      : "Work the top failure classes above, most frequent first");
   }
 
   return {
@@ -1019,7 +1044,16 @@ export async function draftHealingFixtures(emit: HypothesisCandidate[], state: D
   }
 }
 
-export async function runDeriver(opts: { window: number; dryRun: boolean; noInference?: boolean }): Promise<{ emitted: number; updated: number; expired: number }> {
+/**
+ * Review ISA ISC-118.1: Pulse maps each hypothesis into the queue as source=autonomous, so while that source's budget
+ * refuses (budget 0 pauses it) the deriver adds no new hypothesis. A candidate that already has a live file is still
+ * refreshed in place, which adds nothing to the queue.
+ */
+export function paceForBudget<T extends { slug: string }>(emit: T[], refusal: string | null, isLive: (slug: string) => boolean): T[] {
+  return refusal ? emit.filter((c) => isLive(c.slug)) : emit;
+}
+
+export async function runDeriver(opts: { window: number; dryRun: boolean; noInference?: boolean; budget?: () => string | null }): Promise<{ emitted: number; updated: number; expired: number }> {
   const log: string[] = [];
   log.push(`run: window=${opts.window}d dry-run=${opts.dryRun}`);
 
@@ -1047,7 +1081,7 @@ export async function runDeriver(opts: { window: number; dryRun: boolean; noInfe
   }
 
   const summaries = ratings.map(r => r.sentiment_summary);
-  const frustrationGroups = detectPatterns(summaries.filter((_, i) => ratings[i].rating <= 4), FRUSTRATION_PATTERNS);
+  const frustrationGroups = groupFrustrations(ratings.filter((r) => r.rating <= 4));
   const successGroups = detectPatterns(summaries.filter((_, i) => ratings[i].rating >= 7), SUCCESS_PATTERNS);
   const allGroups = new Map<string, string[]>();
   for (const [k, v] of frustrationGroups) allGroups.set(k, v);
@@ -1092,7 +1126,10 @@ export async function runDeriver(opts: { window: number; dryRun: boolean; noInfe
   }
 
   candidates.sort((a, b) => (b.confidence * b.cluster_size) - (a.confidence * a.cluster_size));
-  const emit = candidates.slice(0, HYPO_MAX_PER_RUN);
+  const ranked = candidates.slice(0, HYPO_MAX_PER_RUN);
+  const refusal = (opts.budget ?? (() => budgetRefusal("autonomous")))();
+  const emit = paceForBudget(ranked, refusal, (slug) => findLiveHypothesisFile(slug) !== null);
+  if (refusal) log.push(`paused: ${ranked.length - emit.length} new hypotheses not written (${refusal})`);
 
   if (opts.dryRun) {
     log.push(`dry-run: would emit ${emit.length} hypotheses`);

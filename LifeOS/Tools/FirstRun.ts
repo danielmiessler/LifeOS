@@ -379,8 +379,8 @@ function runBun(path: string, ...args: string[]): string[] {
   return ["bun", "--no-env-file", path, ...args];
 }
 
-// Services status can omit jobs moved to Workflows. DeployComponents accepts names
-// from the shipped registry even when those services are absent from status.
+// DeployComponents names its launchd components after the shipped registry rows, so a decline may name any runnable
+// row's short name; status --json supplies which of them are core (moved-to-Workflow rows included, marked `workflow`).
 const SERVICE_COMPONENTS = `
 const { SERVICES } = await import(process.argv[1]);
 const runnable = SERVICES.filter(({ install }) => typeof install === "string" && !install.trimStart().startsWith("#"));

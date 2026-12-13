@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.2.4
+ * @version 1.0.2.5
  * HookBridge.ts — the ONE host-side process the LifeOSHooks plugin runs.
  *
  * A function-hooks module runs in its own environment with no Node. `$.fs`
@@ -66,7 +66,7 @@ import { cacheResponse } from "../../hooks/lib/response-cache";
 import { deriveAscent, ascentTag } from "./ascent";
 import { stampPath, readSurfaceLines, mergeStampCaps, hookCovers, composerCovers, composerCap, PROMPT_MODULE_CAPS, PROMPT_COMPOSERS, STAMP_CLAIMABLE_CAPS } from "../../hooks/lib/function-hooks";
 import { takeNotices } from "../../hooks/lib/hook-notice";
-import { parseFrontmatter } from "../../hooks/lib/isa-utils";
+import { boundRowSlug, parseFrontmatter } from "../../hooks/lib/isa-utils";
 import { CROSS_VENDOR, EFFORT_MODEL } from "./models";
 import { pursuitNudge, type PursuitSummary } from "../IDEALSTATE/Pursuit";
 import { statePath as idealStatePath } from "../IDEALSTATE/Store";
@@ -405,8 +405,10 @@ try {
       let isa: Record<string, unknown> | null = null;
       try {
         const w = JSON.parse(readFileSync(lifeosPath("MEMORY", "STATE", "work.json"), "utf8")) as { sessions?: Record<string, { sessionUUID?: string; isa?: string }> };
-        const row = Object.values(w.sessions ?? {}).find((r) => r.sessionUUID === sid && typeof r.isa === "string");
-        if (row?.isa) {
+        // The row the heartbeat and the session name follow: ISA rows first, then the latest worked (public issue #3235).
+        const bound = boundRowSlug(w.sessions ?? {}, sid);
+        const row = bound ? w.sessions?.[bound] : undefined;
+        if (row && typeof row.isa === "string" && row.isa) {
           const p = row.isa.startsWith("/") ? row.isa : lifeosPath(...row.isa.split("/"));
           const content = readFileSync(p, "utf8");
           const fm = parseFrontmatter(content) ?? {};

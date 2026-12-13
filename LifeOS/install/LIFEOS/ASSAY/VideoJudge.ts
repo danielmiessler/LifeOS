@@ -11,6 +11,7 @@
  * Chunking is not here. A caller with a video over the 2 GiB Files API limit splits it first and calls `judgeVideo` per
  * part (VideoPiiGate does), since how to split and how to merge the answers is the caller's decision.
  */
+import "../TOOLS/LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { inferenceDisabledBy } from '../TOOLS/Inference';
@@ -18,7 +19,8 @@ import { CROSS_VENDOR } from '../TOOLS/models';
 import { getClaudeDir } from '../TOOLS/Paths';
 import { assertEvaluatorVendor, type MaterialClass } from '../TOOLS/lib/EvaluatorEgress';
 import { vendorOf } from './JudgeCall';
-import { agyAllowed, agyCall, lastJson, noteKeyCall } from '../TOOLS/lib/AgyCall';
+import { agyAllowed, agyCall, noteKeyCall } from '../TOOLS/lib/AgyCall';
+import { geminiApiTokens, keyBlockedReason, type PlanFailure, type Tokens } from '../TOOLS/lib/WorkerRun';
 import { agyBin } from '../TOOLS/lib/AgyHome';
 
 export const VIDEO_JUDGE_API = 'https://generativelanguage.googleapis.com';
@@ -93,16 +95,20 @@ export function videoJudgeGoogleKey(): string {
  * splitting) call this first so a missing key fails before that work.
  */
 export function assertVideoJudgeReady(o: { model?: string; caller?: string; publicMaterial?: boolean; key?: string } = {}): string {
+  assertVideoJudgePolicy(o);
+  const key = o.key ?? videoJudgeGoogleKey();
+  // With the plan able to run, the key is only the fallback, so its absence is not a reason to stop (Router ISA F36).
+  if (!key && (agyAllowed() || !agyBin())) throw new Error('GOOGLE_API_KEY missing from ~/.claude/.env');
+  return key;
+}
+
+function assertVideoJudgePolicy(o: { model?: string; caller?: string; publicMaterial?: boolean }): void {
   const material: MaterialClass = o.publicMaterial ? 'public' : 'private';
   assertEvaluatorVendor('google', o.caller ?? 'VideoJudge', material);
   const disabled = inferenceDisabledBy();
   if (disabled) throw new Error(`inference disabled in this context (LIFEOS_INFERENCE_DISABLED=${disabled}); this probe must be deterministic`);
   const model = o.model ?? CROSS_VENDOR.gemini;
   if (vendorOf(model) !== 'google') throw new Error(`VideoJudge runs Google models only; "${model}" is not one`);
-  const key = o.key ?? videoJudgeGoogleKey();
-  // With the plan able to run, the key is only the fallback, so its absence is not a reason to stop (Router ISA F36).
-  if (!key && (agyAllowed() || !agyBin())) throw new Error('GOOGLE_API_KEY missing from ~/.claude/.env');
-  return key;
 }
 
 /** The generateContent request body for one uploaded video. Pure. */
@@ -196,24 +202,29 @@ export async function deleteVideoFile(name: string, key: string, o: { fetch?: ty
  */
 export async function judgeVideo(file: string, opts: VideoJudgeOpts, deps: VideoJudgeDeps = {}): Promise<VideoJudgeResult> {
   const model = opts.model ?? CROSS_VENDOR.gemini;
-  const key = assertVideoJudgeReady({ model, caller: opts.caller, publicMaterial: opts.publicMaterial, key: deps.key });
+  const caller = opts.caller ?? 'VideoJudge';
+  assertVideoJudgePolicy({ model, caller, publicMaterial: opts.publicMaterial });
   // The plan first (Router ISA F36, Assay ISC-446): the same model on the Antigravity plan reads the file itself, with the
   // caller's schema. A call that sets fps stays on the key, because the plan cannot set a frame rate (a hand on a small
   // control needs 4 frames a second, ISC-441), and so does a test's injected fetch. Low resolution is a way to fit a long
   // video in the window; the plan reads it its own way, and a video too long for it falls back here.
+  let fallback: PlanFailure | undefined;
   if (!deps.fetch && opts.fps === undefined) {
-    const plan = await agyCall({ caller: opts.caller ?? 'VideoJudge', model, level: 'medium', prompt: opts.prompt, files: [file], schema: opts.schema });
-    let why = plan.served ? '' : plan.reason;
+    const plan = await agyCall({ caller, model, level: 'medium', prompt: opts.prompt, files: [file], schema: opts.schema });
     if (plan.served) {
-      const text = lastJson(plan.text) ?? plan.text;
+      const text = plan.text;
       try { return { parsed: JSON.parse(text), text, usage: plan.tokens ? { totalTokenCount: plan.tokens.input + plan.tokens.output } : null, executedModel: plan.model, requestedModel: model, deleted: true }; }
-      catch { why = 'the plan answered with no JSON'; }
-    }
-    if (!key) throw new Error(`GOOGLE_API_KEY missing, and the plan could not serve (${why})`);
-    noteKeyCall(opts.caller ?? 'VideoJudge', model, why);
-  } else if (!deps.fetch) noteKeyCall(opts.caller ?? 'VideoJudge', model, `it asks for ${opts.fps} frames a second, which only the API can set`);
+      catch { fallback = { code: 'schema-mismatch', reason: 'the plan answered with no JSON' }; }
+    } else fallback = plan;
+  } else if (!deps.fetch) fallback = { code: 'key-only', reason: `it asks for ${opts.fps} frames a second, which only the API can set` };
+  const blocked = fallback && keyBlockedReason(fallback);
+  if (blocked) throw new Error(blocked);
+  const key = deps.key ?? videoJudgeGoogleKey();
+  if (!key) throw new Error(`GOOGLE_API_KEY missing${fallback ? `, and the plan could not serve (${fallback.reason})` : ''}`);
   const f = deps.fetch ?? fetch;
   const mimeType = opts.mimeType ?? 'video/mp4';
+  const started = Date.now();
+  let tokens: Tokens | null = null;
   let uploaded: string | undefined;
   try {
     const up = await uploadVideo(file, opts.displayName ?? file.split('/').pop() ?? 'video', key, { mimeType, fetch: f });
@@ -229,14 +240,15 @@ export async function judgeVideo(file: string, opts: VideoJudgeOpts, deps: Video
       timeout: false, // Bun aborts any fetch at 300s by default; the signal is the real bound
     } as RequestInit);
     const data = await r.json() as GenerateResponse;
+    tokens = geminiApiTokens(data.usageMetadata);
     if (!r.ok || data.error) throw new Error(data.error?.message || `generateContent HTTP ${r.status}`);
     const answer = parseVideoJudgeResponse(data);
     const deleted = await deleteVideoFile(up.name, key, { fetch: f });
     uploaded = undefined;
     return { ...answer, requestedModel: model, deleted };
-  } catch (e) {
+  } finally {
     // Never leave the principal's video in Google's store on a failed run.
     if (uploaded) await deleteVideoFile(uploaded, key, { fetch: f });
-    throw e;
+    if (fallback) noteKeyCall(caller, model, fallback.code, fallback.reason, Date.now() - started, tokens);
   }
 }

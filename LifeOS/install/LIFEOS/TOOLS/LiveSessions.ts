@@ -1,13 +1,16 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.0.5
+ * @version 1.0.0.7
  * LiveSessions — the harness-agnostic registry of interactive sessions.
  *
  * One file per session under MEMORY/STATE/live-sessions/<id>.json, written at
- * SessionStart by KittyEnvPersist (Claude, and Codex through its bridge)
- * and removed at SessionEnd by SessionCleanup. A session whose terminal was
- * killed never reaches SessionEnd, so its file survives; that surviving file
- * plus a dead harness pid is exactly what `Sessions.ts restore` looks for.
+ * SessionStart by KittyEnvPersist (Claude, and Codex through its bridge).
+ * At SessionEnd, SessionCleanup removes it only for a deliberate end (/exit,
+ * /logout, /clear); any other end (a closed tab, a reboot) keeps it, stamped
+ * with endedAt and endReason, until pruneSessions ages it out (public issue
+ * #3237). A session whose terminal was killed never reaches SessionEnd, so its
+ * file survives too; a surviving file plus a dead harness pid is exactly what
+ * `Sessions.ts restore` looks for.
  *
  * Nothing here talks to a harness. It records which one ran the session, where,
  * and under which pid, and composes that harness's own resume command.
@@ -15,7 +18,7 @@
 
 import { closeSync, constants as FS, existsSync, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { homedir } from 'node:os';
+import { homedir, uptime } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { invariant } from './Invariant';
 import { getClaudeDir, getLifeosDir, lifeosPath } from './Paths';
@@ -39,6 +42,19 @@ export interface LiveSession {
   rex?: string | null;
   /** When `Sessions.ts restore` reopened this session. The reopened session's own SessionStart rewrites the entry and drops it. */
   restoredAt?: string;
+  /** When SessionEnd fired for a session whose end kept it restorable (not /exit, /logout or /clear). */
+  endedAt?: string;
+  /** The SessionEnd `reason` that kept it (other, resume …), when the payload carried one. */
+  endReason?: string;
+}
+
+/** SessionEnd reasons that mean the principal ended the session on purpose: /exit (or Ctrl-D), /logout, /clear. */
+export const FORGET_ON_END: readonly string[] = ['prompt_input_exit', 'logout', 'clear'] as const;
+const END_REASON_RE = /^[a-z_]{1,40}$/;
+
+/** Does a session that ended for `reason` leave the registry? Only a deliberate end does; any other reason, or none, keeps it restorable. */
+export function forgetOnEnd(reason: string | undefined): boolean {
+  return typeof reason === 'string' && FORGET_ON_END.includes(reason);
 }
 
 export const REX_BLOCK_RE = /^block:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -115,6 +131,8 @@ export function registerSession(entry: LiveSession, dir: string = registryDir())
   invariant(!Number.isNaN(Date.parse(entry.startedAt)), `startedAt parses: ${entry.startedAt}`);
   invariant(entry.rex == null || REX_BLOCK_RE.test(entry.rex), `rex is null or a block id: ${entry.rex}`);
   invariant(entry.restoredAt === undefined || !Number.isNaN(Date.parse(entry.restoredAt)), `restoredAt parses: ${entry.restoredAt}`);
+  invariant(entry.endedAt === undefined || !Number.isNaN(Date.parse(entry.endedAt)), `endedAt parses: ${entry.endedAt}`);
+  invariant(entry.endReason === undefined || END_REASON_RE.test(entry.endReason), `endReason is a plain reason word: ${entry.endReason}`);
   const path = entryPath(entry.sessionId, dir);
   privateRegistry(dir, true);
   writeFileNoFollow(path, JSON.stringify(entry, null, 2) + '\n', { root: dir, mode: 0o600 });
@@ -131,6 +149,21 @@ export function unregisterSession(sessionId: string, dir: string = registryDir()
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
     throw error;
   }
+}
+
+/**
+ * The SessionEnd step for the registry (public issue #3237). A deliberate end (forgetOnEnd) removes the entry; any
+ * other end keeps it restorable, stamped with endedAt and the reason, until pruneSessions ages it out. Returns what
+ * happened: 'forgotten', 'kept', or 'absent' when there was no entry to keep.
+ */
+export function endSession(sessionId: string, reason: string | undefined, dir: string = registryDir(), at: string = new Date().toISOString()): 'forgotten' | 'kept' | 'absent' {
+  if (forgetOnEnd(reason)) return unregisterSession(sessionId, dir) ? 'forgotten' : 'absent';
+  const entry = readSessions(dir).find((e) => e.sessionId === sessionId);
+  if (!entry) return 'absent';
+  const endReason = typeof reason === 'string' && END_REASON_RE.test(reason) ? reason : undefined;
+  const { endReason: _previous, ...rest } = entry;
+  registerSession({ ...rest, endedAt: at, ...(endReason ? { endReason } : {}) }, dir);
+  return 'kept';
 }
 
 export function readSessions(dir: string = registryDir()): LiveSession[] {
@@ -165,13 +198,40 @@ export function pruneSessions(dir: string = registryDir(), keepDays: number = RE
   return removed;
 }
 
+/** `sysctl -n kern.boottime` output ("{ sec = 1700000000, usec = 0 } Tue Nov 14 ...") as epoch ms, or null. */
+export function parseBootTime(out: string): number | null {
+  const m = out.match(/\bsec\s*=\s*(\d+)\s*,\s*usec\s*=\s*(\d+)/);
+  return m ? Number(m[1]) * 1000 + Math.floor(Number(m[2]) / 1000) : null;
+}
+
+let bootCache: number | null | undefined;
+/**
+ * When this machine last booted, as epoch ms, read once per process: `sysctl -n kern.boottime` on macOS, the
+ * kernel uptime elsewhere. Null when neither can be read, and then liveness skips the boot check.
+ */
+export function bootTimeMs(): number | null {
+  if (bootCache !== undefined) return bootCache;
+  let ms: number | null = null;
+  if (process.platform === 'darwin') {
+    try { ms = parseBootTime(execFileSync('/usr/sbin/sysctl', ['-n', 'kern.boottime'], { encoding: 'utf-8', timeout: 2000 })); } catch { ms = null; }
+  }
+  if (ms === null) { const up = uptime(); ms = up > 0 ? Date.now() - up * 1000 : null; }
+  bootCache = ms;
+  return ms;
+}
+
 /**
  * Alive means the recorded pid exists AND still runs the recorded harness.
  * A reused pid running something else is dead for our purposes. No pid means
  * we could not see the harness at start; treat as dead so restore can offer it.
+ * A session that started before the last boot is dead whatever its pid runs now:
+ * pids start over after a reboot, and a new harness can land on the old number
+ * (public PR #3238, @bvcyberguardian).
  */
-export function isAlive(entry: LiveSession, probe: PidProbe = defaultPidProbe, ps: PsArgs = defaultPsArgs): boolean {
+export function isAlive(entry: LiveSession, probe: PidProbe = defaultPidProbe, ps: PsArgs = defaultPsArgs, bootMs: number | null = bootTimeMs()): boolean {
   if (entry.pid === null) return false;
+  const started = Date.parse(entry.startedAt);
+  if (bootMs !== null && Number.isFinite(started) && started < bootMs) return false;
   if (!probe(entry.pid)) return false;
   const row = ps(entry.pid);
   return !!row && argsMatchHarness(row.args, entry.harness);
@@ -288,7 +348,9 @@ export function resumeCommand(entry: LiveSession, lifeosDir: string = getLifeosD
     case 'claude': {
       const local = real(entry.cwd) !== dirname(real(lifeosDir));
       // The real tree, never a SubRouter slot's folder of links, which is rebuilt under a running tab.
-      return ['bun', join(real(lifeosDir), 'TOOLS', 'lifeos.ts'), ...(local ? ['-l'] : []), '-r', entry.sessionId, ...(firstPromptFile ? ['--first-prompt-file', firstPromptFile] : [])];
+      // The bun binary by its own path: a restored kitty tab starts with kitty's environment, where a bare `bun`
+      // may not be on PATH (public PR #3238, @bvcyberguardian).
+      return [process.execPath, join(real(lifeosDir), 'TOOLS', 'lifeos.ts'), ...(local ? ['-l'] : []), '-r', entry.sessionId, ...(firstPromptFile ? ['--first-prompt-file', firstPromptFile] : [])];
     }
     case 'codex': return ['codex', 'resume', entry.sessionId];
   }
@@ -314,10 +376,15 @@ export function rexLaunchArgs(session: string | null, entry: LiveSession, argv: 
   return ['rex', 'window', 'new', ...(session ? ['-s', session] : []), label, '-c', entry.cwd, '--focus=false', '--json', '--', ...argv];
 }
 
-/** kitty remote-control argv that opens the resume in a new tab at the session's cwd. */
-export function kittyLaunchArgs(socket: string, entry: LiveSession, argv: string[], title: string): string[] {
+/**
+ * kitty remote-control argv that opens the resume in a new tab at the session's cwd. kitty starts the command with its own
+ * environment, not the shell's, so a bare `claude` (which lifeos.ts spawns by name) is not on PATH there; the command runs
+ * through a login interactive shell, which reads the PATH the shell rc files set (public issue #3237).
+ */
+export function kittyLaunchArgs(socket: string, entry: LiveSession, argv: string[], title: string, env: NodeJS.ProcessEnv = process.env): string[] {
   invariant(argv.length > 0, 'a command to launch');
-  return ['kitten', '@', '--to', socket, 'launch', '--type=tab', `--cwd=${entry.cwd}`, `--tab-title=${title}`, ...argv];
+  const shell = env.SHELL && env.SHELL.startsWith('/') ? env.SHELL : '/bin/zsh';
+  return ['kitten', '@', '--to', socket, 'launch', '--type=tab', `--cwd=${entry.cwd}`, `--tab-title=${title}`, shell, '-lic', `exec ${shellLine(argv)}`];
 }
 
 /** The kitty socket for this terminal: the live env first, then the last one a session persisted. */

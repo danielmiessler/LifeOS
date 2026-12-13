@@ -43,7 +43,7 @@
  * refuses unless that day's restore drill passed (lib/record.ts prune, ISC-196).
  *
  * Later lanes add commands by adding an entry to COMMANDS.
- * @version 1.0.5.0
+ * @version 1.0.5.1
  */
 import { append, backup, fetchOffsite, keychainIdentity, offsite, offsiteStore, checkpointRel, compareDef, compareStreak, counters, drill, getView, loadViews, rebuildDef, redact, restoreDrill, scanEach, seal, verify, writeEvent } from "./index";
 import type { EventInput, PrivacyClass, ReplayInput } from "./index";
@@ -113,14 +113,47 @@ const isMissingModule = (e: unknown) => /Cannot find module|ENOENT|not found/i.t
 type LegacyCopy = { ok: boolean; scrubbed: number; event_id: string | null; reason?: string };
 
 /**
+ * Overwrite each matching line of one file at its own byte offset, padded with spaces to its old length, so an append
+ * landing at the same moment is never lost to a rewrite. Returns how many lines it rewrote.
+ */
+function scrubLines(path: string, needle: string, rewrite: (e: Record<string, unknown>) => Record<string, unknown>[] | null): number {
+  if (!existsSync(path)) return 0;
+  const buf = readFileSync(path);
+  let at = 0, scrubbed = 0;
+  while (at < buf.length) {
+    let nl = buf.indexOf(10, at);
+    if (nl < 0) nl = buf.length;
+    const text = buf.subarray(at, nl).toString("utf8");
+    const start = at;
+    at = nl + 1;
+    if (!text.includes(needle)) continue;
+    let e: Record<string, unknown>;
+    try { e = JSON.parse(text) as Record<string, unknown>; } catch { continue; }
+    if (!e || typeof e !== "object" || e.redacted === true) continue;
+    const shapes = rewrite(e);
+    if (!shapes) continue;
+    const len = Buffer.byteLength(text, "utf8");
+    const out = shapes.map((s) => JSON.stringify(s)).find((s) => Buffer.byteLength(s, "utf8") <= len) ?? JSON.stringify(shapes.at(-1));
+    const bytes = Buffer.from(out, "utf8");
+    invariant(bytes.length <= len && !out.includes("\n"), "a scrubbed legacy line fits in the line it replaces");
+    const padded = Buffer.concat([bytes, Buffer.alloc(len - bytes.length, 0x20)]);
+    const fd = openSync(path, "r+");
+    try { writeSync(fd, padded, 0, padded.length, start); } finally { closeSync(fd); }
+    scrubbed++;
+  }
+  return scrubbed;
+}
+
+/**
  * Scrub the legacy copies of a redacted event row in place (P5): its line in Vigil's outbox and any
  * digest line, matched by event id (or, on a rerun after the record row lost its data, by source,
- * title and ts). The line keeps its envelope (titles survive redaction, as in the record) and loses
- * summary, url and meta. It is overwritten at its own byte offset and padded with spaces to its old
- * length, so an append landing at the same moment is never lost to a rewrite.
+ * title and ts), and the editor's verdict rows on that event. The archived copies Vigil's daily rotation
+ * moved out of those files are scrubbed the same way (ISC-559), so an erased row leaves no copy behind.
+ * An event line keeps its envelope (titles survive redaction, as in the record) and loses summary, url
+ * and meta; an editor row keeps its verdict and loses url, why, story and reason.
  */
 async function scrubLegacyCopies(row: ReplayRow): Promise<LegacyCopy> {
-  let mod: { outboxPath?: () => string; digestPath?: () => string };
+  let mod: { outboxPath?: () => string; digestPath?: () => string; editorPath?: () => string; archivedPaths?: () => { events: string[]; editor: string[] } };
   try { mod = await import("./lib/legacyOutbox.ts"); } catch (e) {
     if (!isMissingModule(e)) throw e;
     return { ok: true, scrubbed: 0, event_id: null, reason: "legacy outbox retired" };
@@ -132,32 +165,27 @@ async function scrubLegacyCopies(row: ReplayRow): Promise<LegacyCopy> {
     ? e.id === eventId
     : e.source === row.writer && e.title === row.title && typeof e.ts === "string" && Date.parse(e.ts) === rowMs;
   const needle = eventId !== null ? `"id":${JSON.stringify(eventId)}` : `"title":${JSON.stringify(row.title ?? "")}`;
+  const archived = mod.archivedPaths?.() ?? { events: [], editor: [] };
   let scrubbed = 0;
-  for (const path of [mod.outboxPath?.(), mod.digestPath?.()]) {
-    if (!path || !existsSync(path)) continue;
-    const buf = readFileSync(path);
-    let at = 0;
-    while (at < buf.length) {
-      let nl = buf.indexOf(10, at);
-      if (nl < 0) nl = buf.length;
-      const text = buf.subarray(at, nl).toString("utf8");
-      const start = at;
-      at = nl + 1;
-      if (!text.includes(needle)) continue;
-      let e: Record<string, unknown>;
-      try { e = JSON.parse(text) as Record<string, unknown>; } catch { continue; }
-      if (!e || typeof e !== "object" || e.redacted === true || !matches(e)) continue;
+  for (const path of [mod.outboxPath?.(), mod.digestPath?.(), ...archived.events]) {
+    if (!path) continue;
+    scrubbed += scrubLines(path, needle, (e) => {
+      if (!matches(e)) return null;
       if (eventId === null && typeof e.id === "string") eventId = e.id;
       const keep = { id: e.id, ts: e.ts, source: e.source, kind: e.kind, severity: e.severity, title: e.title, ref: e.ref ?? null, privacy_class: e.privacy_class, dedup_key: e.dedup_key };
-      const len = Buffer.byteLength(text, "utf8");
-      let out = JSON.stringify({ ...keep, summary: "[redacted]", url: null, redacted: true });
-      if (Buffer.byteLength(out, "utf8") > len) out = JSON.stringify({ ...keep, summary: "", url: null });
-      const bytes = Buffer.from(out, "utf8");
-      invariant(bytes.length <= len && !out.includes("\n"), "a scrubbed legacy line fits in the line it replaces");
-      const padded = Buffer.concat([bytes, Buffer.alloc(len - bytes.length, 0x20)]);
-      const fd = openSync(path, "r+");
-      try { writeSync(fd, padded, 0, padded.length, start); } finally { closeSync(fd); }
-      scrubbed++;
+      return [{ ...keep, summary: "[redacted]", url: null, redacted: true }, { ...keep, summary: "", url: null }];
+    });
+  }
+  // The editor's verdict rows name the event by id only, so they are found once the event's id is known.
+  if (eventId !== null) {
+    const id = eventId;
+    for (const path of [mod.editorPath?.(), ...archived.editor]) {
+      if (!path) continue;
+      scrubbed += scrubLines(path, `"event_id":${JSON.stringify(id)}`, (e) => {
+        if (e.event_id !== id) return null;
+        const keep = { ts: e.ts, event_id: e.event_id, source: e.source, title: e.title, verdict: e.verdict, action: e.action, ...(e.job === true ? { job: true, class: e.class } : {}) };
+        return [{ ...keep, redacted: true }, keep];
+      });
     }
   }
   return { ok: true, scrubbed, event_id: eventId };
@@ -208,7 +236,12 @@ export const COMMANDS: Record<string, CommandDef> = {
         title, summary, ref, url: str(flags.url) ?? null, privacy_class: privacy as EventInput["privacy_class"],
         dedup_key: str(flags.dedup) ?? `${source}:${ref ?? title}:${severity}`, ...(meta !== undefined ? { meta } : {}),
       });
-      if (!r.ok) { console.log(JSON.stringify(r)); return 1; }
+      if (!r.ok) {
+        console.log(JSON.stringify(r));
+        // Callers that keep only stderr (a site deploy did) must still see why (ISC-558).
+        console.error("replay event refused: " + ("refused" in r ? (r as { refused: string }).refused : JSON.stringify(r)));
+        return 1;
+      }
       console.log(JSON.stringify({ ok: true, event_id: r.event_id, ...("row" in r ? { id: r.row.id } : "spooled" in r ? { spooled: true } : { legacy: true, ...(r.problem ? { problem: r.problem } : {}) }) }));
       return 0;
     },
@@ -235,6 +268,7 @@ export const COMMANDS: Record<string, CommandDef> = {
       };
       const r = append(input);
       console.log(JSON.stringify(r.ok ? { ok: true, id: r.row.id, hlc: r.row.hlc } : r));
+      if (!r.ok) console.error("replay append refused: " + ("refused" in r ? (r as { refused: string }).refused : JSON.stringify(r)));
       return r.ok ? 0 : 1;
     },
   },
@@ -577,15 +611,24 @@ export const COMMANDS: Record<string, CommandDef> = {
   },
   backup: {
     access: "write",
-    usage: "backup [--json]",
+    usage: "backup [--json] [--max-drops <n>]",
     run: async ({ flags }) => {
-      const r = backup();
+      const maxDrops = typeof flags["max-drops"] === "string" ? Number(flags["max-drops"]) : undefined;
+      if (maxDrops !== undefined && !(Number.isInteger(maxDrops) && maxDrops >= 0)) { console.error("backup: --max-drops takes a whole number"); return 2; }
+      const r = backup({ maxDrops });
+      // A wiped record must not empty the backup or the offsite copy: refuse, skip offsite, fail the step so Vigil hears it (#3240).
+      if (r.refused) {
+        if (flags.json) console.log(JSON.stringify({ ...r, offsite: "skipped: backup refused" }));
+        console.error(`backup REFUSED: ${r.refused.reason}. First: ${r.refused.sample.join(", ")}. Restore the record. A file no erasure tombstone names is never dropped; --max-drops ${r.refused.would_drop} lets the run go on and keeps them all.`);
+        return 1;
+      }
       // Offsite is part of the backup: a local copy alone is not one (ISC-108). Tests get no store unless STATVS_OFFSITE_DIR names one.
       const store = await offsiteStore();
       const o = store ? await offsite(store, { dir: r.dir }) : null;
       if (flags.json) console.log(JSON.stringify({ ...r, offsite: o ?? "skipped: no offsite store under test" }));
       else {
-        console.log(`Backed up ${r.written.length} changed of ${r.segments} segments (${r.unchanged} unchanged) -> ${r.dir}`);
+        console.log(`Backed up ${r.written.length} changed of ${r.segments} segments (${r.unchanged} unchanged), ${r.removed.length} erased -> ${r.dir}`);
+        if (r.missing.length > 0) console.log(`Kept ${r.missing.length} backed-up files whose live file is gone with no erasure tombstone (first: ${r.missing.slice(0, 3).join(", ")})`);
         console.log(o ? `Offsite: ${o.uploaded.length} sent, ${o.unchanged} unchanged, ${o.deleted.length} deleted, manifest ${o.manifest_verified ? "verified" : "NOT VERIFIED"}` : "Offsite: skipped (no store under test)");
       }
       return o && !o.manifest_verified ? 1 : 0;

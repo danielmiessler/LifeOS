@@ -10,6 +10,7 @@
  */
 import { routes as workRoutes } from "./work";
 import { routes as prioritizeRoutes } from "./prioritize";
+import { routes as healthRoutes } from "./health";
 
 type EvState = "past" | "now" | "next" | "later";
 
@@ -70,23 +71,16 @@ function calendar(now: Date): Record<string, unknown> {
   };
 }
 
-/** [sleep hours, sleep score, readiness, efficiency, hrv, steps], oldest night first. */
-const NIGHTS: Array<[number, number, number, number, number, number]> = [
-  [6.4, 71, 68, 86, 41, 7420],
-  [7.1, 80, 74, 89, 46, 9310],
-  [6.2, 66, 63, 84, 38, 5120],
-  [7.4, 84, 79, 91, 49, 10840],
-  [6.9, 77, 72, 88, 44, 8260],
-  [7.2, 82, 77, 90, 47, 9675],
-  [7.6, 86, 81, 92, 52, 6930],
-];
+interface SampleDay { day: string; sleepH: number; sleepScore: number; readiness: number; sleepEff: number; hrv: number; steps: number }
 
+/** The last week of nights, read from the health sample itself, so Today and /health show the same invented person's
+ * sleep and readiness on the same first install. */
 function health(now: Date): Record<string, unknown> {
-  const series = NIGHTS.map(([sleep_h, sleep_score, readiness, efficiency, hrv, steps], i) => {
-    const d = new Date(now);
-    d.setDate(d.getDate() - (NIGHTS.length - i));
-    return { date: dayKey(d), sleep_score, readiness, sleep_h, efficiency, hrv, steps };
-  });
+  const days = ((healthRoutes["/api/life/health"](now) as { live: { days: SampleDay[] } }).live.days).slice(-7);
+  const series = days.map((d) => ({
+    date: d.day, sleep_score: d.sleepScore, readiness: d.readiness, sleep_h: Math.round(d.sleepH * 10) / 10,
+    efficiency: d.sleepEff, hrv: d.hrv, steps: d.steps,
+  }));
   const avg = (k: "sleep_h" | "sleep_score" | "readiness" | "hrv" | "steps", digits = 0) =>
     Number((series.reduce((n, s) => n + s[k], 0) / series.length).toFixed(digits));
   const last = series[series.length - 1]!;

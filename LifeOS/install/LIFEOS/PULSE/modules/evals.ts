@@ -18,9 +18,10 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 import { existsSync, readdirSync, readFileSync, statSync } from "fs";
 import { join } from "path";
 import { homedir } from "node:os";
+import { lifeosDirFor } from "../../TOOLS/Paths";
 
 const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir();
-const LIFEOS_DIR = process.env.LIFEOS_DIR || join(HOME, ".claude", "LIFEOS");
+const LIFEOS_DIR = lifeosDirFor(process.env, HOME);
 const RESULTS_DIR = join(LIFEOS_DIR, "MEMORY", "STATE", "Evals-Results");
 const NON_SUITE_STORES = new Set(["experiments", "visual-rubric", "fabric-duels"]);
 

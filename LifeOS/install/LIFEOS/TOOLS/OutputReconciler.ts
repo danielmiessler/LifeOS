@@ -32,7 +32,9 @@
  * +-15 minutes, each ledger line consumed once. A send prefers a ledger line from the same session as the activity row.
  *
  * Coverage = receipted / reconciled (a matched ledger line that carries a receipt_id). `ledgered` also counts
- * lines that carry an explicit labelled reason without a receipt. The summary never carries a path: an escape
+ * lines that carry an explicit labelled reason without a receipt. Measured coverage = measured / reconciled (ISC-89): a
+ * receipted output whose receipt, read from the store by its receipt_id, has the effective verdict "pass" (an ideal-state
+ * check passed, not only the safety or presence checks); an unmeasured, admitted-flagged, failed or missing receipt is not measured. The summary never carries a path: an escape
  * is kind + extension + sha prefix.
  *
  * Trend (ISC-12): every CLI run appends one line to MEMORY/OBSERVABILITY/reconciler-runs.jsonl (--no-trend skips it).
@@ -40,7 +42,7 @@
  * Usage: bun OutputReconciler.ts --since 24h [--json] [--no-emit] [--no-trend]
  *        bun OutputReconciler.ts trend [--last 10] [--json]
  *
- * @version 1.0.4.7
+ * @version 1.0.4.8
  */
 import { createHash } from "node:crypto";
 import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, statSync } from "node:fs";
@@ -53,6 +55,7 @@ import { getClaudeDir, getLifeosDir } from "./Paths.ts";
 import { TRANSIENT_WINDOW_MS, channelOfPath, deliveryRoots, scanDelivery, skippedDir, type ScanFs, type ScanResult } from "./lib/DeliveryScan.ts";
 import { isGatedMcpTool } from "./lib/McpWriteVerbs.ts";
 import { readOutputLines, ledgerDir, type OutputLine } from "./lib/OutputLedger.ts";
+import { effectiveVerdict, receiptDir, shaIndexDir, receiptProblem, type ProofReceipt } from "./lib/ProofReceipt.ts";
 import { IGNORED_NAMES, TRANSIENT_NAME } from "./lib/ProofKinds.ts";
 import { loadVigilEmit, vigilDir } from "./lib/VigilOptional.ts";
 // release-allow: private-skill-names (sender match patterns for script paths; a missing skill simply never matches)
@@ -82,15 +85,17 @@ type Ev = {
 };
 
 export type SourceStatus = { present: boolean; events: number };
-export type SkillRow = { skill: string; outputs: number; receipted: number; coverage: number; gap: boolean; /** Seen in the run ledger, with no output line in the window. */ no_outputs: boolean };
+export type SkillRow = { skill: string; outputs: number; receipted: number; /** Receipted outputs whose receipt's effective verdict is "pass" (ISC-89). */ measured: number; coverage: number; measured_coverage: number; gap: boolean; /** Seen in the run ledger, with no output line in the window. */ no_outputs: boolean };
 export type EscapeRow = { channel: Channel; kind: EventKind; ext: string | null; sha_prefix: string | null; attributed: boolean };
-export type ChannelRow = { channel: Channel; reconciled: number; receipted: number; ledgered: number; escapes: number; /** Events seen on a channel no installed recorder writes lines for (#2696); never in reconciled or escapes. */ unrecorded?: number };
+export type ChannelRow = { channel: Channel; reconciled: number; receipted: number; /** Receipted events whose receipt's effective verdict is "pass" (ISC-89). */ measured: number; ledgered: number; escapes: number; /** Events seen on a channel no installed recorder writes lines for (#2696); never in reconciled or escapes. */ unrecorded?: number };
 
 export type Report = {
   since: string;
   until: string;
   reconciled: number;
   receipted: number;
+  /** Receipted outputs whose joined receipt's effective verdict is "pass": an ideal-state check passed (ISC-89). */
+  measured: number;
   ledgered: number;
   escapes: number;
   /** Escapes the DA demonstrably produced (tool-activity saw the write, or a push/deploy/send): what the Vigil event counts. */
@@ -99,6 +104,8 @@ export type Report = {
   /** Ledger lines in the window that no reconciled event matched: outputs the gates saw and the reconciler did not. Not in the denominator. */
   gate_only: number;
   coverage: number | null;
+  /** measured / reconciled, as a percentage; null with no denominator. */
+  measured_coverage: number | null;
   ledgered_coverage: number | null;
   by_channel: ChannelRow[];
   per_skill: SkillRow[];
@@ -198,7 +205,34 @@ export type Options = {
   recordingStarted?: Partial<Record<"git-push" | "deploy", number>>;
   /** Test seam: whether the output recorder hook is installed; default recorderInstalled(). */
   recorderPresent?: boolean;
+  /** Test seam: the proof receipt store a ledger line's receipt_id is looked up in; default receiptDir(). */
+  receiptsDir?: string;
 };
+
+const RECEIPT_KEY = /^[0-9a-f]{64}$/;
+
+/**
+ * Whether a ledger line's receipt_id names a receipt that measured the output (ISC-89): the receipt_id is the store key
+ * (ProofReceipt.receiptId, the sha256 of the artifact's canonical path), so the receipt is `<dir>/<receipt_id>.json`. It
+ * counts only when that file parses, passes receiptProblem, and its effectiveVerdict is "pass". A receipt_id that is not a
+ * store key, a missing or invalid file, and an unmeasured, admitted-flagged, failed or unavailable receipt all read false.
+ * Read-only; never throws.
+ */
+export function receiptMeasured(receiptId: string, dir: string = receiptDir(), sha256?: string | null): boolean {
+  if (!RECEIPT_KEY.test(receiptId)) return false;
+  let raw: unknown;
+  try { raw = JSON.parse(readFileSync(join(dir, `${receiptId}.json`), "utf8")); } catch { return false; }
+  if (receiptProblem(raw) !== null) return false;
+  // The receipt store keys a receipt by the artifact's path, so a later run on other bytes replaces it: it measured
+  // this output only when it describes the bytes the ledger line recorded.
+  // A receipt over a derived artifact the store keeps itself (a deploy's review, keyed by its diff) never shares the
+  // ledger line's bytes; it is bound to the output by its receipt_id alone.
+  const real = (p: string) => { try { return realpathSync(p); } catch { return p; } };
+  const art = String((raw as ProofReceipt).artifact ?? "");
+  const derived = art !== "" && real(art).startsWith(join(real(dir), "artifacts") + "/");
+  if (sha256 && !derived && (raw as ProofReceipt).sha256 !== sha256) return false;
+  return effectiveVerdict(raw as ProofReceipt) === "pass";
+}
 
 /**
  * Whether the maintainer-side OutputRecord hook (not in the public release), the only writer of hand-off file, git-push and deploy lines, is installed beside this tool.
@@ -746,30 +780,54 @@ export function reconcile(opts: Options = {}): Report {
   const counted = events.filter((e) => !isUnrecorded(e));
   const matched = counted.filter((e) => e.line);
   const receipted = matched.filter((e) => e.line!.receipt_id);
+  // ISC-89: a receipt_id says a receipt exists; measured says its effective verdict is "pass". One read per receipt_id.
+  const store = opts.receiptsDir ?? receiptDir();
+  const measuredById = new Map<string, boolean>();
+  const isMeasured = (e: Ev): boolean => {
+    const id = e.line?.receipt_id;
+    if (!id) return false;
+    const sha = typeof e.line?.sha256 === "string" ? e.line.sha256 : null;
+    const key = `${id}:${sha ?? ""}`;
+    if (!measuredById.has(key)) {
+      let m = receiptMeasured(id, store, sha);
+      // The line names the gate's own receipt (often unmeasured); an earlier receipt on the very same bytes that passed
+      // its ideal-state check measured this output too.
+      if (!m && sha && /^[0-9a-f]{64}$/.test(sha)) {
+        // Every receipt the sha index files under these bytes, not only the newest (often the gate's own).
+        const pointed = join(shaIndexDir(store), sha);
+        const keys = existsSync(pointed) ? readdirSync(pointed).filter((k) => /^[0-9a-f]{64}$/.test(k)) : [];
+        m = keys.some((k) => receiptMeasured(k, store, sha));
+      }
+      measuredById.set(key, m);
+    }
+    return measuredById.get(key)!;
+  };
+  const measured = receipted.filter(isMeasured);
   const escapes = counted.filter((e) => !e.line);
   const fixed: Channel[] = ["downloads", "desktop", "documents", "icloud", "cloud", "custom", "git-push", "deploy", "mail"];
   const channels: Channel[] = [...fixed, ...[...new Set(events.map((e) => e.channel))].filter((c) => !fixed.includes(c)).sort()];
   const by_channel: ChannelRow[] = channels
     .map((c) => {
       const es = counted.filter((e) => e.channel === c), un = unrecorded.filter((e) => e.channel === c).length;
-      return { channel: c, reconciled: es.length, receipted: es.filter((e) => e.line?.receipt_id).length, ledgered: es.filter((e) => e.line).length, escapes: es.filter((e) => !e.line).length, ...(un > 0 ? { unrecorded: un } : {}) };
+      return { channel: c, reconciled: es.length, receipted: es.filter((e) => e.line?.receipt_id).length, measured: es.filter(isMeasured).length, ledgered: es.filter((e) => e.line).length, escapes: es.filter((e) => !e.line).length, ...(un > 0 ? { unrecorded: un } : {}) };
     })
     .filter((r) => r.reconciled > 0 || (r.unrecorded ?? 0) > 0);
 
-  const skillMap = new Map<string, { outputs: number; receipted: number }>();
+  const skillMap = new Map<string, { outputs: number; receipted: number; measured: number }>();
   for (const e of matched) {
     const k = e.line!.skill ?? e.line!.workflow ?? "(none)";
-    const row = skillMap.get(k) ?? { outputs: 0, receipted: 0 };
+    const row = skillMap.get(k) ?? { outputs: 0, receipted: 0, measured: 0 };
     row.outputs++;
     if (e.line!.receipt_id) row.receipted++;
+    if (isMeasured(e)) row.measured++;
     skillMap.set(k, row);
   }
   const per_skill: SkillRow[] = [...skillMap]
-    .map(([skill, v]) => ({ skill, outputs: v.outputs, receipted: v.receipted, coverage: pct(v.receipted, v.outputs) ?? 0, gap: v.outputs > 0 && v.receipted === 0, no_outputs: false }));
+    .map(([skill, v]) => ({ skill, outputs: v.outputs, receipted: v.receipted, measured: v.measured, coverage: pct(v.receipted, v.outputs) ?? 0, measured_coverage: pct(v.measured, v.outputs) ?? 0, gap: v.outputs > 0 && v.receipted === 0, no_outputs: false }));
   // ISC-41: every skill the run ledger saw in the window is listed, outputs or not. "(none)" is a bucket, not a skill.
   const runs = readRunSkills(opts.executionFile ?? lifeosFor(home, "MEMORY", "SKILLS", "execution.jsonl"), sinceMs, now.getTime());
   for (const skill of runs.skills.keys()) {
-    if (!skillMap.has(skill)) per_skill.push({ skill, outputs: 0, receipted: 0, coverage: 0, gap: false, no_outputs: true });
+    if (!skillMap.has(skill)) per_skill.push({ skill, outputs: 0, receipted: 0, measured: 0, coverage: 0, measured_coverage: 0, gap: false, no_outputs: true });
   }
   per_skill.sort((a, b) => b.outputs - a.outputs || a.skill.localeCompare(b.skill));
 
@@ -781,12 +839,14 @@ export function reconcile(opts: Options = {}): Report {
     until: now.toISOString(),
     reconciled: counted.length,
     receipted: receipted.length,
+    measured: measured.length,
     ledgered: matched.length,
     escapes: escapes.length,
     attributed_escapes: escapes.filter((e) => e.attributed).length,
     unattributed_escapes: escapes.filter((e) => !e.attributed).length,
     gate_only,
     coverage: pct(receipted.length, counted.length),
+    measured_coverage: pct(measured.length, counted.length),
     ledgered_coverage: pct(matched.length, counted.length),
     by_channel,
     per_skill,
@@ -816,6 +876,7 @@ export function reconcile(opts: Options = {}): Report {
   };
   invariant(report.reconciled === report.ledgered + report.escapes, "every reconciled event is matched or an escape");
   invariant(report.receipted <= report.ledgered, "a receipted output is a ledgered output");
+  invariant(report.measured <= report.receipted, "a measured output is a receipted output");
   opts.emit?.(report);
   return report;
 }
@@ -886,13 +947,13 @@ export async function emitVigil(r: Report): Promise<void> {
 export function formatReport(r: Report): string {
   const L: string[] = [];
   L.push(`Output reconciliation ${r.since.slice(0, 16)}Z to ${r.until.slice(0, 16)}Z`);
-  L.push(`reconciled ${r.reconciled}, receipted ${r.receipted}, ledgered ${r.ledgered}, escapes ${r.escapes} (${r.attributed_escapes} DA-attributed, ${r.unattributed_escapes} unattributed), gate-only ${r.gate_only}`);
-  L.push(`coverage (receipted / reconciled): ${r.coverage === null ? "n/a" : r.coverage + "%"}   ledgered / reconciled: ${r.ledgered_coverage === null ? "n/a" : r.ledgered_coverage + "%"}`);
+  L.push(`reconciled ${r.reconciled}, receipted ${r.receipted}, measured ${r.measured}, ledgered ${r.ledgered}, escapes ${r.escapes} (${r.attributed_escapes} DA-attributed, ${r.unattributed_escapes} unattributed), gate-only ${r.gate_only}`);
+  L.push(`coverage (receipted / reconciled): ${r.coverage === null ? "n/a" : r.coverage + "%"}   measured / reconciled: ${r.measured_coverage === null ? "n/a" : r.measured_coverage + "%"}   ledgered / reconciled: ${r.ledgered_coverage === null ? "n/a" : r.ledgered_coverage + "%"}`);
   L.push("by channel:");
-  for (const c of r.by_channel) L.push(`  ${c.channel.padEnd(10)} reconciled ${c.reconciled}  receipted ${c.receipted}  ledgered ${c.ledgered}  escapes ${c.escapes}${c.unrecorded ? `  unrecorded ${c.unrecorded}` : ""}`);
+  for (const c of r.by_channel) L.push(`  ${c.channel.padEnd(10)} reconciled ${c.reconciled}  receipted ${c.receipted}  measured ${c.measured}  ledgered ${c.ledgered}  escapes ${c.escapes}${c.unrecorded ? `  unrecorded ${c.unrecorded}` : ""}`);
   if (!r.unrecorded.recorder) L.push(`output recorder not installed: ${r.unrecorded.events} file, push and deploy event(s) unrecorded, not counted; coverage measures sends only`);
   L.push("per skill:");
-  for (const s of r.per_skill) L.push(s.no_outputs ? `  ${s.skill.padEnd(24)} no outputs recorded` : `  ${s.skill.padEnd(24)} outputs ${s.outputs}  receipted ${s.receipted}  ${s.coverage}%${s.gap ? "  GAP" : ""}`);
+  for (const s of r.per_skill) L.push(s.no_outputs ? `  ${s.skill.padEnd(24)} no outputs recorded` : `  ${s.skill.padEnd(24)} outputs ${s.outputs}  receipted ${s.receipted}  ${s.coverage}%  measured ${s.measured}  ${s.measured_coverage}%${s.gap ? "  GAP" : ""}`);
   if (r.gaps.length) L.push(`gaps (outputs, no receipts): ${r.gaps.join(", ")}`);
   const counts = new Map<string, number>();
   for (const e of r.escape_rows) {
@@ -917,6 +978,9 @@ export type RunLine = {
   reconciled: number;
   receipted: number;
   coverage: number | null;
+  /** ISC-89: outputs whose receipt for the same bytes passed an ideal-state check. Absent on lines written before 2026-12-12. */
+  measured?: number;
+  measured_coverage?: number | null;
   escapes: number;
   by_skill: Record<string, { outputs: number; receipted: number }>;
   scan_complete: boolean;
@@ -932,7 +996,7 @@ export function runsFile(home: string = homedir()): string {
 export function runLine(r: Report, window: string): RunLine {
   const by_skill: RunLine["by_skill"] = {};
   for (const s of r.per_skill) by_skill[s.skill] = { outputs: s.outputs, receipted: s.receipted };
-  return { ts: r.until, window, reconciled: r.reconciled, receipted: r.receipted, coverage: r.coverage, escapes: r.escapes, by_skill, scan_complete: r.scan.complete };
+  return { ts: r.until, window, reconciled: r.reconciled, receipted: r.receipted, coverage: r.coverage, measured: r.measured, measured_coverage: r.measured_coverage, escapes: r.escapes, by_skill, scan_complete: r.scan.complete };
 }
 
 /** Append one line for this run. Asserts the line is coherent before it is written: a wrong number in a trend is read as history. */
@@ -940,6 +1004,7 @@ export function appendRun(r: Report, window: string, file: string = runsFile()):
   const line = runLine(r, window);
   invariant(Number.isFinite(Date.parse(line.ts)), "a run line carries a valid timestamp");
   invariant(line.receipted <= line.reconciled && line.escapes <= line.reconciled, "a run line cannot receipt or escape more than it reconciled");
+  invariant((line.measured ?? 0) <= line.receipted, "a run line cannot measure more than it receipted");
   invariant(line.coverage === null || (line.coverage >= 0 && line.coverage <= 100), "coverage is a percentage or null");
   mkdirSync(dirname(file), { recursive: true });
   appendFileSync(file, JSON.stringify(line) + "\n", { mode: 0o600 });

@@ -20,7 +20,6 @@
  *
  * Options:
  *   --model <id>       Gemini model id (default: CROSS_VENDOR.geminiResearcher)
- *   --pro              Use Gemini 4 Argon (CROSS_VENDOR.argon) — the Argon agent's lane
  *   --carbon           Use Gemini 4 Carbon (CROSS_VENDOR.carbon) — the Carbon agent's lane
  *   --neon             Use Gemini 4 Neon (CROSS_VENDOR.neon) — the Neon agent's lane; high thinking unless --thinking-level says otherwise
  *   --no-search        Disable Google Search grounding (pure model answer)
@@ -37,16 +36,19 @@
  * Exit codes: 0 ok, 1 error (missing key, API failure, or an empty response, named with the finishReason the API gave)
  *
  * @author LifeOS System
- * @version 1.0.3.2
+ * @version 1.0.3.3
  */
 
+import "./LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { readFileSync } from 'fs'
 import { join } from 'path'
-import { CROSS_VENDOR } from './models'
+import { CROSS_VENDOR, isRetiredArgonModel } from './models'
 import { recordModelUse } from "./lib/ModelUse";
+import { endMind, laneMind, recordMind, runState } from "../ROUTER/Minds";
 import { clearAnswer, EXIT_NOT_SAVED, keepAnswer, slugError } from "./lib/AnswerFile";
 import { getClaudeDir } from './Paths'; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { agyAllowed, agyCall, noteKeyCall, planLevel } from './lib/AgyCall'
+import { addTokens, geminiApiTokens, keyBlockedReason, type PlanFailure, type Tokens } from './lib/WorkerRun'
 
 const colors = {
   reset: '\x1b[0m', bold: '\x1b[1m', dim: '\x1b[2m',
@@ -59,7 +61,6 @@ const USAGE = `Usage: bun ~/.claude/LIFEOS/TOOLS/GeminiSearch.ts [options] "<que
 
 Options:
   --model <id>       Gemini model id (default: ${CROSS_VENDOR.geminiResearcher})
-  --pro              Use the Argon agent pin (${CROSS_VENDOR.argon})
   --carbon           Use the Carbon agent pin (${CROSS_VENDOR.carbon})
   --neon             Use the Neon agent pin (${CROSS_VENDOR.neon}), at high thinking unless --thinking-level is given
   --no-search        Disable Google Search grounding
@@ -89,7 +90,7 @@ function loadEnv(): Record<string, string> {
 }
 
 const ENV = loadEnv()
-const API_KEY = ENV.GOOGLE_API_KEY || process.env.GOOGLE_API_KEY || ''
+const apiKey = () => ENV.GOOGLE_API_KEY || process.env.GOOGLE_API_KEY || ''
 
 interface Opts {
   model: string
@@ -115,7 +116,6 @@ export function parseArgs(argv: string[]): { opts: Opts; query: string } {
   for (let i = 0; i < argv.length; i++) {
     switch (argv[i]) {
       case '--model': opts.model = argv[++i] ?? opts.model; break
-      case '--pro': opts.model = CROSS_VENDOR.argon; break  // Argon agent pin
       case '--carbon': opts.model = CROSS_VENDOR.carbon; break  // Carbon agent pin
       // Neon agent pin. Google's default level for Neon is high, where a long problem can spend the whole 65,536-token budget on
       // thinking and answer nothing, and the pin still names high, so the level is stated and never an API default; --thinking-level, before or after, still decides.
@@ -127,15 +127,18 @@ export function parseArgs(argv: string[]): { opts: Opts; query: string } {
       case '--json': opts.json = true; break
       case '--slug': opts.slug = argv[++i] ?? ''; break
       case '--temperature': { const v = argv[++i] ?? ''; if (v === 'default') { opts.temperature = 'default'; break } const n = Number(v); if (v === '' || !Number.isFinite(n) || n < 0 || n > 2) throw new Error(`--temperature takes a number from 0 to 2, or "default" for the API's own (got "${v}")`); opts.temperature = n; break }
-      default: rest.push(argv[i])
+      default:
+        if (/^--?[^-\s]\S*$/.test(argv[i])) throw new Error('unknown flag ' + argv[i])
+        rest.push(argv[i])
     }
   }
+  if (isRetiredArgonModel(opts.model)) throw new Error(opts.model + ' is retired')
   return { opts, query: rest.join(' ').trim() }
 }
 
 /** The name an answer is kept under: the agent pin the model belongs to, else `gemini`. Pure. */
 export function answerLane(model: string): string {
-  return model === CROSS_VENDOR.neon ? 'neon' : model === CROSS_VENDOR.carbon ? 'carbon' : model === CROSS_VENDOR.argon ? 'argon' : 'gemini'
+  return model === CROSS_VENDOR.neon ? 'neon' : model === CROSS_VENDOR.carbon ? 'carbon' : 'gemini'
 }
 
 interface Parsed { text: string; citations: string[]; raw: unknown; modelVersion?: string; outputTokens: number; thoughtTokens: number; finishReason?: string }
@@ -190,15 +193,22 @@ export function planCitations(text: string): string[] {
   return [...new Set((text.match(/https?:\/\/[^\s)\]>"']+/g) ?? []).map((u) => u.replace(/[.,;:]+$/, '')))]
 }
 
-async function gemini(query: string, opts: Opts, deps: CallDeps = {}): Promise<Parsed> {
+async function gemini(query: string, opts: Opts, deps: CallDeps = {}, caller = 'GeminiSearch'): Promise<Parsed> {
+  if (isRetiredArgonModel(opts.model)) throw new Error(opts.model + ' is retired')
   // The plan first (Router ISA F36). A test's injected fetch and
   // --json (the API's own raw response) stay on the key.
+  let fallback: PlanFailure | undefined
   if (!deps.fetch && !opts.json) {
-    const plan = await agyCall({ caller: 'GeminiSearch', model: opts.model, level: planLevel(opts.thinkingLevel), prompt: query, system: opts.system, search: opts.search, timeoutMs: deps.timeoutMs ?? Number(process.env.GEMINI_TIMEOUT_MS ?? DEFAULT_TIMEOUT_MS), signal: deps.signal })
+    const plan = await agyCall({ caller, model: opts.model, level: planLevel(opts.thinkingLevel), prompt: query, system: opts.system, search: opts.search, timeoutMs: deps.timeoutMs ?? Number(process.env.GEMINI_TIMEOUT_MS ?? DEFAULT_TIMEOUT_MS), signal: deps.signal })
     if (plan.served) return { text: opts.search ? plan.text.replace(/\n+\**Sources:?\**\s*\n[\s\S]*$/i, '').trim() : plan.text, citations: opts.search ? planCitations(plan.text) : [], raw: { runner: 'agy', model: plan.model, usage: plan.tokens }, modelVersion: plan.model, outputTokens: plan.tokens?.output ?? 0, thoughtTokens: plan.tokens?.reasoning_output ?? 0, finishReason: 'STOP' }
-    if (!API_KEY) throw new Error(`the Antigravity plan could not serve this (${plan.reason}) and GOOGLE_API_KEY is not set`)
-    noteKeyCall('GeminiSearch', opts.model, plan.reason)
-  } else if (!deps.fetch) noteKeyCall('GeminiSearch', opts.model, '--json promises the API\'s own raw response')
+    fallback = plan
+  } else if (!deps.fetch) fallback = { code: 'key-only', reason: "--json promises the API's own raw response" }
+  const key = apiKey()
+  if (fallback) {
+    const blocked = keyBlockedReason(fallback)
+    if (blocked) throw new Error(blocked)
+    if (!key) throw new Error(`the Antigravity plan could not serve this (${fallback.reason}) and GOOGLE_API_KEY is not set`)
+  }
   const body: Record<string, unknown> = {
     contents: [{ role: 'user', parts: [{ text: query }] }],
     generationConfig: generationConfig(opts),
@@ -213,10 +223,11 @@ async function gemini(query: string, opts: Opts, deps: CallDeps = {}): Promise<P
   // history, and referrers — PREFERENCES; fixed 2026-08-12).
   // One deadline for the whole call, however many hops it takes.
   const deadline = AbortSignal.timeout(deps.timeoutMs ?? Number(process.env.GEMINI_TIMEOUT_MS ?? DEFAULT_TIMEOUT_MS))
+  let tokens: Tokens | null = null
   const post = async (continuationToken?: string): Promise<any> => {
     const res = await (deps.fetch ?? fetch)(`${API_BASE}/${opts.model}:generateContent`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': API_KEY },
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
       body: JSON.stringify(continuationToken ? { ...body, continuationToken } : body),
       signal: deps.signal ? AbortSignal.any([deadline, deps.signal]) : deadline,
       // Disable Bun's fetch timeout so the configured deadline is the only timeout.
@@ -228,18 +239,25 @@ async function gemini(query: string, opts: Opts, deps: CallDeps = {}): Promise<P
     try { hop = JSON.parse(rawBody) } catch {
       throw new Error(`HTTP ${res.status}: non-JSON response: ${rawBody.slice(0, 200).replace(/\s+/g, ' ').trim()}`)
     }
+    tokens = addTokens(tokens, geminiApiTokens(hop.usageMetadata))
     if (!res.ok || hop.error) throw new Error(hop.error?.message || `HTTP ${res.status}`)
     return hop
   }
 
-  // Long decode. A Gemini 4 request returns at most 65,536 tokens of thinking plus answer (32,768 on Carbon and Argon), and a
+  // Long decode. A Gemini 4 request returns at most 65,536 tokens of thinking plus answer (32,768 on Carbon), and a
   // reply that needs more ends `CONTINUATION` with a token: the same request sent again with that token carries on, up to
   // maxOutputTokens in all. This lets a model finish a reply that spans several hops (Gauntlet ISC-537).
   // Reuse the request, send only the newest token, and stop on any other finishReason.
-  const hops: any[] = [await post()]
-  for (let c = hops[0].candidates?.[0]; c?.finishReason === 'CONTINUATION' && c.continuationToken; c = hops[hops.length - 1].candidates?.[0]) {
-    if (hops.length >= MAX_HOPS) throw new Error(`Gemini asked for more than ${MAX_HOPS} continuation hops`)
-    hops.push(await post(c.continuationToken))
+  const started = Date.now()
+  const hops: any[] = []
+  try {
+    hops.push(await post())
+    for (let c = hops[0].candidates?.[0]; c?.finishReason === 'CONTINUATION' && c.continuationToken; c = hops[hops.length - 1].candidates?.[0]) {
+      if (hops.length >= MAX_HOPS) throw new Error(`Gemini asked for more than ${MAX_HOPS} continuation hops`)
+      hops.push(await post(c.continuationToken))
+    }
+  } finally {
+    if (fallback) noteKeyCall(caller, opts.model, fallback.code, fallback.reason, Date.now() - started, tokens)
   }
   const data = mergeHops(hops)
 
@@ -266,8 +284,8 @@ async function gemini(query: string, opts: Opts, deps: CallDeps = {}): Promise<P
  * unless the caller sets one (thinking counts against it; the 32,000 default cut hard Council prompts, Gauntlet ISC-505),
  * and the model version Google reported handed back so the caller reports what ran. Throws on a missing key, a transport error or an API error.
  */
-export async function geminiText(o: { model: string; system?: string; user: string; maxTokens?: number; search?: boolean; thinkingLevel?: string } & CallDeps): Promise<{ text: string; modelVersion?: string; outputTokens: number; finishReason?: string }> {
-  const r = await gemini(o.user, { model: o.model, search: o.search ?? false, system: o.system, maxTokens: o.maxTokens, thinkingLevel: o.thinkingLevel, json: false }, { timeoutMs: o.timeoutMs, signal: o.signal, fetch: o.fetch })
+export async function geminiText(o: { caller?: string; model: string; system?: string; user: string; maxTokens?: number; search?: boolean; thinkingLevel?: string } & CallDeps): Promise<{ text: string; modelVersion?: string; outputTokens: number; finishReason?: string }> {
+  const r = await gemini(o.user, { model: o.model, search: o.search ?? false, system: o.system, maxTokens: o.maxTokens, thinkingLevel: o.thinkingLevel, json: false }, { timeoutMs: o.timeoutMs, signal: o.signal, fetch: o.fetch }, o.caller)
   return { text: r.text, modelVersion: r.modelVersion, outputTokens: r.outputTokens, finishReason: r.finishReason }
 }
 
@@ -280,7 +298,11 @@ async function main() {
     process.exit(argv.length === 0 ? 1 : 0)
   }
 
-  const parsed = parseArgs(argv)
+  let parsed: ReturnType<typeof parseArgs>
+  try { parsed = parseArgs(argv) } catch (error) {
+    console.error('Error: ' + (error instanceof Error ? error.message : String(error)))
+    process.exit(1)
+  }
   const opts = parsed.opts
   // A query of "-" is read from stdin, so a caller can pass a question byte for byte with no shell quoting in the way.
   const query = parsed.query === '-' ? (await Bun.stdin.text()).trim() : parsed.query
@@ -301,7 +323,7 @@ async function main() {
   }
 
   // Without a key only the plan can serve, so the key is required only where the plan cannot run at all.
-  if (!API_KEY && (opts.json || agyAllowed())) {
+  if (!apiKey() && (opts.json || agyAllowed())) {
     console.error(`${colors.red}Error: GOOGLE_API_KEY not set in ~/.claude/.env${colors.reset}`)
     process.exit(1)
   }
@@ -311,13 +333,23 @@ async function main() {
     process.exit(1)
   }
 
+  // Router ISA F46 (R433): a Neon or Carbon call shows on the SESSION line's minds chip, running while it is out and ok or
+  // failed after, as Worker.ts records its lanes. Any other model, or no session, records nothing. Display only.
+  const session = process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_CODE_SESSION_ID
+  const mind = session ? laneMind(answerLane(opts.model)) : null
+  const note = (state: 'running' | 'ok' | 'failed'): void => {
+    if (session && mind) try { state === 'running' ? recordMind(session, mind, state, undefined, process.pid) : endMind(session, mind, state, undefined, process.pid) } catch { /* the chip is display only */ }
+  }
+  note('running')
   let result: Parsed
   try {
     result = await gemini(query, opts)
   } catch (e: any) {
+    note('failed')
     console.error(`${colors.red}Gemini API error: ${e.message}${colors.reset}`)
     process.exit(1)
   }
+  note(runState('success', result.text))
   if (opts.slug && result.text) {
     // The file holds the model's words alone; the sources the API reported go beside it.
     const saved = await keepAnswer(opts.slug, answerLane(opts.model), result.text)

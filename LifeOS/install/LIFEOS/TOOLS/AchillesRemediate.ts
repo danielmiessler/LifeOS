@@ -50,7 +50,7 @@
  * 24h cool-down). Patches: LIFEOS/MEMORY/ACHILLES/patches/<id>-<ts>.diff plus a
  * <id>-<ts>.report.md (the worker's report). Headless: never voice-notifies.
  *
- * @version 1.0.3.14
+ * @version 1.0.3.15
  */
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
@@ -483,7 +483,7 @@ export function captureDiff(clone: string, spawn: SpawnFn = sh): string {
 }
 
 export function runWorker(brief: string, clone: string, slug: string, timeoutMs = WORKER_TIMEOUT_MS, spawn: SpawnFn = sh): WorkerResult {
-  const r = spawn([process.execPath, CODEX, "--slug", slug, "--agent", "Sol", "--lane", "sol", "--reasoning-effort", "low", "--sandbox", "workspace-write", "--codex-home", "isolated", "--timeout-ms", String(timeoutMs)], clone, brief);
+  const r = spawn([process.execPath, CODEX, "--slug", slug, "--agent", "Astra", "--lane", "astra", "--reasoning-effort", "low", "--sandbox", "workspace-write", "--codex-home", "isolated", "--timeout-ms", String(timeoutMs)], clone, brief);
   let result: { verdict?: unknown; final_message?: unknown; reason?: unknown; co_authored_by?: unknown } | null;
   try { result = JSON.parse(r.out); } catch { result = null; }
   if (r.code !== 0 || result?.verdict !== "success" || typeof result.final_message !== "string") {

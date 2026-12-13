@@ -9,7 +9,7 @@
  * the thinking inside each turn is the member's own.
  *
  *   bun Council.ts run --question <text | @file | -> [--option <text>]... [--context <file>]...
- *                      [--depth quick|full|deep] [--members anthropic,openai,google] [--out <dir>] [--json]
+ *                      [--depth quick|full|deep] [--members anthropic,openai,google,xai] [--out <dir>] [--json]
  *   bun Council.ts check <council.json> [--verdict <verdict.md>] [--deliverable <council.md>]
  *   bun Council.ts render <council.json>
  *
@@ -26,7 +26,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { inference } from "../../../LIFEOS/TOOLS/Inference";
+import { inference, inferenceDisabledBy, INFERENCE_DISABLED_FLAG, parseLooseJson } from "../../../LIFEOS/TOOLS/Inference";
 import { CROSS_VENDOR, EFFORT_MODEL, parseClaudeId } from "../../../LIFEOS/TOOLS/models";
 import { lifeosPath } from "../../../LIFEOS/TOOLS/Paths";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant";
@@ -35,8 +35,8 @@ import { vendorOfId } from "../../../LIFEOS/TOOLS/ModelEstate";
 
 // ---- Shapes ---------------------------------------------------------------------------------------------
 
-export type Lineage = "anthropic" | "openai" | "google";
-export const LINEAGES: readonly Lineage[] = ["anthropic", "openai", "google"];
+export type Lineage = "anthropic" | "openai" | "google" | "xai";
+export const LINEAGES: readonly Lineage[] = ["anthropic", "openai", "google", "xai"];
 export type Depth = "quick" | "full" | "deep";
 /** What each depth buys: the inference level every member runs at, the most rounds, and one call's deadline. */
 export const DEPTHS: Record<Depth, { level: "high" | "max"; maxRounds: number; timeoutMs: number }> = {
@@ -90,7 +90,7 @@ export interface Run {
 }
 
 export interface AskResult { ok: boolean; parsed?: unknown; raw: string; vendor?: string; executedModel?: string; downgraded?: boolean; error?: string; latencyMs: number }
-/** One model call for one member. The default goes through Inference.ts with vendor fallback off; tests pass their own. */
+/** One model call for one member. The default goes through each lab's own tool with no fallback to another lab; tests pass their own. */
 export type Ask = (lineage: Lineage, system: string, user: string, depth: Depth, model?: string) => Promise<AskResult>;
 /** The model a lab's seat is asked to run, by lab, as a model id. A lab with no entry runs its strongest model at the depth's level. */
 export type SeatModels = Partial<Record<Lineage, string>>;
@@ -347,13 +347,113 @@ export class UsageError extends Error {}
 
 export interface RunInput { question: string; options?: string[]; contextPaths?: string[]; depth?: Depth; members?: Lineage[]; seatModels?: SeatModels; now?: () => Date }
 
-/** The default transport: Inference.ts at the depth's level, on the member's own lab, with fallback to another lab off. */
+/** The transport for the labs Inference.ts reaches: the depth's level, on the member's own lab, with fallback to another lab off. */
 export const inferenceAsk: Ask = async (lineage, system, user, depth, model) => {
   const d = DEPTHS[depth];
-  const r = await inference({ systemPrompt: system, userPrompt: user, level: d.level, vendor: lineage, ...(model ? { model } : {}), expectJson: true, allowVendorFallback: false, timeout: d.timeoutMs, persistSession: false });
+  const r = await inference({ systemPrompt: system, userPrompt: user, level: d.level, vendor: lineage as Exclude<Lineage, "xai">, ...(model ? { model } : {}), expectJson: true, allowVendorFallback: false, timeout: d.timeoutMs, persistSession: false });
   // A seat that names its model is held to that model by ranModel; the tier comparison is for a seat that runs its level's model.
   return { ok: r.success, parsed: r.parsed, raw: r.output, vendor: r.vendor, executedModel: r.executedModel, downgraded: r.modelDowngraded || (!model && ranBelowTier(lineage, r.executedModel, d.level)), error: r.error, latencyMs: r.latencyMs };
 };
+
+/** GrokQuery.ts, the one tool that reaches xAI (Router ISA F49). */
+const GROK_QUERY = join(import.meta.dir, "../../../LIFEOS/TOOLS/GrokQuery.ts");
+/** Output room for the xAI seat: a cross-examination answer is long, and GrokQuery's own default is sized for a short reply. */
+const XAI_MAX_TOKENS = 16_000;
+const plain = (s: string) => s.replace(/\x1b\[[0-9;]*m/g, "");
+
+/** GrokQuery's arguments for one member call. The member's prompt is never among them: it rides stdin. Pure. */
+export function grokArgv(system: string, depth: Depth): string[] {
+  return [GROK_QUERY, "--system", system, "--json", "--max-tokens", String(XAI_MAX_TOKENS), "--timeout-s", String(Math.ceil(DEPTHS[depth].timeoutMs / 1000)), "--temperature", "default", "-"];
+}
+
+/** Read GrokQuery's `--json` output (the API's own reply) into a member answer, named by the model xAI says ran. Pure. */
+export function grokResult(stdout: string): Omit<AskResult, "latencyMs"> {
+  let data: { model?: unknown; choices?: { finish_reason?: unknown; message?: { content?: unknown } }[] } | null;
+  try { data = JSON.parse(stdout); } catch { data = null; }
+  if (!data || typeof data !== "object") return { ok: false, raw: stdout, vendor: "xai", error: "xai: the reply was not JSON" };
+  const choice = Array.isArray(data.choices) ? data.choices[0] : undefined;
+  const text = typeof choice?.message?.content === "string" ? choice.message.content.trim() : "";
+  const executedModel = typeof data.model === "string" && data.model ? data.model : undefined;
+  if (!text) return { ok: false, raw: "", vendor: "xai", executedModel, error: "xai: empty answer" };
+  // An answer that ran into the token cap is half an answer, even when its JSON happens to close.
+  if (choice?.finish_reason === "length") return { ok: false, raw: text, vendor: "xai", executedModel, error: "xai: the answer was cut off at the token cap" };
+  return { ok: true, parsed: parseLooseJson(text), raw: text, vendor: "xai", executedModel };
+}
+
+/** What the xAI transport needs from a started child. Bun.spawn's own shape; tests pass a stand-in. */
+export interface GrokChild { stdin: { write(s: string): unknown; end(): unknown }; stdout: ReadableStream<Uint8Array>; stderr: ReadableStream<Uint8Array>; exited: Promise<number>; kill(signal?: number): void }
+export type GrokSpawn = (argv: string[], env: Record<string, string | undefined>) => GrokChild;
+const bunSpawn: GrokSpawn = (argv, env) => Bun.spawn(argv, { stdin: "pipe", stdout: "pipe", stderr: "pipe", env }) as unknown as GrokChild;
+/** GrokQuery's own deadline covers the API call; its retention check can take up to 90 s before that, so the child gets this much more. */
+const XAI_GRACE_MS = 120_000;
+/** How long a stopped child gets to exit before it is killed outright. */
+const XAI_KILL_GRACE_MS = 2_000;
+/** A reason the call was given up on; its message is the seat's failure reason. */
+class GrokStop extends Error {}
+
+/**
+ * The xAI seat's transport: GrokQuery.ts as its own process, so its key loading, its refusal of credential-shaped text
+ * and its retention check all apply as they do on every other Grok call. xAI serves this seat one model, so the depth's
+ * level changes nothing, and there is no second vendor behind it: a failed call is a failed seat.
+ *
+ * Three things the other labs get from Inference.ts are held here (Astra's audits, 2026-12-13). No call leaves while
+ * inference is disabled. One deadline, started before the prompt is handed over, covers the whole call: the handover,
+ * the child's exit and the reading of both its streams, so nothing the child or a process it left behind does can hold
+ * the other labs' round open. And a handover that fails on this side is a failed attempt, never a call on half a
+ * brief. What the child did with the bytes is GrokQuery's own contract: it reads stdin to its end in one call. Stopping is bounded too: the child is asked to end, killed outright if it has not within the grace, and never
+ * waited on after that.
+ */
+export function makeGrokAsk(spawn: GrokSpawn = bunSpawn, deadlineMs: (depth: Depth) => number = (depth) => DEPTHS[depth].timeoutMs + XAI_GRACE_MS, killGraceMs: number = XAI_KILL_GRACE_MS): Ask {
+  return async (_lineage, system, user, depth) => {
+    const t0 = Date.now();
+    const fail = (error: string): AskResult => ({ ok: false, raw: "", vendor: "xai", error, latencyMs: Date.now() - t0 });
+    const disabled = inferenceDisabledBy();
+    if (disabled) return { ok: false, raw: "", vendor: "xai", error: `inference disabled in this context (${INFERENCE_DISABLED_FLAG}=${disabled}); a ${disabled} probe must be deterministic`, latencyMs: 0 };
+    // The call counts as model use under this session, and a council shows as the Council chip: one seat of it is never drawn as a lone second mind.
+    const child = spawn([process.execPath, ...grokArgv(system, depth)], { ...process.env, LIFEOS_MIND_CHIP: "off" });
+    // Whether the child has ended, known from the start. An exit that cannot be read counts as not ended, so the stop below still kills it.
+    const ended = child.exited.then(() => true, () => false);
+    let out: ReturnType<typeof readAll>, err: ReturnType<typeof readAll>;
+    try { out = readAll(child.stdout); } catch { try { child.kill(9); } catch { /* already gone */ } return fail("xai: GrokQuery's output could not be read"); }
+    try { err = readAll(child.stderr); } catch { out.cancel(); try { child.kill(9); } catch { /* already gone */ } return fail("xai: GrokQuery's output could not be read"); }
+    const limit = deadlineMs(depth);
+    let timer: ReturnType<typeof setTimeout> | undefined, grace: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new GrokStop(`xai: no answer within ${Math.round(limit / 1000)} s, so the call was stopped`)), limit); });
+    const call = (async () => {
+      try { await child.stdin.write(user); await child.stdin.end(); } catch { throw new GrokStop("xai: the prompt could not be handed to GrokQuery"); }
+      const code = await child.exited;
+      let stdout: string, stderr: string;
+      try { [stdout, stderr] = await Promise.all([out.text, err.text]); } catch { throw new GrokStop("xai: GrokQuery's output could not be read"); }
+      return { code, stdout, stderr };
+    })();
+    call.catch(() => {}); // the race below holds the outcome
+    try {
+      const { code, stdout, stderr } = await Promise.race([call, expired]);
+      if (code !== 0) return fail(`xai: ${plain(stderr).trim().split("\n").filter(Boolean).pop() || `GrokQuery exited ${code}`}`);
+      return { ...grokResult(stdout), latencyMs: Date.now() - t0 };
+    } catch (e) {
+      // Give the call up: stop reading, ask the child to end, kill it outright if it has not within the grace, and wait on nothing after.
+      out.cancel(); err.cancel();
+      try { child.kill(); } catch { /* already gone */ }
+      const gone = await Promise.race([ended, new Promise<false>((res) => { grace = setTimeout(() => res(false), killGraceMs); })]);
+      if (!gone) { try { child.kill(9); } catch { /* already gone */ } }
+      return fail(e instanceof GrokStop ? e.message : `xai: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      clearTimeout(timer); clearTimeout(grace);
+    }
+  };
+}
+/** Read a stream to its end as text, with a way to stop: a call that is given up on leaves no reader waiting on a pipe something still holds. */
+function readAll(stream: ReadableStream<Uint8Array>): { text: Promise<string>; cancel: () => void } {
+  const reader = stream.getReader(), decoder = new TextDecoder();
+  const text = (async () => { let s = ""; for (;;) { const { value, done } = await reader.read(); if (done) return s + decoder.decode(); s += decoder.decode(value, { stream: true }); } })();
+  text.catch(() => {}); // read by the call; a call given up on must not leave a rejection nobody holds
+  return { text, cancel: () => { reader.cancel().catch(() => {}); } };
+}
+export const grokAsk: Ask = makeGrokAsk();
+
+/** The default transport: each lab through the tool that reaches it. Tests pass their own. */
+export const defaultAsk: Ask = (lineage, system, user, depth, model) => (lineage === "xai" ? grokAsk : inferenceAsk)(lineage, system, user, depth, model);
 
 /**
  * True when a Claude member ran a different tier than its level asks for. Inference.ts retries a failed max call one
@@ -370,7 +470,7 @@ export const modelFromLab = (model: string, lineage: Lineage): boolean => vendor
 /** True when the model a lab reported is the one the seat asked for: the id itself, or the id with a version or setting suffix. */
 export const ranModel = (executed: string, asked: string): boolean => executed === asked || executed.startsWith(`${asked}-`);
 
-/** The labs whose lane runs a model named by the caller. The OpenAI lane picks its model from the level alone. */
+/** The labs whose lane runs a model named by the caller. The OpenAI lane picks its model from the level alone, and xAI serves its seat one model. */
 const NAMEABLE: readonly Lineage[] = ["anthropic", "google"];
 /** Where a seat-model preference lives: the skill's user config, which a fresh install does not have. */
 export const seatConfigPath = (): string => lifeosPath("USER", "CUSTOMIZATIONS", "SKILLS", "Council", "config.json");
@@ -388,7 +488,7 @@ export function seatModelsFrom(path: string = seatConfigPath()): SeatModels {
   const out: SeatModels = {};
   for (const [lab, key] of Object.entries(seats as Record<string, unknown>)) {
     if (!LINEAGES.includes(lab as Lineage)) throw new UsageError(`${path}: "${lab}" is not a lab; use ${LINEAGES.join(", ")}`);
-    if (!NAMEABLE.includes(lab as Lineage)) throw new UsageError(`${path}: the ${lab} lane picks its model from the level and takes no named model`);
+    if (!NAMEABLE.includes(lab as Lineage)) throw new UsageError(`${path}: the ${lab} seat takes no named model`);
     const id = typeof key === "string" ? (CROSS_VENDOR as Record<string, string>)[key] : undefined;
     if (!id) throw new UsageError(`${path}: "${String(key)}" is not a model key in LIFEOS/TOOLS/models.ts`);
     if (!modelFromLab(id, lab as Lineage)) throw new UsageError(`${path}: ${key} (${id}) is not a ${lab} model`);
@@ -423,7 +523,7 @@ async function askMember<A>(ask: Ask, letter: string, lineage: Lineage, user: st
   return fail(reason);
 }
 
-export async function runCouncil(input: RunInput, ask: Ask = inferenceAsk): Promise<Run> {
+export async function runCouncil(input: RunInput, ask: Ask = defaultAsk): Promise<Run> {
   const now = input.now ?? (() => new Date());
   const depth = input.depth ?? "full";
   const options = (input.options ?? []).map((o) => o.trim()).filter(Boolean);
@@ -719,7 +819,7 @@ export function writePage(run: Run, verdict: string, deliverable: string): { htm
 // ---- CLI ------------------------------------------------------------------------------------------------
 
 const USAGE = `Usage:
-  bun Council.ts run --question <text | @file | -> [--option <text>]... [--context <file>]... [--depth quick|full|deep] [--members anthropic,openai,google] [--out <dir>] [--json]
+  bun Council.ts run --question <text | @file | -> [--option <text>]... [--context <file>]... [--depth quick|full|deep] [--members anthropic,openai,google,xai] [--out <dir>] [--json]
   bun Council.ts check <council.json> [--verdict <verdict.md>] [--deliverable <council.md>]
   bun Council.ts render <council.json>`;
 

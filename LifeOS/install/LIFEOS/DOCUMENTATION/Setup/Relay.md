@@ -1,5 +1,5 @@
 ---
-version: 1.0.2.2
+version: 1.0.2.3
 ---
 
 # Relay (texting your DA over iMessage)
@@ -24,7 +24,7 @@ Three parts carry a text, and each one is something you set up below:
 
 ## Choosing a Linq plan
 
-Linq (linqapp.com) is a hosted iMessage API. LifeOS ships only the code that talks to it, not the service. These terms are Linq's own, from its CLI page and from Linq support's reply to us on 2026-10-26:
+Linq (linqapp.com) is a hosted iMessage API. LifeOS ships only the code that talks to it, not the service. These terms are Linq's own, from its CLI page and its support team:
 
 | Plan | Cost | Number | Fits |
 |---|---|---|---|
@@ -96,7 +96,7 @@ cd LIFEOS/RELAY/worker && bun install
 bun deploy.ts first
 ```
 
-`first` is the one-time deploy for a Worker that does not exist yet. Every Worker secret starts as a random value nobody holds, so the new Worker answers nothing until step 4 pushes the real ones; no real secret is ever written to a file. It refuses to run once `tex-worker.json` names a Worker, so it can never overwrite a live one. Later deploys use `bun deploy.ts deploy`.
+`first` is the one-time deploy for a Worker that does not exist yet. Every Worker secret starts as a random value nobody holds, so the new Worker answers nothing until step 4 pushes the real ones; no real secret is ever written to a file. It refuses to run once `tex-worker.json` names a Worker, so it can never overwrite a live one. Later deploys use `bun deploy.ts deploy`; a texting-only Worker (no Twilio token in `.env`) adds `--calls-off`, so a missing token can never switch a live phone line off by accident.
 
 The deploy prints the Worker's `workers.dev` address. Put it in `LIFEOS/USER/RELAY/tex-worker.json`:
 
@@ -112,7 +112,7 @@ Without `TWILIO_AUTH_TOKEN` in `.env` the phone line is off: each call-only secr
 bun LIFEOS/RELAY/worker/LinqSetup.ts
 ```
 
-It finds your Linq line, subscribes the Worker to its webhooks, stores the signing secret as `LINQ_WEBHOOK_SECRET`, pushes the Worker's real secrets (the bridge token, your number, the Linq keys, the names it speaks), and writes `linq.inboxUrl` and `linq.line` into the bridge config. On a shared Hobby line it subscribes without a line filter, because Linq refuses one there. Run it again any time you change lines.
+It finds your Linq line, subscribes the Worker to its webhooks, stores the signing secret as `LINQ_WEBHOOK_SECRET`, pushes the Worker's real secrets (the bridge token, your number, the Linq keys, the names it speaks), and writes `linq.inboxUrl` and `linq.line` into the bridge config. On a shared Hobby line it subscribes without a line filter, because Linq refuses one there. With several lines on the account it keeps the line the bridge config already names, or asks for one with `--line=<number>`; it never guesses. It creates the new subscription before removing the old one, and it replaces every subscription to the Worker's URL; if one carries lines other than Tex's, it changes nothing and tells you to split or remove it in Linq first. Run it again any time you change lines.
 
 ### 5. Pin the allowlist and set the countersign
 

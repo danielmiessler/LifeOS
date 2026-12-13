@@ -341,12 +341,36 @@ const EVERY_ITEM_SMELL = /\b(?:every|each|all)\b/i;
  * another language is not a pass of these checks (public issue #2768, @drpaulobernardy).
  */
 export const WORDING_LANGUAGES: readonly string[] = Object.freeze(["English"]);
+
+export type WordingIssue = { severity: "error" | "warning"; message: string };
+/** The count and soft-quantity smells of one text: a numeric ask is an error (code computes it), soft wording a warning. Pure. */
+export function quantityWordingIssues(text: string): WordingIssue[] {
+  const out: WordingIssue[] = [];
+  const m = NUMERIC_ASK.exec(text);
+  if (m) out.push({ severity: "error", message: `asks the engine to count, compute or compare in an explicit numeric or date form ("${m[0]}"); code computes that as a fact` });
+  const soft = SOFT_WORDS.exec(text);
+  if (soft) out.push({ severity: "warning", message: `soft quantity or time wording ("${soft[0]}"); say what makes the situation concrete` });
+  return out;
+}
+/** The proposition smells of one noul's text (two clauses, a negation, a condition, every item of a list), all warnings. `plain` is false for a structured instruction, which skips the and/or check. Pure. */
+export function noulPropositionIssues(text: string, plain = true): WordingIssue[] {
+  const out: WordingIssue[] = [];
+  if (plain && /\s(?:and|or)\s|and\/or/i.test(text)) out.push({ severity: "warning", message: "a noul joining clauses with and/or asks two propositions; split it into two questions" });
+  if (NEGATION_SMELL.test(text)) out.push({ severity: "warning", message: "a noul phrased with a negation; ask the affirmative and read the answer the other way" });
+  const cond = CONDITION_SMELL.exec(text);
+  if (cond) out.push({ severity: "warning", message: `a noul with a condition word ("${cond[0]}"); ask the condition as its own question and combine the two in policy` });
+  const every = EVERY_ITEM_SMELL.exec(text);
+  if (every) out.push({ severity: "warning", message: `a noul about every item of a list ("${every[0]}"); ask one state or one question per item` });
+  return out;
+}
+/** Every wording check validate runs on a plain-string noul, for a noul asked outside a question system (Proof's compiled intent bullets, public discussion #3093). Pure. */
+export const noulWordingIssues = (text: string): WordingIssue[] => [...quantityWordingIssues(text), ...noulPropositionIssues(text)];
 const NEGATION_WORDS = /\b(?:not|no|never|without|lacks?|lacking|none|neither|nor|cannot|isn't|aren't|doesn't|don't|didn't|won't|can't)\b|\bfree of\b/g;
 const PATH_IN_TEXT = /`([A-Za-z_][\w-]*(?:\.[A-Za-z_]\w*|\[\d+\])+)`/g;
 
 /** The proposition with negation words, do-support and inflection removed, so a proposition and its negation compare equal. */
 function propositionKey(text: string): string {
-  return text.toLowerCase().replace(NEGATION_WORDS, " ").replace(/\b(?:do|does|did)\b/g, " ").split(/[^a-z0-9]+/).filter(Boolean)
+  return text.toLowerCase().replace(NEGATION_WORDS, " ").replace(/\b(?:do|does|did)\b/g, " ").split(/[^\p{L}\p{N}]+/u).filter(Boolean)
     .map((w) => (w.length > 3 ? w.replace(/(?:ing|ed|es|s)$/, "") : w)).join(" ");
 }
 
@@ -726,26 +750,14 @@ export function validateSystem(raw: unknown): Validation {
       if (Array.isArray(v) || isObj(v)) for (const [k, entry] of Object.entries(v)) texts.push([`${p}.${field}.${k}`, unquoted(entry)]);
       else texts.push([`${p}.${field}`, textOf(v)]);
     }
-    for (const [tp, tx] of texts) {
-      const m = NUMERIC_ASK.exec(tx);
-      if (m) err(tp, `asks the engine to count, compute or compare in an explicit numeric or date form ("${m[0]}"); code computes that as a fact`);
-      const soft = SOFT_WORDS.exec(tx);
-      if (soft) warn(tp, `soft quantity or time wording ("${soft[0]}"); say what makes the situation concrete`);
-    }
+    for (const [tp, tx] of texts) for (const w of quantityWordingIssues(tx)) (w.severity === "error" ? err : warn)(tp, w.message);
     const ins = textOf(q.instructions);
     for (const m of ins.matchAll(PATH_IN_TEXT)) {
       const root = m[1]!.split(/[.[]/)[0]!;
       if (!stateKeys.has(root) && !extractIds.has(root)) err(`${p}.instructions`, `path \`${m[1]}\` starts at "${root}", which is not a declared state field`);
     }
     if (info.kind === "noul") {
-      if (typeof q.instructions === "string") {
-        if (/\s(?:and|or)\s|and\/or/i.test(q.instructions)) warn(`${p}.instructions`, "a noul joining clauses with and/or asks two propositions; split it into two questions");
-      }
-      if (NEGATION_SMELL.test(ins)) warn(`${p}.instructions`, "a noul phrased with a negation; ask the affirmative and read the answer the other way");
-      const cond = CONDITION_SMELL.exec(ins);
-      if (cond) warn(`${p}.instructions`, `a noul with a condition word ("${cond[0]}"); ask the condition as its own question and combine the two in policy`);
-      const every = EVERY_ITEM_SMELL.exec(ins);
-      if (every) warn(`${p}.instructions`, `a noul about every item of a list ("${every[0]}"); ask one state or one question per item`);
+      for (const w of noulPropositionIssues(ins, typeof q.instructions === "string")) warn(`${p}.instructions`, w.message);
       nouls.push({ id: qid, norm: propositionKey(ins), path: `${p}.instructions` });
     }
   }

@@ -31,7 +31,7 @@ Run from `~/.claude`; every command here is read-only.
 ```bash
 bun LIFEOS/TOOLS/IntentLint.ts skills/<Skill> --json
 bun ~/.claude/LIFEOS/TOOLS/SkillHygieneGate.ts --skill <SkillName>
-find ~/.claude/skills/[SkillName]/ -type d -mindepth 2 -maxdepth 3   # a hit under Intents/ is a finding (nested-intent); elsewhere it is information, not a failure
+fd --hidden --no-ignore --type d --min-depth 2 --max-depth 3 . ~/.claude/skills/[SkillName]/   # a hit under Intents/ is a finding (nested-intent); elsewhere it is information, not a failure
 bun ~/.claude/skills/[SkillName]/Tools/[ToolName].ts --help
 grep -l "### Intent-to-Flag Mapping" ~/.claude/skills/[SkillName]/Intents/*.md
 ```

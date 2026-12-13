@@ -172,7 +172,7 @@ function writeServices(path: string, rows: ServiceRow[]): void {
   // The one row rule is Services.ts classifyServiceRow, the same one loadUserServices reads with. Metadata rows (the
   // template's docs entry, DeployComponents' `_declined` record) pass untouched; a row that is neither metadata nor a
   // labelled service or sidecar (an install with no label, an empty label) is a lost label and refuses the write.
-  // Third-party sidecars (sh.brew.moshi-hook) are labelled rows with no install; the com.lifeos. prefix is asserted on
+  // Third-party sidecars are labelled rows with no install; the com.lifeos. prefix is asserted on
   // the row Workflows itself writes (registerService).
   invariant(rows.every(r => classifyServiceRow(r) !== "invalid"), "Every service row keeps a label");
   const labelled = rows.filter(r => classifyServiceRow(r) !== "metadata");

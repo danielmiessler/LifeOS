@@ -1,6 +1,6 @@
 # WriteReport
 
-**Contents:** Ideal State · Anti-criteria · Output format · Inputs · Tool contract · Safety gates · Examples · References
+**Contents:** Ideal State · Anti-criteria · Output format · Inputs · Tool contract · Safety gates
 
 A McKinsey-style professional consulting report from TELOS analysis content, rendered as a themed web-based document (the user's report theme when one is set) with automatic light-mode print support.
 

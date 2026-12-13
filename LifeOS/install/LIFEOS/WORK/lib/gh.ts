@@ -9,12 +9,46 @@ import { verifyPrivateRepo } from "../../TOOLS/lib/PrivateRepo.ts";
 export interface GhResult { code: number; stdout: string; stderr: string }
 export type GhRunner = (args: string[], stdin?: string) => Promise<GhResult>;
 
+/** The first non-empty line of gh's stderr, cut short: what a log line or a run record shows. */
+const firstLine = (s: string): string => (s.split("\n").map((l) => l.trim()).find(Boolean) ?? "").slice(0, 200);
+
+/**
+ * A failed gh call, stated in one short line (Work ISA ISC-1393). The raw result stays on the error for a caller that
+ * asks, but it is not enumerable, so an uncaught error prints the line and never the page of JSON gh had read.
+ */
 export class GhError extends Error {
-  constructor(public args: string[], public result: GhResult) {
-    super(`gh ${args.slice(0, 3).join(" ")} failed (exit ${result.code}): ${result.stderr.trim().slice(0, 300)}`);
+  declare readonly result: GhResult;
+  constructor(public args: string[], result: GhResult, attempts = 1) {
+    super(`gh ${args.slice(0, 3).join(" ")} failed (exit ${result.code}${attempts > 1 ? `, ${attempts} attempts` : ""}): ${firstLine(result.stderr) || "no stderr"}`);
     this.name = "GhError";
+    Object.defineProperty(this, "result", { value: result, enumerable: false });
   }
 }
+
+/**
+ * An answer worth asking again: GitHub's side broke for a moment (a 5xx or a rate refusal, a body that is not JSON,
+ * a dropped or refused connection, a timeout). A 4xx, an auth failure or a bad argument is final.
+ */
+export function isTransientGh(r: GhResult): boolean {
+  if (r.code === 0) return false;
+  return /invalid character .* (looking for|in literal)|unexpected end of JSON|cannot unmarshal|HTTP 5\d\d|HTTP 429|Bad Gateway|Service Unavailable|Gateway Time-?out|secondary rate limit|ECONNRESET|connection reset|unexpected EOF|i\/o timeout|TLS handshake timeout|no route to host|connection refused|network is unreachable|Client\.Timeout|context deadline exceeded/i.test(r.stderr);
+}
+
+/** A call that only reads: `gh api` with no method, field or input flag that would make it a write. Only these are retried. */
+export function isReadCall(args: string[]): boolean {
+  if (args[0] !== "api") return false;
+  for (let i = 1; i < args.length; i++) {
+    const a = args[i]!;
+    if (a === "-X" || a === "--method") { if ((args[i + 1] ?? "").toUpperCase() !== "GET") return false; i++; continue; }
+    if (a.startsWith("--method=")) { if (a.slice(9).toUpperCase() !== "GET") return false; continue; }
+    if (["-f", "-F", "--field", "--raw-field", "--input"].includes(a) || /^--(raw-field|field|input)=/.test(a)) return false;
+  }
+  return true;
+}
+
+/** How many times a transient read is tried in all, and the wait before each retry (doubling from baseMs). */
+export interface GhRetry { attempts: number; baseMs: number; sleep: (ms: number) => Promise<void> }
+export const DEFAULT_GH_RETRY: GhRetry = { attempts: 3, baseMs: 2_000, sleep: (ms) => Bun.sleep(ms) };
 
 /** The real runner: Bun.spawn with an argument array. */
 export const realGhRunner: GhRunner = async (args, stdin) => {
@@ -73,7 +107,7 @@ export class GhAdapter {
    * `gate` decides, before every write, whether the repo may take private material (ISC-15). The default is the shared
    * private-repo check; the Work context passes its own bound-repo check so one answer governs every write.
    */
-  constructor(public readonly repo: string, private run: GhRunner = realGhRunner, private gate: WriteGate = () => verifyPrivateRepo(repo)) {}
+  constructor(public readonly repo: string, private run: GhRunner = realGhRunner, private gate: WriteGate = () => verifyPrivateRepo(repo), private retry: GhRetry = DEFAULT_GH_RETRY) {}
 
   /** Refuse a write to a repo the gate does not confirm private. Runs before the write's gh call. */
   private assertPrivate(): void {
@@ -81,9 +115,21 @@ export class GhAdapter {
     if (!g.ok) throw new Error(`refusing to write to ${this.repo}: it failed its private check (${g.reason})`);
   }
 
+  /**
+   * Run one gh call and return its stdout. A read that met a transient answer is tried again, up to retry.attempts
+   * in all with a doubling wait, so one bad page from GitHub does not fail a tick (Work ISA ISC-1393). A write is
+   * never retried: a create or a comment that GitHub took before the connection dropped would land twice.
+   */
   private async ok(args: string[], stdin?: string): Promise<string> {
-    const r = await this.run(args, stdin);
-    if (r.code !== 0) throw new GhError(args, r);
+    const tries = isReadCall(args) ? Math.max(1, this.retry.attempts) : 1;
+    let r = await this.run(args, stdin);
+    let n = 1;
+    while (r.code !== 0 && n < tries && isTransientGh(r)) {
+      await this.retry.sleep(this.retry.baseMs * 2 ** (n - 1));
+      r = await this.run(args, stdin);
+      n++;
+    }
+    if (r.code !== 0) throw new GhError(args, r, n);
     return r.stdout;
   }
 

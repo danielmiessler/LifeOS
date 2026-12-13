@@ -20,7 +20,7 @@ import { codexChildEnv } from '../TOOLS/lib/CodexChildEnv';
 import { loadRegistry } from './Assay.ts';
 
 /** The registry name used when a caller names no model: the OpenAI lane in models.ts. */
-export const DEFAULT_AGENTIC_MODEL = 'sol';
+export const DEFAULT_AGENTIC_MODEL = 'astra';
 /** The CLI falls back to no reasoning without a config file, and the private home has none, so effort is pinned on the command line. */
 export const DEFAULT_AGENTIC_EFFORT = 'low';
 export const DEFAULT_AGENTIC_TIMEOUT_MS = 300_000;

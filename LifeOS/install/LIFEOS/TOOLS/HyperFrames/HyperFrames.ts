@@ -18,7 +18,8 @@
  *   bun HyperFrames.ts bands    --wav narration.wav --fps 30 --out bands.json [--bands 8] [--spectrum 32]
  *   bun HyperFrames.ts stage-gsap --project <dir>
  *   bun HyperFrames.ts versions list|diff|save|restore --project <dir> [...]   (ISA.md F2; README § Versions)
- *   bun HyperFrames.ts install
+ *   bun HyperFrames.ts install                                   (the pinned CLI, its Chrome, and the upstream mirror of that version)
+ *   bun HyperFrames.ts upstream sync|status|path [--force] [--json]   (upstream's skills, docs and registry sources at the pinned version; ISA.md F8)
  *
  * Every render that passes validation writes its Replay render row (recordSeamRender: pipeline HyperFrames, the intent
  * from --eval or the project's intent.json, the project dir and a digest of its files), the provenance VideoEval and the
@@ -40,6 +41,7 @@ import { blankOf, CODEC_FOR, ffprobe, FLAT_MAX_VARIED, meanLevel, motionOf, samp
 import { preflight, type Finding } from "./preflight";
 import { probeTimelines, type ProbeResult } from "./probe";
 import { ensureInstalled, runHyperFrames, stageGsap } from "./run";
+import { readStamp, syncUpstream, upstreamDir, upstreamStatus } from "./upstream";
 import { canonical, diffManifests, isText, keepComposition, listVersions, needManifest, piecePath, resolveSpec, restore, save, storeRoot, VersionError, type Version } from "./versions";
 
 export { audioBands, audioBandsScript, computeAudioBands } from "./audio";
@@ -679,12 +681,53 @@ async function main(argv: string[]): Promise<number> {
     case "versions":
       return versionsCli(rest);
     case "install": {
+      // One pin, one unit: the CLI, its Chrome and upstream's skills and docs for that same version (ISA F8).
       const inst = await ensureInstalled();
-      console.log(JSON.stringify({ ok: true, version: inst.version, browser: inst.browserPath, pinned: HYPERFRAMES_VERSION }));
-      return 0;
+      let upstream: { ok: boolean; dir?: string; files?: number; fetched?: boolean; error?: string; skill_changes?: unknown };
+      try {
+        const up = await syncUpstream();
+        // A skill upstream added or dropped has to be seen at the bump that brings it, so drift fails the install.
+        const st = upstreamStatus();
+        // A fresh fetch names the skill files that changed since the last mirror: third-party text an author will read.
+        if (up.fetched && up.stamp.skill_changes) {
+          const c = up.stamp.skill_changes;
+          console.error(`[hyperframes:upstream] skills since ${c.from}: ${c.added.length} added, ${c.changed.length} changed, ${c.removed.length} removed${c.added.length + c.changed.length ? "; read: " + [...c.added, ...c.changed].slice(0, 20).join(", ") : ""}`);
+        }
+        upstream = st.ok ? { ok: true, dir: up.dir, files: up.stamp.files, fetched: up.fetched, skill_changes: up.stamp.skill_changes ?? null }
+          : { ok: false, dir: up.dir, error: `upstream.json is out of step with the mirror: no row for [${st.undecided.join(", ")}], rows for skills no longer shipped [${st.gone.join(", ")}]` };
+      } catch (e) {
+        upstream = { ok: false, error: e instanceof Error ? e.message : String(e) };
+      }
+      console.log(JSON.stringify({ ok: upstream.ok, version: inst.version, browser: inst.browserPath, pinned: HYPERFRAMES_VERSION, upstream }));
+      return upstream.ok ? 0 : 1;
+    }
+    case "upstream": {
+      const sub = rest[0] ?? "status";
+      const json = rest.includes("--json");
+      if (sub === "path") {
+        if (!readStamp()) throw new HyperFramesError("input", `no upstream mirror for hyperframes@${HYPERFRAMES_VERSION}; run: bun HyperFrames.ts upstream sync`);
+        console.log(upstreamDir());
+        return 0;
+      }
+      if (sub === "sync") {
+        const up = await syncUpstream({ force: rest.includes("--force") });
+        console.log(json ? JSON.stringify(up) : `${up.fetched ? "fetched" : "current"}: ${up.dir} (${up.stamp.files} files, skills: ${up.stamp.skills.join(", ")})`);
+        return 0;
+      }
+      if (sub === "status") {
+        const st = upstreamStatus();
+        if (json) console.log(JSON.stringify(st));
+        else {
+          console.log(st.mirrored ? `mirror of ${st.pinned}: ${st.dir} (${st.stamp!.files} files, fetched ${st.stamp!.fetched_at})` : `no mirror of ${st.pinned}; run: bun HyperFrames.ts upstream sync`);
+          if (st.undecided.length) console.log(`no disposition in upstream.json: ${st.undecided.join(", ")}`);
+          if (st.gone.length) console.log(`disposition for a skill upstream no longer ships: ${st.gone.join(", ")}`);
+        }
+        return st.ok ? 0 : 1;
+      }
+      throw new UsageError(`unknown upstream command "${sub}" (sync, status, path)`);
     }
     default:
-      throw new UsageError(`unknown command "${cmd ?? ""}" (render, snapshot, check, bands, stage-gsap, versions, install)`);
+      throw new UsageError(`unknown command "${cmd ?? ""}" (render, snapshot, check, bands, stage-gsap, versions, install, upstream)`);
   }
 }
 

@@ -7,6 +7,7 @@
 import type { Capabilities, Facts, Load, Machine, MachineState, ModelServer, Transport, Trouble } from "./types";
 import { installStatus, manifestProbe, parseInstallReadings } from "./manifest";
 import { runOn, sshHost, transportFor } from "./roster";
+import { readPressure, type Pressure } from "../../TOOLS/MachinePressure";
 
 /** The PATH every Fleet command runs under on a machine. `~/.local/bin` is last: Claude Code's native installer and
  *  Antigravity put their CLIs there (ISC-109), and going last it never shadows a tool a job already found. */
@@ -136,6 +137,24 @@ export function parseLoad(out: string): Load | undefined {
     ...(gpuUsed != null ? { gpuMemUsedGb: Math.round((gpuUsed / 1024 ** 3) * 10) / 10 } : {}) };
 }
 
+/**
+ * The desk machine's own load and facts take the shared machine reading (Vigil ISA F33; ISC-1133): `cpuPct` becomes
+ * real CPU occupancy over the last minute, and `selfPressure` carries the state so `deriveTrouble` never reads the
+ * load average there. An unknown reading keeps the probe's load figures and still blocks the load-only verdict.
+ */
+export function selfLoad(load: Load | undefined, p: Pressure = readPressure()): Load | undefined {
+  if (!load) return load;
+  // Unknown reads as no figure at all, never load per core standing in for CPU (ISC-1133).
+  return p.state !== "unknown" && p.cpu ? { ...load, cpuPct: Math.round(p.cpu.avg60) } : undefined;
+}
+
+export function withSelfReading<F extends { load?: Load; selfPressure?: Facts["selfPressure"] }>(facts: F, self: boolean, p: Pressure = readPressure()): F {
+  if (!self) return facts;
+  const load = selfLoad(facts.load, p);
+  const { load: _probe, ...rest } = facts;
+  return { ...rest, ...(load ? { load } : {}), selfPressure: { state: p.state, why: p.why, ...(p.cpu ? { cpuAvg60: p.cpu.avg60 } : {}) } } as unknown as F;
+}
+
 /** Seconds since the last keyboard or mouse input here, read live (ISC-54); null off macOS or when it cannot be read. */
 export function idleSeconds(): number | null {
   if (process.platform !== "darwin") return null;
@@ -219,6 +238,13 @@ export function deriveTrouble(f: Facts | null): Trouble | null {
   if (f.diskFreeGb != null && f.diskFreeGb < DISK_MIN_GB) return { kind: "disk", detail: `almost out of disk (${f.diskFreeGb} GB free)` };
   // CPU stall counts only with the queue far past the cores: "some" is any one task waiting, which a busy build box
   // with a few threads over its cores can reach during normal operation.
+  // The desk machine (ISC-1133): the shared reading decides, and its load average never does.
+  if (f.selfPressure) {
+    const s = f.selfPressure;
+    if (s.state === "over" && s.why === "cpu") return { kind: "overloaded", detail: `overloaded: CPU saturated (${Math.round(s.cpuAvg60 ?? 100)}% over the last minute)` };
+    if (s.state === "over" && s.why === "memory") return { kind: "memory", detail: "memory is slowing work down (the machine reading is over on memory)" };
+    return null;
+  }
   const queued = !!(f.load && f.cores && f.load.load1 >= OVERLOAD_PER_CORE * f.cores);
   if (p.cpuSome60 != null && p.cpuSome60 >= PSI_CPU && queued) return { kind: "overloaded", detail: `overloaded: work waited for a free core ${Math.round(p.cpuSome60)}% of the last minute (load ${f.load?.load1} on ${f.cores} cores)` };
   if (p.ioSome60 != null && p.ioSome60 >= PSI_IO) return { kind: "overloaded", detail: `overloaded: work waited for the disk ${Math.round(p.ioSome60)}% of the last minute` };
@@ -310,7 +336,7 @@ export async function checkMachine(m: Machine, o: { transport?: Transport; deep:
   // The self machine's model server is this machine's own (ISC-52).
   const base = m.self ? `http://localhost:${MODEL_PORT}` : modelBase(m.ssh, o.host);
   const modelServer = await checkModelServer(base, { deep: o.deep, previous: o.previous?.facts?.modelServer ?? null, fetcher: o.fetcher });
-  const facts: Facts = { ...parseProbe(r.out), modelServer };
+  const facts: Facts = withSelfReading({ ...parseProbe(r.out), modelServer }, !!m.self);
   const install = installStatus(facts, { self: m.self });
   const trouble = deriveTrouble(facts);
   return { name: m.name, at, reachable: true, facts, capabilities: deriveCapabilities(facts, { self: m.self }), ...(install ? { install } : {}), ...(trouble ? { trouble } : {}), ...(m.self ? { self: true as const } : {}) };

@@ -15,7 +15,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
 const [dir, specJson] = process.argv.slice(2);
-const spec = JSON.parse(specJson ?? "{}") as { model?: string; effort?: string; sandbox?: string; title?: string; net?: string; deny?: { home?: string[]; abs?: string[] } };
+const spec = JSON.parse(specJson ?? "{}") as { model?: string; effort?: string; sandbox?: string; title?: string; group?: string; net?: string; deny?: { home?: string[]; abs?: string[] } };
 if (!dir || !spec.model || !spec.effort || !spec.sandbox) { console.error("worker-play: needs a run dir and a model, effort and sandbox"); process.exit(2); }
 if (!["read-only", "workspace-write"].includes(spec.sandbox)) { console.error(`worker-play: sandbox ${spec.sandbox} is not allowed`); process.exit(2); }
 const net = spec.net ?? "off";
@@ -104,9 +104,13 @@ else {
       "/usr/share", "/usr/local/bin", "/usr/local/lib", "/etc/ld.so.cache", "/etc/alternatives", "/etc/localtime"];
   const tools = [process.execPath, join(boxHome, ".bun", "bin"), join(boxHome, ".local", "bin"),
     join(boxHome, ".bun", "install", "global", "node_modules", "@openai")];
-  for (const p of [work, join(runDir, "play.ts"), join(runDir, "view.ts"), ...runtime, ...tools]) {
+  // context/ holds the copies of the Constitution and the Preferences this run carries (Fleet ISC-1128).
+  for (const p of [work, join(runDir, "play.ts"), join(runDir, "view.ts"), join(runDir, "context"), ...runtime, ...tools]) {
     if (!existsSync(p)) continue;
-    for (const path of new Set([p, real(p)])) {
+    // A link to a file (Ubuntu's /etc/localtime) is never a read root on Linux: bwrap has nowhere to create it and refuses the
+    // whole run. Its target is read through the real path alone.
+    const fileLink = !mac && lstatSync(p).isSymbolicLink() && !lstatSync(real(p)).isDirectory();
+    for (const path of new Set(fileLink ? [real(p)] : [p, real(p)])) {
       if (path === "/" || under(boxHome, path)) fail(`read root ${p} reaches outside the runtime or task`);
       put(tableSafe(path), "read");
     }
@@ -166,7 +170,7 @@ child.stdout!.on("data", (b: Buffer) => {
   if (viewFd >= 0) { try { writeSync(viewFd, b); } catch { viewFd = -1; } }
 });
 if (existsSync(join(dir, "view.ts"))) {
-  try { spawn(process.execPath, [join(dir, "view.ts"), "open", dir, spec.title ?? ""], { stdio: "ignore", detached: true }).unref(); } catch { /* no view */ }
+  try { spawn(process.execPath, [join(dir, "view.ts"), "open", dir, spec.title ?? "", spec.group ?? "", "codex"], { stdio: "ignore", detached: true }).unref(); } catch { /* no view */ }
 }
 const markEnded = (code: number) => {
   try { const fd = openSync(join(dir, "ended"), NOFOLLOW_APPEND, 0o600); writeSync(fd, String(code)); closeSync(fd); } catch { /* no view */ }

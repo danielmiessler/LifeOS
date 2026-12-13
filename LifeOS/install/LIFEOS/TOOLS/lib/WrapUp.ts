@@ -5,6 +5,7 @@
  * the turn a little before the limit and spends what it kept on one closing turn that asks for the findings so far.
  * Pure: no I/O, no secrets.
  */
+import type { PlanFailure } from "./WorkerRun";
 
 /** The closing turn's whole prompt. It asks for no new work, so it fits a read-only run and a build alike, and for a short
  *  answer that fits the remaining time. */
@@ -52,8 +53,7 @@ export function stoppedReason(signal: string, durationMs: number): string {
 
 /**
  * A service error that passes: the same request a moment later usually works. Read only from a runner's own error
- * field, never from a model's answer. A reached limit, a sign-in prompt and a denied permission are not here: those
- * are the plan unable to serve, and they already go to the fallback.
+ * field, never from a model's answer.
  */
 const TRANSIENT = /\b(?:NOT_FOUND|UNAVAILABLE|INTERNAL) \(code \d+\)|\(code (?:404|500|502|503|504)\)|Requested entity was not found|stream reading error|unexpected EOF|ECONNRESET|socket hang up|connection reset/i;
 export function isTransient(reason: string | null | undefined): boolean {
@@ -63,4 +63,25 @@ export function isTransient(reason: string | null | undefined): boolean {
 /** Whether enough of the limit is left to run again: two minutes, and two fifths of the limit. */
 export function worthRetry(timeoutMs: number, leftMs: number): boolean {
   return leftMs >= WRAP_UP_MIN_MS && leftMs >= timeoutMs * 0.4;
+}
+
+/** A recoverable plan failure earns one more attempt within the time left (Router R450). */
+export async function planWithRetry<T extends { served: true } | ({ served: false } & PlanFailure)>(
+  run: (budgetMs?: number) => Promise<T>, timeoutMs: number, elapsedMs: () => number,
+  options: { hasSignIn: () => boolean; reportSignedOut: (reason: string) => void; note?: (failure: PlanFailure, leftMs: number) => void },
+): Promise<T> {
+  const first = await run();
+  if (first.served) return first;
+  const left = timeoutMs - elapsedMs();
+  const signedInRefused = first.code === "signed-out" && options.hasSignIn();
+  const retry = first.code === "no-answer" || (first.code === "agy-error" && isTransient(first.reason)) || signedInRefused;
+  if (!retry || !worthRetry(timeoutMs, left)) {
+    // A signed-in home the plan refused is reported even when there is no time to try again (Router R424).
+    if (signedInRefused) options.reportSignedOut(first.reason);
+    return first;
+  }
+  options.note?.(first, left);
+  const second = await run(left);
+  if (!second.served && second.code === "signed-out" && options.hasSignIn()) options.reportSignedOut(second.reason);
+  return second;
 }

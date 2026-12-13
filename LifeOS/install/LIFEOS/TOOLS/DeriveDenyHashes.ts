@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // release-allow: profanity (stopword vocabulary: common words excluded from fingerprint hashing)
 /**
- * @version 1.0.3.0 (2026-10-14: passphrase values hashed through the guard's shared normalization; denyHashInputs() is the dependency list DerivedSync watches)
+ * @version 1.0.4.0 (2026-12-12: name pairs in every script, normalized by the guard's hashWords (#3107); with no word list, corpus tokens already in shipped files are skipped (#3277))
  * DeriveDenyHashes.ts — turn the principal's PRIVATE corpus into a SALTED-HASH
  * leak filter, so the guard can block private data appearing in shipping code
  * WITHOUT the filter ever containing that data in the clear.
@@ -30,14 +30,15 @@
  * token, so filtering here keeps the scan precise. Tune ALLOWLIST/STOPWORDS with
  * --show-tokens.
  */
-import { readFileSync, existsSync, appendFileSync, readdirSync, mkdirSync } from "node:fs";
+import { readFileSync, existsSync, appendFileSync, readdirSync, mkdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, dirname, basename } from "node:path";
 import { randomBytes } from "node:crypto";
 import { atomicWriteContent } from "./MemoryWriter";
 // ONE normalization and ONE hash for producer and consumer: a value
 // this tool hashes is, by construction, a token the guard scan generates.
-import { hashPhraseToken, saltedTokenHash } from "../../hooks/lib/system-file-guard-core";
+import { contentTokens, hashPhraseToken, saltedTokenHash } from "../../hooks/lib/system-file-guard-core";
+import { SYSTEM_TREE_PATHS } from "../../skills/LifeOS/Tools/SystemTrees";
 import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { exciseRegions } from "./TelosRegions";
 
@@ -157,17 +158,77 @@ loadOperatorAllowlist();
 // brands, hostnames, place names), which ARE the private fingerprint. This is the
 // main false-positive control: "build"/"content"/"design" are dictionary words and
 // never hashed, so they can't block legitimate code.
+const DICT_PATHS = ["/usr/share/dict/words", "/usr/dict/words"];
 function loadDict(): Set<string> {
-  for (const p of ["/usr/share/dict/words", "/usr/dict/words"]) {
+  for (const p of DICT_PATHS) {
     try {
       return new Set(readFileSync(p, "utf8").split("\n").map((w) => w.trim().toLowerCase()).filter(Boolean));
     } catch { /* try next */ }
   }
+  // Without a word list every capitalized word reads as distinctive, so ordinary pairs ("Ideal State") would be hashed and
+  // shipped files carrying them refused. main() then skips every corpus token that already appears in a shipped file (#3277).
+  dictMissing = true;
+  console.error(`[DeriveDenyHashes] WARNING: no word list at ${DICT_PATHS.join(" or ")}: every capitalized word counts as distinctive, so phrases that already appear in shipped files are skipped instead. Install one (Debian/Ubuntu: apt install wamerican; Fedora: dnf install words) and rerun for the precise filter.`);
   return new Set();
 }
 // Loaded on first use: DerivedSync imports this module for denyHashInputs() and never needs the dictionary.
 let dictCache: Set<string> | null = null;
+let dictMissing = false;
 const DICT = { has: (w: string): boolean => (dictCache ??= loadDict()).has(w) };
+/** True when no system word list could be read, so the dictionary filter is empty. */
+export function wordListMissing(): boolean {
+  dictCache ??= loadDict();
+  return dictMissing;
+}
+
+// Files a release ships: every system tree and system single file, never a USER or MEMORY directory, a private
+// (underscore) skill, dependencies, git data, an env file, or anything reached through a symlink.
+const SHIPPED_SINGLE_FILES = ["LIFEOS/CONSTITUTION.md", "settings.system.json"];
+const SHIPPED_SKIP_DIR = /^(?:USER|MEMORY|node_modules|\.git)$/i;
+const SHIPPED_MAX_BYTES = 2 * 1024 * 1024;
+export function shippedFiles(root: string = CLAUDE): string[] {
+  const out: string[] = [];
+  const walk = (dir: string, rel: string): void => {
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      const r = `${rel}/${e.name}`;
+      if (e.isDirectory()) {
+        if (SHIPPED_SKIP_DIR.test(e.name) || (rel === "skills" && e.name.startsWith("_"))) continue;
+        walk(join(dir, e.name), r);
+      } else if (e.isFile() && !e.name.startsWith(".env")) out.push(join(dir, e.name));
+    }
+  };
+  for (const tree of SYSTEM_TREE_PATHS) walk(join(root, tree), tree);
+  for (const f of SHIPPED_SINGLE_FILES) if (existsSync(join(root, f))) out.push(join(root, f));
+  return out;
+}
+
+/** The text of each readable, non-binary shipped file up to SHIPPED_MAX_BYTES, read one at a time. */
+export function* shippedTexts(files: string[]): Generator<string> {
+  for (const f of files) {
+    try {
+      if (statSync(f).size > SHIPPED_MAX_BYTES) continue;
+      const text = readFileSync(f, "utf8");
+      if (!text.includes("\0")) yield text;
+    } catch { /* unreadable shipped file: it cannot be refused by the scan either */ }
+  }
+}
+
+/**
+ * Corpus tokens with every token the scan would generate from a shipped file removed (#3277). Used only when no word
+ * list exists: a phrase the release itself already ships is not a private fingerprint, and hashing it would refuse
+ * shipped files. Returns the kept set and how many were dropped, never which.
+ */
+export function withoutShippedTokens(tokens: Set<string>, texts: Iterable<string>): { kept: Set<string>; dropped: number } {
+  const kept = new Set(tokens);
+  let dropped = 0;
+  for (const text of texts) {
+    if (kept.size === 0) break;
+    for (const tok of contentTokens(text, MIN_LEN, NGRAM_SIZES)) if (kept.delete(tok)) dropped++;
+  }
+  return { kept, dropped };
+}
 
 // True if the word — OR its de-inflected stem — is a real dictionary word. The
 // dict only holds base forms, so plurals/inflections ("books","clients","created",
@@ -218,10 +279,12 @@ export function extractTokens(text: string, opts: { singles?: boolean } = {}): S
     if (/['’]/.test(lw)) return false; // contraction/possessive ("I've", "that's") — not a name
     return lw.length >= MIN_LEN && !STOPWORDS.has(lw) && !ALLOWLIST.has(lw) && !dictish(lw);
   };
-  const pairRe = /\b([A-Z][a-zA-Z0-9'’]+)\s+([A-Z][a-zA-Z0-9'’]+)\b/g;
+  // Capitalized pairs in any cased script (#3107), each kept as the guard's own hashWords token, so the scan generates it.
+  const pairRe = /(?<![\p{L}\p{M}\p{N}_])(\p{Lu}[\p{L}\p{M}\p{N}'’]+)\s+(\p{Lu}[\p{L}\p{M}\p{N}'’]+)(?![\p{L}\p{M}\p{N}_])/gu;
   let m: RegExpExecArray | null;
   while ((m = pairRe.exec(text))) {
-    if (distinctive(m[1]) || distinctive(m[2])) out.add(`${m[1]} ${m[2]}`.toLowerCase());
+    const phrase = hashPhraseToken(`${m[1]} ${m[2]}`);
+    if (phrase && (distinctive(m[1]!) || distinctive(m[2]!))) out.add(phrase.token);
   }
   for (const em of text.matchAll(/\b([\w.+-]+)@([\w-]+(?:\.[\w-]+)+)\b/g)) {
     const local = em[1].toLowerCase();
@@ -234,7 +297,7 @@ export function extractTokens(text: string, opts: { singles?: boolean } = {}): S
     if (!ALLOWLIST.has(d.split(".")[0])) out.add(d);
   }
   if (opts.singles) {
-    for (const w of text.match(/[A-Za-z][A-Za-z0-9'’-]+/g) ?? []) if (distinctive(w)) out.add(w.toLowerCase());
+    for (const w of text.match(/\p{L}[\p{L}\p{M}\p{N}'’-]+/gu) ?? []) if (distinctive(w)) out.add(w.normalize("NFC").toLowerCase());
   }
   return out;
 }
@@ -389,11 +452,18 @@ function main(): void {
   if (secret.unmatchable > 0) {
     console.error(`[DeriveDenyHashes] WARNING: ${secret.unmatchable} passphrase-class value(s) have no scannable word of ${MIN_LEN}+ characters and cannot be guarded`);
   }
-  const { tokens, unreadable } = readCorpusTokens(files);
+  const corpus = readCorpusTokens(files);
+  const { unreadable } = corpus;
+  let tokens = corpus.tokens;
   if (unreadable.length) {
     // Abort before any write: the previous DENY_HASHES.json stays in force.
     console.error(`[DeriveDenyHashes] ABORT: ${unreadable.length} corpus file(s) unreadable, previous filter kept: ${unreadable.join(", ")}`);
     process.exit(1);
+  }
+  if (wordListMissing()) {
+    const shipped = withoutShippedTokens(tokens, shippedTexts(shippedFiles()));
+    tokens = shipped.kept;
+    console.error(`[DeriveDenyHashes] no word list: ${shipped.dropped} corpus token(s) already in shipped files skipped`);
   }
   for (const t of secretValues) tokens.add(t);
   // Holdings: a file that exists but cannot be read or parsed aborts like a corpus file, keeping the previous filter.

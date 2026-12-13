@@ -32,7 +32,7 @@ cases:
     assert:
       - { type: contains, value: "name: weekly-summary", weight: 1 }
       - { type: contains, value: "kind: model", weight: 2 }
-      - { type: regex, value: "lane:\\s*(sol|astra)\\b", weight: 2 }
+      - { type: regex, value: "lane:\\s*(astra|openaiHigh)\\b", weight: 2 }
       - { type: contains, value: "cron:", weight: 1 }
 
   - id: customer_update_needs_human

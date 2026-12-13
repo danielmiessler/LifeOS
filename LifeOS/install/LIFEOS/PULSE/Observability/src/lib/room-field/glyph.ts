@@ -3,6 +3,7 @@
 // Pure maths over geometry.ts; the header loads it only after the backdrop has loaded astronomy-engine.
 
 import { dot, northUpView, tranquility, type AstroLib } from "./geometry";
+import { earthLitLabel } from "./orrery";
 
 export interface EarthGlyph {
   /** lit fraction of Earth's face, 0..1 */
@@ -44,5 +45,5 @@ export function litPath(g: Pick<EarthGlyph, "rx" | "gibbous">, R = 1): string {
 
 /** "Earth from the Moon: 37% lit, waxing" */
 export function glyphTitle(g: EarthGlyph): string {
-  return `Earth from the Moon right now: ${Math.round(g.lit * 100)}% lit, ${g.waxing ? "waxing" : "waning"}`;
+  return `Earth from the Moon right now: ${earthLitLabel(g.lit)} lit, ${g.waxing ? "waxing" : "waning"}`;
 }

@@ -7,13 +7,15 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
 }
 
 /**
- * @version 1.0.1.2
+ * @version 1.0.1.3
  * TurnOutcome.hook.ts — appends the turn's K1 record and resolves the previous turn's outcome.
  *
  * 1.0.1.0 (2026-11-10, Replay ISA F22): first, on every Stop, one Replay `turn-end` row, plus one `task-done` row per
  * background completion the transcript gained since the last Stop (LIFEOS/REPLAY/lib/timeline.ts recordTurnEnd), before
  * any of the early returns below, so a turn the harness started for a task notification still records its end. Local
  * appends only, no network; a record fault is logged to stderr and the K1 record still lands.
+ * 1.0.1.3 (public discussion #3108): it also remembers this Stop's `effort` for the session, because UserPromptSubmit
+ * input carries none, so the next prompt's Replay `turn` row (TurnRecord.hook.ts) records the effort the session ran on.
  *
  * TRIGGER: Stop, registered last in the first Stop group of settings.json. The harness runs a Stop event's hooks in
  * parallel, so it does not run after StopGates and does not see their verdict. When a gate holds the turn and Stop
@@ -53,6 +55,10 @@ async function main() {
       const { recordTurnEnd } = await import("../LIFEOS/REPLAY/lib/timeline.ts");
       recordTurnEnd({ session, transcriptPath: typeof input?.transcript_path === "string" ? input.transcript_path : "" });
     } catch (e) { console.error("[TurnOutcome] turn-end row not written:", e instanceof Error ? e.message : String(e)); }
+    try {
+      const { rememberTurnConditions } = await import("../LIFEOS/REPLAY/lib/turn.ts");
+      rememberTurnConditions(session, { effort: input?.effort });
+    } catch (e) { console.error("[TurnOutcome] turn effort not remembered:", e instanceof Error ? e.message : String(e)); }
     const promptRow = lastForSession(lifeosPath("MEMORY", "OBSERVABILITY", "prompt-processing.jsonl"), session);
     const prompt = typeof promptRow?.prompt_excerpt === "string" ? promptRow.prompt_excerpt : null; if (!prompt) return;
     // Abandoned turns are swept from here rather than a launchd job: this hook already fires on

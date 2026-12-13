@@ -3,9 +3,10 @@ name: PerplexityResearcher
 description: "Investigative analyst using the Perplexity API for web research. Called BY Research skill intents only. Triple-checks sources, connects disparate information, delivers evidence-based findings with journalistic rigor."
 color: yellow
 model: sonnet
+effort: high
 tools: Bash, Read, Grep, Glob, WebFetch, WebSearch
 maxTurns: 25
-version: 1.0.4.0
+version: 1.0.4.1
 ---
 
 # PerplexityResearcher

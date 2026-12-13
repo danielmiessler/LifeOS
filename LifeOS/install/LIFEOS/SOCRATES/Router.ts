@@ -26,15 +26,17 @@ import { PRIVATE_SKILL_NAMES } from "../TOOLS/CodeDataBoundary.ts";
  */
 
 import { writeFileSync, mkdtempSync, rmSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { normalizeRouted, type Store, type FindingRecord, type Routed } from "./Store";
 import type { Question } from "./Registry";
 import { renderEmail, esc, T } from "../TOOLS/EmailTemplate.ts";
 import { redactIssuePayload, redactWorkContent } from "../TOOLS/lib/WorkRedact";
 import { alertText } from "./Alert";
+import { getDAName, isScaffoldSentinel } from "../../hooks/lib/identity";
+import { getClaudeDir } from "../TOOLS/Paths";
 
-const CLAUDE = process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+const CLAUDE = getClaudeDir();
 const ACHILLES = join(CLAUDE, "LIFEOS/TOOLS/Achilles.ts");
 const GMAIL = join(CLAUDE, "LIFEOS/TOOLS/gmail.ts");
 
@@ -106,7 +108,7 @@ export interface RouterDeps {
   repo: string | null;
   /** Email recipient; null disables the email leg. */
   emailTo: string | null;
-  /** Issue label naming the agent — WORK.AGENT_LABEL from USER/WORK/config.yaml, never a hardcoded DA name. */
+  /** The assistant's lane label (`assistantLabel`), never WORK.AGENT_LABEL, which names the principal's lane. */
   agentLabel: string;
   now: () => string;
   log: (line: string) => void;
@@ -267,15 +269,24 @@ export function routeFindings(store: Store, questions: Question[], d: RouterDeps
   return report;
 }
 
+/**
+ * The assistant's own lane on the work board, `Agent:<DA name>` (USER/WORK/labels.yml, the work skill's Config.md DEFAULT_AGENT),
+ * the label ISC-24 first shipped with. WORK.AGENT_LABEL in config.yaml names the principal's lane, and Pulse Today marks
+ * every issue carrying it as his, so routed findings sat on his list (health triage ISC-33). A missing or placeholder
+ * DA name gives `Agent:assistant`, never his label.
+ */
+export function assistantLabel(daName: string): string {
+  const name = isScaffoldSentinel(daName) ? "" : daName.trim().toLowerCase().replace(/\s+/g, "-");
+  return `Agent:${name || "assistant"}`;
+}
+
 /** Production deps: real subprocesses, work repo from the Work System config, recipient from the Gmail profile. */
 export async function defaultDeps(log: (l: string) => void = (l) => console.error(`[socrates-router] ${l}`)): Promise<RouterDeps> {
   let repo: string | null = null;
-  let agentLabel = "Agent:principal"; // work-config's own default when config.yaml is absent
+  const agentLabel = assistantLabel(getDAName());
   try {
     const { loadWorkConfig } = await import(join(CLAUDE, "hooks/lib/work-config.ts"));
-    const wc = loadWorkConfig();
-    repo = wc.repo ?? null;
-    agentLabel = wc.agentLabel;
+    repo = loadWorkConfig().repo ?? null;
   } catch (err) { log(`work config unavailable: ${String(err).slice(0, 120)}`); }
   let emailTo: string | null = process.env.SOCRATES_EMAIL_TO ?? null;
   if (!emailTo) {

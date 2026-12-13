@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.4.13
+ * @version 1.0.4.14
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -253,7 +253,11 @@ function classify(body: string): { target: Target; confidence: number; reasons: 
 
   const entries = Object.entries(scores).sort((a, b) => b[1].score - a[1].score);
   if (entries.length === 0) {
-    return { target: "UNCLEAR" as Target, confidence: 0, reasons: ["no patterns matched"], alternatives: [] };
+    // The keyword rules are English. When most letters are outside ASCII, say so, so UNCLEAR is not read as "no clear home" (public discussion #3111).
+    const letters = body.match(/\p{L}/gu) ?? [];
+    const nonAscii = letters.filter((c) => c.charCodeAt(0) > 0x7f).length;
+    const reason = letters.length > 0 && nonAscii * 2 > letters.length ? "keyword rules cover English only" : "no patterns matched";
+    return { target: "UNCLEAR" as Target, confidence: 0, reasons: [reason], alternatives: [] };
   }
 
   const top = entries[0];

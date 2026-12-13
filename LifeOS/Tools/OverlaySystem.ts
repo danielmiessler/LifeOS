@@ -540,6 +540,131 @@ function substituteWritten(written: string[], ident: IdentityVars, apply: boolea
 
 // ── retirement pass (public issue #1862, @hjbrandt) ──
 
+/** Only a manifest entry can authorize a change outside the install tree. Keep this
+ * code self-contained: OverlaySystem also runs before LIFEOS/TOOLS is installed. */
+export interface RetirementStep {
+  locations: string[];
+  actions: string[];
+  verify(): void;
+  apply(): void;
+}
+
+/** Remove individual commands, preserving other matchers, siblings and merge annotations. */
+export function pruneWiring(hooks: Record<string, any>, matches: (command: string) => boolean): string[] {
+  const removed: string[] = [];
+  function keep(entry: any, at: string): boolean {
+    const command = typeof entry === "string" ? entry : entry?.command;
+    if (typeof command === "string" && matches(command)) {
+      removed.push(at);
+      return false;
+    }
+    if (Array.isArray(entry?.hooks)) {
+      const count = entry.hooks.length;
+      entry.hooks = entry.hooks.filter((child: unknown, i: number) => keep(child, at + ".hooks." + i));
+      return !count || entry.hooks.length > 0;
+    }
+    return true;
+  }
+  for (const [event, group] of Object.entries(hooks)) {
+    const append = group?.__merge === "append";
+    const entries = append ? group.values : group;
+    if (!Array.isArray(entries)) continue;
+    const kept = entries.filter((entry, i) => keep(entry, event + (append ? ".values." : ".") + i));
+    if (append) group.values = kept;
+    else hooks[event] = kept;
+  }
+  return removed;
+}
+
+export function retirementTrash(home: string): string {
+  return join(home, ".Trash", "LifeOS-" + new Date().toISOString().replace(/:/g, "-") + "-" + randomUUID());
+}
+
+/** Bind both ends and the precise bytes to the preview. Refuse a link even
+ * when it would currently resolve inside the home. */
+export function parkFile(home: string, path: string, trash: string, expected?: string): RetirementStep {
+  const dst = join(trash, relative(home, path));
+  const source = unlinkedPath(home, path);
+  const hash = () => createHash("sha256").update(readFileSync(source)).digest("hex");
+  const digest = expected ?? hash();
+  const verify = () => {
+    invariant(unlinkedPath(home, path) === source && lstatSync(source).isFile() && hash() === digest,
+      "retirement source changed since preview: " + path);
+    invariant(dirname(trash) === join(home, ".Trash") && !lstatSync(unlinkedPath(home, dst), { throwIfNoEntry: false }),
+      "retirement destination must be unused inside Trash: " + dst);
+  };
+  verify();
+  return { locations: [path], actions: [path + " → " + dst], verify, apply() {
+    verify();
+    const target = unlinkedPath(home, dst, true);
+    invariant(insideRealRoot(target, trash) && insideRealRoot(source, home), "retirement stays in the selected home");
+    renameSync(source, target);
+  } };
+}
+
+interface AgentFile {
+  agent: string; tool: string; path: string; retired?: string;
+  marker?: string; sha256?: string; command?: string;
+}
+
+export function planAgentFiles(entries: AgentFile[], home: string, env: NodeJS.ProcessEnv, trash: string, tool?: string) {
+  const homes = new Map([
+    ["codex", [join(home, ".codex"), env.CODEX_HOME]],
+    ["opencode", [join(home, ".config/opencode"), env.XDG_CONFIG_HOME && join(env.XDG_CONFIG_HOME, "opencode"), env.OPENCODE_CONFIG_DIR]],
+    ["pi", [join(home, ".pi/agent"), env.PI_CODING_AGENT_DIR]], // the Pi front door's home, retired 2026-10-24: searched only to remove what it left
+    ["gemini", [join(home, ".gemini")]], ["cursor", [join(home, ".cursor")]],
+  ]);
+  const steps: RetirementStep[] = [];
+  const refused: string[] = [];
+  const files = new Map<string, AgentFile[]>();
+  for (const e of entries) {
+    if (tool ? e.tool?.toLowerCase() !== tool.toLowerCase() : !e.retired) continue;
+    const dirs = homes.get(e.agent);
+    const hookFile = /^(?:hooks|settings|opencode)\.json$/.test(e.path);
+    const generated = /^(?:(?:plugins?|extensions|hooks)\/[\w.-]+\.[cm]?[jt]s|APPEND_SYSTEM\.md)$/.test(e.path);
+    const proof = [e.command, e.sha256, e.marker].filter(v => v !== undefined);
+    if (!dirs || !e.tool || !(hookFile || generated) || proof.length !== 1 ||
+        !(hookFile && e.command?.trim() || /^[a-f0-9]{64}$/.test(e.sha256 ?? "") || generated && e.marker?.includes("LIFEOS-MANAGED"))) {
+      refused.push("invalid agent retirement " + e.agent + "/" + e.path);
+      continue;
+    }
+    for (const dir of new Set(dirs)) {
+      if (!dir || !isAbsolute(dir) || resolve(dir) === resolve(home)) continue;
+      const path = join(dir, e.path);
+      try {
+        const source = unlinkedPath(home, path);
+        const st = lstatSync(source, { throwIfNoEntry: false });
+        if (!st) continue;
+        if (!st.isFile() || !insideRealRoot(source, dir)) throw new Error("expected a regular file in the agent home");
+        files.set(path, [...files.get(path) ?? [], e]);
+      } catch (err) { refused.push(path + " — " + String(err)); }
+    }
+  }
+  for (const [path, rows] of files) {
+    const bytes = readFileSync(unlinkedPath(home, path));
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    const raw = bytes.toString("utf8");
+    if (rows.every(e => e.command)) {
+      const data = JSON.parse(raw);
+      const wrapped = "hooks" in data;
+      const removed = pruneWiring(wrapped ? data.hooks : path.endsWith("hooks.json") ? data : {}, cmd => rows.some(e => e.command === cmd));
+      if (!removed.length) continue;
+      const locations = removed.map(key => path + (wrapped ? "#hooks." : ".") + key);
+      const verify = () => invariant(readFileSync(unlinkedPath(home, path), "utf8") === raw, "agent hooks changed: " + path);
+      steps.push({ locations, actions: locations.map(loc => "remove " + loc), verify, apply() {
+        verify();
+        invariant(removed.length > 0, "only listed agent hook commands can be removed");
+        atomicWriteText(unlinkedPath(home, path), JSON.stringify(data, null, 2) + "\n");
+      } });
+    } else if (rows.length === 1 && (rows[0]!.sha256
+        ? digest === rows[0]!.sha256
+        : raw.split(/\r?\n/, 1)[0] === rows[0]!.marker)) {
+      steps.push(parkFile(home, path, trash, digest));
+    } else refused.push(path + " — ownership not verified, leave to principal");
+  }
+  return { steps, refused };
+}
+
 interface Retirement { path: string; retired?: string; note?: string }
 
 interface RetirementReport {
@@ -548,6 +673,7 @@ interface RetirementReport {
   skipped: string[];
   refused: string[];
   failures: string[];
+  agentChanges?: string[];
   bootstrapBackups?: string[];
   /** where the moved paths went, set once the first move lands */
   retiredDir?: string;
@@ -604,7 +730,7 @@ function overlayWorkflows(payloadInstall: string, configRoot: string, apply: boo
  * dropped from the payload. Accepts a bare array or
  * `{ retirements: [...] }`.
  */
-export function applyRetirements(payloadInstall: string, configRoot: string, apply: boolean): RetirementReport {
+export function applyRetirements(payloadInstall: string, configRoot: string, apply: boolean, host?: { home: string; env: NodeJS.ProcessEnv }): RetirementReport {
   const out: RetirementReport = { present: false, moved: [], skipped: [], refused: [], failures: [] };
   const backupRecord = join(configRoot, "skills", "LifeOS", "install", ".lifeos-bootstrap-backups");
   const hasRecord = Boolean(lstatSync(backupRecord, { throwIfNoEntry: false }));
@@ -635,9 +761,16 @@ export function applyRetirements(payloadInstall: string, configRoot: string, app
   if (out.present) {
     try {
       const parsed = JSON.parse(readFileSync(manifest, "utf8"));
+      if (host && parsed?.agentFiles) {
+        const plan = planAgentFiles(parsed.agentFiles, host.home, host.env, retirementTrash(host.home));
+        out.refused.push(...plan.refused);
+        out.agentChanges = plan.steps.flatMap(step => step.actions);
+        if (apply) for (const step of plan.steps) step.apply();
+      }
       entries = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.retirements) ? parsed.retirements : [];
     } catch (err) {
-      out.failures.push(`parse ${manifest}: ${String(err)}`);
+      if (err instanceof InvariantViolation) throw err;
+      out.failures.push(`read or apply ${manifest}: ${String(err)}`);
       return out;
     }
   }
@@ -993,7 +1126,7 @@ async function main(): Promise<void> {
   failures.push(...claudeMd.failures);
 
   // Retire what the payload says is gone (move-aside, never delete).
-  const retirements = applyRetirements(payloadInstall, configRoot, apply);
+  const retirements = applyRetirements(payloadInstall, configRoot, apply, { home: homedir(), env: process.env });
   failures.push(...retirements.failures);
   backups.push(...(retirements.bootstrapBackups ?? []));
   const movedAside = retirements.moved.map((entry) => entry.split(" → ")[0]!).filter(Boolean).map((rel) => join(configRoot, rel));

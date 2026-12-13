@@ -43,6 +43,7 @@ import {
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
+import { claudeDirFor } from "./lib/claude-dir";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { findDevWriteViolation, loadRenderManifest, matchesRecordedIdentityRender, realPathLoose, renderTemplateText, type TemplateVars } from "./InstallEngine";
 import { atomicWriteBytes, unlinkedPath } from "./lib/atomic-write";
@@ -1209,7 +1210,7 @@ export function parseArgs(
   const cwd = process.cwd();
   return {
     from: isAbsolute(from) ? from : resolve(cwd, from),
-    configRoot: resolve(arg(a, "--config-root") || env.CLAUDE_CONFIG_DIR || join(env.HOME || home, ".claude")),
+    configRoot: resolve(arg(a, "--config-root") || claudeDirFor(env, env.HOME || home)),
     apply: a.includes("--apply"),
     allowDev: a.includes("--allow-dev"),
     ...(arg(a, "--data-home") ? { dataHome: resolve(cwd, arg(a, "--data-home")!) } : {}),
@@ -1238,7 +1239,7 @@ if (import.meta.main) {
     console.log(readFileSync(join(import.meta.dir, "ImportPrevious.help.md"), "utf8"));
     process.exit(0);
   }
-  const root = () => resolve(arg(a, "--config-root") || process.env.CLAUDE_CONFIG_DIR || join(process.env.HOME || homedir(), ".claude"));
+  const root = () => resolve(arg(a, "--config-root") || claudeDirFor(process.env, process.env.HOME || homedir()));
   if (a.includes("--show")) {
     console.log(showStaged(root(), arg(a, "--show") ?? "all", arg(a, "--staging")));
     process.exit(0);

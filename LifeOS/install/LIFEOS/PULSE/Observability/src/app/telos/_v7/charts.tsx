@@ -159,7 +159,7 @@ export function DimensionLedger({ dimensions, onDimClick }: { dimensions: readon
                 <span aria-hidden style={{ width: 9, height: 9, borderRadius: 3, background: d.cur === null ? "transparent" : tone, border: d.cur === null ? `1px dashed ${tone}` : undefined, flexShrink: 0 }} />
                 <span style={{ overflowWrap: "break-word" }}>{d.label}</span>
               </span>
-              <span className="tg-dim-bar" role="img" aria-label={d.cur === null ? `${d.label}: not measured` : `${d.label}: ${Math.round(cur)} of ${Math.round(ideal)}, velocity ${d.velo}`}
+              <span className="tg-dim-bar" role="img" aria-label={d.cur === null ? `${d.label}: not measured` : `${d.label}: ${Math.round(cur)} of ${Math.round(ideal)}, ${d.velo === null ? "no trend yet" : `velocity ${d.velo}`}`}
                 style={{ position: "relative", height: 14, borderRadius: 999, background: "var(--lead)", overflow: "hidden", minWidth: 0 }}>
                 {d.cur !== null && ideal > cur && (
                   <span style={{ position: "absolute", top: 0, bottom: 0, left: `${cur}%`, width: `${ideal - cur}%`, background: `repeating-linear-gradient(135deg, ${tint(tone, 34)} 0 3px, ${tint(tone, 8)} 3px 7px)` }} />
@@ -171,7 +171,9 @@ export function DimensionLedger({ dimensions, onDimClick }: { dimensions: readon
               </span>
               <span className="mono" style={{ display: "flex", alignItems: "baseline", gap: 8, fontSize: 13, whiteSpace: "nowrap" }}>
                 <span style={{ color: d.cur === null ? "var(--pewter)" : "var(--halo)", fontWeight: 600 }} title={d.cur === null ? "not measured" : undefined}>{`${fmtCur(d.cur)}/${Math.round(ideal)}`}</span>
-                <span style={{ fontSize: 12, color: d.velo > 0.15 ? SERIES[2] : d.velo < -0.15 ? "var(--flare)" : "var(--pewter)" }} title={`velocity ${d.velo}`}>{`${d.velo > 0.15 ? "↗" : d.velo < -0.15 ? "↘" : "·"} ${velo(d.velo)}`}</span>
+                {d.velo !== null && (
+                  <span style={{ fontSize: 12, color: d.velo > 0.15 ? SERIES[2] : d.velo < -0.15 ? "var(--flare)" : "var(--pewter)" }} title={`velocity ${d.velo}`}>{`${d.velo > 0.15 ? "↗" : d.velo < -0.15 ? "↘" : "·"} ${velo(d.velo)}`}</span>
+                )}
               </span>
             </div>
           );

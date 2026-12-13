@@ -54,7 +54,7 @@ Exit 1 prints every refusal: a citation that does not resolve (a missing file, a
 
 - Tiers run top to bottom in the order a request or event travels (for example: clients → edge → app → data → external). Use the kinds the tool accepts: `client`, `ui`, `service`, `worker`, `job`, `queue`, `store`, `external`, `library`, `config`.
 - Every flow step must match an edge with the same `from`/`to`; the tool refuses otherwise.
-- For a large target, fan the reading out (Explore agents or a Sol worker) and keep the synthesis here; the model JSON is written by the session that holds the whole picture.
+- For a large target, fan the reading out (Explore agents or an Astra worker) and keep the synthesis here; the model JSON is written by the session that holds the whole picture.
 
 ## Gotchas
 

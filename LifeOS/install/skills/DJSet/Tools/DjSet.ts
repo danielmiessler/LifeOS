@@ -32,7 +32,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { CROSS_VENDOR, STRONGEST } from "../../../LIFEOS/TOOLS/models.ts";
+import { CROSS_VENDOR, STRONGEST, isRetiredArgonModel } from "../../../LIFEOS/TOOLS/models.ts";
 import { assertVideoJudgeReady, judgeVideo } from "../../../LIFEOS/ASSAY/VideoJudge.ts";
 import { channelsAt, litPixels, MIN_PULSE, pulse, readableBox, syncTest, toPixelBox, type Box, type MeterTrace } from "./Meters.ts";
 import { AUDIO_KINDS, CONTROL_CLASSES, changePoints, pickWindows, scoreSet, type Action, type AudioEvent, type AudioKind, type ChangePoint, type ControlClass, type GearState, type JointReading, type Result, type SetObs, type Span, type VideoLog, type WindowObs } from "./Score.ts";
@@ -72,7 +72,10 @@ export function parseFlags(argv: string[]): { src: string; flags: Flags } {
     else src = a;
   }
   if (flags.quick) { flags.windows = Math.min(flags.windows, 4); flags.witness = null; }
-  if (flags.witness === "auto") flags.witness = ["carbon", "argon", "gemini"].find((k) => CROSS_VENDOR[k] && modelId(k) !== modelId(flags.model)) ?? null;
+  if (flags.witness === "auto") flags.witness = ["carbon", "gemini"].find((k) => CROSS_VENDOR[k] && modelId(k) !== modelId(flags.model)) ?? null;
+  for (const model of [flags.model, flags.witness]) {
+    if (model && isRetiredArgonModel(modelId(model))) fail(1, model + " is retired");
+  }
   return { src, flags };
 }
 
@@ -252,7 +255,7 @@ async function researchGear(gear: Gear): Promise<Run["gearNotes"]> {
   if (!names.length) return null;
   const query = `For each of these DJ products: ${names.join("; ")}. From the manufacturer's manual or product page, list in two or three short lines per product: what it can do automatically that a DJ would otherwise do by hand (beat sync, quantize, beat jump, auto beat loop, key sync or key shift, stems, auto-mix), and where its main mixing controls sit. Name the page each fact comes from.`;
   try {
-    const raw = JSON.parse(run("bun", [join(import.meta.dir, "../../../LIFEOS/TOOLS/GeminiSearch.ts"), "--pro", "--json", "--max-tokens", "3000", query]));
+    const raw = JSON.parse(run("bun", [join(import.meta.dir, "../../../LIFEOS/TOOLS/GeminiSearch.ts"), "--neon", "--json", "--max-tokens", "3000", query]));
     const cand = raw?.candidates?.[0];
     const text = (cand?.content?.parts ?? []).map((p: any) => p.text ?? "").join("").trim();
     const chunks: { uri: string; title: string }[] = (cand?.groundingMetadata?.groundingChunks ?? []).map((c: any) => ({ uri: String(c.web?.uri ?? ""), title: String(c.web?.title ?? "") })).filter((c: { uri: string }) => /^https:\/\//.test(c.uri));

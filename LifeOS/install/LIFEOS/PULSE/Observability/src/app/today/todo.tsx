@@ -3,8 +3,8 @@
 /**
  * The To do card (Pulse ISA F70, ISC-1391): the reminders and follow-ups the assistant is tracking for him, as the list he
  * would otherwise keep in a reminders app. It reads `todos` from /api/today, which reads the follow-up workflow
- * definitions; the card keeps no list of its own. What needs him leads: a reply that came in, a wait gone overdue, a
- * reminder that already fired, then what is coming up.
+ * definitions; the card keeps no list of its own and draws it in the order the server ranked it (todoTier): what is due
+ * today, a reply that came in, what is due in two days, earlier reminders, overdue waits, then the rest.
  */
 import { useState } from "react";
 import Link from "next/link";
@@ -28,7 +28,7 @@ export interface Todos { items: TodoItem[]; older: number; watching: number }
 
 export const TODO_ACCENT = SERIES[7]!;
 /** Rows drawn before "Show more". */
-export const TODO_MAX = 5;
+export const TODO_MAX = 10;
 
 const day = (when: string) => fmtDayKeyParts(when, { day: "numeric", month: "short" }, when.slice(0, 10));
 
@@ -109,7 +109,7 @@ export function TodoCard({ todos, error, unavailable, sample, className, onClose
               <li key={i.key} data-todo={i.state} {...(closing === i.key ? { "data-closing": "" } : {})} title={expanded ? undefined : i.title + (i.detail && i.detail !== i.title ? "\n" + i.detail : "")} style={closing === i.key ? { opacity: 0.45 } : undefined}>
                 <RowMenu actions={actions} label={i.title}>
                   <div className={"grid grid-cols-[10px_minmax(0,1fr)_auto] gap-x-2 min-w-0 " + (expanded ? "items-start py-1" : "items-center")}>
-                    <Dot color={DOT[i.state]} glow={i.state === "answered" || i.state === "overdue"} className={expanded ? "mt-[8px]" : ""} />
+                    <Dot color={DOT[i.state]} glow={i.state === "answered" || i.state === "overdue" || (i.days === 0 && (i.state === "upcoming" || i.state === "reminded"))} className={expanded ? "mt-[8px]" : ""} />
                     <span className="flex flex-col min-w-0">
                       <span data-todo-title className={"min-w-0 text-[13.5px] font-semibold text-bone " + (expanded ? "leading-[19px]" : "truncate leading-[23px]")}>{i.title}</span>
                       {/* Two lines of its description; the whole of it is a hover away. A follow-up's description can run to a paragraph. */}

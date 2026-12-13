@@ -282,7 +282,7 @@ export function MissionGoals({ telos, missionId, onMission, onTrace, onOpenGoal,
                     <span aria-hidden style={{ display: "inline-flex", gap: 2 }}>
                       {telos.goals.map((g, gi) => <span key={g.id} style={{ width: 6, height: 12, borderRadius: 2, background: GOAL_STATE_TONE[states[gi]!] }} />)}
                     </span>
-                    {`${telos.goals.length} goals serve this`}
+                    {servesCount(states.filter((s) => s === "active").length)}
                   </span>
                 </div>
               </CardButton>
@@ -379,11 +379,14 @@ function UnitTicks({ n, accent, cap = 120 }: { n: number; accent: string; cap?: 
   );
 }
 
+/** "N goals serve this": only active goals serve a mission, never a dropped or achieved one (public issue #3191). */
+export const servesCount = (n: number): string => `${n} ${n === 1 ? "goal serves" : "goals serve"} this`;
+
 export function Metrics({ telos, onTrace, openFile }: CommonSectionProps) {
   const ids = useTelosIds();
   const A = ACCENT.metrics;
   return (
-    <GlowBand id="sec-metrics" name="metrics" accent={A} title="Metrics" meta={`${telos.metrics.length} live`} sub="First-class measurements. Each links up to a Goal, down to the Work producing it.">
+    <GlowBand id="sec-metrics" name="metrics" accent={A} title="Metrics" meta={`${telos.metrics.length} live`} sub={telos.metrics.some((m) => m.feeds.length > 0) ? "First-class measurements. Each links up to a Goal, down to the Work producing it." : "System health: services and work load. Goal progress lives on the goal cards."}>
       {telos.metrics.length === 0 && (
         <p className="muted">No live metrics yet — the app monitor, services, and work registry feed this section.</p>
       )}
@@ -407,9 +410,12 @@ export function Metrics({ telos, onTrace, openFile }: CommonSectionProps) {
                     <span className="mono" style={{ fontSize: 30, lineHeight: "32px", fontWeight: 300, color: "var(--halo)", whiteSpace: "nowrap" }}>
                       {m.value}<span style={{ fontSize: 14, color: "var(--ash)" }}>{unitGap(m.unit)}{m.unit}</span>
                     </span>
-                    <Capsule color={trendTone} mono name="metric-trend" title={m.trend > 0 ? "trending up" : m.trend < 0 ? "trending down" : "flat"}>
-                      {`${m.trend > 0 ? "↗" : m.trend < 0 ? "↘" : "·"} ${Math.abs(m.trend)}`}
-                    </Capsule>
+                    {/* A metric with no history has no trend to draw: a flat "· 0" would claim one (public issue #3192). */}
+                    {(m.trend !== 0 || m.spark.length > 1) && (
+                      <Capsule color={trendTone} mono name="metric-trend" title={m.trend > 0 ? "trending up" : m.trend < 0 ? "trending down" : "flat"}>
+                        {`${m.trend > 0 ? "↗" : m.trend < 0 ? "↘" : "·"} ${Math.abs(m.trend)}`}
+                      </Capsule>
+                    )}
                   </div>
                   {p.kind === "pair" && (
                     <div style={{ marginTop: 8 }}>
@@ -425,9 +431,11 @@ export function Metrics({ telos, onTrace, openFile }: CommonSectionProps) {
                 </div>
               </div>
               <MetricSpark pts={m.spark} color={tone} />
-              <div style={{ ...NOTE, fontSize: 12, marginTop: 8 }}>
-                feeds {m.feeds.length > 0 ? m.feeds.map(ids.long).join(", ") : <span style={{ color: "var(--pewter)" }}>no goal yet</span>}
-              </div>
+              {m.feeds.length > 0 && (
+                <div style={{ ...NOTE, fontSize: 12, marginTop: 8 }}>
+                  feeds {m.feeds.map(ids.long).join(", ")}
+                </div>
+              )}
             </CardButton>
           );
         })}

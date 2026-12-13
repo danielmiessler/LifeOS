@@ -77,7 +77,7 @@ function systemZoneFromChild(): string {
 }
 
 export function defaultPath(home: string = homedir()): string {
-  return [join(home, ".bun", "bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(delimiter);
+  return [join(home, ".bun", "bin"), join(home, ".local", "bin"), join(home, ".cargo", "bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"].join(delimiter);
 }
 
 /* ── PATH gate (ISC-118) ────────────────────────────────────────────────── */

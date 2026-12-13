@@ -45,7 +45,7 @@ export function ruleWords(content: string): string[] {
   if (inFence) lines.push(...fenceBuffer.map((l) => l.replace(/`[^`]*`/g, ' '))); // unclosed fence: re-admit as prose
   return lines.join(' ')
     .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
     .split(/\s+/)
     .filter(Boolean);
 }

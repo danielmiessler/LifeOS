@@ -32,30 +32,43 @@
  * their limit, swap, and who holds the most. The reading goes in every log line, and a warning tells Vigil once a
  * day: medium while it is filling, critical when only a restart will fix it.
  *
- * It cannot go blind under the load it exists to catch: every command it runs is killed at RUN_LIMIT_MS, a missing
- * CPU sample falls back to the load alone, and each run leaves a heartbeat in Vigil's heartbeats folder.
+ * Every watch, pegged or not, it also clears leftovers nobody is using (Vigil ISA F34, lib/Leftovers.ts): a booted
+ * Simulator idle 2 h is shut down, a language server idle 6 h and a dev server idle 12 h are stopped, and on a CPU peg
+ * a Claude session's tool call burning half a core for 30 min is stopped whatever its name. Every stop is one Replay row.
  *
- * @version 1.0.4.0
+ *   bun PegWatch.ts --plan     # print what the leftover step would stop and spare, then exit; touches nothing
+ *
+ * Pegged and overloaded are the one shared machine reading's verdict (MachinePressure.ts, Vigil ISA F33), and every
+ * log line carries that state beside the load averages and launch rate.
+ *
+ * It cannot go blind under the load it exists to catch: every command it runs is killed at RUN_LIMIT_MS, with no fresh
+ * shared reading it reads the kernel's CPU ticks itself, only a missing CPU reading falls back to the load alone, and
+ * each run leaves a heartbeat in Vigil's heartbeats folder.
+ *
+ * @version 1.1.0.0
  */
 
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import os from "node:os";
 import { invariant } from "./Invariant";
+import { busyPct, linuxKernel, readPressure, realKernel, type Pressure } from "./MachinePressure";
 import { lifeosPath } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { applyStops, assertState, parseEnvState, parseFrontSimulator, parseLaunchctl, parsePsRows, parseSimctl, planLeftovers, readState as readLeftoverText, runLeftoverStep, stopRecord, type Ident, type LeftoverState, type PlanInput, type Row, type StopDeps } from "./lib/Leftovers";
 
 const OBS_DIR = lifeosPath("MEMORY", "OBSERVABILITY");
 const LOG_PATH = join(OBS_DIR, "pegwatch.jsonl");
 const STATE_PATH = lifeosPath("MEMORY", "STATE", "pegwatch.json");
+const LEFTOVER_STATE_PATH = lifeosPath("MEMORY", "STATE", "pegwatch-leftovers.json");
 const PULSE_NOTIFY = "http://localhost:31337/notify";
 
 export const GPU_PEG = 90; // % — both samples must reach it
 export const CPU_PEG = 90; // % — total (100 - idle)
 export const LOAD_PEG = 2; // runnable work per core (load average / cores): twice what the machine can run
-export const LOAD_CPU_FLOOR = 50; // % — a high load with an idle CPU is not a CPU problem
 const DEDUPE_MS = 60 * 60 * 1000;
 
 const FORCE = process.argv.includes("--force");
+const PLAN = process.argv.includes("--plan");
 const SIM = (() => {
   const i = process.argv.indexOf("--simulate-peg");
   return i >= 0 ? process.argv[i + 1] : null;
@@ -102,13 +115,9 @@ export async function gpuUtil(platform: NodeJS.Platform = process.platform): Pro
  * softirq steal ...); idle is idle + iowait. Null when either sample is unreadable or no time passed.
  */
 export function cpuFromProcStat(before: string, after: string): number | null {
-  const ticks = (t: string) => t.split("\n").find((l) => /^cpu\s/.test(l))?.trim().split(/\s+/).slice(1).map(Number);
-  const a = ticks(before), b = ticks(after);
-  if (!a || !b || a.length < 4 || b.length < 4 || [...a, ...b].some((n) => !Number.isFinite(n))) return null;
-  const sum = (v: number[]) => v.slice(0, 8).reduce((x, y) => x + y, 0);
-  const idle = (v: number[]) => v[3]! + (v[4] ?? 0);
-  const total = sum(b) - sum(a);
-  return total > 0 ? (100 * (total - (idle(b) - idle(a)))) / total : null;
+  // One /proc parser: the shared machine reader's (MachinePressure.linuxKernel).
+  const a = linuxKernel(() => before).ticks(), b = linuxKernel(() => after).ticks();
+  return a && b ? busyPct(a, b) : null;
 }
 
 /**
@@ -124,11 +133,12 @@ export async function cpuUtil(
     try { const a = readStat(); await sleep(2000); return cpuFromProcStat(a, readStat()); } catch { return null; }
   }
   if (platform !== "darwin") return null;
-  const out = await run(["/usr/bin/top", "-l", "2", "-n", "0", "-s", "2"]);
-  const lines = out.split("\n").filter((l) => l.startsWith("CPU usage:"));
-  const last = lines[lines.length - 1];
-  const idle = last?.match(/([\d.]+)% idle/);
-  return idle ? 100 - Number(idle[1]) : null;
+  // The kernel's CPU ticks in-process (ISC-535): no top, which timed out under the very load it measured.
+  try {
+    const k = realKernel(), a = k?.ticks();
+    if (k && a) { await sleep(2000); const b = k.ticks(); return b ? busyPct(a, b) : null; }
+  } catch { /* no reader: the CPU reading is missing */ }
+  return null;
 }
 
 interface Proc { cpu: number; mem: number; name: string }
@@ -231,14 +241,21 @@ export function loadPerCore(load: number[] = os.loadavg(), cores: number = os.cp
   return { l1: (load[0] ?? 0) / n, l5: (load[1] ?? 0) / n, l15: (load[2] ?? 0) / n };
 }
 
+/** Over the limit this long is a sustained overload, which one run can see (it texts at once). */
+export const SUSTAINED_MS = 10 * 60_000;
+
 /**
- * Pegged: the CPU sample is at the peg, or five minutes of load sit at twice the cores while the CPU is busy.
- * Sustained: fifteen minutes of that load, which one run can see, so the report does not wait for a second run.
- * If the CPU sample is missing, use load by itself. A platform without load averages reports zeros.
+ * Pegged and sustained, from the one shared machine reading (Vigil ISA F33, ISC-1442): pegged while it is over for CPU,
+ * sustained once it has been for SUSTAINED_MS. With no fresh reading, PegWatch's own CPU sample decides (ISC-535), and
+ * only when there is no CPU reading at all does load decide, so the watch never goes blind.
  */
-export function overload(cpu: number | null, load: Load): { pegged: boolean; sustained: boolean } {
-  const busy = cpu === null || cpu >= LOAD_CPU_FLOOR;
-  return { pegged: (cpu !== null && cpu >= CPU_PEG) || (busy && load.l5 >= LOAD_PEG), sustained: busy && load.l15 >= LOAD_PEG };
+export function overload(cpu: number | null, load: Load, reading: Pressure | null = null): { pegged: boolean; sustained: boolean } {
+  if (reading && reading.state !== "unknown") {
+    const pegged = reading.state === "over" && reading.why === "cpu";
+    return { pegged, sustained: pegged && reading.at - reading.since >= SUSTAINED_MS };
+  }
+  if (cpu !== null) return { pegged: cpu >= CPU_PEG, sustained: false };
+  return { pegged: load.l5 >= LOAD_PEG, sustained: load.l15 >= LOAD_PEG };
 }
 
 /** Programs started per second, from how far the pid counter moved; null when it wrapped or no time passed. */
@@ -358,6 +375,7 @@ export const MEM_SEGMENTS_CRIT = 0.75;
 export const MEM_LEAK_SHARE = 0.04;     // one root service holding this share of RAM, and at least MEM_LEAK_FLOOR, is leaking
 export const MEM_LEAK_FLOOR = 4 * 2 ** 30;
 export const MEM_LEAK_CRIT_SHARE = 0.1;
+export const SYSTEM_UID_MAX = 500;      // macOS gives people uids from 501; below that are root and the system's role accounts
 
 const MEM_SYSCTLS = ["kern.memorystatus_vm_pressure_level", "vm.compressor.segment.total", "vm.compressor.segment.limit", "vm.compressor.swapper.swapfile_cnt", "vm.swapusage", "hw.memsize"];
 
@@ -383,8 +401,9 @@ export interface MemVerdict { level: MemLevel; reasons: string[]; leak: MemHolde
 
 /**
  * Resident memory summed by who owns the work, largest first: every Claude session together, an app with its
- * helpers, a service by itself. A holder is a system service when its owner runs as root directly under launchd,
- * which is the kind nothing short of a restart (or an admin) can stop.
+ * helpers, a service by itself. A holder is a system service when its owner runs directly under launchd as root or as
+ * one of the system's role accounts (uid under 500: the window server, Spotlight's stores), which is the kind nothing
+ * short of a restart (or an admin) can stop.
  */
 export function memHolders(rows: MemRow[]): MemHolder[] {
   const by = new Map(rows.map((r) => [r.pid, r]));
@@ -393,7 +412,7 @@ export function memHolders(rows: MemRow[]): MemHolder[] {
     if (r.pid <= 1) continue;
     const owner = ownerOf(r, by, (p) => p.name === "claude");
     const label = owner.name === "launchd_sim" ? "iOS Simulator" : owner.name === "claude" ? "Claude sessions" : owner.name;
-    const system = owner.uid === 0 && owner.ppid === 1;
+    const system = owner.uid < SYSTEM_UID_MAX && owner.ppid === 1;
     const key = label + (system ? ":system" : "");
     const g = groups.get(key) ?? { label, bytes: 0, count: 0, system, kb: 0 };
     g.kb += r.rssKb;
@@ -496,17 +515,13 @@ export function memoryEvent(m: MemReading, v: MemVerdict, day: string): { severi
 }
 
 // ---- Remediation ----
-// On a CPU peg, PegWatch stops the two classes that are never legitimate at that point, then tells Vigil when the peg
-// outlives the fix. Every kill is one Replay row. Anything outside these classes is reported, never touched.
-//   - a one-shot scan (grep, rg, find, fd, du) still burning ≥ 50% after 10 minutes: a tool call that ran away
-//   - a dev server (OrphanReaper's patterns) burning ≥ 50% after 24 hours: an idle dev server sits near 0%
+// On a CPU peg, PegWatch stops a one-shot scan (grep, rg, find, fd, du) still burning half a core after 10 minutes and a
+// dev server (OrphanReaper's patterns) still burning half a core after 24 hours. Since the Sol audit (2026-12-12) these
+// rules live in lib/Leftovers.ts beside the leftover rules and pass the same guard: a positive owner, no launchd service,
+// app, editor or LIFEOS_DETACH_OK anywhere in the ancestry, and an identity check before each signal. Every stop is one
+// Replay row. Anything else is reported, never touched.
 
-export const SCAN_NAMES = new Set(["grep", "rg", "find", "fd", "du"]);
-export const SCAN_MAX_S = 600;
-export const DEV_MAX_S = 24 * 3600;
-export const RUNAWAY_CPU = 50;
-
-export interface Row { pid: number; ppid: number; cpu: number; ageS: number; comm: string; args: string }
+export { DEV_MAX_S, RUNAWAY_CPU, SCAN_MAX_S, SCAN_NAMES, runaways, wrapperOf, type Row } from "./lib/Leftovers";
 
 /** ps `etime` ([[dd-]hh:]mm:ss) to seconds. */
 export function etimeToS(e: string): number {
@@ -514,27 +529,6 @@ export function etimeToS(e: string): number {
   const parts = rest.split(":").map(Number);
   while (parts.length < 3) parts.unshift(0);
   return Number(d) * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2];
-}
-
-/** Processes PegWatch will stop, with the reason. Pure: the ps rows in, the kill list out. */
-export function runaways(rows: Row[], devPatterns: readonly RegExp[]): { row: Row; why: string }[] {
-  const out: { row: Row; why: string }[] = [];
-  for (const r of rows) {
-    if (r.cpu < RUNAWAY_CPU || r.pid <= 1 || r.pid === process.pid) continue;
-    const base = r.comm.split("/").pop() ?? r.comm;
-    if (SCAN_NAMES.has(base) && r.ageS >= SCAN_MAX_S) out.push({ row: r, why: `scan ${base} at ${r.cpu}% for ${Math.round(r.ageS / 60)} min` });
-    else if (r.ageS >= DEV_MAX_S && devPatterns.some((p) => p.test(r.args))) out.push({ row: r, why: `dev server at ${r.cpu}% for ${Math.round(r.ageS / 3600)} h` });
-  }
-  return out;
-}
-
-/**
- * The wrapper a runaway dev server dies with (its `bun run dev`), or null. Only a parent that is itself a dev-server
- * command is one: a server started straight from a shell has the shell as its parent, and that is never signalled.
- */
-export function wrapperOf(row: Row, rows: Row[], devPatterns: readonly RegExp[]): number | null {
-  const parent = row.ppid > 1 ? rows.find((r) => r.pid === row.ppid) : undefined;
-  return parent && devPatterns.some((p) => p.test(parent.args)) ? parent.pid : null;
 }
 
 async function psRows(): Promise<Row[]> {
@@ -545,22 +539,108 @@ async function psRows(): Promise<Row[]> {
   });
 }
 
-async function remediate(): Promise<{ pid: number; why: string; args: string }[]> {
+/** A command's exit code, or null when it outlived its limit and was killed. */
+async function runExit(cmd: string[], limitMs: number): Promise<number | null> {
+  const proc = Bun.spawn(cmd, { stdout: "ignore", stderr: "ignore" });
+  const timer = setTimeout(() => { try { proc.kill("SIGKILL"); } catch { /* already gone */ } }, limitMs);
+  try { const code = await proc.exited; return proc.signalCode ? null : code; } finally { clearTimeout(timer); }
+}
+
+/** Who holds a pid right now: its start time (from etime) and command, or null when nobody does. */
+export function identityOf(pid: number, now: number = Date.now()): Ident | null {
+  const out = Bun.spawnSync(["/bin/ps", "-ww", "-o", "etime=,args=", "-p", String(pid)], { stdout: "pipe", stderr: "ignore" }).stdout.toString();
+  const m = /^\s*(\S+)\s+(.+?)\s*$/m.exec(out);
+  if (!m) return null;
+  const ageS = etimeToS(m[1]!);
+  return Number.isFinite(ageS) ? { start: Math.round(now / 1000 - ageS), args: m[2]! } : null;
+}
+
+/** The real hands: identity-checked signals, simctl confirmed by a fresh inventory, and one Replay row per confirmed stop. */
+function stopDeps(): StopDeps {
+  return {
+    signal: (pid, sig) => { try { process.kill(pid, sig); return true; } catch { return false; } },
+    identity: (pid) => identityOf(pid),
+    shutdown: async (udid) => {
+      if ((await runExit(["/usr/bin/xcrun", "simctl", "shutdown", udid], 60_000)) !== 0) return false;
+      const booted = parseSimctl(await run(["/usr/bin/xcrun", "simctl", "list", "devices", "booted", "-j"]));
+      return booted !== null && !booted.some((d) => d.udid === udid);
+    },
+    write: (e) => {
+      const { writeEvent } = require("../REPLAY/index") as typeof import("../REPLAY/index");
+      const sent = writeEvent(e as Parameters<typeof writeEvent>[0]) as { ok: boolean; refused?: string };
+      if (!sent.ok) console.error(`pegwatch: Replay refused a stop row: ${sent.refused}`);
+      return sent;
+    },
+    sleep: (ms) => Bun.sleep(ms),
+    now: () => Date.now(),
+  };
+}
+
+// ── Leftovers (Vigil ISA F34) ─────────────────────────────────────────────────
+
+/**
+ * LIFEOS_DETACH_OK for each pid, read from the process's own environment (`ps -E` against `ps`), because SessionTree's
+ * reader cannot tell an unread environment from an untagged one. A pid with no environment to read is null: unknown.
+ */
+async function readDetach(pids: number[]): Promise<Map<number, boolean | null>> {
+  if (!pids.length || process.platform !== "darwin") return new Map();
+  const list = pids.join(",");
+  const [plain, withEnv] = await Promise.all([run(["/bin/ps", "-ww", "-o", "pid=,command=", "-p", list]), run(["/bin/ps", "-ww", "-E", "-o", "pid=,command=", "-p", list])]);
+  return parseEnvState(plain, withEnv);
+}
+
+/** What the planner needs, read from the machine now: the table, launchd's jobs, the simulators, then the environments the plan needs. */
+async function leftoverInput(now: number, state: LeftoverState): Promise<PlanInput> {
+  const darwin = process.platform === "darwin";
+  const [psOut, names, jobs] = await Promise.all([
+    run(["/bin/ps", "-ww", "-Ao", "pid=,ppid=,uid=,pri=,pcpu=,time=,etime=,tty=,args="]),
+    psNames(),
+    darwin ? run(["/bin/launchctl", "list"]) : Promise.resolve(""),
+  ]);
+  const rows = parsePsRows(psOut, names);
+  // A booted simulator always has a launchd_sim; with none, simctl is not worth starting.
+  const sims = !darwin ? null : rows.some((r) => r.name === "launchd_sim") ? parseSimctl(await run(["/usr/bin/xcrun", "simctl", "list", "devices", "booted", "-j"])) : [];
+  // The principal using Simulator.app himself counts as use (ISC-1542); read only when a simulator is booted.
+  const simFront = !darwin || !sims?.length ? false : parseFrontSimulator(await run(["/bin/sh", "-c", "/usr/bin/lsappinfo info -only bundleid \"$(/usr/bin/lsappinfo front)\""]));
   const { DEV_SERVER_PATTERNS } = await import("./OrphanReaper");
-  const killed: { pid: number; why: string; args: string }[] = [];
-  const rows = await psRows();
-  for (const { row, why } of runaways(rows, DEV_SERVER_PATTERNS)) {
-    try { process.kill(row.pid, "SIGTERM"); } catch { continue; }
-    // A dev server's `bun run dev` wrapper dies with it; any other parent is left alone.
-    const wrapper = why.startsWith("dev") ? wrapperOf(row, rows, DEV_SERVER_PATTERNS) : null;
-    if (wrapper !== null) { try { process.kill(wrapper, "SIGTERM"); } catch { /* already gone */ } }
-    killed.push({ pid: row.pid, why, args: row.args.slice(0, 200) });
-  }
-  if (killed.length) {
-    await Bun.sleep(3000);
-    for (const k of killed) { try { process.kill(k.pid, 0); process.kill(k.pid, "SIGKILL"); } catch { /* exited on TERM */ } }
-  }
-  return killed;
+  const input: PlanInput = { rows, sims, simFront, launchdJobs: darwin ? parseLaunchctl(jobs) : null, myUid: process.getuid?.() ?? -1, selfPid: process.pid, now, state, devPatterns: DEV_SERVER_PATTERNS, detach: null };
+  // First pass names whose environments decide (every candidate, its ancestry, its descendants); only those are read.
+  return { ...input, detach: await readDetach(planLeftovers(input).envNeeded) };
+}
+
+function readLeftoverState(): LeftoverState {
+  let text: string | null = null;
+  try { text = readFileSync(LEFTOVER_STATE_PATH, "utf8"); } catch { /* first watch */ }
+  return readLeftoverText(text);
+}
+
+function writeLeftoverState(s: LeftoverState): void {
+  assertState(s);
+  mkdirSync(dirname(LEFTOVER_STATE_PATH), { recursive: true });
+  const tmp = `${LEFTOVER_STATE_PATH}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(s));
+  renameSync(tmp, LEFTOVER_STATE_PATH);
+}
+
+/** The leftover step of one watch: every watch, pegged or not; the peg-only rules act only on a peg. Returns what it stopped, as the log keeps it. */
+async function clearLeftovers(pegged: boolean): Promise<ReturnType<typeof stopRecord>[]> {
+  const now = Date.now();
+  const out = await runLeftoverStep({
+    pegged, mode: process.argv.includes("--no-fix") ? "no-fix" : "apply",
+    input: await leftoverInput(now, readLeftoverState()),
+    apply: (stops) => applyStops(stops, stopDeps()), save: writeLeftoverState,
+  });
+  if (FORCE) console.log(out.text);
+  return out.done.map(stopRecord);
+}
+
+/** `--plan`: what the leftover step would do now, printed; nothing stopped, nothing written. */
+async function printLeftoverPlan(): Promise<void> {
+  const reading = readPressure();
+  const fresh = reading && reading.state !== "unknown" && reading.cpu ? reading : null;
+  const pegged = overload(fresh?.cpu?.now ?? null, loadPerCore(), fresh).pegged;
+  const out = await runLeftoverStep({ pegged, mode: "plan", input: await leftoverInput(Date.now(), readLeftoverState()), apply: async () => [], save: () => {} });
+  console.log(out.text);
 }
 
 // ── Disk jam ────────────────────────────────────────────────────────────────
@@ -667,16 +747,16 @@ async function tellVigil(e: { severity: "critical" | "high" | "medium"; title: s
   if (!sent.ok) console.error(`pegwatch: Replay refused the event: ${sent.refused}`);
 }
 
-interface State { lastAlert?: { cause: string; ts: number }; peggedSince?: number; lastMemAlert?: { key: string; ts: number } }
+export interface State { lastAlert?: { cause: string; ts: number }; peggedSince?: number; lastMemAlert?: { key: string; ts: number } }
 
 /** Tells Vigil about a memory verdict once per kind per day, and shows the Pulse banner at most once an hour. True when the state changed. */
-async function reportMemory(m: MemReading, v: MemVerdict, state: State, now: Date = new Date()): Promise<boolean> {
+export async function reportMemory(m: MemReading, v: MemVerdict, state: State, now: Date = new Date(), tell: typeof tellVigil = tellVigil, banner: typeof notify = notify): Promise<boolean> {
   const e = memoryEvent(m, v, now.toISOString().slice(0, 10));
   if (!e) return false;
   const last = state.lastMemAlert;
   if (last?.key === e.dedup && now.getTime() - last.ts < DEDUPE_MS) return false;
-  if (last?.key !== e.dedup) await tellVigil({ severity: e.severity, title: e.title, summary: e.summary, dedup: e.dedup, meta: { mem: memRecord(m, v) } });
-  await notify("⚠️ " + e.title + ". " + e.summary);
+  if (last?.key !== e.dedup) await tell({ severity: e.severity, title: e.title, summary: e.summary, dedup: e.dedup, meta: { mem: memRecord(m, v) } });
+  await banner("⚠️ " + e.title + ". " + e.summary);
   state.lastMemAlert = { key: e.dedup, ts: now.getTime() };
   return true;
 }
@@ -714,12 +794,17 @@ async function notify(message: string): Promise<boolean> {
   }
 }
 
-/** One reading: sample, beat, record, report. */
-async function watch(): Promise<void> {
+/** One reading: sample, beat, record, report. True when the CPU is pegged. */
+async function reading(): Promise<boolean> {
   const gpu1 = SIM === "gpu" ? 97 : await gpuUtil();
+  // The shared machine reading (Vigil ISA F33): its CPU sample and state, so this watch says what admission says.
+  const reading = SIM ? null : readPressure();
+  const fresh = reading && reading.state !== "unknown" && reading.cpu ? reading : null;
   const pid0 = SIM ? null : await probePid();
   const t0 = Date.now();
-  const cpu = SIM === "cpu" ? 95 : await cpuUtil();
+  const cpu = SIM === "cpu" ? 95 : fresh ? fresh.cpu!.now : await cpuUtil();
+  // The launch-rate window the CPU sample used to give.
+  if (fresh && pid0 !== null) await Bun.sleep(2000);
   const launches = pid0 === null ? null : launchRate(pid0, await probePid(), (Date.now() - t0) / 1000);
   const load = loadPerCore();
   const mem = SIM ? null : await readMemory();
@@ -732,10 +817,11 @@ async function watch(): Promise<void> {
   }
 
   const gpuPegged = gpu1 !== null && gpu2 !== null && gpu1 >= GPU_PEG && gpu2 >= GPU_PEG;
-  const over = SIM ? { pegged: SIM === "cpu", sustained: false } : overload(cpu, load);
+  const over = SIM ? { pegged: SIM === "cpu", sustained: false } : overload(cpu, load, fresh);
   const cpuPegged = over.pegged;
   const ts = new Date().toISOString();
-  const seen = { load: [load.l1, load.l5, load.l15].map((n) => Math.round(n * 100) / 100), launches: launches === null ? null : Math.round(launches), ...(mem && memV ? { mem: memRecord(mem, memV) } : {}) };
+  // The shared state rides every row beside load and launches, so the old reading stays comparable (ISC-1443).
+  const seen = { state: reading?.state ?? null, why: reading?.why ?? null, cpu60: fresh?.cpu?.avg60 ?? null, load: [load.l1, load.l5, load.l15].map((n) => Math.round(n * 100) / 100), launches: launches === null ? null : Math.round(launches), ...(mem && memV ? { mem: memRecord(mem, memV) } : {}) };
 
   const state = readState();
   const memTold = mem && memV ? await reportMemory(mem, memV, state) : false;
@@ -743,12 +829,13 @@ async function watch(): Promise<void> {
     logRecord({ ts, gpu: gpu1, cpu, ...seen, pegged: false });
     if (state.peggedSince || memTold) writeState({ lastAlert: state.lastAlert, lastMemAlert: state.lastMemAlert });
     if (FORCE) console.log(`ok — gpu=${gpu1}% cpu=${cpu?.toFixed(1)}% load/core=${seen.load.join(" ")} memory=${memV?.level ?? "not read"}${memV?.reasons.length ? ` (${memV.reasons.join("; ")})` : ""}`);
-    return;
+    return false;
   }
 
   // A machine with no CPU left outranks a busy GPU: when both are true the report is about the CPU.
   const kind = cpuPegged ? "cpu" : "gpu";
-  const killed = cpuPegged && !SIM && !process.argv.includes("--no-fix") ? await remediate() : [];
+  // On a CPU peg the leftover step is this reading's fix, so its stops ride the record and the text (ISC-1517).
+  const killed = cpuPegged && !SIM ? await clearLeftovers(true) : [];
   const procs = await topProcs();
   const actors = gpuPegged ? await gpuActors() : [];
   const fams = cpuPegged && !SIM ? families(await psRows(), await psNames()) : [];
@@ -757,10 +844,7 @@ async function watch(): Promise<void> {
 
   const peggedSince = state.peggedSince ?? Date.now();
   state.peggedSince = peggedSince;
-  if (killed.length) {
-    await tellVigil({ severity: "medium", title: `Stopped ${killed.length} runaway process${killed.length > 1 ? "es" : ""} pegging the Mac`,
-      summary: killed.map((k) => `${k.why}: ${k.args}`).join("; "), dedup: `pegwatch:fixed:${killed.map((k) => k.pid).join(",")}`, meta: { killed } });
-  }
+  // Each stop already wrote its own Replay row (applyStops, ISC-1516).
   // Pegged across two runs (about 10 minutes), or fifteen minutes of load one run can see, with nothing left PegWatch
   // may stop: the principal gets a text.
   const minutes = Math.round((Date.now() - peggedSince) / 60000);
@@ -768,15 +852,15 @@ async function watch(): Promise<void> {
   if (minutes >= 9 || overloaded) {
     // A machine with no CPU left is a text. A busy GPU alone (a local model running for hours) is digest news.
     await tellVigil({ severity: kind === "cpu" ? "high" : "medium",
-      title: overloaded ? `Mac overloaded for 15 minutes: ${load.l15.toFixed(1)} times more work than it can run` : `Mac ${kind.toUpperCase()} pegged for ${minutes} min`,
-      summary: `${rec}${killed.length ? ` Already stopped: ${killed.map((k) => k.why).join("; ")}.` : ""}`,
+      title: overloaded ? (fresh ? `Mac CPU saturated for ${Math.round((fresh.at - fresh.since) / 60_000)} min (${Math.round(fresh.cpu!.avg60)}% over the last minute)` : `Mac overloaded: ${load.l15.toFixed(1)} times more work than it can run, with no CPU reading`) : `Mac ${kind.toUpperCase()} pegged for ${minutes} min`,
+      summary: `${rec}${killed.length ? ` Already stopped: ${killed.map((k) => `${k.label} (${k.rule})`).join("; ")}.` : ""}`,
       // One overload is one report an hour, whichever family leads at that minute; a plain peg stays keyed by its cause.
       dedup: overloaded ? `pegwatch:overloaded:${new Date().toISOString().slice(0, 13)}` : `pegwatch:pegged:${cause}:${new Date().toISOString().slice(0, 13)}`, meta: { cpu, gpu: gpu1, ...seen, top: procs.slice(0, 5), families: fams.slice(0, 5) } });
   }
 
   const dup = state.lastAlert && state.lastAlert.cause === cause && Date.now() - state.lastAlert.ts < DEDUPE_MS;
   if (!dup) {
-    const pct = kind === "gpu" ? `GPU pegged at ${gpu1}%` : overloaded || (cpu ?? 0) < CPU_PEG ? `Mac overloaded at ${load.l5.toFixed(1)} times its cores` : `CPU pegged at ${cpu?.toFixed(0)}%`;
+    const pct = kind === "gpu" ? `GPU pegged at ${gpu1}%` : fresh ? `CPU saturated, ${Math.round(fresh.cpu!.avg60)}% over the last minute` : cpu === null ? `Mac overloaded at ${load.l5.toFixed(1)} times its cores, with no CPU reading` : `CPU pegged at ${cpu.toFixed(0)}%`;
     await notify(`⚠️ ${pct} — likely ${cause}. ${rec}`);
     state.lastAlert = { cause, ts: Date.now() };
   }
@@ -784,10 +868,18 @@ async function watch(): Promise<void> {
   if (FORCE || SIM) {
     console.log(JSON.stringify({ kind, cause, rec, load: seen.load, launches: seen.launches, memory: memV?.level ?? null, sustained: overloaded, deduped: Boolean(dup), top: procs.slice(0, 3) }, null, 2));
   }
+  return cpuPegged;
+}
+
+/** One watch: the reading, then the leftover step; on a CPU peg the reading already ran it as its fix (Vigil ISA F34). */
+async function watch(): Promise<void> {
+  const pegged = await reading();
+  if (!SIM && !pegged) await clearLeftovers(false);
 }
 
 /** The reading comes first and the jam after it: letting a jam through can take JAM_CAP_MS, and a watch that waits on it has no reading, no record and a stale heartbeat for that long. */
 async function main(): Promise<void> {
+  if (PLAN) { await printLeftoverPlan(); return; }
   await watch();
   if (!SIM) await clearJams();
 }

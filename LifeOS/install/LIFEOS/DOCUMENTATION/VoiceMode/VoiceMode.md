@@ -1,6 +1,6 @@
 ---
-version: 1.0.0.5
-last_updated: 2026-10-03
+version: 1.0.0.7
+last_updated: 2026-12-13
 last_updated_by: da
 convention: lifeos-freshness-v1
 status: live
@@ -20,6 +20,18 @@ Voice mode is built from pieces LifeOS already had: Dictation (the pedal and Rig
 | Shift+Cmd+V | A keyboard-layer hotkey (Hammerspoon's `~/.hammerspoon/init.lua` in the reference setup) that types `/voice` and Enter. It is live only while a terminal is frontmost, so the key keeps its normal meaning everywhere else. |
 
 Voice mode is **per session**. State is one file per session under `MEMORY/STATE/voice-mode/<session-id>.json`, keyed by `CLAUDE_CODE_SESSION_ID`, so other sessions running beside it never change. Turning it on warns you if the voice server is muted (⇧⌘M) or unreachable, because otherwise you would sit waiting on silence.
+
+### What the status line shows
+
+The session row of the status line shows a chip when a session's speech is not the ordinary one:
+
+| Chip | Meaning |
+|---|---|
+| 🎤 VOICE | Voice mode is on: every reply is spoken. |
+| 🔇 MUTED | This machine's voice is muted, voice mode or not. |
+| 📞 SILENT ON CALL | The DA is on a live phone call, so this machine stays silent until it ends. |
+
+No chip means voice mode is off and replies are text, spoken only when the voice policy says one matters (`../Notifications/NotificationSystem.md` § When the Voice Speaks). The chip reads the facts the speech path acts on (`speechStanding` and `isMuted` in `LIFEOS/TOOLS/VoiceMode.ts`).
 
 ## F2 · What the DA says
 
@@ -62,7 +74,7 @@ Your dictation app pastes into whatever window has focus. If you click elsewhere
 
 | File | Role |
 |---|---|
-| `LIFEOS/TOOLS/VoiceMode.ts` | State, spoken-text extraction, the instruction, CLI (`on|off|toggle|status|bench`) |
+| `LIFEOS/TOOLS/VoiceMode.ts` | State, the standing speech rule and mute reader, spoken-text extraction, the instruction, CLI (`on|off|toggle|status|bench`) |
 | `hooks/VoiceMode.hook.ts` | Per-prompt stop and instruction |
 | `hooks/VoiceCompletion.hook.ts`, `hooks/handlers/VoiceNotification.ts` | Speak the SPOKEN field interruptibly |
 | `LIFEOS/PULSE/VoiceServer/voice.ts` | `/voice/stop`, queue flush, talk-mic watch |

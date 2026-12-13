@@ -2,7 +2,7 @@
 metadata:
   short-description: "Author and revise prose in the principal's voice; audit AI patterns and score with Pangram. Use DetectAI for detection only and WriteStory for fiction."
 name: Writing
-version: 1.0.3.8
+version: 1.0.3.9
 evals:
   suites: [voice-principal]
   deterministic:
@@ -66,7 +66,7 @@ The env key is `PANGRAM_API_KEY` (ScoreAI only).
 
 ## Gotchas
 
-- **This skill owns every piece of prose that goes out in the principal's voice or the DA's: posts, emails, Discord messages, articles.** No other skill writes that prose by hand. `Tools/VoiceJudge.ts` is the check (`--short` for a social post, `--short --linkedin` for a LinkedIn post, `--blind` for an email, a message or an article); it records its verdict for the exact text, and every send and publish tool (X, Broadcast, Substack, `gmail.ts`, the Discord sender, `YouTubeUpload.ts`, the podcast publisher, and any tool added later) refuses text with no passing record (`LIFEOS/TOOLS/lib/SendGate.ts`). A flagged line is cut or plainly restated, never fixed by adding feeling.
+- **This skill owns every piece of prose that goes out in the principal's voice or the DA's: posts, emails, Discord messages, articles.** No other skill writes that prose by hand. `Tools/VoiceJudge.ts` is the check (`--short` for a social post, `--short --linkedin` for a LinkedIn post, `--blind` for an email, a message or an article, and `--scaffold` beside any of them when a skill's format mandates a label header or numbered lines); it records its verdict for the exact text, and every send and publish tool (X, Broadcast, Substack, `gmail.ts`, the Discord sender, `YouTubeUpload.ts`, the podcast publisher, and any tool added later) refuses text with no passing record (`LIFEOS/TOOLS/lib/SendGate.ts`). A flagged line is cut or plainly restated, never fixed by adding feeling.
 
 The skill's gotchas live in `References/CompleteGuide.md` § Gotchas, a `required` section in `Context.json` that every bundle loads.
 

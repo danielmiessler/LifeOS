@@ -1,8 +1,11 @@
 #!/usr/bin/env bun
+import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
-import { argValue, ensureDir, readJson, resolveRunDir, runPaths, writeJson, type Post, type Word } from "./Lib.ts";
-import { checkThreads } from "../../../LIFEOS/TOOLS/CpuBudget.ts";
+import { argValue, ensureDir, isSynthesizedNarrator, readJson, resolveRunDir, runPaths, writeJson, type Post, type RunMeta, type Word } from "./Lib.ts";
+import { TAKES_FILE, prepareTake, speakablePost, type TakesRecord } from "./Ingest.ts";
+import { alignmentToWords, loadPronunciations, probeDuration, type Alignment } from "./Narrate.ts";
+import { transcribe } from "./Transcribe.ts";
 
 const units = "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen".split(" ");
 const tens = "zero ten twenty thirty forty fifty sixty seventy eighty ninety".split(" ");
@@ -80,27 +83,93 @@ export function verifyAlignment(result: AlignmentResult): string[] {
   return problems;
 }
 
-export async function align(runDir: string, model = "small.en"): Promise<AlignmentResult> {
+/**
+ * A synthesized take's words on the stitched source.wav timeline: each chunk's ElevenLabs alignment shifted by where
+ * the chunk starts. The take reads the spoken copy of the post (pronunciation respellings applied), so a paragraph
+ * whose respelling kept its word count gets the post's own words back, timings unchanged; one whose count changed
+ * ("API" → "A P I") keeps the spoken words and alignWords matches them as it would a transcript.
+ */
+export function takeWords(post: Post, spoken: Post, chunks: { words: Word[]; offset: number }[]): Word[] {
+  const words = chunks.flatMap((c) => c.words.map((w) => ({ w: w.w, s: w.s + c.offset, e: w.e + c.offset })));
+  const counts = spoken.paragraphs.map((p) => p.text.split(/\s+/).filter(Boolean).length);
+  invariant(spoken.paragraphs.length === post.paragraphs.length, "the spoken post and the post have different paragraphs");
+  invariant(words.length === counts.reduce((a, b) => a + b, 0), `the take aligns ${words.length} words for the spoken post's ${counts.reduce((a, b) => a + b, 0)}`);
+  let k = 0;
+  for (const [i, n] of counts.entries()) {
+    const own = post.paragraphs[i].text.split(/\s+/).filter(Boolean);
+    if (own.length === n) own.forEach((w, j) => { words[k + j].w = w; });
+    k += n;
+  }
+  return words;
+}
+
+/** Narration duration tolerance between the take (source.wav) and the cleaned narration.wav for a synthesized run. */
+export const TAKE_DURATION_TOLERANCE = 0.05;
+
+/** What align reaches outside the run dir, injectable for tests. */
+export interface AlignDeps {
+  prepare?: (spoken: Post, mp3s: string[]) => Promise<{ offsets: number[] }>;
+  duration?: (wav: string) => Promise<number>;
+  pronunciations?: (runDir: string) => Record<string, string>;
+  transcribe?: typeof transcribe;
+}
+
+/**
+ * Whether Narration/words.json is current: it exists, narration.wav exists, and neither narration.wav, the takes record
+ * nor the post was written after it. Align keeps a current file unless forced, so a resumed run never moves the timing.
+ */
+export function wordsCurrent(runDir: string): boolean {
+  const paths = runPaths(runDir), words = join(paths.narration, "words.json");
+  if (!existsSync(words) || !existsSync(paths.narrationWav)) return false;
+  const at = statSync(words).mtimeMs;
+  return [paths.narrationWav, join(paths.narration, TAKES_FILE), join(paths.source, "post.json")].every((f) => !existsSync(f) || statSync(f).mtimeMs <= at);
+}
+
+/**
+ * Narration/words.json. When the file is current (wordsCurrent) and `o.force` is not set it is kept as it is and read
+ * back, and the log says so. A synthesized narrator (clone, da) already has word timings from its take, and Clean keeps a
+ * synthesized take's timing, so the chosen take's alignment is the answer and no speech recognition runs; the
+ * narration must still be the take's length. A recording is transcribed (Transcribe.ts).
+ */
+export async function align(runDir: string, model?: string, deps: AlignDeps = {}, o: { force?: boolean; log?: (s: string) => void } = {}): Promise<AlignmentResult> {
   const paths = runPaths(runDir), post = readJson<Post>(join(paths.source, "post.json"));
-  const out = ensureDir(join(paths.narration, "whisper"));
+  if (!o.force && wordsCurrent(runDir)) {
+    (o.log ?? console.log)("align: Narration/words.json is newer than narration.wav, the takes record and the post, so it is kept (pass --force to rebuild it)");
+    return readJson<AlignmentResult>(join(paths.narration, "words.json"));
+  }
   invariant(post.paragraphs.length > 0, "cannot align an empty post");
-  const probe = Bun.spawn(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", paths.narrationWav], { stdout: "pipe", stderr: "pipe" });
-  const [duration, probeCode] = await Promise.all([new Response(probe.stdout).text(), probe.exited]);
-  invariant(probeCode === 0 && Number(duration) > 0, "narration duration unavailable");
-  const p = Bun.spawn(["whisper", paths.narrationWav, "--threads", String(checkThreads()), "--model", model, "--language", "en", "--word_timestamps", "True", "--output_format", "json", "--output_dir", out, "--fp16", "False", "--verbose", "False"], { stdout: "ignore", stderr: "pipe" });
-  const [err, code] = await Promise.all([new Response(p.stderr).text(), p.exited]);
-  invariant(code === 0, `whisper failed: ${err.slice(-400)}`);
-  const transcript = readJson<{ segments: { words: { word: string; start: number; end: number }[] }[] }>(join(out, "narration.json"));
-  const words = transcript.segments.flatMap(s => s.words ?? []).map(w => ({ w: w.word.trim(), s: w.start, e: w.end }));
-  const result = alignWords(post, words, Number(duration));
+  const duration = deps.duration ?? probeDuration;
+  const total = await duration(paths.narrationWav);
+  invariant(total > 0, "narration duration unavailable");
+  const meta = readJson<RunMeta>(paths.meta);
+  let words: Word[];
+  if (isSynthesizedNarrator(meta.narrator)) {
+    const takes = readJson<TakesRecord>(join(paths.narration, TAKES_FILE));
+    invariant(takes.chosen?.files.length, `${TAKES_FILE} records no chosen take; re-ingest the ${meta.narrator} take`);
+    const mp3s = takes.chosen.files.map((f) => join(paths.narration, f));
+    const source = await duration(join(paths.narration, "source.wav"));
+    invariant(Math.abs(source - total) <= TAKE_DURATION_TOLERANCE, `narration.wav (${total.toFixed(3)} s) and the take's source.wav (${source.toFixed(3)} s) differ by more than ${TAKE_DURATION_TOLERANCE} s: the take's timings no longer fit the narration`);
+    const spoken = speakablePost(post, (deps.pronunciations ?? loadPronunciations)(runDir));
+    const { offsets } = await (deps.prepare ?? prepareTake)(spoken, mp3s);
+    invariant(offsets.length === mp3s.length, "one offset per take chunk");
+    // ElevenLabs' character times can run a little past the decoded audio's end (a 131.84 s take whose last character
+    // "ends" at 132.0 s), so a word is clamped to the waveform.
+    words = takeWords(post, spoken, mp3s.map((mp3, k) => ({ words: alignmentToWords(readJson<Alignment>(mp3.replace(/\.mp3$/, ".align.json"))), offset: offsets[k] })))
+      .map((w) => ({ ...w, s: Math.min(w.s, total), e: Math.min(w.e, total) }));
+  } else {
+    const t = await (deps.transcribe ?? transcribe)(paths.narrationWav, { outDir: ensureDir(join(paths.narration, "whisper")), words: true, ...(model ? { cpuModel: model } : {}) });
+    console.log(`transcribed with ${t.engine} ${t.model} in ${t.seconds}s${t.cached ? " (cached)" : ""}`);
+    words = t.words;
+  }
+  const result = alignWords(post, words, total);
   writeJson(join(paths.narration, "words.json"), result);
   return result;
 }
 
 if (import.meta.main) {
   const args = process.argv.slice(2), run = argValue(args, "--run");
-  invariant(run, "usage: Align.ts --run <slug> [--verify] [--model small.en]");
-  const result = await align(resolveRunDir(run), argValue(args, "--model"));
+  invariant(run, "usage: Align.ts --run <slug> [--verify] [--force] [--model small.en]   (--model: the CPU whisper fallback's model, recordings only; --force rebuilds a current words.json)");
+  const result = await align(resolveRunDir(run), argValue(args, "--model"), {}, { force: args.includes("--force") });
   console.log(`Align coverage: ${(result.coverage * 100).toFixed(2)}%`);
   for (const s of result.unmatched) console.log(`unmatched ${s.p}[${s.i0}–${s.i1}]: ${s.text}`);
   if (args.includes("--verify")) { const problems = verifyAlignment(result); problems.forEach(p => console.error(p)); process.exit(problems.length ? 1 : 0); }

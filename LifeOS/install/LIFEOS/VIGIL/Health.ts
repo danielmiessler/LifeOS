@@ -14,7 +14,8 @@ import { join } from "node:path";
 import { heartbeatReport, type HeartbeatEntry } from "./Heartbeats";
 import { readJson, stateDir } from "./State";
 import { lifeosPath } from "../TOOLS/Paths";
-import { CPU_PEG, GPU_PEG, LOAD_PEG } from "../TOOLS/PegWatch";
+import { CPU_PEG, GPU_PEG } from "../TOOLS/PegWatch";
+import { readPressure, type Pressure } from "../TOOLS/MachinePressure";
 
 export type State = "ok" | "watch" | "bad" | "unknown";
 export type AreaKey = "machine" | "running" | "scheduled" | "watchers" | "services" | "storage";
@@ -32,6 +33,8 @@ export interface Inputs {
     cores: number;
     /** 1, 5 and 15 minute load averages, raw (not per core). */
     load: [number, number, number] | null;
+    /** The shared machine reading (Vigil ISA F33): its state decides the Load check; the load averages are its detail. */
+    pressure: Pick<Pressure, "state" | "why" | "cpu"> | null;
     /** The machine watch's last record. */
     peg: { ts: string; cpu: number | null; gpu: number | null } | null;
     procs: { count: number; baseline: number | null; exploding: boolean; top: string | null } | null;
@@ -63,7 +66,7 @@ export interface Inputs {
   texts_failed: number | null;
 }
 
-export const LOAD_WATCH = 1, CPU_WATCH = 75, SAMPLE_FRESH_S = 20 * 60, TICK_STALE_S = 10 * 60, BLIND_S = 30 * 60;
+export const CPU_WATCH = 75, SAMPLE_FRESH_S = 20 * 60, TICK_STALE_S = 10 * 60, BLIND_S = 30 * 60;
 export const SERVICES_FRESH_S = 20 * 60, LOOPS_FRESH_S = 26 * 3600, DISK_BAD = 0.05, DISK_WATCH = 0.1;
 export const FILE_WATCH_BYTES = 100 * 1024 * 1024, LEFTOVER_S = 3600, READ_WATCH_MS = 500;
 export const TAIL_BYTES = 32 * 1024 * 1024, CAUGHT_MAX = 12, DAY_MS = 86_400_000;
@@ -108,12 +111,24 @@ export function judge(i: Inputs): Health {
   // ── Machine ──
   const m = i.machine, machine: Check[] = [];
   if (m.load && m.cores > 0) {
-    const per1 = m.load[0] / m.cores, per5 = m.load[1] / m.cores, state: State = per5 >= LOAD_PEG ? "bad" : per1 >= LOAD_WATCH ? "watch" : "ok";
-    machine.push(ck("Load", state, `${m.load[0].toFixed(1)} on ${m.cores} cores`, state === "bad" ? `Five minutes at ${per5.toFixed(1)} times what the cores can run: the machine is overloaded.` : state === "watch" ? "More runnable work than cores right now. Twice the core count for five minutes is overloaded." : "Runnable work against the cores that can run it. Twice the core count for five minutes is overloaded."));
+    // ISC-1442: the shared reading decides; the load averages are shown, never judged.
+    const p = m.pressure, loadText = `${m.load[0].toFixed(1)} on ${m.cores} cores`;
+    if (!p || p.state === "unknown") machine.push(none("Load", `No fresh machine reading: the sampler in the Workflows dispatcher has not written one in the last 20 seconds. Load ${loadText}.`));
+    else {
+      const state: State = p.state === "over" ? "bad" : p.state === "busy" ? "watch" : "ok";
+      const cpu = p.cpu ? `CPU ${Math.round(p.cpu.avg60)}% over the last minute` : "CPU not read";
+      machine.push(ck("Load", state, `${cpu}; load ${loadText}`, p.state === "over" ? `The Mac is over its limit on ${p.why === "memory" ? "memory" : "CPU"}: scheduled work waits and heavy steps move or wait.` : p.state === "busy" ? `The Mac is busy on ${p.why === "memory" ? "memory" : "CPU"}: new work that can leave it goes to a Fleet machine.` : "The Mac has room. CPU saturated for most of half a minute, or memory at its limit, is over."));
+    }
   } else machine.push(none("Load", "The load average could not be read."));
   const pegAge = sinceS(m.peg?.ts), sampled = m.peg && pegAge !== null && pegAge <= SAMPLE_FRESH_S ? m.peg : null;
   const util = (name: string, value: number | null | undefined, peg: number): Check => typeof value !== "number" ? none(name, `The machine watch has no ${name} sample from the last 20 minutes.`) : ck(name, value >= peg ? "bad" : value >= CPU_WATCH ? "watch" : "ok", `${Math.round(value)}%`, `Sampled ${ago(pegAge ?? 0)} ago by the machine watch. ${peg}% and above is pegged.`);
-  machine.push(util("CPU", sampled?.cpu, CPU_PEG));
+  // The CPU check reads the shared reading when it is fresh, so it never contradicts Load (ISC-1442); the watch's last
+  // sample stands in only when there is no fresh reading.
+  const live = m.pressure && m.pressure.state !== "unknown" && m.pressure.cpu ? m.pressure : null;
+  if (live) {
+    const busy = live.state !== "room" && live.why === "cpu";
+    machine.push(ck("CPU", live.state === "over" && live.why === "cpu" ? "bad" : busy ? "watch" : "ok", `${Math.round(live.cpu!.avg60)}%`, "Over the last minute, from the shared machine reading. Saturated for most of half a minute is over."));
+  } else machine.push(util("CPU", sampled?.cpu, CPU_PEG));
   if (!sampled || sampled.gpu !== null) machine.push(util("GPU", sampled?.gpu, GPU_PEG));
   if (!m.crashes) machine.push(none("Crash loops", "No crash report folder could be read."));
   else {
@@ -296,7 +311,7 @@ export function readInputs(now: Date = new Date()): Inputs {
   const load = os.loadavg();
   return {
     now,
-    machine: { cores: os.cpus().length, load: load.length === 3 ? [load[0]!, load[1]!, load[2]!] : null, peg, crashes: readCrashes(now), procs: running && typeof running.procs === "number" ? { count: running.procs, baseline: typeof running.baseline === "number" ? running.baseline : null, exploding: running.exploding === true, top: running.top ?? null } : null },
+    machine: { cores: os.cpus().length, load: load.length === 3 ? [load[0]!, load[1]!, load[2]!] : null, pressure: readPressure(now.getTime()), peg, crashes: readCrashes(now), procs: running && typeof running.procs === "number" ? { count: running.procs, baseline: typeof running.baseline === "number" ? running.baseline : null, exploding: running.exploding === true, top: running.top ?? null } : null },
     stragglers: running ? Object.values(running.stragglers ?? {}).map(({ kind, label }) => ({ kind, label })) : null,
     scan: null,
     tickTs: readJson<{ ts?: string } | null>(join(dir, "last-tick.json"), null)?.ts ?? null,

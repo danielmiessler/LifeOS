@@ -29,7 +29,7 @@ Stores (whichever exist): `~/.claude/LIFEOS/MEMORY/LEARNING/SYSTEM/` and `~/.cla
 Newest first by modification time, documentation files excluded:
 
 ```bash
-find ~/.claude/LIFEOS/MEMORY/LEARNING/SYSTEM/ ~/.claude/LIFEOS/MEMORY/LEARNING/ALGORITHM/ ~/.claude/LIFEOS/MEMORY/RESEARCH/ -type f -name "*.md" -print0 2>/dev/null | \
+fd --hidden --no-ignore --case-sensitive --type f --glob '*.md' --print0 ~/.claude/LIFEOS/MEMORY/LEARNING/SYSTEM/ ~/.claude/LIFEOS/MEMORY/LEARNING/ALGORITHM/ ~/.claude/LIFEOS/MEMORY/RESEARCH/ 2>/dev/null | \
   xargs -0 ls -lt | \
   grep -v "README.md\|CLAUDE.md\|COMPLETE.md" | \
   head -n [NUMBER] | awk '{print $NF}'

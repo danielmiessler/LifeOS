@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { PRIVATE_SKILL_NAMES } from "./CodeDataBoundary.ts";
 /**
- * @version 2.0.4.3
+ * @version 2.0.4.4
  * JobGate.ts — deterministic wake-gates for AgentJob.ts. Zero model spend.
  *
  *   bun JobGate.ts new-mail       # actionable Gmail mail newer than the last successful run?
@@ -44,6 +44,7 @@ import { basename, dirname, isAbsolute, join, parse, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { invariant } from "./Invariant.ts";
+import { credentialFileReadsMail } from "./GoogleCreds.ts";
 import { atomicWrite, confinedPath } from "./lib/Boundary.ts";
 import { isWithin } from "../../hooks/lib/portable-path";
 
@@ -265,10 +266,17 @@ async function recordShadowVerdicts(rows: MailRow[], classes: Map<string, Sender
   } catch (e) { console.error(`shadow verdicts not recorded: ${(e as Error).message}`); }
 }
 
-/** Every mailbox credential name under CONFIG/CREDENTIALS/google (one file per mailbox). */
+/**
+ * Every mailbox credential name under CONFIG/CREDENTIALS/google (one file per mailbox). A credential whose own
+ * recorded scopes cannot read mail (a Drive grant with only gmail.metadata, which Gmail refuses `q=` on) is not a
+ * mailbox and is left out; one with no scope record, or one that will not parse, stays in, so a real mailbox that
+ * fails still degrades the gate.
+ */
 export function mailboxAccounts(dir = GOOGLE_CREDS_DIR): string[] {
   try {
-    return readdirSync(dir).filter((f) => f.endsWith(".json") && !/oauth|client_secret/i.test(f)).map((f) => f.replace(/\.json$/, ""));
+    return readdirSync(dir)
+      .filter((f) => f.endsWith(".json") && !/oauth|client_secret/i.test(f) && credentialFileReadsMail(join(dir, f)))
+      .map((f) => f.replace(/\.json$/, ""));
   } catch { return []; }
 }
 

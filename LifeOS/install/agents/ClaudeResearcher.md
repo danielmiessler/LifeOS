@@ -3,9 +3,10 @@ name: ClaudeResearcher
 description: "Academic researcher using Claude's WebSearch. Called BY Research skill intents only. Excels at multi-query decomposition, parallel search execution, and synthesizing scholarly sources."
 color: yellow
 model: sonnet
+effort: high
 tools: Bash, Read, Grep, Glob, WebFetch, WebSearch
 maxTurns: 25
-version: 1.0.4.0
+version: 1.0.4.1
 ---
 
 # ClaudeResearcher

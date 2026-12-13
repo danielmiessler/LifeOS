@@ -122,6 +122,10 @@ export const STREAMS: Record<string, StreamDef> = {
   // Router F40 (R391): one row per router-mode flip, on or off: the mode's name and label, the reason given with the flip
   // and who flipped it. A reason is an operating note about plan usage, never prompt or answer text, so the class is system.
   "router-mode": { owner: "LIFEOS/ROUTER/Mode.ts", class: "system", retention: "forever" },
+  // Companion (an app outside this release, ISA ISC-8): one row per talk-key turn: target block and handle, the terminal
+  // state (submitted, queued, failed, uncertain), the route and a word count. Never audio, never the words. Personal: handles
+  // name the principal's work. Not shipped off the machine.
+  companion: { owner: "Companion (not shipped)", class: "personal", retention: "forever", ship: false },
 };
 
 const TEST_STREAMS: Record<string, StreamDef> = {};

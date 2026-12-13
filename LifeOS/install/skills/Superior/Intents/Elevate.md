@@ -51,7 +51,7 @@ Dispatch one fresh-context agent on the top Anthropic lane (`Agent`, `subagent_t
 
 The brief never carries our current plan, draft, or preferred option. That omission is the reason full mode exists.
 
-For a cross-vendor read on max-level work, a second blind brief goes to Sol, read-only, through `bun LIFEOS/TOOLS/Worker.ts sol --mode audit --slug <slug> --cwd <dir>` (Astra runs only when the principal names it); differences between the two superior approaches are themselves gaps worth tabling.
+For a cross-vendor read on max-level work, a second blind brief goes to Astra, read-only, through `bun LIFEOS/TOOLS/Worker.ts astra --mode audit --slug <slug> --cwd <dir>`; differences between the two superior approaches are themselves gaps worth tabling.
 
 ## Output format
 

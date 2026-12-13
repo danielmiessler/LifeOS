@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.1.11
+ * @version 1.0.1.12
  * State.ts — short-form current-state journal (H2/M3-style entries).
  *
  * The grammar: <Letter(s)><Digit 1-5> with an optional free-text note.
@@ -9,6 +9,8 @@
  *   H overall · M mood · E energy · S sleep · R relationships · F financial
  *   C creativity · CF creative freedom
  *   W workout · K walk  (W/K are freshness counters — a bare `W` resets them)
+ * Those are the built-in letters. An install replaces the whole roster with
+ * USER/CONFIG/state-dimensions.json (see loadRoster); without that file the built-in letters apply.
  * Freshness is per-dimension, three tiers (fresh/aging/stale) from windows
  * declared in DIMENSIONS; current.json mirrors the windows for jq consumers.
  *
@@ -24,7 +26,7 @@
  *   bun State.ts log "M1 slept badly"      # rating + note
  *   bun State.ts log "W"                   # reset workout freshness
  *   bun State.ts log "H3" --source interview
- *   bun State.ts reset W|K                 # same as bare-letter log
+ *   bun State.ts reset W                   # same as bare-letter log (any freshness letter)
  *   bun State.ts current [--json]          # snapshot, human or JSON
  *   bun State.ts statusline                # compact plain-text segment
  */
@@ -81,20 +83,17 @@ function habitTargets(): Record<string, number> {
   }
 }
 
-const targets = habitTargets();
+export interface DimensionSpec {
+  name: string;
+  label: string;
+  kind: "rating" | "freshness";
+  freshH?: number;
+  staleH?: number;
+  targetDays?: number;
+  nudge?: boolean;
+}
 
-export const DIMENSIONS: Record<
-  string,
-  {
-    name: string;
-    label: string;
-    kind: "rating" | "freshness";
-    freshH?: number;
-    staleH?: number;
-    targetDays?: number;
-    nudge?: boolean;
-  }
-> = {
+const builtInDimensions = (targets: Record<string, number>): Record<string, DimensionSpec> => ({
   H: { name: "overall", label: "OVR", kind: "rating", freshH: 24, staleH: 72 },
   M: { name: "mood", label: "MOOD", kind: "rating", freshH: 12, staleH: 36 },
   E: { name: "energy", label: "ENRG", kind: "rating", freshH: 12, staleH: 36 },
@@ -106,7 +105,57 @@ export const DIMENSIONS: Record<
   W: { name: "workout", label: "WKOUT", kind: "freshness", targetDays: targets.W, nudge: targets.W !== undefined },
   K: { name: "walk", label: "WALK", kind: "freshness", targetDays: targets.K, nudge: targets.K !== undefined },
   A: { name: "affirmation", label: "AFFIRM", kind: "freshness", targetDays: targets.A },
-};
+});
+
+/** Where an install keeps its own roster. LIFEOS_STATE_ROSTER points elsewhere (tests). */
+export const rosterPath = (): string =>
+  process.env.LIFEOS_STATE_ROSTER || join(SCRIPT_DIR, "..", "USER", "CONFIG", "state-dimensions.json");
+
+const positive = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v > 0;
+
+/**
+ * Parse a roster file: {"dimensions": {"<letter>": {name, label, kind, freshH, staleH} | {name, label,
+ * kind: "freshness", targetDays?, nudge?}}}, in display order. A freshness letter without targetDays takes
+ * the configured freshness_days target; nudge needs a target. Public issue #3086 (moved from #2627, @hjbrandt).
+ */
+export function parseRoster(text: string, targets: Record<string, number>): Record<string, DimensionSpec> | { error: string } {
+  let doc: unknown;
+  try { doc = JSON.parse(text); } catch (e) { return { error: `not JSON: ${(e as Error).message}` }; }
+  const dims = (doc as { dimensions?: unknown } | null)?.dimensions;
+  if (!dims || typeof dims !== "object" || Array.isArray(dims)) return { error: 'needs a "dimensions" object keyed by letter' };
+  const out: Record<string, DimensionSpec> = {};
+  for (const [letter, raw] of Object.entries(dims as Record<string, unknown>)) {
+    if (!/^[A-Z]{1,2}$/.test(letter)) return { error: `"${letter}" is not one or two capital letters` };
+    const s = raw as Partial<DimensionSpec> | null;
+    if (!s || typeof s.name !== "string" || !s.name || typeof s.label !== "string" || !s.label) return { error: `${letter} needs a name and a label` };
+    if (s.kind === "rating") {
+      if (!positive(s.freshH) || !positive(s.staleH) || s.freshH > s.staleH) return { error: `${letter} needs freshH ≤ staleH, both positive hours` };
+      out[letter] = { name: s.name, label: s.label, kind: "rating", freshH: s.freshH, staleH: s.staleH };
+    } else if (s.kind === "freshness") {
+      if (s.targetDays !== undefined && !positive(s.targetDays)) return { error: `${letter} targetDays must be a positive number` };
+      if (s.nudge !== undefined && typeof s.nudge !== "boolean") return { error: `${letter} nudge must be true or false` };
+      const targetDays = s.targetDays ?? targets[letter];
+      out[letter] = { name: s.name, label: s.label, kind: "freshness", targetDays, ...(s.nudge ? { nudge: targetDays !== undefined } : {}) };
+    } else {
+      return { error: `${letter} kind must be "rating" or "freshness"` };
+    }
+  }
+  if (Object.keys(out).length === 0) return { error: "lists no dimensions" };
+  return out;
+}
+
+/** The install's roster when the file exists and parses, the built-in roster otherwise. A bad file warns and falls back. */
+export function loadRoster(path: string, targets: Record<string, number>): Record<string, DimensionSpec> {
+  if (!existsSync(path)) return builtInDimensions(targets);
+  const parsed = parseRoster(readFileSync(path, "utf8"), targets);
+  if ("error" in parsed && typeof parsed.error === "string") {
+    console.error(`State: ignoring ${path} (${parsed.error}); using the built-in dimensions`);
+    return builtInDimensions(targets);
+  }
+  return parsed as Record<string, DimensionSpec>;
+}
+
+export const DIMENSIONS: Record<string, DimensionSpec> = loadRoster(rosterPath(), habitTargets());
 
 // The statusline, Pulse and Socrates read the roster from here instead of keeping their own letter lists, so a
 // letter changed above reaches all of them. `nudge` marks a freshness habit the statusline names when due

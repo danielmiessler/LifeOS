@@ -26,7 +26,7 @@
  *   numbered-list     (WARN) a numbered list of ≥5 items outside a fence, Tool contract and Output format
  *   no-h1             (WARN) the file has no H1
  *   evals-empty              a `## Evals` section with no bullet
- *   evals-unknown-entry      an `## Evals` bullet that is not `compiled`, `library: <name>` or `suite: <name>`
+ *   evals-unknown-entry      an `## Evals` bullet that is not `compiled`, `climb: required`, `library: <name>` or `suite: <name>`
  *   evals-missing-suite      an `## Evals` bullet names a library (skills/Assay/Libraries/<name>.yaml) or a
  *                            suite (skills/Assay/Suites/**\/<name>.yaml, or the same under the user Assay
  *                            Suites folder, USER/CUSTOMIZATIONS/SKILLS/Assay/Suites) that does not exist
@@ -222,8 +222,8 @@ function evalIssues(parsed: ParsedIntent, catalog: () => EvalCatalog): { errors:
   }
   for (const e of parsed.evals) {
     if (e.kind === 'unknown') {
-      errors.push({ rule: 'evals-unknown-entry', line: evalsAt.line, msg: `"## Evals" bullet "${e.text.slice(0, 80)}" is not "compiled", "library: <name>" or "suite: <name>"` });
-    } else if (e.kind !== 'compiled' && !catalog()[e.kind].has(e.name)) {
+      errors.push({ rule: 'evals-unknown-entry', line: evalsAt.line, msg: `"## Evals" bullet "${e.text.slice(0, 80)}" is not "compiled", "climb: required", "library: <name>" or "suite: <name>"` });
+    } else if (e.kind !== 'compiled' && e.kind !== 'climb' && !catalog()[e.kind].has(e.name)) {
       const where = e.kind === 'library' ? 'skills/Assay/Libraries/' : 'skills/Assay/Suites/ or the user Assay Suites folder';
       errors.push({ rule: 'evals-missing-suite', line: evalsAt.line, msg: `"## Evals" names ${e.kind} "${e.name}", which does not exist under ${where}` });
     }

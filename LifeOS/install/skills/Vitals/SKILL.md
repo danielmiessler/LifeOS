@@ -6,7 +6,7 @@ evals:
     falsifier: "the reviewer finds a reported bottleneck absent from collected evidence or a diagnosis that does not address the supplied symptom"
 metadata:
   short-description: "Diagnose macOS CPU, GPU, memory, thermal, disk and startup pressure read-only, and clean out unused apps and leftovers behind an approved plan."
-version: 1.0.2.1
+version: 1.0.2.2
 description: "macOS performance diagnostics via a read-only CLI (CPU/GPU/memory hogs, throttling, swap, disk) and an approval-gated cleanup of unused apps and their leftovers. USE WHEN mac slow, system slow, what's slowing down my mac, computer is slow, what's eating CPU, CPU usage, GPU usage, what's using the GPU, memory pressure, RAM usage, swap, runaway process, fans loud, mac running hot, thermal throttling, system health, check my mac, how's my system running, top processes, energy hogs, activity monitor, startup items, launch agents load, system taxed, mac cleanup, clean up my mac, unused apps, apps I never use, uninstall leftovers, remove an app completely, junk in privacy permissions, stale login items. NOT FOR network/wifi, deployed-app health, or security scanning."
 ---
 

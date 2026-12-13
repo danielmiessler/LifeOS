@@ -18,6 +18,9 @@ export interface IsaClaimDiagnostic { code: string; line: number; message: strin
 export interface IsaClaimsResult {
   claims: IsaClaim[];
   diagnostics: IsaClaimDiagnostic[];
+  /** Advisory only: criterion checkboxes under a heading this parser does not read (public discussion #3110). Never
+   *  counted as diagnostics, so no gate that fails on a diagnostic starts failing on them. */
+  warnings: IsaClaimDiagnostic[];
   era: "legacy" | "current";
   revision: string;
 }
@@ -154,7 +157,13 @@ export function parseIsaClaimsText(text: string, opts?: { path?: string; include
   const time = creationEraMs(fm);
   const claims: IsaClaim[] = [];
   const diagnostics: IsaClaimDiagnostic[] = [];
-  const lines = isaBody(text).split(/\r?\n/);
+  const warnings: IsaClaimDiagnostic[] = [];
+  let heading = "";
+  const body = isaBody(text);
+  const lines = body.split(/\r?\n/);
+  // Claims and diagnostics count lines from the body; a warning is read by a person in the file, so its line counts the
+  // frontmatter too (public discussion #3110).
+  const frontLines = text.length > body.length ? text.slice(0, text.length - body.length).split(/\r?\n/).length - 1 : 0;
   // Ids a checkbox defines (parents and containers included), and the ISC-keyed Features table rows: a row whose id a
   // checkbox defines is a reference to that criterion.
   const checkboxIds = new Set<string>();
@@ -171,11 +180,19 @@ export function parseIsaClaimsText(text: string, opts?: { path?: string; include
       continue;
     }
     if (fenceMatch) { fence = { char: fenceMatch[1]![0]!, size: fenceMatch[1]!.length }; continue; }
+    if (/^#{1,6}\s/.test(raw)) heading = raw.trim();
     if (CLAIMS_HEADING_RE.test(raw) || BRIDGE_HEADING_RE.test(raw) || ANTI_HEADING_RE.test(raw)) {
       active = true; antiSection = ANTI_HEADING_RE.test(raw); featuresSection = FEATURES_HEADING_RE.test(raw); continue;
     }
     if (/^#{1,2}\s|^---\s*$/.test(raw)) { active = false; featuresSection = false; continue; }
-    if (!active) continue;
+    if (!active) {
+      // An ISC checkbox under a heading this parser skips (`## Feature: export`) would be silently uncounted, and
+      // coverage would look complete without it (public discussion #3110).
+      const stray = raw.match(CHECKBOX);
+      const strayId = stray ? claimText(raw.slice(stray[0].length))?.id : undefined;
+      if (strayId && ISC_KEY.test(strayId)) warnings.push({ code: "criterion-outside-read-section", line: frontLines + i + 1, message: `${strayId} at line ${frontLines + i + 1} sits under "${heading || "(no heading)"}", a section the criteria parser does not read, so it is not counted${opts?.path ? ` in ${opts.path}` : ""}. Move it under ## Criteria (or a ### F<n> block under ## Features).` });
+      continue;
+    }
     const checkbox = raw.match(CHECKBOX);
     const bullet = raw.match(BULLET);
     const table = /^\s*\|/.test(raw);
@@ -221,7 +238,7 @@ export function parseIsaClaimsText(text: string, opts?: { path?: string; include
     else seen.set(c.id, c.line);
   }
   diagnostics.sort((a, b) => a.line - b.line);
-  return { claims: kept, diagnostics, era: time !== null && time >= ASSERT_ADOPTION_MS ? "current" : "legacy", revision: isaRevision(text) };
+  return { claims: kept, diagnostics, warnings, era: time !== null && time >= ASSERT_ADOPTION_MS ? "current" : "legacy", revision: isaRevision(text) };
 }
 
 // ── Progress (the one criteria count) ────────────────────────────────────────

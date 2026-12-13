@@ -9,7 +9,7 @@ import { principalTimezone } from "../../TOOLS/lib/Timezone.ts";
 import { callerRefusedResponse, moduleCallerRefusal } from "../lib/module-caller.ts";
 import { isObservedRequest } from "../lib/observer-project.ts";
 import { carryRows, shippedActivity, shippedGraphs, shippedInventory } from "../lib/observer-public.ts";
-import { buildActivity, buildLiveState, countActivity, decideRun, describeRunValues, emptyCounts, evidenceRow, kickstartArgv, LABEL_RE, ledgerRows, ledgerStatus, parseRunLog, type ActivityCountsResponse, type ActivityRow, type ActivityStatus, type LedgerRunLike, type ParsedRunLog, type RunLogReader, type StatusCounts } from "./workflowsV2.ts";
+import { buildActivity, buildLiveState, countActivity, decideRun, describeRunValues, emptyCounts, evidenceRow, kickstartArgv, LABEL_RE, ledgerRows, SYSTEMD_SERVICE_RE, systemdStartArgv, ledgerStatus, parseRunLog, type ActivityCountsResponse, type ActivityRow, type ActivityStatus, type LedgerRunLike, type ParsedRunLog, type RunLogReader, type StatusCounts } from "./workflowsV2.ts";
 import { open } from "node:fs/promises";
 import { scanJsonlWindow, type WindowSpec } from "../lib/jsonl-compact-window.ts";
 import { readdirSync } from "node:fs";
@@ -215,16 +215,37 @@ function launchctlList(): string | null {
   }
 }
 
+/** The env for a `systemctl --user` call: a non-interactive start often lacks XDG_RUNTIME_DIR, without which the user bus is unreachable. */
+function userBusEnv(): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env };
+  const uid = typeof process.getuid === "function" ? process.getuid() : -1;
+  if (!env.XDG_RUNTIME_DIR && uid >= 0 && existsSync(`/run/user/${uid}`)) env.XDG_RUNTIME_DIR = `/run/user/${uid}`;
+  return env;
+}
+
+/** Linux's live listing: the state and main pid of each LifeOS systemd service in the inventory; null off Linux or when unreadable. */
+function systemdServiceShow(inv: Inventory): string | null {
+  if (process.platform !== "linux") return null;
+  const units = [...new Set(inv.records.filter((r) => r.runtime === "systemd").map((r) => `${r.name}.service`))].filter((u) => SYSTEMD_SERVICE_RE.test(u));
+  if (!units.length) return "";
+  try {
+    const r = Bun.spawnSync(["systemctl", "--user", "show", "-p", "Id,ActiveState,MainPID", "--", ...units], { stdout: "pipe", stderr: "pipe", timeout: SPAWN_TIMEOUT_MS, env: userBusEnv() });
+    return r.exitCode === 0 ? r.stdout.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
 /* ── Run Now ── */
 
 export type Spawner = (argv: string[]) => Promise<{ exitCode: number | null; stderr: string }>;
 
 const spawnWithTimeout: Spawner = async (argv) => {
-  const proc = Bun.spawn(argv, { stdout: "ignore", stderr: "pipe" });
+  const proc = Bun.spawn(argv, { stdout: "ignore", stderr: "pipe", env: argv[0] === "systemctl" ? userBusEnv() : process.env });
   const timer = setTimeout(() => proc.kill(), SPAWN_TIMEOUT_MS);
   try {
     const [exitCode, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
-    return { exitCode: proc.signalCode ? null : exitCode, stderr: proc.signalCode ? `launchctl timed out after ${SPAWN_TIMEOUT_MS / 1000}s` : stderr };
+    return { exitCode: proc.signalCode ? null : exitCode, stderr: proc.signalCode ? `${argv[0]} timed out after ${SPAWN_TIMEOUT_MS / 1000}s` : stderr };
   } finally {
     clearTimeout(timer);
   }
@@ -241,16 +262,17 @@ export interface RunDeps {
 const refuse = (status: number, reason: string) => Response.json({ ok: false, reason }, { status });
 
 /**
- * POST /api/workflows/run. Starting a launchd job is the one state change this
- * page can make, so the handler asserts its invariants right before the spawn:
- * the label came from the current inventory, matches com.lifeos.*, and the
- * argv is a three-element array with no `-k`.
+ * POST /api/workflows/run. Starting a launchd job (macOS) or a systemd user
+ * service (Linux) is the one state change this page can make, so the handler
+ * asserts its invariants right before the spawn: the label came from the
+ * current inventory, matches com.lifeos.*, and the argv is the exact start
+ * shape (launchctl kickstart with no `-k`, or systemctl --user start).
  */
 export function createRunHandler(deps: RunDeps): (req: Request) => Promise<Response> {
   const lastStart = new Map<string, number>();
   return async (req) => {
     if (req.method !== "POST") return refuse(405, "Use POST.");
-    if (deps.platform !== "darwin") return refuse(501, "Run Now needs macOS launchd.");
+    if (deps.platform !== "darwin" && deps.platform !== "linux") return refuse(501, "Run Now needs macOS launchd or Linux systemd.");
     if (!(req.headers.get("content-type") ?? "").toLowerCase().startsWith("application/json")) return refuse(415, "The request body must be JSON.");
     const raw = await req.text();
     if (raw.length > MAX_BODY_BYTES) return refuse(413, "The request body is too large.");
@@ -261,6 +283,8 @@ export function createRunHandler(deps: RunDeps): (req: Request) => Promise<Respo
     const decision = decideRun(await deps.inventory(), id);
     if (!decision.ok) return refuse(decision.status, decision.reason);
     const { record, label } = decision;
+    const viaSystemd = record.runtime === "systemd";
+    if (viaSystemd !== (deps.platform === "linux")) return refuse(501, viaSystemd ? "Run Now starts systemd units on Linux only." : "Run Now needs macOS launchd.");
 
     const now = deps.now();
     const prev = lastStart.get(label);
@@ -268,11 +292,16 @@ export function createRunHandler(deps: RunDeps): (req: Request) => Promise<Respo
       return refuse(429, `It was started ${Math.round((now - prev) / 1000)}s ago. Wait before starting it again.`);
     }
 
-    const argv = kickstartArgv(deps.uid(), label);
+    const argv = viaSystemd ? systemdStartArgv(label) : kickstartArgv(deps.uid(), label);
     invariant((await deps.inventory()).records.some((r) => r.id === record.id), "run target is in the current inventory");
     invariant(LABEL_RE.test(label), "run label is a com.lifeos.* label");
-    invariant(argv.length === 3 && argv[0] === "launchctl" && argv[1] === "kickstart", "argv is launchctl kickstart <target>");
-    invariant(!argv.includes("-k") && !argv.includes("-p") && argv[2].endsWith(`/${label}`), "argv never kills an in-flight run");
+    if (viaSystemd) {
+      invariant(argv.length === 6 && argv.slice(0, 5).join(" ") === "systemctl --user start --no-block --" && argv[5] === `${label}.service` && SYSTEMD_SERVICE_RE.test(argv[5]), "argv is systemctl --user start --no-block -- <label>.service");
+    } else {
+      invariant(argv.length === 3 && argv[0] === "launchctl" && argv[1] === "kickstart", "argv is launchctl kickstart <target>");
+      invariant(!argv.includes("-k") && !argv.includes("-p") && argv[2].endsWith(`/${label}`), "argv never kills an in-flight run");
+    }
+    const tool = viaSystemd ? "systemctl" : "launchctl";
 
     lastStart.set(label, now);
     const result = await deps.spawn(argv);
@@ -280,10 +309,10 @@ export function createRunHandler(deps: RunDeps): (req: Request) => Promise<Respo
     if (result.exitCode !== 0) {
       lastStart.delete(label);
       const why = result.stderr.trim().slice(0, 300) || `exit ${result.exitCode ?? "(killed)"}`;
-      console.warn(`[workflows] run ${record.id}: launchctl kickstart ${label} failed: ${why}`);
-      return Response.json({ ok: false, id: record.id, label, reason: `launchctl refused: ${why}` }, { status: 502 });
+      console.warn(`[workflows] run ${record.id}: ${argv.join(" ")} failed: ${why}`);
+      return Response.json({ ok: false, id: record.id, label, reason: `${tool} refused: ${why}` }, { status: 502 });
     }
-    console.log(`[workflows] run ${record.id}: kickstarted ${label}`);
+    console.log(`[workflows] run ${record.id}: started ${label} with ${tool}`);
     invalidateInventory(); // the next inventory read picks up the new run's evidence
     return Response.json({ ok: true, id: record.id, title: record.title, label, startedAt });
   };
@@ -665,7 +694,7 @@ export async function handleRequest(req: Request, pathname: string, peerAddress?
       return Response.json({ ...activity, ...activityUnset(readerRuns(activity.total, inv, shippedHousekeeping())) });
     }
     if (pathname === "/api/workflows/live") {
-      const live = buildLiveState(inv, launchctlList(), new Date());
+      const live = buildLiveState(inv, launchctlList(), new Date(), systemdServiceShow(inv));
       return Response.json(observed ? carryRows(live, inv, ["runnable", "running"]) : live);
     }
     // The page's clocks read the principal's configured zone, not the browser's (ISC-107).

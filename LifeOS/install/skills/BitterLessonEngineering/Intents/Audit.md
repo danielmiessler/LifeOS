@@ -72,6 +72,8 @@ The force-loaded instruction sources:
 - The skill listing: every installed skill's `description`, loaded each session. `bun LIFEOS/TOOLS/SkillOverlap.ts --json` lists `neverInvoked`: skills with a run record but no run in its window. Such a skill is a MOVE-to-on-demand or MERGE candidate, never cut on that alone.
 - Project-level CLAUDE.md files, when working in a specific project.
 
+Same sort and verdicts; token estimates are per load of that file, since none of them is force-loaded.
+
 ## Safety gates
 
 - Approval is per file: no audited file is edited until the user approves that file's trimmed version, and approving one file does not cover the others.

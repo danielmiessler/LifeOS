@@ -4,6 +4,16 @@
  * (LIFEOS/TOOLS/VideoMeaning), never from a keyword pass or a hand-typed plan.
  *
  *   bun Meaning.ts --run <slug|dir> [--force] [--accept-review-shortfall] [--polish]
+ *   bun Meaning.ts --run <slug|dir> --step map                                  (any run: the MeaningMap only)
+ *   bun Meaning.ts --run <slug|dir> --step storyboard [--accept-review-shortfall] [--force]   (a concept run)
+ *
+ * Concept runs (run.json picture "concept", the voice default; Run.ts stages map and storyboard):
+ *   `--step map` writes Meaning/MeaningMap.json from Source/post.json when the post changed (ensureMap: the same
+ *   stamp as below), beside clean and align. `--step storyboard` (conceptStage) then needs the aligned words: a
+ *   hand-written Meaning/Storyboard.json wins (no draft, no review; still validated); otherwise one draft (Storyboard.ts,
+ *   anthropic high) is validated and repaired, reviewed by two judges in parallel, and revised at most once. A failing
+ *   review stops the run unless --accept-review-shortfall. The passing storyboard plans Script.json and timeline.json
+ *   (PlanBeats.planConcept) and writes Meaning/Direction.rendered.json for the critique. Plan.json is not read.
  *
  * Voice mode (a Run.ts stage, after `plan` has the timeline and before `lint`):
  *   Source/post.json → Meaning/MeaningMap.json → Meaning/Direction.json (direct --mode voice
@@ -29,9 +39,11 @@ import { join } from "node:path";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant.ts";
 import { validateDirection, type Direction, type DirectionBeat, type InsertSpec, type MeaningMap, type Review } from "../../../LIFEOS/TOOLS/VideoMeaning/schema.ts";
 import { parseMarkdown } from "../../../LIFEOS/TOOLS/VideoMeaning/source.ts";
-import { argValue, hasFlag, readJson, resolveRunDir, runPaths, SCENE_TYPES, writeJson, type Post, type RunMeta, type Script, type Visual } from "./Lib.ts";
-import { planBeats, type Plan } from "./PlanBeats.ts";
+import { argValue, hasFlag, readJson, resolveRunDir, runPaths, SCENE_TYPES, writeJson, type Post, type RunMeta, type Script, type Timeline, type Visual } from "./Lib.ts";
+import { planBeats, type Plan, type Storyboard } from "./PlanBeats.ts";
 import type { AlignmentResult } from "./Align.ts";
+import { inferenceModel, type ModelCall } from "../../../LIFEOS/TOOLS/VideoMeaning/engine.ts";
+import { authorStoryboard, handWrittenStoryboard, readStoryboard, renderedStoryboard, reviewDefectLines, storyboardPaths, storyboardProvenance, validateStoryboard, type AuthoredStoryboard, type BoardContext, type StoryboardProvenance } from "./Storyboard.ts";
 
 const VIDEO_MEANING = join(import.meta.dir, "..", "..", "..", "LIFEOS", "TOOLS", "VideoMeaning", "VideoMeaning.ts");
 /** Revision rounds after the first review (`--revise 2`). */
@@ -232,21 +244,37 @@ async function videoMeaning(args: string[]): Promise<number> {
 interface StageOpts { force: boolean; acceptShortfall: boolean; polish: boolean }
 
 /**
+ * The map step: Meaning/MeaningMap.json from `source`, re-mapped only when the source's sha differs from the stamp's
+ * (or `force`). A new map invalidates whatever was directed from the old one, so after mapping the stamp holds the
+ * new source sha alone and any later direct step sees a changed stamp. Returns the exit code of a failed map.
+ */
+export async function ensureMap(p: MeaningPaths, source: string, force: boolean, run: (args: string[]) => Promise<number> = videoMeaning): Promise<number | { remapped: boolean }> {
+  mkdirSync(p.dir, { recursive: true });
+  const sourceSha = sha(source);
+  const prev = existsSync(p.stamp) ? readJson<Stamp>(p.stamp) : undefined;
+  if (!force && prev?.source === sourceSha && existsSync(p.map)) {
+    console.log(`meaning: MeaningMap is current for this source (${p.map})`);
+    return { remapped: false };
+  }
+  console.log(`meaning: mapping ${source}`);
+  const code = await run(["map", "--source", source, "--out", p.map]);
+  if (code !== 0) { console.error(`✗ VideoMeaning map failed (${code})`); return code === 2 ? 2 : 1; }
+  invariant(existsSync(p.map), `VideoMeaning map exited 0 without writing ${p.map}`);
+  writeJson(p.stamp, { source: sourceSha });
+  return { remapped: true };
+}
+
+/**
  * map (when the source changed) → direct with review and revision (when source or
  * timing changed) → the review verdict decides whether to go on. Returns the exit
  * code, or the passing (or accepted) Direction with its map.
  */
 async function directed(p: MeaningPaths, source: string, mode: "voice" | "essay", timeline: string | undefined, timingSha: string | undefined, opts: StageOpts): Promise<number | { map: MeaningMap; direction: Direction; review: Review }> {
-  mkdirSync(p.dir, { recursive: true });
   const stamp: Stamp = { source: sha(source), ...(timingSha ? { timing: timingSha } : {}), revise: REVISE_ROUNDS, polish: opts.polish };
   const prev = existsSync(p.stamp) ? readJson<Stamp>(p.stamp) : undefined;
-  const mapFresh = !opts.force && prev?.source === stamp.source && existsSync(p.map);
-  const directionFresh = mapFresh && JSON.stringify(prev) === JSON.stringify(stamp) && existsSync(p.direction) && existsSync(p.review);
-  if (!mapFresh) {
-    console.log(`meaning: mapping ${source}`);
-    const code = await videoMeaning(["map", "--source", source, "--out", p.map]);
-    if (code !== 0) { console.error(`✗ VideoMeaning map failed (${code})`); return code === 2 ? 2 : 1; }
-  } else console.log(`meaning: MeaningMap is current for this source (${p.map})`);
+  const mapped = await ensureMap(p, source, opts.force);
+  if (typeof mapped === "number") return mapped;
+  const directionFresh = !mapped.remapped && JSON.stringify(prev) === JSON.stringify(stamp) && existsSync(p.direction) && existsSync(p.review);
   if (!directionFresh) {
     const started = Date.now();
     const code = await videoMeaning(["direct", "--map", p.map, "--source", source, "--mode", mode, ...(timeline ? ["--timeline", timeline] : []), "--out", p.direction, "--revise", String(REVISE_ROUNDS), ...(opts.polish ? ["--polish"] : [])]);
@@ -296,6 +324,84 @@ export async function voiceStage(runDir: string, opts: StageOpts): Promise<numbe
   return 0;
 }
 
+// ─────────────────────────────────────────────────────────────── concept runs
+
+export type PlanConcept = (post: Post, aligned: AlignmentResult, meta: RunMeta, storyboard: Storyboard) => { script: Script; timeline: Timeline };
+export interface ConceptDeps { model?: ModelCall; planConcept?: PlanConcept }
+
+/** Meaning/storyboard.rounds/: every drafted round's storyboard and review, for the record. */
+function writeRounds(dir: string, rounds: { round: number; storyboard: unknown; review: unknown; attempts: number }[]): void {
+  mkdirSync(dir, { recursive: true });
+  for (const r of rounds) {
+    writeJson(join(dir, `round-${r.round}.storyboard.json`), r.storyboard);
+    writeJson(join(dir, `round-${r.round}.review.json`), { attempts: r.attempts, ...(r.review as object) });
+  }
+}
+
+/**
+ * The storyboard step of a concept run: a hand-written Storyboard.json wins; one this stage wrote is reused while the
+ * map and the words it was made from are unchanged (and its review passed, or a shortfall is accepted); otherwise it is
+ * drafted, reviewed and revised (Storyboard.authorStoryboard). The storyboard then plans Script.json and timeline.json
+ * (PlanBeats.planConcept) and Meaning/Direction.rendered.json. Exit 0 done, 1 invalid or failed review, 2 missing input.
+ */
+export async function conceptStage(runDir: string, opts: StageOpts, deps: ConceptDeps = {}): Promise<number> {
+  const paths = runPaths(runDir), p = meaningPaths(runDir), sp = storyboardPaths(runDir);
+  const postPath = join(paths.source, "post.json"), wordsPath = join(paths.narration, "words.json");
+  if (!existsSync(wordsPath)) { console.error("✗ the storyboard step needs the aligned words (Narration/words.json): run --from align"); return 2; }
+  if (!existsSync(p.map)) { console.error("✗ the storyboard step needs Meaning/MeaningMap.json: run Meaning.ts --step map"); return 2; }
+  if (existsSync(p.plan)) console.log(`meaning: a concept run does not read Plan.json; its picture comes from the storyboard (${p.plan} is left as it is)`);
+  const ctx: BoardContext = { post: readJson<Post>(postPath), words: readJson<AlignmentResult>(wordsPath), map: readJson<MeaningMap>(p.map), meta: readJson<RunMeta>(paths.meta) };
+  const invalid = (what: string, errs: string[]) => { console.error(`✗ ${what} is invalid:\n  ${errs.join("\n  ")}`); return 1; };
+  let storyboard: AuthoredStoryboard;
+  if (handWrittenStoryboard(runDir)) {
+    const read = readStoryboard(readJson<unknown>(sp.file), ctx);
+    const errs = validateStoryboard(read.storyboard, ctx);
+    if (errs.length) return invalid(`the hand-written ${sp.file}${read.form === "director-board" ? " (a director's board, read as a storyboard)" : ""}`, errs);
+    console.log(`meaning: Storyboard.json is hand-written (this stage did not write it), so it wins: no draft and no review ran${read.form === "director-board" ? "; read as a director's board, its picture and motion prose goes to the scene author" : ""} (${sp.file})`);
+    storyboard = read.storyboard;
+  } else {
+    const prov = existsSync(sp.provenance) && existsSync(sp.file) ? readJson<StoryboardProvenance>(sp.provenance) : undefined;
+    const sameInputs = !opts.force && prov !== undefined && prov.mapSha256 === sha(p.map) && prov.wordsSha256 === sha(wordsPath);
+    const reusable = sameInputs && (prov!.review === "pass" || opts.acceptShortfall);
+    if (reusable) {
+      storyboard = readJson<AuthoredStoryboard>(sp.file);
+      const errs = validateStoryboard(storyboard, ctx);
+      if (errs.length) return invalid(sp.file, errs);
+      if (prov!.review === "fail") {
+        console.warn("⚠ going on with a storyboard that did not pass its review (--accept-review-shortfall)");
+        storyboardProvenance(runDir, { map: p.map, words: wordsPath, review: "accepted-shortfall", rounds: prov!.rounds });
+      }
+      console.log(`meaning: Storyboard.json is current for this map and these words (review ${prov!.review === "fail" ? "accepted-shortfall" : prov!.review})`);
+    } else {
+      const r = await authorStoryboard(ctx, deps.model ?? inferenceModel(), (s) => console.log(s));
+      writeRounds(sp.rounds, r.rounds);
+      if (!r.ok) return invalid("every storyboard draft", r.errors);
+      const { chosen } = r;
+      const passed = chosen.review.verdict === "pass";
+      writeJson(sp.file, chosen.storyboard);
+      writeJson(sp.review, chosen.review);
+      storyboardProvenance(runDir, { map: p.map, words: wordsPath, review: passed ? "pass" : opts.acceptShortfall ? "accepted-shortfall" : "fail", rounds: r.rounds.length });
+      if (!passed) {
+        console.error(defectLines(chosen.review).join("\n"));
+        if (!opts.acceptShortfall) { console.error(`✗ the storyboard did not pass its review after ${r.rounds.length} round(s); fix the cause, or re-run with --accept-review-shortfall to go on with round ${chosen.round} (it is kept, so that costs no new draft)`); return 1; }
+        console.warn(`⚠ going on with storyboard round ${chosen.round}, which did not pass its review (--accept-review-shortfall); the shortfall above ships with it`);
+      }
+      storyboard = chosen.storyboard;
+      console.log(`✓ Storyboard.json: round ${chosen.round} of ${r.rounds.length}, review ${chosen.review.verdict} · median ${chosen.review.median ?? "—"}`);
+    }
+  }
+  const planConcept = deps.planConcept ?? ((await import("./PlanBeats.ts")) as { planConcept?: PlanConcept }).planConcept;
+  invariant(typeof planConcept === "function", "PlanBeats.ts exports no planConcept: the concept planner has not landed");
+  const result = planConcept(ctx.post, ctx.words, ctx.meta, storyboard as Storyboard);
+  invariant(result.script.beats.length === storyboard.beats.length, `planConcept made ${result.script.beats.length} beats from ${storyboard.beats.length} storyboard beats`);
+  writeJson(paths.script, result.script);
+  writeJson(paths.timeline, result.timeline);
+  writeJson(sp.rendered, renderedStoryboard(storyboard, ctx));
+  console.log(`✓ Script.json planned from the storyboard: ${result.script.beats.length} scene beats tile [0, ${result.timeline.total.toFixed(3)}]; Meaning/Direction.rendered.json written`);
+  for (const b of storyboard.beats) console.log(`  ${b.id} ${b.cover.join(",")}: ${b.metaphor}`);
+  return 0;
+}
+
 export async function essayStage(runDir: string, opts: StageOpts): Promise<number> {
   const paths = runPaths(runDir), p = meaningPaths(runDir);
   if (!existsSync(paths.essay)) { console.error("✗ essay mode maps Essay.md; run Argue first"); return 2; }
@@ -319,9 +425,17 @@ export async function essayStage(runDir: string, opts: StageOpts): Promise<numbe
 if (import.meta.main) {
   const argv = process.argv.slice(2);
   const run = argValue(argv, "--run");
-  if (!run) { console.error("usage: Meaning.ts --run <slug|dir> [--force] [--accept-review-shortfall] [--polish]"); process.exit(2); }
+  const step = argValue(argv, "--step");
+  if (!run || (step !== undefined && step !== "map" && step !== "storyboard")) { console.error("usage: Meaning.ts --run <slug|dir> [--step map|storyboard] [--force] [--accept-review-shortfall] [--polish]"); process.exit(2); }
   const dir = resolveRunDir(run);
   const meta = readJson<RunMeta>(runPaths(dir).meta);
   const opts = { force: hasFlag(argv, "--force"), acceptShortfall: hasFlag(argv, "--accept-review-shortfall"), polish: hasFlag(argv, "--polish") };
+  if (step === "map") {
+    const post = join(runPaths(dir).source, "post.json");
+    if (!existsSync(post)) { console.error(`✗ --step map maps a post run's Source/post.json; ${post} does not exist`); process.exit(2); }
+    const r = await ensureMap(meaningPaths(dir), post, opts.force);
+    process.exit(typeof r === "number" ? r : 0);
+  }
+  if (step === "storyboard") process.exit(await conceptStage(dir, opts));
   process.exit(await (meta.mode === "voice" ? voiceStage(dir, opts) : essayStage(dir, opts)));
 }

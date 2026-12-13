@@ -16,6 +16,7 @@ import { redact } from '../TOOLS/lib/Boundary';
 import { guardVisionRequest, openAiVision, type VisionResponse } from '../../skills/Assay/Tools/OpenAIVision';
 import { anthropicVision } from '../../skills/Assay/Tools/AnthropicVision';
 import { agyCall, noteKeyCall, scratchFiles } from '../TOOLS/lib/AgyCall';
+import { geminiApiTokens, keyBlockedReason, type PlanFailure, type Tokens } from '../TOOLS/lib/WorkerRun';
 
 export type JudgeVendor = 'anthropic' | 'openai' | 'google' | 'meta' | 'xai' | string;
 
@@ -81,9 +82,9 @@ export function strongestJudge(vendor: 'anthropic' | 'openai' | 'google'): strin
  * One text judge call. Takes the same options as Inference.ts and returns its result shape, so every caller and its
  * tests keep one contract. A Google model goes to Gemini (search off); Anthropic and OpenAI go through Inference.
  */
-export async function judgeText(o: InferenceOptions, deps: { geminiText?: GeminiTextFn } = {}): Promise<InferenceResult> {
+export async function judgeText(o: InferenceOptions & { caller?: string }, deps: { geminiText?: GeminiTextFn } = {}): Promise<InferenceResult> {
   const id = o.model ? judgeModelId(o.model) ?? o.model : undefined;
-  if (id && vendorOf(id) === 'google') return geminiText(o, id, deps.geminiText);
+  if (id && vendorOf(id) === 'google') return geminiText(o, id, o.caller ?? 'JudgeCall', deps.geminiText);
   return inference(o);
 }
 
@@ -93,7 +94,7 @@ type GeminiTextFn = typeof import('../TOOLS/GeminiSearch').geminiText;
  * A Google text judge call, in this process: the caller's `timeout` and `signal` reach the call (a stalled or cancelled
  * call ends as a failed one), and the prompts never ride argv. No reply text is a failed call, never an empty answer.
  */
-async function geminiText(o: InferenceOptions, model: string, run?: GeminiTextFn): Promise<InferenceResult> {
+async function geminiText(o: InferenceOptions, model: string, caller: string, run?: GeminiTextFn): Promise<InferenceResult> {
   const disabled = inferenceDisabledBy();
   const level = (o.level ?? 'high') as InferenceResult['level'];
   if (disabled) return { success: false, output: '', error: `inference disabled in this context (LIFEOS_INFERENCE_DISABLED=${disabled})`, latencyMs: 0, level };
@@ -104,7 +105,7 @@ async function geminiText(o: InferenceOptions, model: string, run?: GeminiTextFn
     assertEvaluatorVendor('google', 'assay-text-judge');
     const ask = run ?? (await import('../TOOLS/GeminiSearch')).geminiText;
     const scrub = (text: string) => redact(stripPrivateContent(text));
-    const r = await ask({ model, system: scrub(o.systemPrompt), user: scrub(o.userPrompt), maxTokens: 32_000, timeoutMs: o.timeout, signal: o.signal });
+    const r = await ask({ caller, model, system: scrub(o.systemPrompt), user: scrub(o.userPrompt), maxTokens: 32_000, timeoutMs: o.timeout, signal: o.signal });
     if (!r.text.trim()) return failed(`Gemini returned an empty response${r.finishReason ? `: finishReason ${r.finishReason}` : ''}`);
     return { success: true, output: r.text, latencyMs: Date.now() - started, level, executedModel: model };
   } catch (e) {
@@ -126,9 +127,9 @@ export function judgeRequest(name: string, pin?: string): { id: string; options:
   if (pin && (vendor !== 'anthropic' || vendorOf(seat) !== 'anthropic')) throw new Error(`judge ${name}: only a Claude seat takes a pin (${pin})`);
   if (vendor === 'anthropic') return { id, options: { vendor: 'anthropic', model: pin ?? name, effort: 'high', level: (levelOfModel(seat) ?? 'high') as InferenceOptions['level'] } };
   if (vendor === 'openai') {
-    const level = levelOfModel(id);
-    if (!level) throw new Error(`no judge transport for ${name} (${id}): no OpenAI rung serves it`);
-    return { id, options: { vendor: 'openai', level: level as InferenceOptions['level'] } };
+    // The named model is sent, never only its rung: a judge named for a model no rung serves (Sol since 2026-12-13,
+    // Router F48) still runs that model, and a rung that moves never swaps the judge under its name.
+    return { id, options: { vendor: 'openai', model: id, level: (levelOfModel(id) ?? 'high') as InferenceOptions['level'] } };
   }
   if (vendor === 'google') return { id, options: { model: id } };
   throw new Error(`no judge transport for ${name} (${id}, vendor ${vendor})`);
@@ -192,12 +193,13 @@ export function imgPart(file: string): unknown {
  */
 export async function gemini(parts: unknown[], observed?: { executed_model?: string }, deps: { publicMaterial?: boolean; fetch?: typeof fetch; caller?: string; agy?: typeof agyCall } = {}): Promise<string> {
   const material: MaterialClass = deps.publicMaterial ? 'public' : 'private';
-  assertEvaluatorVendor('google', deps.caller ?? 'VisionJudge', material);
+  const caller = deps.caller ?? 'VisionJudge';
+  assertEvaluatorVendor('google', caller, material);
   const disabled = inferenceDisabledBy();
   if (disabled) throw new Error(`inference disabled in this context (LIFEOS_INFERENCE_DISABLED=${disabled}); this probe must be deterministic`);
   // The plan first (Router ISA F36, Assay ISC-446): the same Gemini model on the Antigravity plan, the image parts as
   // files it reads. A test's injected fetch stays on the key path.
-  let planReason = '';
+  let fallback: PlanFailure | undefined;
   if (!deps.fetch) {
     type Part = { text?: string; inline_data?: { mime_type?: string; data?: string }; inlineData?: { mimeType?: string; data?: string } };
     const ps = parts as Part[];
@@ -207,28 +209,37 @@ export async function gemini(parts: unknown[], observed?: { executed_model?: str
     const media = ps.flatMap((p, n) => { const d = inline(p); return d?.data ? [{ name: `image-${n}.${(d.mime ?? 'image/png').split('/')[1] ?? 'png'}`, bytes: Buffer.from(d.data, 'base64') }] : []; });
     const text = ps.map((p) => p?.text ?? '').filter(Boolean).join('\n\n');
     const scratch = other ? null : scratchFiles(media);
-    if (!scratch) planReason = 'a part is neither text nor inline bytes, so only the API can take it';
+    if (!scratch) fallback = { code: 'key-only', reason: 'a part is neither text nor inline bytes, so only the API can take it' };
     else try {
-      const plan = await (deps.agy ?? agyCall)({ caller: deps.caller ?? 'VisionJudge', model: CROSS_VENDOR.gemini, level: 'medium', prompt: text, files: scratch.files, timeoutMs: GEMINI_PLAN_TIMEOUT_MS });
+      const plan = await (deps.agy ?? agyCall)({ caller, model: CROSS_VENDOR.gemini, level: 'medium', prompt: text, files: scratch.files, timeoutMs: GEMINI_PLAN_TIMEOUT_MS });
       if (plan.served) { if (observed) observed.executed_model = plan.model; return plan.text; }
-      planReason = plan.reason;
+      fallback = plan;
     } finally { scratch.cleanup(); }
   }
+  const blocked = fallback && keyBlockedReason(fallback);
+  if (blocked) throw new Error(blocked);
   const key = googleKey();
-  if (!key) throw new Error(`GOOGLE_API_KEY missing${planReason ? ` and the plan could not serve (${planReason})` : ''}`);
-  if (planReason) noteKeyCall(deps.caller ?? 'VisionJudge', CROSS_VENDOR.gemini, planReason);
-  const r = await (deps.fetch ?? fetch)(`${API}/v1beta/models/${CROSS_VENDOR.gemini}:generateContent`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-    body: JSON.stringify(geminiBody(parts)),
-    signal: AbortSignal.timeout(60_000),
-  });
-  // The status only: a response body can echo private request content.
-  if (!r.ok) throw new Error(`gemini ${r.status}`);
-  const j = await r.json() as { modelVersion?: unknown; candidates?: { content?: { parts?: { text?: string }[] } }[] };
-  const response = visionResponseOf(j);
-  if (observed && response.executed_model) observed.executed_model = response.executed_model;
-  return response.text;
+  if (!key) throw new Error(`GOOGLE_API_KEY missing${fallback ? ` and the plan could not serve (${fallback.reason})` : ''}`);
+  const started = Date.now();
+  let tokens: Tokens | null = null;
+  try {
+    const r = await (deps.fetch ?? fetch)(`${API}/v1beta/models/${CROSS_VENDOR.gemini}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify(geminiBody(parts)),
+      signal: AbortSignal.timeout(60_000),
+    });
+    const j = await r.json().catch(() => null) as (Parameters<typeof visionResponseOf>[0] & { usageMetadata?: unknown }) | null;
+    tokens = geminiApiTokens(j?.usageMetadata);
+    // The status only: a response body can echo private request content.
+    if (!r.ok) throw new Error(`gemini ${r.status}`);
+    if (!j) throw new Error('gemini returned invalid JSON');
+    const response = visionResponseOf(j);
+    if (observed && response.executed_model) observed.executed_model = response.executed_model;
+    return response.text;
+  } finally {
+    if (fallback) noteKeyCall(caller, CROSS_VENDOR.gemini, fallback.code, fallback.reason, Date.now() - started, tokens);
+  }
 }
 
 /** One image judge call by provider: OpenAI through codex, Anthropic through Inference's image path, Google through Gemini. */

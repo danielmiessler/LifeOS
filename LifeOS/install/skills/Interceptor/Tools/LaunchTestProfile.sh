@@ -110,6 +110,17 @@ case "$(uname -s)" in
             "$START_URL" >/dev/null 2>&1 &
         exit 0
         ;;
+    MINGW*|MSYS*|CYGWIN*)
+        # Windows under Git Bash / MSYS (public issue #3150): chrome.exe forwards the args to a
+        # running instance through its process singleton, as the Darwin direct-binary path does.
+        # Backgrounded like Darwin and Linux, since on a cold start this process IS the browser.
+        CHROME_BIN="${INTERCEPTOR_TEST_BROWSER_BIN:-/c/Program Files/Google/Chrome/Application/chrome.exe}"
+        "$CHROME_BIN" \
+            --profile-directory="$CHROME_PROFILE" \
+            --new-window ${WIN_ARGS[@]+"${WIN_ARGS[@]}"} \
+            "$START_URL" >/dev/null 2>&1 &
+        exit 0
+        ;;
     *)
         echo "LaunchTestProfile.sh: unsupported OS $(uname -s)" >&2
         exit 1

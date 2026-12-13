@@ -13,6 +13,7 @@ Explain or change how herdr behaves on this machine.
 
 - `herdr config reset-keys` is never run without an explicit yes; it would erase the Helm key mirror.
 - The configured `prefix` and the Helm key mirror (this install's values: `ThisInstall.md` in the skill's customization directory) are not changed unless the principal asks to change them.
+- Only on an install that uses herdr, let the vendor manage its optional agent-state hook.
 - A keybinding is never called verified because the file read back changed; reading the file back proves only that the file changed.
 
 ## Inputs
@@ -24,7 +25,7 @@ A key or UI behavior inside herdr is decided by up to four layers, from where th
 | Terminal | `LIFEOS/DOCUMENTATION/Terminal/ghostty/config.ghostty` (Helm's default install); `Terminal/kitty/kitty.conf` on kitty; none on Rex, which has no herdr | Whether the key reaches herdr at all (Ghostty: the `keybind = …=unbind` lines; kitty: the `in_herdr` conditional maps and the empty maps above them) |
 | Wrapper | the `herdr` function in the shell rc file | Kitty only: setting and clearing `in_herdr`, hiding the kitty tab bar |
 | Herdr | `~/.config/herdr/config.toml` | What herdr does with the key; theme, sidebar, toasts, sound |
-| Hooks | `hooks/lib/herdr-tabs.ts` (written by `herdr integration install`; not shipped) | Tab and workspace names, the sidebar tokens (`isa`, `phase`, `model`, `ctx`, `doing`, `session`), agent state |
+| Hooks | `hooks/lib/herdr-tabs.ts` and the optional vendor hook installed by `herdr integration install` | Tab and workspace names, the sidebar tokens (`isa`, `phase`, `model`, `ctx`, `doing`, `session`), agent state |
 
 `LIFEOS/DOCUMENTATION/Terminal/Helm.md` § Herdr inside Helm explains why each layer exists.
 

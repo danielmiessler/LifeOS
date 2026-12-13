@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, basename, dirname, relative } from "node:path";
 import { card, cronTrigger, parseJsonc, record } from "./shared.ts";
+import { disabledSkills } from "../../TOOLS/SkillOverrides.ts";
 import type { SopRecord, WorkflowRecord } from "../types.ts";
 
 /**
@@ -71,7 +72,10 @@ export function collectProjects(roots: string[], shown: (path: string) => string
 export function collectSkills(root: string, shown: (path: string) => string, error: (source: string, message: string) => void): WorkflowRecord[] {
   const out: WorkflowRecord[] = [];
   if (!existsSync(root)) return out;
+  // A skill Claude Code's skillOverrides turns "off" is hidden from the model: its intents are not runnable (public issue #3190).
+  const off = disabledSkills(dirname(root));
   for (const skill of readdirSync(root)) {
+    if (off.has(skill)) continue;
     const workflows = join(root, skill, "Intents");
     if (!existsSync(workflows)) continue;
     const visit = (dir: string): void => {

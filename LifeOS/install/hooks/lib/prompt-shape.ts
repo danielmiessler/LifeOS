@@ -9,12 +9,13 @@
  * herdr-tabs and rex-status load only when there is something to write, so a plain prompt pays for neither.
  * Any failure draws nothing.
  */
+import { clearMinds, mindsDir } from "../../LIFEOS/ROUTER/Minds";
 import {
   appendDeadline, deadlineRow, formatShapeLine, isBareShortcut, isShaped, nextSessionShape, parseShape, readSessionShape,
   sessionShapeDir, writeSessionShape,
 } from "../../LIFEOS/ROUTER/Shape";
 
-export type ShapeDeps = { env?: NodeJS.ProcessEnv; now?: Date; deadlinesPath?: string; transcriptPath?: string; sessionShapeDir?: string };
+export type ShapeDeps = { env?: NodeJS.ProcessEnv; now?: Date; deadlinesPath?: string; transcriptPath?: string; sessionShapeDir?: string; sessionMindsDir?: string };
 
 /** The principal's own words: paste wrappers and image placeholders dropped. */
 const unwrap = (p: string): string => p.replace(/<\/?pasted_content\b[^>]*>/gi, " ").replace(/\[Image(?: #\d+|: [^\]]*)\]/g, " ").trim();
@@ -39,6 +40,9 @@ export async function shapeLine(prompt: unknown, sessionId: string | undefined, 
     if (typeof prompt !== "string" || env.LIFEOS_NOTIFICATION_CHANNEL === "headless") return null;
     const now = deps.now ?? new Date();
     const text = unwrap(prompt);
+    // F46 (R434): the minds record is this turn's, so a prompt the principal typed that is not a bare shortcut ends the last
+    // turn's. Read before any early return below, since most prompts draw nothing. Display only.
+    if (sessionId && !isInjected(text) && !isBareShortcut(text)) try { clearMinds(sessionId, deps.sessionMindsDir ?? mindsDir(env)); } catch { /* the chips are display only */ }
     const shape = parseShape(text, now);
     const dir = deps.sessionShapeDir ?? sessionShapeDir();
     const prev = sessionId ? readSessionShape(sessionId, dir) : null;

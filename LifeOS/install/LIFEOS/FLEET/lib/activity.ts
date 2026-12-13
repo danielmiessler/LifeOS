@@ -72,6 +72,17 @@ export function programOf(args: string): string {
   return base(args.trim().split(/\s+/)[0] ?? "");
 }
 
+const AGENTS = new Set(["codex", "claude", "gemini"]);
+const RUNTIMES = /^(node|nodejs|bun|deno|tsx)$/;
+/** The agent CLI a command line runs, by its program or, under a script runtime, its script's name (ISC-1563). */
+export function agentOf(args: string, prog = programOf(args).toLowerCase()): string | null {
+  if (AGENTS.has(prog)) return prog;
+  if (!RUNTIMES.test(prog)) return null;
+  const script = args.trim().split(/\s+/).slice(1).find((t) => !t.startsWith("-"));
+  const name = script ? base(script).toLowerCase().replace(/\.(c|m)?(js|ts)$/, "") : "";
+  return AGENTS.has(name) ? name : null;
+}
+
 /** A process's kind and label from its command line (ISC-90: the label never carries its arguments). */
 export function classify(args: string): { kind: WorkKind; label: string; family?: string; vm?: true } {
   const a = args.toLowerCase();
@@ -92,9 +103,11 @@ export function classify(args: string): { kind: WorkKind; label: string; family?
   if (/mlx_lm\.(server|generate)/.test(a)) return { kind: "inference", label: "mlx" };
   const argv0 = programOf(args);
   const prog = argv0.toLowerCase();
-  if (prog === "codex" || /(^|[\s/])codex(\s|$)/.test(a)) return { kind: "agent", label: "codex" };
-  if (prog === "claude" || /(^|[\s/])claude(\s|$)/.test(a)) return { kind: "agent", label: "claude" };
-  if (prog === "gemini" || /(^|[\s/])gemini(\s|$)/.test(a)) return { kind: "agent", label: "gemini" };
+  // An agent is the program itself, or the script a runtime runs (`node …/bin/codex.js exec`), never a word among the
+  // arguments: Fleet's own run viewer (`bun ./view.ts show . own Icon Probe codex`) carries the run's title, which
+  // read as a live codex run on a machine whose run had finished (ISC-1563).
+  const agent = agentOf(args, prog);
+  if (agent) return { kind: "agent", label: agent };
   if (prog === "ffmpeg") return { kind: "tool", label: "ffmpeg" };
   if (/^(xz|zstd|gzip|pigz|bzip2)$/.test(prog)) return { kind: "tool", label: prog };
   if (/^(cargo|rustc|swiftc|clang|cc1|cc1plus|make|ninja)$/.test(prog)) return { kind: "tool", label: "build" };

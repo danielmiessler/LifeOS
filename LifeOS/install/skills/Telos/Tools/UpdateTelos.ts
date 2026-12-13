@@ -65,6 +65,7 @@ import { invariant, InvariantViolation } from '../../../LIFEOS/TOOLS/Invariant';
 import { TelosLockTimeout, withTelosLock, type TelosLockHandle, type TelosLockOptions } from '../../../LIFEOS/TOOLS/TelosLock';
 import { exciseRegions, parseRegions, planRegionWrite, REGION_WHICH, RegionError, type RegionWhich } from '../../../LIFEOS/TOOLS/TelosRegions';
 import { LEGACY_FILE_TO_SECTION } from '../../../LIFEOS/TOOLS/GenerateTelosSummary';
+import { applyLinks, freezeText, isAnnotationLine, KINDS, PARAGRAPH_KINDS, parseTelos, stripAnnotations, type Kind } from '../../../LIFEOS/TOOLS/TelosLinks';
 
 // Same resolution as DashboardTemplate/lib/telos-data.ts: the config root honors
 // CLAUDE_CONFIG_DIR (isolated installs), LIFEOS_USER_DIR relocates the user tree,
@@ -439,6 +440,113 @@ function writeRegionLocked(opts: RegionWriteOptions, file: string, lock: TelosLo
   return { written: true, hash: plan.hash, backup };
 }
 
+// ── ids and links (LIFEOS/DOCUMENTATION/Telos/TelosLinks.md) ──────────────────
+
+const LINKS_BACKUP_PREFIX = 'TELOS.links-';
+const LINK_FLAGS = ['--freeze-ids', '--links', '--links-file'];
+
+/** Which TELOS kind a --section heading names ("GOALS", "Goals (GN)", "Projects"), or null for a section with no items. */
+function kindOfSection(section?: string): Kind | null {
+  if (!section) return null;
+  const key = section.replace(/\s*\(.*\)\s*$/, '').trim().toLowerCase().replace(/ies$/, 'y').replace(/s$/, '');
+  return PARAGRAPH_KINDS.find((k) => KINDS[k].section === key) ?? null;
+}
+
+export interface LinksWriteResult { written: boolean; errors: string[]; detail: string; backup?: string; changelog?: RegionChangelog }
+
+/**
+ * Write item ids or links into TELOS.md: only annotation lines change, under the shared lock, with a backup and a
+ * changelog line. `transform` returns the next text, or errors and nothing is written. A link is the principal's
+ * statement about their life, so a headless caller (a scheduled or self-started job) is refused.
+ */
+export function writeLinks(opts: { telosDir: string; description: string; transform: (raw: string) => { next: string; errors: string[]; detail: string }; lock?: TelosLockOptions; now?: Date; channel?: string }): LinksWriteResult {
+  if ((opts.channel ?? process.env.LIFEOS_NOTIFICATION_CHANNEL) === 'headless') {
+    return { written: false, errors: ['ids and links change only when the principal asks; a scheduled job may report, never write them'], detail: '' };
+  }
+  const file = join(opts.telosDir, 'TELOS.md');
+  if (!existsSync(file)) return { written: false, errors: [`TELOS.md not found in ${opts.telosDir}`], detail: '' };
+  const now = opts.now ?? new Date();
+  const result = withTelosLock(file, (lock): LinksWriteResult => {
+    const raw = readFileSync(file, 'utf-8');
+    const plan = opts.transform(raw);
+    if (plan.errors.length) return { written: false, errors: plan.errors, detail: plan.detail };
+    if (plan.next === raw) return { written: false, errors: [], detail: plan.detail };
+    invariant(stripAnnotations(plan.next) === stripAnnotations(raw), 'an id or link write would change bytes outside annotation lines');
+    const markers = (s: string) => JSON.stringify(s.match(/<!--\s*updated:[^>]*-->/g) ?? []);
+    invariant(markers(plan.next) === markers(raw), 'an id or link write would change a TelosFreshness updated marker');
+    const backup = takeBackup(join(opts.telosDir, 'Backups'), file, LINKS_BACKUP_PREFIX, `${getLocalTimestamp(now)}-${String(now.getMilliseconds()).padStart(3, '0')}`);
+    if (readFileSync(file, 'utf-8') !== raw) return { written: false, errors: ['TELOS.md changed on disk during the write; nothing written, retry'], detail: plan.detail };
+    const tmp = join(dirname(file), `.${basename(file)}.links-${process.pid}-${now.getTime()}.tmp`);
+    writeFileSync(tmp, plan.next, { encoding: 'utf-8', flag: 'wx' });
+    invariant(lock.held(), 'TELOS.md lock was lost before the id or link write could replace the file');
+    renameSync(tmp, file);
+    return { written: true, errors: [], detail: plan.detail, backup };
+  }, opts.lock);
+  if (!result.written) return result;
+  const line = `\n- ${getLocalDateForLog(now)} · TELOS.md ${opts.description.replace(/\s+/g, ' ').trim()} (${result.detail}); backup \`Backups/${result.backup}\`\n`;
+  return { ...result, changelog: logLandedWrite(opts.telosDir, line, opts.lock) };
+}
+
+/**
+ * `update-telos TELOS.md --freeze-ids ["<description>"]`            write an id under every item that has none
+ * `update-telos TELOS.md --links <ID> "<link text>" ["<description>"]`  set one item's links ("solves: P7; helps: M0", "none", "" clears)
+ * `update-telos TELOS.md --links-file <json> ["<description>"]`      set many at once from {"G0": "solves: P7", …}
+ * Exit 0 written or unchanged, 1 refused (the errors say why), 2 landed but the changelog line did not.
+ */
+export function linksCli(argv: string[], env: { telosDir?: string; lock?: TelosLockOptions; channel?: string } = {}): number {
+  const args = [...argv];
+  const flag = (f: string, n: number): string[] | undefined => {
+    const i = args.indexOf(f);
+    if (i === -1) return undefined;
+    return args.splice(i, n + 1).slice(1);
+  };
+  const modes = LINK_FLAGS.filter((f) => args.includes(f));
+  if (modes.length !== 1 || args.filter((a) => a === modes[0]).length !== 1) { console.error(`❌ give exactly one of ${LINK_FLAGS.join(', ')}, once`); return 1; }
+  const freeze = flag('--freeze-ids', 0);
+  const one = flag('--links', 2);
+  const many = flag('--links-file', 1);
+  const [filename, description] = args;
+  if (filename !== 'TELOS.md') { console.error('❌ ids and links live in TELOS.md'); return 1; }
+  let transform: (raw: string) => { next: string; errors: string[]; detail: string };
+  let what: string;
+  if (freeze) {
+    what = 'item ids written';
+    transform = (raw) => {
+      const f = freezeText(raw);
+      const skipped = f.skipped.length ? `; left alone, fix by hand: ${f.skipped.join(' ')}` : '';
+      return { next: f.next, errors: [], detail: (f.written.length ? f.written.join(' ') : 'every item already had one') + skipped };
+    };
+  } else {
+    let byId: Record<string, string>;
+    if (one) {
+      if (one.length < 2 || one[1] === undefined) { console.error('❌ --links needs an id and the link text'); return 1; }
+      byId = { [one[0]]: one[1] };
+    } else {
+      if (!many?.[0] || !existsSync(many[0])) { console.error('❌ --links-file needs an existing JSON file'); return 1; }
+      try { byId = JSON.parse(readFileSync(many[0], 'utf-8')); } catch (e) { console.error(`❌ cannot read ${many[0]}: ${(e as Error).message}`); return 1; }
+      if (!byId || typeof byId !== 'object' || Array.isArray(byId) || Object.values(byId).some((v) => typeof v !== 'string')) {
+        console.error('❌ --links-file must hold one object of id to link text, like {"G0": "solves: P7"}'); return 1;
+      }
+    }
+    what = 'links set';
+    transform = (raw) => { const r = applyLinks(raw, byId); return { ...r, detail: Object.keys(byId).join(' ') }; };
+  }
+  try {
+    const r = writeLinks({ telosDir: env.telosDir ?? TELOS_DIR, description: description ?? what, transform, lock: env.lock, channel: env.channel });
+    if (r.errors.length) { for (const e of r.errors) console.error(`❌ ${e}`); console.error('   Nothing written.'); return 1; }
+    console.log(r.written ? `✅ TELOS.md ${what}: ${r.detail} (backup Backups/${r.backup})` : `✅ TELOS.md unchanged: ${r.detail || 'nothing to write'}`);
+    if (r.changelog && !r.changelog.logged) {
+      console.error(`❌ The write above landed, but its updates.md line was NOT written: ${r.changelog.error}`);
+      return EXIT_CHANGELOG_NOT_LOGGED;
+    }
+    return 0;
+  } catch (error) {
+    if (!(error instanceof TelosLockTimeout)) throw error;
+    console.error(`❌ ${error.message}`);
+    return 1;
+  }
+}
+
 /** Exit code when the region write landed but its updates.md line did not. */
 export const EXIT_CHANGELOG_NOT_LOGGED = 2;
 
@@ -503,6 +611,9 @@ async function main() {
 
   if (args.includes('--region')) {
     process.exit(regionCli(args));
+  }
+  if (LINK_FLAGS.some((f) => args.includes(f))) {
+    process.exit(linksCli(args));
   }
 
   const sectionFlag = args.indexOf('--section');
@@ -571,6 +682,7 @@ async function main() {
     const scope = section ? `section "${section}" of ${filename}` : filename;
     if (kind === 'target-missing') { console.error(`❌ ${filename} does not exist. Nothing written.`); process.exit(1); }
     if (kind === 'section-missing') { console.error(`❌ Section not found in ${filename}: "${section}". Nothing written.`); process.exit(1); }
+    if (kind === 'refused') { console.error('❌ A scheduled job may not rewrite an id or link line. Nothing written.'); process.exit(1); }
     if (kind === 'not-found') { console.error(`❌ The text to replace was not found in ${scope} (outside AUTOMATED regions). Nothing written.`); process.exit(1); }
     if (kind === 'ambiguous') { console.error(`❌ The text to replace matches more than once in ${scope}; give a longer, unique passage or --section. Nothing written.`); process.exit(1); }
     console.log(`✅ Backup created: ${backupFilename}`);
@@ -659,7 +771,14 @@ export function addEntry(opts: EntryAddOptions): EntryAddResult {
       let sectioned = insertIntoSection(currentContent, opts.section, opts.content);
       if (sectioned === null && opts.createSection) sectioned = appendSection(currentContent, opts.createSection, opts.content);
       if (sectioned === null) return { kind: 'section-missing', created };
-      updatedContent = sectioned;
+      // A section whose items carry written ids gives the new item the next one (TelosLinks.md § Permanent ids). Only that
+      // section is touched, a file with no written ids there is left exactly as the entry was passed, and a scheduled job
+      // never writes an id.
+      const kind = opts.filename === 'TELOS.md' ? kindOfSection(opts.section) : null;
+      const g = kind ? parseTelos(sectioned) : null;
+      updatedContent = kind && g && process.env.LIFEOS_NOTIFICATION_CHANNEL !== 'headless' && g.items.some((it) => it.kind === kind && it.explicit)
+        ? freezeText(sectioned, { kinds: [kind] }).next
+        : sectioned;
     } else {
       const footerIdx = currentContent.lastIndexOf('\n---\n');
       const footer = footerIdx === -1 ? '' : currentContent.slice(footerIdx);
@@ -670,7 +789,7 @@ export function addEntry(opts: EntryAddOptions): EntryAddResult {
         updatedContent = currentContent.trimEnd() + '\n' + opts.content + '\n';
       }
     }
-    invariant(updatedContent.includes(opts.content), `entry add to ${opts.filename} carries the new entry`);
+    invariant(stripAnnotations(updatedContent).includes(stripAnnotations(opts.content)), `entry add to ${opts.filename} carries the new entry`);
     invariant(lock.held(), `${opts.filename} lock was lost before the entry write`);
     writeFileSync(targetFile, updatedContent, 'utf-8');
     return { kind: 'written', created };
@@ -696,8 +815,11 @@ export interface EntryReplaceOptions {
  * is written and no backup is taken unless exactly one match is found.
  * public issue #2855, @Patrickraveaux
  */
-export function replaceEntry(opts: EntryReplaceOptions): ReplaceResult['kind'] | 'target-missing' {
+export function replaceEntry(opts: EntryReplaceOptions): ReplaceResult['kind'] | 'target-missing' | 'refused' {
   const targetFile = join(opts.telosDir, opts.filename);
+  // Ids and links are the principal's statement; a scheduled job may not rewrite an annotation line through --replace.
+  const touchesAnnotation = (s: string) => s.split('\n').some(isAnnotationLine);
+  if (process.env.LIFEOS_NOTIFICATION_CHANNEL === 'headless' && (touchesAnnotation(opts.oldText) || touchesAnnotation(opts.newText))) return 'refused';
   if (!existsSync(targetFile)) return 'target-missing';
   return withTelosLock(targetFile, (lock) => {
     const currentContent = readFileSync(targetFile, 'utf-8');

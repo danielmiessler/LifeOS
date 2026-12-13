@@ -32,10 +32,11 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { InvariantViolation, invariant } from "../TOOLS/Invariant.ts";
+import { LOCAL_LEASE_ENV, startLocalLeaseHeartbeat } from "../FLEET/lib/leases.ts";
 import { contractReport } from "./cloud/contract-report.ts";
 import { dropCloudEnv, loadCloudEnvFile } from "./cloud/credentials.ts";
 import { addAfterLink, addStep, changeSchedule, checkStepPatch, connectSteps, disconnectSteps, linkSchemas, parseMinutes, removeStep, setEnabled, setRunsOn, setStepFields, type ScheduleChange, type StepFieldPatch } from "./engine/definition-edits.ts";
-import { createDefinition, editDefinition, launchdChanged, readDefinitionText, realHome, removeWorkflow, Refusal, renameDefinition, replaceDefinition, type EditDone, type EditRefused, type Mutator } from "./engine/definitions.ts";
+import { createDefinition, editDefinition, launchdChanged, readDefinitionText, realHome, removeWorkflow, Refusal, renameDefinition, replaceDefinition, timeTriggerInput, type EditDone, type EditRefused, type Mutator } from "./engine/definitions.ts";
 import {
   analyzeDefinition,
   describeDefinition,
@@ -341,8 +342,13 @@ async function analyzeLoaded(loaded: LoadedDefinition): Promise<Analysis> {
       analysis.errors.push(text);
       analysis.issues.push({ path: "steps", code: "action-unavailable", message: text });
     }
-    analysis.valid = analysis.errors.length === 0;
   }
+  // The same time-trigger input check `schedule` and every edit run through checkText.
+  for (const issue of timeTriggerInput(loaded.def)) {
+    analysis.errors.push(issue.message);
+    analysis.issues.push(issue);
+  }
+  analysis.valid = analysis.errors.length === 0;
   return analysis;
 }
 
@@ -925,7 +931,7 @@ function runsCommand(name: string | undefined, flags: Map<string, string | true>
   const limitText = flagText(flags, "--limit");
   if (limitText !== undefined && !/^[1-9]\d{0,5}$/.test(limitText)) throw new UsageError("--limit must be a positive number.");
   const runs = listRuns(ledger, { workflow: name, status, since, limit: limitText ? Number(limitText) : undefined });
-  emit(json, { ok: true, runs }, runs.length ? runs.map(r => `${r.finished_at}  ${r.status.padEnd(9)}  ${r.workflow}  ${r.run_id}`) : ["No runs match."]);
+  emit(json, { ok: true, runs }, runs.length ? runs.map(r => `${r.finished_at}  ${r.status.padEnd(9)}  ${r.workflow}  ${r.run_id}${r.reason ? `  ${r.reason}` : ""}`) : ["No runs match."]);
   return EXIT.ok;
 }
 
@@ -1071,5 +1077,9 @@ if (import.meta.main) {
   // (a launching shell, bun's .env auto-load), so no step child or agent session can inherit them.
   if (!commandLoadsCloudEnv(process.argv[2])) dropCloudEnv();
   else if (!process.env.LIFEOS_WORKFLOWS_DIR) loadCloudEnvFile();
-  process.exitCode = await main(process.argv.slice(2));
+  const leaseId = process.env[LOCAL_LEASE_ENV];
+  delete process.env[LOCAL_LEASE_ENV];
+  const stopHeartbeat = leaseId && process.argv[2] === "run" ? startLocalLeaseHeartbeat(leaseId) : undefined;
+  try { process.exitCode = await main(process.argv.slice(2)); }
+  finally { stopHeartbeat?.(); }
 }

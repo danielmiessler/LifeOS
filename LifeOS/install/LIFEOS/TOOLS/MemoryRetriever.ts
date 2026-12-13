@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.5.7
+ * @version 1.0.5.8
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -1602,6 +1602,15 @@ function resolveIndex(indexPath: string, allowStale: boolean): IndexMeta {
  */
 export function refreshIndex(opts: { indexPath?: string } = {}): { rebuilt: boolean; generation: string; reason: string; error?: string } {
   const indexPath = opts.indexPath ?? RETRIEVER_INDEX_PATH;
+  // Single-flight walk (Vigil ISC-1446): every session's turn end runs this, and 31 walks at once
+  // saturated the Mac (2026-12-12 22:02Z). While one walks, the rest skip; the next turn end catches
+  // any write the running walk missed.
+  const walk = acquireRebuildLock(`${indexPath}.walk.lock`);
+  if (!walk) return { rebuilt: false, generation: readGeneration(), reason: "walking" };
+  try { return refreshUnderWalk(indexPath); } finally { releaseRebuildLock(walk); }
+}
+
+function refreshUnderWalk(indexPath: string): { rebuilt: boolean; generation: string; reason: string; error?: string } {
   const fingerprint = freshFingerprint();
   const generation = readGeneration();
   const meta = loadIndexMeta(indexPath);

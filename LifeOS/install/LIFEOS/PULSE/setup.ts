@@ -19,7 +19,7 @@ import { copyFileSync, existsSync, mkdirSync } from "fs"
 import { PULSE_BASE } from "./endpoint"
 import { homedir } from "node:os";
 import { writeAgent } from "../TOOLS/lib/LaunchAgent"
-import { getClaudeDir, getLifeosDir } from "../TOOLS/Paths"
+import { defaultClaudeDir, getClaudeDir, getLifeosDir } from "../TOOLS/Paths"
 import { invariant } from "../TOOLS/Invariant"
 
 const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
@@ -361,7 +361,7 @@ async function installService(force = false): Promise<void> {
   // file is deny-list clean; the installed copy is per-user materialized.
   const template = await Bun.file(plistSrc).text()
   // `__HOME__/.claude` is the config root (#2492): another root also gets CLAUDE_CONFIG_DIR in the job's environment.
-  const relocated = resolve(CLAUDE_DIR) !== resolve(join(HOME, ".claude"))
+  const relocated = resolve(CLAUDE_DIR) !== resolve(defaultClaudeDir(HOME))
   const materialized = pulsePlistFor(template, HOME, CLAUDE_DIR, relocated, resolveBunPath(HOME))
   let outcome: ConfigWriteOutcome
   let backupPath: string | undefined

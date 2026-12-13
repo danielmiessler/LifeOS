@@ -2,7 +2,7 @@
 name: Prioritize
 metadata:
   short-description: "Ranks what to work on next from the work queue, graded bookmarks and stories, new notes, and TELOS goals, shown on Pulse."
-version: 1.0.1.11
+version: 1.0.1.12
 evals:
   manual:
     reason: "whether a recommendation is actually worth doing needs the principal's judgment"

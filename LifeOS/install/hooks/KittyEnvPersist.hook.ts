@@ -1,12 +1,13 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.4.18
+ * @version 1.0.4.19
  * KittyEnvPersist.hook.ts - Kitty terminal env persistence + tab reset (SessionStart)
  *
  * PURPOSE:
  * Persists Kitty terminal environment variables (KITTY_LISTEN_ON, KITTY_WINDOW_ID)
  * to disk so hooks running later (without terminal context) can control tabs.
- * Also resets tab title to clean state at session start.
+ * Also resets tab title to clean state at session start, and remembers the session's
+ * model for Replay turn rows, since UserPromptSubmit input carries none (public discussion #3108).
  *
  * TRIGGER: SessionStart
  */
@@ -74,6 +75,14 @@ if (sessionId && source !== 'compact') {
       rex: rexBlockId(),
     });
   } catch (err) { console.error(`⚠️ live-sessions register failed: ${err}`); }
+}
+
+// Replay turn rows: only SessionStart input carries the model, so a session's first prompt takes it from here (#3108).
+if (sessionId) {
+  try {
+    const { rememberTurnConditions } = await import('../LIFEOS/REPLAY/lib/turn');
+    rememberTurnConditions(sessionId, { model: (parsed as { model?: unknown } | null)?.model });
+  } catch (err) { console.error(`⚠️ turn model not remembered: ${err}`); }
 }
 
 // Reset tab title to clean state — prevents stale titles bleeding through when a

@@ -1,11 +1,12 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Sprout, GitCommitHorizontal, GitPullRequest, Bot, type LucideIcon } from "lucide-react";
 import { VIEW_ACCENT, tint } from "./velocityMarks";
 import SampleStrip from "@/components/SampleStrip";
-import type { SampleTag } from "@/lib/samples";
+import { sampleOf, type SampleTag } from "@/lib/samples";
 
 /**
  * Pieces every Velocity view shares: the range list, the month-day formatters, the range kept in
@@ -96,13 +97,30 @@ const SAMPLE_NOTE: Record<string, string> = {
  * reader sees at once that none of it is theirs and has the one action that makes it theirs, on its own strip rather than
  * lost beside the header's figures. Nothing with their own data.
  */
-export function SampleRow({ sample }: { sample: SampleTag | null }) {
+export function SampleRow({ sample, commitsHref }: { sample: SampleTag | null; commitsHref?: string }) {
   if (!sample) return null;
   return (
     <div className="mt-4 min-w-0" data-velocity-sample={sample.source}>
       <SampleStrip sample={sample} note={SAMPLE_NOTE[sample.source] ?? "Invented sample figures, to show what this view will hold. None of it is yours."} />
+      {/* Deeds is the default view even before it is set up; when the reader's own commits are already counted, the
+          setup note sends them to the view that has their data (public issue #3306). */}
+      {commitsHref && sample.source === "velocity-deeds" && (
+        <p data-velocity-commits-ready="" className="mt-2 text-[13.5px] leading-snug text-ash">
+          Your own commits are already counted: <Link href={commitsHref} className="font-semibold text-halo underline underline-offset-4">the Commits tab</Link> shows them now.
+        </p>
+      )}
     </div>
   );
+}
+
+/** True when the Commits view's answer is the reader's own counted commits, not a shipped sample or a not-yet-counted state. */
+export function commitsCounted(meta: { available?: boolean } | null | undefined): boolean {
+  return meta?.available === true && !sampleOf(meta);
+}
+
+/** The Commits view's address, carrying the chosen range as the view switch does. */
+export function commitsHref(range: string): string {
+  return range === DEFAULT_RANGE ? "/velocity/commits" : `/velocity/commits?range=${encodeURIComponent(range)}`;
 }
 
 /** The one range bar the Deeds and PRs views share; Commits keeps its own filter bar and uses the same RANGES. */

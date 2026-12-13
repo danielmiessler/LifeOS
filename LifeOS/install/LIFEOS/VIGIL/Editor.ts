@@ -15,6 +15,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { invariant } from "../TOOLS/Invariant";
+import { uniKey } from "../TOOLS/lib/UnicodeKey"; // public discussion #3107
 import { lifeosPath } from "../TOOLS/Paths";
 import { ASSISTANT_DIRECTIVE } from "../TOOLS/AssistantDirective";
 import { principalTimezone } from "../TOOLS/lib/Timezone";
@@ -52,7 +53,7 @@ export function candidates(decisions: Decision[], policy: VigilPolicy, now: Date
 }
 
 /** A story key compares equal across outlets and rewrites of the same headline. */
-export const storyKey = (text: string): string => text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, STORY_MAX);
+export const storyKey = (text: string): string => uniKey(text, { max: STORY_MAX, fallback: "" });
 
 /** The reason line is model output built from untrusted article text: no links, no control characters, bounded. */
 export const cleanWhy = (text: unknown): string => String(text ?? "").replace(/https?:\/\/\S+|www\.\S+/gi, "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, WHY_MAX);

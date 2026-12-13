@@ -32,7 +32,6 @@ export const CORRECTION_PHRASES = [
   "didn't work",
   "not what i asked",
   "stop doing",
-  "again?",
   "i already told you",
   "what the fuck is wrong",
   "what is wrong with you",
@@ -85,6 +84,9 @@ export function detectExplicitCorrection(prompt: string): string | null {
   if (trimmed.startsWith('/')) return null;
   const norm = normalize(ownWords(trimmed)); // public PR #2374, @0ut5ider: quoted and code text is not the principal's complaint
   for (const phrase of CORRECTION_PHRASES) if (norm.includes(phrase)) return trimmed;
+  // "again?" counts only beside a complaint word: "that is wrong again?" is a correction, "could you explain that
+  // again?" is a neutral request (public issue #3170). Repetition alone stays an intensity modifier (REPEAT_MARKERS).
+  if (norm.includes("again?") && NEGATIVE_SIGNAL.test(norm)) return trimmed;
   if (POSITIVE_CONTEXT.test(norm) && !NEGATIVE_SIGNAL.test(norm)) return null;
   // A polite decline ("no, thanks, nothing for now") answers an offer; it complains about no work, so it needs a work
   // reference to count (public issue #2433, @IvanLeontev-stack). Explicit correction phrases above still win.

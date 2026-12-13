@@ -1,6 +1,6 @@
 ---
 name: StoryFilm
-version: 1.0.1.19
+version: 1.0.1.20
 metadata:
   short-description: "Turns a story markdown file into a narrated animated film with one painting per beat, ElevenLabs narration, and a verified HyperFrames render."
 evals:

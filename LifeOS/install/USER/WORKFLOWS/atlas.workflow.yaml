@@ -1,0 +1,57 @@
+# atlas: the com.lifeos.atlas launchd job as a workflow, same command and cadence (public discussion #3116, @glitchking1337:
+# a stock install could not clear "runs outside Workflows" for the shipped scheduled jobs).
+# Ships paused, so nothing you have not chosen runs, and an install that still has the launchd job never runs the work twice.
+# Switch it on: bun LIFEOS/TOOLS/Services.ts install --only atlas --yes (resumes this workflow, registers it with the
+# dispatcher and retires the com.lifeos.atlas launchd job). Validate: bun LIFEOS/WORKFLOWS/workflow.ts validate atlas
+version: 2
+name: atlas
+description: "Every 15 minutes, reconcile the Atlas asset graph, then refresh the Atlas Insights the Pulse /atlas tab reads. Moved from the com.lifeos.atlas launchd job."
+runs_on: local
+resource: heavy
+enabled: false
+paused:
+  since: "2026-12-12T00:00:00Z"
+  until: "by design: shipped off; Services.ts install --only atlas --yes switches it on and retires the launchd job"
+# The Pulse /atlas Regenerate button runs this with {"force":true}, which asks for a new narrative even when the metrics held (#3310).
+input:
+  type: object
+  properties:
+    force: { type: boolean }
+triggers:
+  - type: manual
+  - type: interval
+    minutes: 15
+    missed_run: skip
+steps:
+  run:
+    kind: command
+    description: "bun LIFEOS/CENSUS/estate/Estate.ts tick, headless; the step reports {ok}."
+    side_effects: [ read, write ]
+    timeout_ms: 3600000
+    env: [ VIGIL_STATE_DIR, LIFEOS_DIR, CLAUDE_CONFIG_DIR ]
+    # System directories come first so a binary planted in a user-writable bin directory cannot shadow a system tool (as in derivedsync).
+    argv: [ sh, -c, 'export LIFEOS_NOTIFICATION_CHANNEL=headless PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; root="${LIFEOS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS}"; cd "$root/.." && { bun "$root/CENSUS/estate/Estate.ts" tick; } 1>&2 && echo ''{"ok":true}''' ]
+    output: { type: object, required: [ ok ], properties: { ok: { type: boolean } } }
+  # Public issue #3310: the graph sync alone never writes MEMORY/STATE/atlas-insights.json, so the Insights tab read
+  # available:false. This step rewrites the metrics every run and asks the model for a new narrative only when the
+  # metrics hash moved (or on force); viewing the page never calls a model (Pulse ISA ISC-56).
+  insights:
+    kind: command
+    description: "bun LIFEOS/CENSUS/estate/Estate.ts insights --refresh: the Atlas metrics and, when they changed, a new narrative."
+    needs: [ run ]
+    with: { input: { $ref: input } }
+    side_effects: [ read, write ]
+    timeout_ms: 300000
+    env: [ VIGIL_STATE_DIR, LIFEOS_DIR, CLAUDE_CONFIG_DIR ]
+    argv: [ sh, -c, 'export LIFEOS_NOTIFICATION_CHANNEL=headless PATH="/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.bun/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; root="${LIFEOS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/LIFEOS}"; cd "$root/.." && exec bun "$root/CENSUS/estate/Estate.ts" insights --refresh' ]
+    output:
+      type: object
+      required: [ ok, metrics_hash, regenerated, current ]
+      properties:
+        ok: { type: boolean }
+        metrics_hash: { type: string }
+        regenerated: { type: boolean }
+        current: { type: boolean }
+        error: { type: string }
+concurrency: 1
+result: { $ref: steps.insights.output }

@@ -26,7 +26,6 @@ Move every model LifeOS uses to its vendor's latest same-class release, across e
 ```bash
 bun ~/.claude/LIFEOS/TOOLS/ModelSync.ts --sync                       # Anthropic: bump CURRENT from the public models page
 bun ~/.claude/LIFEOS/TOOLS/UpdateModels.ts --cross-vendor --sync     # OpenAI, Google, xAI: live roster, same-class bump after a live probe
-bun ~/.claude/LIFEOS/WORKFLOWS/workflow.ts run model-freshness       # the weekly whole-lineup report: roster findings plus a researched verdict for every 🔎 lane
 bun ~/.claude/LIFEOS/TOOLS/UpdateModels.ts --check                   # consumer drift gate (0 clean, 1 drift, 2 the rg scan itself failed)
 bun ~/.claude/LIFEOS/ROUTER/Router.ts models --files                 # the list + where each model is used
 ```
@@ -34,7 +33,7 @@ bun ~/.claude/LIFEOS/ROUTER/Router.ts models --files                 # the list 
 - **A generation behind (`⏫`).** The roster check compares versions inside one family, so a vendor that renames its line (Gemini 3.8 Flash to the Gemini 4 names) would leave the old pin reading current. It also compares generations under the vendor's name and prints such a lane as `⏫`, every day, until it moves. Which new model replaces it is a family change, so it is a proposal, never an automatic write.
 - **Researched vendors.** Lanes the cross-vendor probe prints as `🔎` (ElevenLabs, Perplexity, Replicate slugs, a music-generation vendor) have no model-listing API to compare against. Find their current lineup from the vendor's own docs or changelog (`Skill("Research")` quick depth, or WebFetch of the vendor's models page), and live-probe a candidate with our key before writing it.
 - **Same class moves, cross class asks:** the rule is `SKILL.md` § Sources & Tools, "Model moves"; it applies to the researched vendors too, after their live probe.
-- **Codex lanes.** `sol`, `astra`, `codexResearcher` and `codexResearcherFast` run through `codex exec` on the ChatGPT account, which refuses some API-listed ids. `UpdateModels.ts --cross-vendor --sync` (and so the daily `ModelSync.ts --daily`) writes a same-class bump on these lanes only after the API probe AND a `codex exec --model <id>` probe both pass (`CODEX_LANES`, `probeCodex`); a missing or logged-out codex holds the lane and reports it as a finding.
+- **Codex lanes.** `astra`, `codexResearcher`, `codexResearcherFast` and `pentest` run through `codex exec` on the ChatGPT account, which refuses some API-listed ids. The bench-only lanes `sol`, `luna` and `terra` are skipped by the sync before any probe (`BENCH_ONLY_LANES`, Router ISA R520): nothing routes to them, so their pins move only by hand. `UpdateModels.ts --cross-vendor --sync` (and so the daily `ModelSync.ts --daily`) writes a same-class bump on these lanes only after the API probe AND a `codex exec --model <id>` probe both pass (`CODEX_LANES`, `probeCodex`); a missing or logged-out codex holds the lane and reports it as a finding.
 - **No price, no move.** A same-class bump on a model family `vendor-pricing.json` already prices is written only with its price row, read from that vendor's public page (OpenAI's Standard table); an unpriced candidate is held and reported. The daily run then commits the registry, runs the tests naming the moved ids and queues any new Gauntlet release lane (Model Estate ISA F6). A manual bump here follows the same rule: add the price row in the same change.
 
 ### Drift found by --check
@@ -43,4 +42,4 @@ The fix per the Anti-criteria: add or reuse a lane in `models.ts`, import it (`i
 
 ## Output format
 
-Lead with what moved (`lane: old → new`, probe result), then open decisions (cross-class candidates, probe failures, missing lanes), then the `Router.ts models` summary line as proof every vendor was checked. The daily job (`com.lifeos.modelsync`, `ModelSync.ts --daily`) runs the deterministic half every day; the weekly `model-freshness` workflow (Mondays) researches the `🔎` vendors on their own pages and writes one report, `LIFEOS/MEMORY/WORK/model-freshness/<day>.md`, with a Vigil line; this intent acts on that report: the live probes, the moves and the decisions.
+Lead with what moved (`lane: old → new`, probe result), then open decisions (cross-class candidates, probe failures, missing lanes), then the `Router.ts models` summary line as proof every vendor was checked. The daily job (`com.lifeos.modelsync`, `ModelSync.ts --daily`) runs the deterministic half every day; this intent acts on that report: the live probes, the moves and the decisions.

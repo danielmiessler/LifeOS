@@ -1,6 +1,6 @@
 ---
 convention: lifeos-freshness-v1
-version: 2.0.3.22
+version: 2.0.3.23
 status: named-and-documented
 ---
 
@@ -44,7 +44,7 @@ Hook Events trigger domain-specific captures:
     ↓
 Knowledge capture (inline):
     ├── Algorithm LEARN phase → KNOWLEDGE/ (writes People/Companies/Ideas/Research with schema)
-    └── Algorithm LEARN phase → WISDOM/FRAMES/ (Level-3 wisdom updates)
+    └── (WISDOM/FRAMES/ is written only when a hypothesis is graduated: Pulse hypotheses module `graduateToFrame`, via the Review queue's autonomous source)
     ↓
 Harvesting (periodic):
     ├── SessionHarvester → LEARNING/ (extracts corrections, errors, insights)
@@ -98,7 +98,7 @@ how it learns and how its health is watched.
 | Part | Where |
 |---|---|
 | Store | The People store, one record per person, and the contact list `USER/CONTACTS.md` for the principal's own words |
-| Learning | The reviewer's `contacts` proposals: when the principal says who someone is to them, it proposes one contact-list line, `**Full Name** [who they are] - address`, that the next People merge lands on the record. Proposals wait for the principal's yes, like every other kind. Profiles from the mail record are refreshed daily by the `people-profiles` workflow. |
+| Learning | The reviewer's `contacts` proposals: when the principal says who someone is to them, it proposes one contact-list line, `**Full Name** [who they are] - address`, that the next People merge lands on the record. Proposals wait for the principal's yes, like every other kind. |
 | Loading | When a prompt names someone, `MemoryTurnStart` adds their card in a `<lifeos-people>` block, from a small name index so a prompt naming no one costs nothing. The card carries his words or the dated profile, the facts of contact, each memory-file entry that names the person, and their `KNOWLEDGE/People` note, and for a person with a dossier (People ISA F13, built from the whole text history and kept current by nightly upkeep, F14) the dossier's Brief under the card. |
 | Health | `MemoryHealthCheck.ts` reports `people-map`, and warns `people-map-empty` or `people-map-gap` when the map is empty, lacks two-way counts, or misses one of the 25 most-exchanged people. |
 | Ledger | A profile refresh writes a `people/profiles` event (audit-only, never folded) to the Cortex ledger before it changes the store, and snapshots the store first, newest seven kept under `CONTACTS/backups/`. |
@@ -114,6 +114,7 @@ Memory about ongoing work and commitments is keyed by matter. A matter such as a
 | Loading | `LoadMemory` adds the roster, one line per open matter and at most 15 lines and 1,200 characters, to a terminal session's memory load as `<lifeos-matters>`. The roster file (`MEMORY/STATE/matters/active.md`) is a view the writer rebuilds. |
 | Safety | Matter fields are data. Text that reads as an instruction is refused when written, withheld when the roster is rendered, and withheld again by the loader; angle brackets never reach the block. |
 | Updater | Mail and calendar events reach it only from the principal or someone the principal has written to. |
+| Not the to-do list | A request to be reminded or to put something on his to-do list is a follow-up workflow (Workflows skill, Reminder intent), which Pulse Today's To do list reads; never a matter. A matter tracks a thing in progress with stages. (2026-12-11: a to-do written as a matter never reached his list.) |
 | Not built yet | Full cards when a prompt touches a matter; the roster in text sessions; the TELOS Current State region and Loop deadlines (life-matters ISA F3 to F5). |
 
 ### Thirty-second story
@@ -204,7 +205,7 @@ Four properties are load-bearing. **The model never authors a date** — a model
 An entry is the reviewer's guess, made in one session, about what future sessions will need. Nothing used to check whether that guess was right, so a wrong entry stayed trusted for good. Two pieces close that gap, following Anthropic's "The components of agent memory" (2026-11-06), which measured this kind of offline correction pass fixing wrong notes.
 
 - **Provenance.** Every `memory/set` row the reviewer writes from a harness transcript or thread log now carries the source session (`session_id`, the transcript's id, or `thread-<name>` for a principal thread log) and the reviewer `run_id`. Idea and knowledge items the reviewer files get `source_session` too. `CortexLedger.ts provenance` maps each entry to the session that first admitted it. Entries admitted before 2026-11-06 have no session.
-- **The check.** `bun LIFEOS/TOOLS/MemoryVerify.ts run [--limit N]` takes a few entries per run, never-checked first and then the oldest verdict, and skips an unchanged entry whose verdict is under 30 days old (a failed check is retried after 3 days). Its evidence is the principal's own turns from the source session's transcript; when there is no traceable session, it uses Memento recall, preferring the principal's words from the recalled sessions over episode bullets. One Assay choice question under caller `cortex-memory-verify` (shadow mode) returns `supported`, `contradicted`, `outdated` or `no-evidence`, and empty evidence is `no-evidence` with no judge call. Each checked entry gets one row in `OBSERVABILITY/memory-verify.jsonl`, each verdict goes to `STATE/memory-verify.json`, and each run writes one Replay event. A contradicted or outdated verdict adds a recommendation (the entry, the source quote, a proposed rewrite, and `unconfirmed` when it was judged from recall) to `STATE/memory-verify-recommendations.jsonl`. **It never edits memory**: a change lands through the reviewer or the principal's yes. The `memory-verify` workflow runs it nightly at 02:54. `MemoryVerify.ts status` summarizes.
+- **The check.** `bun LIFEOS/TOOLS/MemoryVerify.ts run [--limit N]` takes a few entries per run, never-checked first and then the oldest verdict, and skips an unchanged entry whose verdict is under 30 days old (a failed check is retried after 3 days). Its evidence is the principal's own turns from the source session's transcript; when there is no traceable session, it uses Memento recall, preferring the principal's words from the recalled sessions over episode bullets. One Assay choice question under caller `cortex-memory-verify` (shadow mode) returns `supported`, `contradicted`, `outdated` or `no-evidence`, and empty evidence is `no-evidence` with no judge call. Each checked entry gets one row in `OBSERVABILITY/memory-verify.jsonl`, each verdict goes to `STATE/memory-verify.json`, and each run writes one Replay event. A contradicted or outdated verdict adds a recommendation (the entry, the source quote, a proposed rewrite, and `unconfirmed` when it was judged from recall) to `STATE/memory-verify-recommendations.jsonl`. **It never edits memory**: a change lands through the reviewer or the principal's yes. `MemoryVerify.ts status` summarizes.
 
 ### Per-turn retrieval
 
@@ -352,14 +353,14 @@ This is the canonical list of every directory under `~/.claude/LIFEOS/MEMORY/`. 
 | `KNOWLEDGE/` | core | active | Curated knowledge archive (People / Companies / Ideas / Blogs / Research / Books) | Algorithm LEARN, KnowledgeHarvester, manual `/knowledge add` (routes via the Cortex skill) |
 | `WORK/` | core | active | Per-session work directories with ISA.md as source of truth | Algorithm execution, ISASync, SessionCleanup |
 | `LEARNING/` | core | active | Categorized learnings (SYSTEM/ALGORITHM/FAILURES/SYNTHESIS/REFLECTIONS; SIGNALS is retired) | WorkCompletionLearning, SessionHarvester, FailureCapture, LearningPatternSynthesis |
-| `WISDOM/` | core | active | Level-3 compounding wisdom — FRAMES/, PRINCIPLES/, META/ | Algorithm LEARN; hand-curated |
+| `WISDOM/` | core | active | Level-3 compounding wisdom — FRAMES/, PRINCIPLES/, META/ | Hypothesis graduation (`graduateToFrame`); hand-curated |
 | `RESEARCH/` | core | active | Agent research outputs and OSINT dossiers | Agent task completions, OSINT intents |
 | `SECURITY/` | core | active | Stop-failure records, plus a frozen archive of the retired security-event pipeline's blocks/confirms/alerts. **Guard blocks do NOT land here** — the retired SystemFileGuard and BashSystemWriteGuard wrote `OBSERVABILITY/system-file-guard.jsonl`, now a frozen log | `EventLogger.hook.ts` (StopFailure path only) |
 | `STATE/` | core | active | Ephemeral runtime state (algorithms, sessions, kitty, tab-titles, events.jsonl) | Many hooks; see STATE/ section |
 | `STATVS/` | core | active | The Replay record's on-disk directory, which kept its pre-rename name (the system is Replay since 2026-11-02). The one record of state: append-only, hash-chained JSONL segments per privacy class, day and writer, plus `objects/`; every STATE file is meant to become a view rebuilt from it (`LIFEOS/DOCUMENTATION/Replay/ReplaySystem.md`). This machine's spool to the cloud record, which is the authority; not in git, backed up as age ciphertext (ReplaySystem § Backup) | `LIFEOS/REPLAY/lib/record.ts` (the only writer); `hooks/lib/work-events.ts` dual-write, `Replay.ts` seal and drill |
 | `OBSERVABILITY/` | core | active | Structured event/metric JSONL feeds for the Observability pipeline (a nightly `observability-prune` workflow archives rows older than 30 days, 7 for `bunker-runs`, into `OBSERVABILITY/ARCHIVE/`) | EventLogger (tool-activity/tool-failures/config-changes), the frozen `system-file-guard.jsonl` (written by the retired SystemFileGuard and BashSystemWriteGuard), CostTracker, syslog (Pulse), camera-detector event feeds, Speedtest |
 | `VOICE/` | core | active | Voice notification audit log (voice events) | `hooks/handlers/VoiceNotification.ts`, `hooks/lib/notification-channel.ts` |
-| `MEMENTO/` | core | active | The DA's memory of every conversation with the principal (`LIFEOS/DOCUMENTATION/Memento/MementoSystem.md`): `episodes/YYYY/MM/` one short memory per call, text day, terminal session and pre-Memento note, each pointing to its full record; `recent.md` the capped list loaded each session; `months/` roll-ups; `raw/relationship/` daily notes imported from the retired RELATIONSHIP store, if present. Episodes, `recent.md` and `months/` are a view Replay rebuilds. | `LIFEOS/MEMENTO/Memento.ts sync` (hourly `memento-sync` workflow) |
+| `MEMENTO/` | core | active | The DA's memory of every conversation with the principal (`LIFEOS/DOCUMENTATION/Memento/MementoSystem.md`): `episodes/YYYY/MM/` one short memory per call, text day, terminal session and pre-Memento note, each pointing to its full record; `recent.md` the capped list loaded each session; `months/` roll-ups; `raw/relationship/` daily notes imported from the retired RELATIONSHIP store, if present. Episodes, `recent.md` and `months/` are a view Replay rebuilds. | `LIFEOS/MEMENTO/Memento.ts sync` |
 | `VERIFICATION/` | core | on-demand | Cross-vendor audit findings (Astra audit mode) — created when the first audit runs | CrossVendorAudit |
 | `TEAMS/` | core | reserved | Reserved — team configuration/membership snapshots; no shipped writer or reader (the release build only seeds its README template), dir retained for taxonomy stability (public issue #1926, @pybe) | (none active) |
 | `SKILLS/` | core | active | Skill-execution telemetry log | skill instrumentation |
@@ -461,7 +462,7 @@ This is the actual "firehose" — every message, tool call, and response. LifeOS
 
 **Recall's judgment path:** `bun skills/Cortex/Tools/ContextSearch.ts --judge` asks Assay's judgment layer, in parallel under caller `cortex-recall`, one relevance question per top candidate (20 by default; `--judge-top N` changes it). Candidates carry passages matching the query, never the file head. With `--answer`, the low-level model reads only the top three and returns `{answer, used, found}`. The caller is shadow, so nothing is skipped yet; output notes what enforcement would have skipped. With neither flag, recall makes no judgment-layer or model calls. See `LIFEOS/DOCUMENTATION/Assay/AssaySystem.md` § Judgment layer.
 
-**Distill (2026-08-13; daily from 2026-11-03, hourly since 2026-11-10):** the read-out lane. The archive was write-heavy and read-rarely, so the `distill` workflow (hourly at :53 local, and an hour with no new notes exits before any model call; also `/knowledge distill [window]`) reads every new note, Synapse captures included, and files the ideas worth acting on in five lanes: harness improvements to the Upgrades store, app, money and content ideas as labeled work-repo issues (`app-idea`, `money-idea`, `content-idea`), and archive health in the digest only. A daily run anchors on the past week's unread notes with the rest of the week as context; an on-demand window (`7d`, `2w`, `3m`) reads every note in it and leaves the daily state alone. Every note reaches a model except those carrying a secret-shaped value, which are withheld: chunks of 80, at most 4 at once, one merge call across chunks. Filing caps are per lane (2 daily, 5 per window). Distill is a router, not a destination: it never mints or edits KNOWLEDGE notes, and `MEMORY/STATE/distill.json` guarantees nothing is filed twice. Engine: `LIFEOS/TOOLS/KnowledgeDistill.ts` (gather/mark/run/approve/connect/status; synthesis via `Inference.ts`); per-install destinations and caps in `USER/CUSTOMIZATIONS/SKILLS/Cortex/DistillConfig.json`. The issue lanes file only into a `contentRepo` that verifies private (`lib/PrivateRepo.ts`); an unverified or public repo refuses them and the ideas stay digest-only, because they carry Cortex-derived material.
+**Distill (2026-08-13; daily from 2026-11-03, hourly since 2026-11-10):** the read-out lane. A daily run anchors on the past week's unread notes with the rest of the week as context; an on-demand window (`7d`, `2w`, `3m`) reads every note in it and leaves the daily state alone. Every note reaches a model except those carrying a secret-shaped value, which are withheld: chunks of 80, at most 4 at once, one merge call across chunks. Filing caps are per lane (2 daily, 5 per window). Distill is a router, not a destination: it never mints or edits KNOWLEDGE notes, and `MEMORY/STATE/distill.json` guarantees nothing is filed twice. Engine: `LIFEOS/TOOLS/KnowledgeDistill.ts` (gather/mark/run/approve/connect/status; synthesis via `Inference.ts`); per-install destinations and caps in `USER/CUSTOMIZATIONS/SKILLS/Cortex/DistillConfig.json`. The issue lanes file only into a `contentRepo` that verifies private (`lib/PrivateRepo.ts`); an unverified or public repo refuses them and the ideas stay digest-only, because they carry Cortex-derived material.
 
 **kb-v3 schema toolchain** enforces one frontmatter contract so archive entries can be validated and read consistently. The toolchain lives in `LIFEOS/TOOLS/`:
 - **`KnowledgeSchema.ts`** — pure-data source of truth (Core Envelope + per-type required fields + relation vocab) + body-safe parse/normalize/validate. Deliberately separate from the memory-WRITE registry in `MemoryTypes.ts` (that's `memory|idea|knowledge|proposal`; this is the archive object-schema `person|company|idea|blog|research|book`).
@@ -561,7 +562,7 @@ This is the actual "firehose" — every message, tool call, and response. LifeOS
 
 ### WISDOM/ — Compounding Domain Knowledge (Level 3)
 
-**What populates it:** Algorithm LEARN phase writes Frames, and Frames, Principles and Meta are otherwise hand-curated; no writer tool maintains them (the three unwired writer tools were retired 2026-10-14). LoadContext reads Frames at session start.
+**What populates it:** The one live Frames writer is hypothesis graduation. The nightly deriver (`LearningPatternSynthesis.ts --hypothesize`) proposes into `FRAMES/_hypotheses/`; when the principal accepts one in the Review queue (source `autonomous`), `graduateToFrame` in `LIFEOS/PULSE/modules/hypotheses.ts` appends it to its Frame. The Algorithm's LEARN phase does not write Frames. Frames, Principles and Meta are otherwise hand-curated; no writer tool maintains them (the three unwired writer tools were retired 2026-10-14). An empty WISDOM means nothing has been graduated yet, which is the expected state, not a broken pipeline. LoadContext reads Frames at session start.
 **Content:** Domain-specific Frames (living models of communication, development, deployment, etc.), cross-frame Principles, and META frame-health metrics.
 **Format:** Markdown frames per domain (`FRAMES/{domain}.md`), markdown principles (`PRINCIPLES/verified.md`), JSON/markdown health reports (`META/`).
 **Purpose:** Anticipation, taste, contextual judgment, transfer — the layer above LEARNING/ patterns. While LEARNING/ captures events (Level 1) and patterns (Level 2), WISDOM/ captures Frames — living, contextual, evolving models of each domain.
@@ -571,7 +572,7 @@ This is the actual "firehose" — every message, tool call, and response. LifeOS
 - `PRINCIPLES/` — Cross-domain principles confirmed across 3+ frames (`verified.md`)
 - `META/` — Frame health metrics and system status
 
-**Dual-loop integration:** Algorithm OBSERVE reads Frames → work happens → Algorithm LEARN writes Frames. Knowledge compounds across sessions.
+**Dual-loop integration:** Algorithm OBSERVE reads Frames → work happens → the deriver proposes hypotheses → the principal graduates the ones that hold → they become Frames. Knowledge compounds across sessions.
 
 ### RESEARCH/ — Investigations & Agent Outputs
 
@@ -636,8 +637,6 @@ An append-only JSONL file where hooks emit structured, typed events alongside th
 **Purpose:** Reconstruct what the DA said when, debug voice flakiness, charge back voice spend.
 
 ### MEMENTO/ — The DA's Memory of Every Conversation
-
-**What populates it:** `LIFEOS/MEMENTO/Memento.ts sync`, run hourly by the `memento-sync` workflow (doc: `LIFEOS/DOCUMENTATION/Memento/MementoSystem.md`).
 
 **Content:** one episode per phone call, day of the principal's 1:1 text thread, interactive terminal session, and pre-Memento daily note; each has a title, topics, everyday keywords, up to five bullets and pointers down to the full record. `recent.md` is the capped list loaded into every terminal session; `months/` holds one roll-up page per month.
 **Format:** `episodes/YYYY/MM/<date>-<channel>-<hash8>.md`; imported notes from the retired RELATIONSHIP store live under `raw/relationship/YYYY-MM/YYYY-MM-DD.md` when present.
@@ -733,12 +732,12 @@ An append-only JSONL file where hooks emit structured, typed events alongside th
 
 | Hook | Trigger | Writes To |
 |------|---------|-----------|
-| Algorithm (AI) | During execution | WORK/ISA.md, KNOWLEDGE/, WISDOM/FRAMES/ (work.json is written by ISASync, not the AI) |
+| Algorithm (AI) | During execution | WORK/ISA.md, KNOWLEDGE/ (work.json is written by ISASync, not the AI) |
 | ISASync.hook.ts | PostToolUse (Write/Edit) | STATE/work.json (syncs ISA frontmatter) |
 | WorkCompletionLearning.hook.ts | SessionEnd | LEARNING/ (significant work) |
 | SessionCleanup.hook.ts | SessionEnd | WORK/ISA.md (status→COMPLETED), clears STATE |
 | SatisfactionCapture.hook.ts | UserPromptSubmit | USER/ERRATA/; FAILURES/ only as a linked deep-context attachment for ratings ≤3 or explicit corrections; Upgrades linked downstream for standing directives |
-| EventLogger.hook.ts | PostToolUse (catch-all) | OBSERVABILITY/tool-activity.jsonl (always) + SKILLS/execution.jsonl (Skill) |
+| EventLogger.hook.ts | PostToolUse (catch-all) | OBSERVABILITY/tool-activity.jsonl (every call, except a Read of the same path by the same session and agent within 5 s of the last one) + SKILLS/execution.jsonl (Skill) |
 | EventLogger.hook.ts | PostToolUseFailure | OBSERVABILITY/tool-failures.jsonl |
 | EventLogger.hook.ts | ConfigChange (settings.json edits) | OBSERVABILITY/config-changes.jsonl |
 | EventLogger.hook.ts | StopFailure | SECURITY/YYYY/MM/stop-failures-*.jsonl (log-only) |
@@ -1069,7 +1068,7 @@ LifeOS doesn't control auto-dream activation. With auto-memory disabled there is
 |--------|--------|---------|-------------|
 | LifeOS WORK/ | Algorithm + hooks | Task tracking, ISAs, ISC | On demand via LoadContext |
 | LifeOS LEARNING/ | Hooks + harvesters | Ratings, failures, synthesis | On demand via dynamic context |
-| LifeOS WISDOM/ | Algorithm LEARN + harvesters | Frames, principles, frame health | OBSERVE phase reads frames; on-demand |
+| LifeOS WISDOM/ | Hypothesis graduation + hand curation | Frames, principles, frame health | OBSERVE phase reads frames; on-demand |
 | LifeOS MEMENTO/ | `Memento.ts sync` (hourly workflow) | One memory per conversation, plus the folded RELATIONSHIP notes | `recent.md` loaded into terminal sessions by LoadMemory; recall via `Memento.ts recall` and Cortex; exact moments via `Memento.ts turn` |
 | LifeOS OBSERVABILITY/ | Many hooks | Tool activity, costs, config audits | Pulse dashboards |
 | LifeOS VOICE/ | VoiceNotification hook handler | Voice notification audit | On demand |

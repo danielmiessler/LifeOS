@@ -1,6 +1,6 @@
 ---
 name: ArtDirection
-version: 1.0.1.8
+version: 1.0.1.9
 metadata:
   short-description: "Runs the quality loop for artistic work: a direction council, a two-vendor critique against an anchored rubric, iteration to the bar, and gated delivery."
 evals:
@@ -15,11 +15,11 @@ description: "Directs visual quality across images, films, slides, and site capt
 
 # ArtDirection
 
-A shared quality loop for artistic deliverables: the Brief defines audience, register, references and bar; a Direction council resolves the visual intent into `Direction.md`; the domain skill produces the artifact against it; Critique yields two vendors' scores and ranked defects; iteration reaches the bar or reports the shortfall at four rounds; only a passing result reaches Deliver; and Calibrate records the principal's own verdict as evidence for later judge calibration. The domain skill makes the artifact; this skill supplies the quality evidence.
+A shared quality loop for artistic deliverables: the Brief defines audience, register, references and bar; a Direction council resolves the visual intent into `Direction.md`; the domain skill produces the artifact against it; Critique yields two vendors' scores and ranked defects; iteration reaches the bar or reports the shortfall at four rounds; only a passing result reaches Deliver, except a film, whose verdict is advisory until the judge is earned on the principal's labels; and Calibrate records the principal's own verdict as evidence for later judge calibration. The domain skill makes the artifact; this skill supplies the quality evidence.
 
 ## Ideal State
 
-- Nothing artistic reaches the principal or a public surface without a current passing critique from the judge panel bound to the exact bytes delivered. The panel is cross-vendor whenever two approved vendors are reachable; a one-vendor panel may still pass, and its report carries the `vendor_missing` flag as weaker evidence.
+- Nothing artistic reaches the principal or a public surface without a current passing critique from the judge panel bound to the exact bytes delivered. The panel is cross-vendor whenever two approved vendors are reachable; a one-vendor panel may still pass, and its report carries the `vendor_missing` flag as weaker evidence. For video the verdict is advisory until the art-critique judge reads earned on the principal's labels: the critique still runs on every film, a film whose critique did not pass is delivered with its raw verdict and `advisory: true` recorded and said at hand-off, and Proof and the Assay video eval still block.
 - Every verdict is honest: pass only when the pooled median reaches the bar and each vendor median reaches bar minus 0.5, with no UNKNOWN score or critical defect, a cap hit reported with its shortfall, and an unreachable vendor reported as unavailable rather than as a quality failure.
 - Each round names ranked, located defects a producer can fix, judged against the concept-first rubric rather than adjectives.
 - A figure's anatomy and mechanics are judged as a defect class: extra or missing limbs, a grip or pose that does not match the object held, or physically impossible motion is a critical defect located by image region or frame, so the critique fails it; the judges read this rule from `References/Rubric.md`.
@@ -64,7 +64,7 @@ User customizations live at `<configRoot>/LIFEOS/USER/CUSTOMIZATIONS/SKILLS/ArtD
 
 ## Gotchas
 
-- `Deliver.ts` checks for a passing critique before it hands over an artifact.
+- `Deliver.ts` checks for a passing critique before it hands over an artifact. For video (mp4, mov, m4v, webm, mkv) a `fail` is advisory while `Critique.ts critiqueEarned()` reads not earned (2026-12-11); an image, a deck, or an `unavailable` verdict still refuses.
 - The rubric's web tells apply to these critiques.
 - The rubric leads with `concept` because the artifact's central idea should be clear to a stranger at a glance. Concept gets the most weight in the overall assessment.
 

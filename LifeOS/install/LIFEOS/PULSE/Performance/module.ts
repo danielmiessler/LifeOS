@@ -16,9 +16,10 @@ import { scanToolLog, type DayInput } from "../lib/tool-log-index.ts"
 import { existsSync, readFileSync } from "fs"
 import { homedir } from "node:os";
 import { dayKey, principalTimezone } from "../../TOOLS/lib/Timezone.ts" // public PR #2294, @jacobo-ortiz
+import { claudeDirFor } from "../../TOOLS/Paths"
 
 const HOME = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
-const LIFEOS_DIR = join(HOME, ".claude", "LIFEOS")
+const LIFEOS_DIR = join(claudeDirFor(process.env, HOME), "LIFEOS")
 const MEMORY_DIR = join(LIFEOS_DIR, "MEMORY")
 const SESSION_COSTS_PATH = join(MEMORY_DIR, "OBSERVABILITY", "session-costs.jsonl")
 const TOOL_FAILURES_PATH = join(MEMORY_DIR, "OBSERVABILITY", "tool-failures.jsonl")
@@ -300,7 +301,7 @@ async function handleAnthropicCostApi(): Promise<Response> {
   const { readFileSync, existsSync } = await import("fs")
   const { join } = await import("path")
   const home = process.env.HOME ?? process.env.USERPROFILE ?? homedir()
-  const obsDir = join(home, ".claude", "LIFEOS", "MEMORY", "OBSERVABILITY")
+  const obsDir = join(claudeDirFor(process.env, home), "LIFEOS", "MEMORY", "OBSERVABILITY")
   const ledgerPath = join(obsDir, "anthropic-cost.jsonl")
   const sitesPath = join(obsDir, "anthropic-call-sites.json")
 

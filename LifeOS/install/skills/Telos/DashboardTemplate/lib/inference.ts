@@ -1,15 +1,10 @@
 import { spawn } from 'child_process'
-import os from 'os'
+export { configRoot } from './telos-data'
 import path from 'path'
 
 /** The model call's own deadline, passed to Inference.ts; the process is killed a little after it if the child stalls. */
 export const INFERENCE_TIMEOUT_MS = 90_000
 const KILL_GRACE_MS = 15_000
-
-/** Config root honors CLAUDE_CONFIG_DIR (isolated installs), as telos-data.ts does. */
-export function configRoot(env: Record<string, string | undefined> = process.env, home: string = os.homedir()): string {
-  return env.CLAUDE_CONFIG_DIR || path.join(home, '.claude')
-}
 
 export function inferenceCommand(root: string, systemPrompt: string, message: string): { cmd: string; args: string[] } {
   // medium (Sonnet): cross-section synthesis over the user's full TELOS; low/haiku goes shallow (task-intelligence review P3)

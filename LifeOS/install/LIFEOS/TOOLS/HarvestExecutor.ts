@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.4.18
+ * @version 1.0.4.19
  * HarvestExecutor
  *
  * Executes routed harvest actions from the Workflows harvest API against the local
@@ -20,6 +20,7 @@ import { normalize, parseNote, serializeNote, REQUIRED_KEYS } from "./KnowledgeS
 import { invariant } from "./Invariant";
 import { computeRelevantContext } from "./MemoryRetriever";
 import { foldAccents } from "./lib/FoldText"; // public issue #2505, @drpaulobernardy
+import { scriptSuffix, wordTokens } from "./lib/UnicodeKey"; // public discussion #3107
 
 /**
  * Normalize harvest notes through the same kb-v3 writer as MigrateKnowledge so every note has an ID and convention.
@@ -110,8 +111,14 @@ type ExecCtx = {
   body?: string;
 };
 
-// Enough for a long article or a long video's watch pass; a multi-hour transcript is cut.
-const MAX_NOTE_SOURCE_CHARS = 60_000;
+// Enough for a long paper read through pdftotext (about 285k characters fit one medium call in 22 s); a book is cut,
+// and the cut is reported by noteSourceCut (public discussion #3112, @hjbrandt).
+export const MAX_NOTE_SOURCE_CHARS = 400_000;
+
+/** The line a run prints when a note is written from a cut source, or null when the note saw all of it. */
+export function noteSourceCut(source: string, max: number = MAX_NOTE_SOURCE_CHARS): string | null {
+  return source.length > max ? `note written from the first ${max} of ${source.length} characters of the source` : null;
+}
 
 function parseCli(): Cli {
   const parsed = parseArgs({
@@ -515,13 +522,7 @@ function tokenOverlapScore(left: string, right: string): number {
 }
 
 function tokenizeForOverlap(value: string): Set<string> {
-  return new Set(
-    value
-      .toLowerCase()
-      .split(/[^a-z0-9]+/)
-      .map((token) => token.trim())
-      .filter((token) => token.length >= 3),
-  );
+  return new Set(wordTokens(value).filter((token) => token.length >= 3));
 }
 
 function loadNoteRelated(notePath: string): string[] {
@@ -876,10 +877,13 @@ async function handleCreateKnowledgeIdea(
   fs.writeFileSync(targetPath, body, { encoding: "utf8", flag: "wx" });
   ctx.index.push({ path: targetPath, type: "Ideas", slug, frontmatter: parseFrontmatter(body) });
 
+  const cut = noteSourceCut(source);
+  if (cut) console.error(`Harvest item ${item.id} ${action.verb}: ${cut}`);
   return {
     verb: action.verb,
     status: "executed",
     paths: [path.relative(KNOWLEDGE_DIR, targetPath)],
+    ...(cut ? { reason: cut } : {}),
   };
 }
 
@@ -1050,12 +1054,10 @@ async function executeItem(
 }
 
 function kebabCase(value: string): string {
-  return foldAccents(value) // "ação" → "acao", not "ao" (public issues #2131, #2505, @drpaulobernardy)
-    .replace(/[^a-z0-9\s-]/g, "")
-    .replace(/\s+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 60);
+  // "ação" → "acao", not "ao" (public issues #2131, #2505, @drpaulobernardy); a non-Latin title keeps a hash suffix (public discussion #3107)
+  const suffix = scriptSuffix(value);
+  const stem = foldAccents(value).replace(/[^a-z0-9\s-]/g, "").replace(/\s+/g, "-").replace(/-+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60 - suffix.length);
+  return suffix ? `${stem.replace(/-+$/, "") || "u"}${suffix}` : stem;
 }
 
 function escapeDoubleQuotes(value: string): string {

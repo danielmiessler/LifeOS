@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.3.3
+ * @version 1.0.3.4
  * ============================================================================
  * KNOWLEDGE DISTILL — daily and on-demand harvest of the Cortex Knowledge Archive
  * ============================================================================
@@ -435,12 +435,15 @@ export interface SynthResult {
   read: number;
   withheld: number;
   readSlugs: string[];
+  /** Anchors kept from the model as credential-shaped. A daily run marks them seen like read ones, so they never anchor again. */
+  withheldSlugs: string[];
   failed: { chunk: number; anchors: number; error: string }[];
 }
 
 export async function synthesize(plan: RunPlan, infer: Infer): Promise<SynthResult> {
   const safe = (n: NoteCandidate): boolean => !n.sensitive && !sensitiveFields(n);
   const anchors = plan.anchors.filter(safe);
+  const withheldSlugs = plan.anchors.filter((n) => !safe(n)).map((n) => n.slug);
   const context = plan.context.filter(safe).map((n) => ({ path: n.path, title: n.title }));
   const withheld = plan.anchors.length + plan.context.length - anchors.length - context.length;
   const anchorPaths = new Set(anchors.map((n) => n.path));
@@ -471,7 +474,7 @@ export async function synthesize(plan: RunPlan, infer: Infer): Promise<SynthResu
       console.error(`[distill] merge call failed, keeping unmerged ideas: ${String((e as Error)?.message ?? e).slice(0, 300)}`);
     }
   }
-  return { items, chunks: chunks.length, calls, read: readSlugs.length, withheld, readSlugs, failed };
+  return { items, chunks: chunks.length, calls, read: readSlugs.length, withheld, readSlugs, withheldSlugs, failed };
 }
 
 // ── route (C14, C17) ──
@@ -626,17 +629,22 @@ async function runDistill(opts: { mode: Mode; days: number; dryRun: boolean }): 
   console.error(`[distill] ${plan.mode}: ${plan.anchors.length} anchors in ${Math.ceil(plan.anchors.length / CHUNK_SIZE)} chunk(s), ${plan.context.length} context notes`);
   const synth = await synthesize(plan, liveInfer);
   if (synth.withheld) console.error(`[distill] ${synth.withheld} sensitive note(s) withheld from inference`);
-  if (synth.read === 0) {
-    if (synth.chunks === 0) return 0;
+  if (synth.read === 0 && synth.chunks > 0) {
     console.error(`[distill] every chunk failed: ${synth.failed.map((f) => f.error).join(" | ")}`);
     return 1;
+  }
+  if (synth.read === 0) {
+    // Every anchor was withheld, so no model was called. Mark them seen so the next run does not anchor them again.
+    if (!opts.dryRun) withDistillState((current) => saveState(nextState(current, plan.mode, synth.withheldSlugs, now)));
+    console.log(JSON.stringify({ ...(opts.dryRun ? { dry_run: true } : {}), mode: plan.mode, window_days: plan.days, anchors: plan.anchors.length, read: 0, withheld: synth.withheld, withheld_anchors: synth.withheldSlugs.length, note: "every anchor was withheld as credential-shaped; nothing went to a model" }));
+    return 0;
   }
   const sel = selectForRouting(synth.items, state.item_hashes, caps, state.report_item_hashes);
   const health = archiveHealth(all, plan.anchors);
 
   if (opts.dryRun) {
     const show = (l: Lane) => ({ file: sel[l].file.map((i) => i.title), digest_only: sel[l].digestOnly.map((i) => i.title), dropped: sel[l].dropped, target: routeTarget(l, cfg) });
-    console.log(JSON.stringify({ dry_run: true, mode: plan.mode, window_days: plan.days, anchors: plan.anchors.length, context: plan.context.length, chunks: synth.chunks, calls: synth.calls, read: synth.read, failed: synth.failed, lanes: Object.fromEntries(LANES.map((l) => [l, show(l)])), items: synth.items }, null, 2));
+    console.log(JSON.stringify({ dry_run: true, mode: plan.mode, window_days: plan.days, anchors: plan.anchors.length, context: plan.context.length, chunks: synth.chunks, calls: synth.calls, read: synth.read, withheld: synth.withheld, failed: synth.failed, lanes: Object.fromEntries(LANES.map((l) => [l, show(l)])), items: synth.items }, null, 2));
     return 0;
   }
 
@@ -646,11 +654,11 @@ async function runDistill(opts: { mode: Mode; days: number; dryRun: boolean }): 
     const digest = renderDigest(plan, synth, sel, health, caps);
     writeFileSync(digestPath, digest, { flag: "wx" });
     const marked = markDigest(current, digest);
-    saveState(nextState(current, plan.mode, synth.readSlugs, now));
+    saveState(nextState(current, plan.mode, [...synth.readSlugs, ...synth.withheldSlugs], now));
     return { digestPath, marked };
   });
   const awaitingApproval = LANES.reduce((total, lane) => total + sel[lane].file.length, 0);
-  console.log(JSON.stringify({ mode: plan.mode, window_days: plan.days, digest: digestPath, anchors: plan.anchors.length, read: synth.read, chunks: synth.chunks, calls: synth.calls, failed: synth.failed, filed: Object.fromEntries(LANES.map((l) => [l, []])), awaiting_approval: awaitingApproval, marked }, null, 2));
+  console.log(JSON.stringify({ mode: plan.mode, window_days: plan.days, digest: digestPath, anchors: plan.anchors.length, read: synth.read, withheld: synth.withheld, chunks: synth.chunks, calls: synth.calls, failed: synth.failed, filed: Object.fromEntries(LANES.map((l) => [l, []])), awaiting_approval: awaitingApproval, marked }, null, 2));
 
   // best-effort notification — Pulse may be down; never fail the run over it
   try {
@@ -1133,14 +1141,17 @@ async function runConnect(opts: { cadence: Cadence; days: number; dryRun: boolea
   const res = await connect(notes, opts.days, liveInfer, { cadence: opts.cadence, cache, freshPaths, now });
   if (res.withheld) console.error(`[connect] ${res.withheld} sensitive note(s) withheld from inference`);
   if (res.read === 0) {
-    if (res.mapCalls === 0) return 0;
+    if (res.mapCalls === 0) {
+      console.log(JSON.stringify({ ...(opts.dryRun ? { dry_run: true } : {}), mode: "connect", cadence: opts.cadence, window_days: opts.days, notes: notes.length, fresh: freshPaths?.size, read: 0, withheld: res.withheld, note: "every note was withheld as credential-shaped; nothing went to a model" }));
+      return 0;
+    }
     console.error("[connect] every card call failed: " + res.failed.map((f) => f.error).join(" | "));
     return 1;
   }
   const counts = Object.fromEntries(CADENCE_SECTIONS[opts.cadence].map((s) => [s, res.items.filter((i) => i.section === s).length]));
   const calls = { map: res.mapCalls, reduce: res.reduceCalls, merge: res.mergeCalls };
   if (opts.dryRun) {
-    console.log(JSON.stringify({ dry_run: true, mode: "connect", cadence: opts.cadence, window_days: opts.days, notes: notes.length, fresh: freshPaths?.size, read: res.read, cards: res.cards, cached: res.cached, calls, failed: res.failed, counts, items: res.items }, null, 2));
+    console.log(JSON.stringify({ dry_run: true, mode: "connect", cadence: opts.cadence, window_days: opts.days, notes: notes.length, fresh: freshPaths?.size, read: res.read, withheld: res.withheld, cards: res.cards, cached: res.cached, calls, failed: res.failed, counts, items: res.items }, null, 2));
     return 0;
   }
   for (const c of res.newCards) cache.set(c.path, c);
@@ -1150,7 +1161,7 @@ async function runConnect(opts: { cadence: Cadence; days: number; dryRun: boolea
   writeFileSync(digestPath, renderConnect(res, notes, opts.days, today(), opts.cadence, freshPaths?.size));
   bumpMemoryGeneration();
   const delivered = await deliverConnect(opts.cadence, digestPath, res, opts.days, notes.length, opts.notify);
-  console.log(JSON.stringify({ mode: "connect", cadence: opts.cadence, window_days: opts.days, digest: digestPath, notes: notes.length, fresh: freshPaths?.size, read: res.read, cards: res.cards, cached: res.cached, calls, failed: res.failed, counts, ...delivered }, null, 2));
+  console.log(JSON.stringify({ mode: "connect", cadence: opts.cadence, window_days: opts.days, digest: digestPath, notes: notes.length, fresh: freshPaths?.size, read: res.read, withheld: res.withheld, cards: res.cards, cached: res.cached, calls, failed: res.failed, counts, ...delivered }, null, 2));
   return res.failed.length || delivered.problem ? 1 : 0;
 }
 

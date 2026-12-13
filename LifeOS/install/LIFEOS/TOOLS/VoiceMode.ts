@@ -16,7 +16,7 @@
  * Doc: LIFEOS/DOCUMENTATION/VoiceMode/VoiceMode.md
  */
 
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { invariant } from "./Invariant";
 import { PULSE_BASE } from "../PULSE/endpoint";
@@ -37,9 +37,9 @@ function statePath(sessionId: string): string {
   return join(stateDir(), `${sessionId}.json`);
 }
 
-export function isOn(sessionId: string | undefined | null): boolean {
+export function isOn(sessionId: string | undefined | null, dir: string = stateDir()): boolean {
   if (!sessionId || !SAFE_ID.test(sessionId)) return false;
-  return existsSync(join(stateDir(), `${sessionId}.json`));
+  return existsSync(join(dir, `${sessionId}.json`));
 }
 
 export function setOn(sessionId: string, now: Date = new Date()): void {
@@ -52,6 +52,30 @@ export function setOn(sessionId: string, now: Date = new Date()): void {
 export function setOff(sessionId: string): void {
   rmSync(statePath(sessionId), { force: true });
   invariant(!isOn(sessionId), `voice mode: state for ${sessionId} still present after removal`);
+}
+
+// ── Whether a session speaks ──────────────────────────────────────────────────
+// One source for the voice hook's policy (hooks/lib/voice-policy.ts), the voice server's mute (PULSE/VoiceServer/voice.ts)
+// and the statusline's speech chip (STATUSLINE/sections/Ultracode.ts), so the light never disagrees with what is heard.
+
+/** A turn longer than this is spoken even in the tab in front: he has looked away by then. */
+export const LONG_RUN_MS = 60_000;
+
+/** Whether this machine's voice is muted: the state file `/voice/mute` writes. Missing or malformed reads as not muted. */
+export function isMuted(path: string): boolean {
+  try { return JSON.parse(readFileSync(path, "utf-8")).muted === true; } catch { return false; }
+}
+
+/**
+ * How a session speaks before its turn ends: `text` on a channel that never reaches the speaker, `call` while the DA is on
+ * the phone, `muted`, `always` in voice mode, else `matters` (the voice policy decides per turn). A fact not given does not hold.
+ */
+export type SpeechStanding = "always" | "matters" | "muted" | "call" | "text";
+export function speechStanding(f: { voiceMode: boolean; muted?: boolean; onCall?: boolean; desktop?: boolean }): SpeechStanding {
+  if (f.desktop === false) return "text";
+  if (f.onCall) return "call";
+  if (f.muted) return "muted";
+  return f.voiceMode ? "always" : "matters";
 }
 
 // ── Spoken text ───────────────────────────────────────────────────────────────

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.5.21
+ * @version 1.0.5.22
  * MODELS — the tables code imports when it needs to name a model.
  *
  * Doctrine lives in PREFERENCES § Model selection and Algorithm §Spend, never here.
@@ -205,7 +205,7 @@ export const CLAUDE_RELEASES = { fable51: "claude-fable-5-1", fable52: "claude-f
  * release (the daily sync moves them), so a bench lane reading the tier would change model under its saved rows. The
  * Gauntlet's `sol` and `astra` lanes pin `sol61` and `astra6`; the `sol62` and `astra62` lanes pin the 2026-11-17 releases.
  */
-export const OPENAI_RELEASES = { sol61: "gpt-6.1-sol", sol62: "gpt-6.2-sol", astra6: "gpt-6-astra", astra62: "gpt-6.2-astra" } as const;
+export const OPENAI_RELEASES = { sol61: "gpt-6.1-sol", sol62: "gpt-6.2-sol", astra6: "gpt-6-astra", astra62: "gpt-6.2-astra", astra63: "gpt-6.3-astra" } as const;
 
 /**
  * The carrier as settings.json states it — a tier alias ("fable", "opus[1m]") or a pinned
@@ -255,11 +255,11 @@ export function anthropicApiLane(level: EffortLevel): { model: string; effort: H
 export const OPENAI_LANE_EFFORT: Partial<Record<EffortLevel, "low" | "medium" | "high">> = { medium: "high" };
 
 export const CROSS_VENDOR: Record<string, string> = {
-  pentestLow: "gpt-6-luna",              // OpenAI — Pentest delegation lane
-  codexResearcher: "gpt-6.2-sol",      // OpenAI (Tier-2 egress)
-  codexResearcherFast: "gpt-6.2-sol", // OpenAI (Tier-2 egress); breadth-first sweep rung
-  rpgSummary: "gpt-6.2-sol",          // OpenAI (Tier-2 egress) — session, campaign, and character roll-ups
-  rpgLabel: "gpt-6.2-sol",            // OpenAI (Tier-2 egress) — transcript diarization and beat extraction
+  pentestLow: "gpt-6.3-astra",           // OpenAI — Pentest delegation lane; Astra since 2026-12-13 (Router R521: only Astra from OpenAI)
+  codexResearcher: "gpt-6.3-astra",    // OpenAI (Tier-2 egress); Astra since 2026-12-13 (Router F48)
+  codexResearcherFast: "gpt-6.3-astra", // OpenAI (Tier-2 egress); breadth-first sweep rung
+  rpgSummary: "gpt-6.3-astra",        // OpenAI (Tier-2 egress) — session, campaign, and character roll-ups
+  rpgLabel: "gpt-6.3-astra",          // OpenAI (Tier-2 egress) — transcript diarization and beat extraction
   geminiResearcher: "gemini-4-hydrogen", // Google — grounded research (GeminiSearch.ts and GeminiResearcher)
   gemini: "gemini-3.8-flash",          // Google — independent pin for calibrated vision, privacy, and audio judges
   geminiImage: "gemini-nano-banana-3", // Google — default image lane. ImageModels.ts defines supported inputs.
@@ -272,19 +272,18 @@ export const CROSS_VENDOR: Record<string, string> = {
   },
   grok: "grok-4.7", // xAI (Tier-2 egress; PUBLIC ceiling, INTERNAL only while XaiZdr.ts verifies zero retention)
   // Unattended API lanes resolve here for AgentJob.ts and Inference.ts.
-  openaiLow: "gpt-6-luna",            // Scheduled jobs and classification-shaped helpers
-  openaiMedium: "gpt-6-luna",         // Medium API lane uses the higher reasoning effort above
-  openaiHigh: "gpt-6.2-sol",          // Text-only API lane. The Sol agent can use tools through codex.
-  openaiMax: "gpt-6.2-sol",           // Max API lane
-  openaiJudge: "gpt-6.2-sol",          // OpenAI — the cross-vendor judge seats (ArtDirection critique, Assay vision and level judges)
+  openaiLow: "gpt-6.3-astra",         // Scheduled jobs and classification-shaped helpers; Astra since 2026-12-13 (Router R521), Luna before; no effort is sent, so it runs at the model default (OPENAI_LANE_EFFORT)
+  openaiMedium: "gpt-6.3-astra",      // Medium lane: Astra since 2026-12-13 (Router R521), Luna before; runs at high effort (OPENAI_LANE_EFFORT)
+  openaiHigh: "gpt-6.3-astra",        // Text-only API lane. The Astra agent can use tools through codex.
+  openaiMax: "gpt-6.3-astra",         // Max API lane
+  openaiJudge: "gpt-6.3-astra",        // OpenAI — the cross-vendor judge seats (ArtDirection critique, Assay vision and level judges)
   // Agent lanes. Key = the
   // agent's subagent_type with a lower-cased first letter — AgentInvocation resolves the DISPATCH model from it
   // and ModelMix attributes the tokens. CodexProgress.ts `--lane <key>` resolves the model the same way.
-  astra: "gpt-6.2-astra",             // OpenAI — audit and build agent via codex
-  argon: "gemini-4-argon",            // Google — Argon research agent and judge seat
+  astra: "gpt-6.3-astra",             // OpenAI — the one OpenAI work lane since 2026-12-13 (Router F48): thinking, audit and build agent via codex
   carbon: "gemini-4-carbon",         // Google — Gauntlet Carbon lane
   neon: "gemini-4-neon",              // Google — Neon research agent and Gauntlet lane
-  sol: "gpt-6.2-sol",                // OpenAI — Sol execution agent via codex
+  sol: "gpt-6.2-sol",                // OpenAI — Sol via codex; out of routing since 2026-12-13 (Router F48), run only when named or pinned by a bench
   luna: "gpt-6-luna",                // OpenAI — Luna bench lane via codex
   terra: "gpt-6.1-terra",            // OpenAI — Terra bench lane via codex
   // Media, voice and search lanes. Skill Tools read their model ids from here, never hardcode them. Vendors with no public model roster
@@ -296,6 +295,9 @@ export const CROSS_VENDOR: Record<string, string> = {
   // ElevenTTS.ts uses ElevenLabs v4. It supports square-bracket audio tags and ignores voice_settings.speed.
   elevenVoice: "eleven_v4",           // Narration, article audio, and voice notes
   elevenFast: "eleven_v4_turbo",      // Low-latency voice for Pulse and calls
+  geminiTts: "gemini-3.8-flash-tts",  // Gemini TTS for a cloned voice (the voice-clone lane, where an install has one)
+  geminiTtsLite: "gemini-3.8-flash-lite-tts", // Cheaper Gemini TTS; a clone made on geminiTts may be refused here
+  elevenScribe: "scribe_v2",          // ElevenLabs speech-to-text, the cloned-voice render check
   perplexity: "sonar",                 // Perplexity — fast grounded search (PerplexitySearch default)
   perplexityPro: "sonar-pro",          // Perplexity — deeper synthesis
   perplexityReasoning: "sonar-reasoning", // Perplexity — reasoning + citations
@@ -312,10 +314,23 @@ export const CROSS_VENDOR: Record<string, string> = {
 /**
  * Each trusted vendor's strongest model, by registry key: the model to reach for when the work needs that
  * vendor's best (Assay's judge-strength rule seats these as default comparison judges). Anthropic is the
- * max effort tier, OpenAI the max lane, Google the Argon pin GeminiSearch --pro serves. Bump the pin it
- * points at, never this map.
+ * max effort tier, OpenAI the max lane, Google Neon: it beat Argon on all 46 shared Gauntlet Science worlds (2026-12-09)
+ * and runs on the Antigravity plan, so Google judge and review seats never default to the paid key (Router R457).
+ * Gemini 4 Argon was retired on 2026-12-12.
  */
-export const STRONGEST: Record<'anthropic' | 'openai' | 'google', string> = { anthropic: EFFORT_MODEL.max, openai: 'openaiMax', google: 'argon' };
+export const STRONGEST: Record<'anthropic' | 'openai' | 'google', string> = { anthropic: EFFORT_MODEL.max, openai: 'openaiMax', google: 'neon' };
+
+/** Retired Argon model ids passed to tools that accept an explicit Google model. */
+export const isRetiredArgonModel = (model: string): boolean =>
+  /^(?:models\/)?(?:argon|gemini-4-argon(?:-[a-z0-9.-]+)?|gemini-pro-orchestrator-argon)$/i.test(model.trim());
+
+/** Inference's Google models on the Antigravity plan. */
+export const GOOGLE_LANE_LEVEL: Record<EffortLevel, string> = {
+  low: CROSS_VENDOR.geminiResearcher,
+  medium: CROSS_VENDOR.geminiResearcher,
+  high: CROSS_VENDOR.carbon,
+  max: CROSS_VENDOR.carbon,
+};
 
 /**
  * Spoken intelligence levels → the agent that carries them today (agents are
@@ -326,32 +341,32 @@ export const STRONGEST: Record<'anthropic' | 'openai' | 'google', string> = { an
 export const INTELLIGENCE_AGENT: Record<string, string> = {
   // Fable plans, architects and gives the hardest rulings in think legs (2026-11-09, Router ISA F21, F22) while LIFEOS/ROUTER/FableBudget.ts reads open; Opus carries the session and builds, and takes the thinking at xhigh when the budget is not open.
   "max intelligence": "Fable",   // the top model; read-only, so it evaluates rather than builds
-  "second opinion": "Sol",       // the cross-vendor eye, in audit mode; Astra until 2026-10-12, Fable until 2026-10-03
+  "second opinion": "Astra",     // the cross-vendor eye, in audit mode; Sol from 2026-10-12 to 2026-12-13 (Router F48), Fable until 2026-10-03
   "deep thinking": "Fable",      // a think leg authors the plan (F22); Opus at xhigh when the budget is not open
   "max creativity": "Opus",
   "max intelligence creative": "Opus",
-  "exhaustive coverage": "Sol",   // audit mode: find every last detail in something giant (Astra until 2026-10-12)
-  "needle in a haystack": "Sol",
+  "exhaustive coverage": "Astra", // audit mode: find every last detail in something giant (Sol from 2026-10-12 to 2026-12-13)
+  "needle in a haystack": "Astra",
 };
 
 /**
  * The work ladder: which agents carry a dispatched piece of work at each rung. A rung lists every
  * agent that may carry it, default first; which one is picked follows PREFERENCES § Routing, applied by the
  * session model — Fable carries judgment at max while its budget has room (Opus otherwise), Opus at high, Sonnet carries
- * execution at high once the approach is set (2026-09-28), Sol shares Sonnet's rank for execution at high (2026-09-29, GPT-6.1 Sol),
- * and Sol in audit mode carries exhaustive coverage (Astra until 2026-10-12).
+ * execution at high once the approach is set (2026-09-28), Astra shares Sonnet's rank for execution at high and in audit mode
+ * carries exhaustive coverage. Astra is the one OpenAI agent on the ladder since 2026-12-13 (Router F48); Sol held these seats from 2026-10-12.
  *
  * Model-selection policy lives in LIFEOS/USER/CONFIG/PREFERENCES.md § Model selection.
  *
  * The low rung is Haiku (2026-10-07): Haiku at effort high, dispatched natively in-process on the subscription (no agent file since 2026-11-20), for
- * near-mechanical work. Medium is Sonnet at medium effort and Sol. Policy lives in PREFERENCES § Routing;
+ * near-mechanical work. Medium is Sonnet at medium effort and Astra. Policy lives in PREFERENCES § Routing;
  * `Router.ts status` holds this table to it.
  */
 // The max rung is also the max-intelligence panel: the maintainer-side efficacy audit seats every agent listed here (`models.ts ladder max`), so a lineup change moves the panel with it.
 export const WORK_LADDER: Record<EffortLevel, readonly string[]> = {
-  max: ["Fable", "Opus", "Sol"],   // 2026-11-13 (Router F27): Fable takes max work while its budget has room, Opus when it does not; Sol in audit mode for exhaustive coverage
-  high: ["Opus", "Sonnet", "Sol"], // 2026-09-28: Sonnet 5.5 takes execution work off Opus
-  medium: ["Sonnet", "Sol"],       // 2026-10-07: Sonnet at medium effort (the Agent tool's effort parameter, 2026-10-15), or Sol
+  max: ["Fable", "Opus", "Astra"], // 2026-11-13 (Router F27): Fable takes max work while its budget has room, Opus when it does not; Astra in audit mode for exhaustive coverage (F48)
+  high: ["Opus", "Sonnet", "Astra"], // 2026-09-28: Sonnet 5.5 takes execution work off Opus
+  medium: ["Sonnet", "Astra"],     // 2026-10-07: Sonnet at medium effort (the Agent tool's effort parameter, 2026-10-15), or Astra
   low: ["Haiku"],                  // 2026-10-07: Haiku, effort high (native dispatch since 2026-11-20, Router R319)
 };
 

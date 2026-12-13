@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.1.11
+ * @version 1.0.1.12
  * KnowledgeSchema — the single source of truth for the LifeOS Knowledge Archive
  * note schema (the "kb-v3" contract).
  *
@@ -168,6 +168,7 @@ export const SCHEMA_VERSION = "kb-v3";
 // ── Deterministic id ──
 
 import { createHash } from "node:crypto";
+import { toLf } from "./lib/Eol"; // public issue #3246, @chris-wickes
 
 /**
  * Mint a stable, opaque id from the note's slug + created date. Deterministic:
@@ -232,6 +233,7 @@ const COMMENT_LINE = /^#/;
  * so the migrator can skip it instead of dropping content.
  */
 export function parseNote(content: string): ParsedNote {
+  content = toLf(content);
   if (!content.startsWith("---\n")) {
     return { fields: [], body: content, hadFrontmatter: false, malformed: false };
   }

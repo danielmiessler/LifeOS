@@ -2,7 +2,7 @@
 name: LifeOS
 metadata:
   short-description: "Installs, onboards, updates, diagnoses, and uninstalls LifeOS, and reports bugs or features to the project, across supported harnesses."
-version: 1.0.6.28
+version: 1.0.6.29
 evals:
   deterministic:
     - command: "bun skills/LifeOS/Tools/PulseHealth.ts audit"

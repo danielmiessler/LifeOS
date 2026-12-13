@@ -21,6 +21,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { invariant } from "../../../LIFEOS/TOOLS/Invariant";
 import { captureRecapture, type CaptureRecapture } from "./Stats";
+import { claudeDirFor } from "../../../LIFEOS/TOOLS/Paths";
 
 export interface FindingRow { ts: string; reader: string; key: string; summary?: string }
 export interface PairTally extends CaptureRecapture { a: string; b: string; n1: number; n2: number; shared: number }
@@ -30,7 +31,7 @@ const NAME = /^[A-Za-z0-9._-]+$/;
 const validName = (s: string) => NAME.test(s) && s !== "." && s !== "..";
 
 export function workRoot(env: Record<string, string | undefined> = process.env): string {
-  return join(env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "LIFEOS", "MEMORY", "WORK");
+  return join(claudeDirFor(env, homedir()), "LIFEOS", "MEMORY", "WORK");
 }
 
 /** Rows from one findings file; a line that is not a valid row is counted in `bad`, never guessed at. */

@@ -30,8 +30,8 @@
  */
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync, openSync, closeSync, unlinkSync, statSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, openSync, closeSync, unlinkSync, statSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { invariant } from "./Invariant.ts";
 import { getClaudeDir } from "./Paths.ts";
@@ -809,6 +809,28 @@ export function loginCommand(reg: Registry, slug: string): string {
   return `SUBROUTER_OFF=1 CLAUDE_CONFIG_DIR=${dirArg} claude auth login${email ? ` --email ${shellArg(email)}` : ""}`;
 }
 
+/** The environment a DA-run sign-in uses (account-pool ISA ISC-80): this session's Claude Code, relay and key
+ *  variables removed so the login cannot inherit them, the router off, the account's own config dir, and BROWSER
+ *  pointed at a capture script so the DA opens the page in the principal's browser itself. */
+export function signinEnv(base: Record<string, string | undefined>, dir: string, browser: string): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(base)) {
+    if (v === undefined) continue;
+    if (k === "CLAUDECODE" || k.startsWith("CLAUDE_CODE_") || k === "CLAUDE_CONFIG_DIR" || k === "ANTHROPIC_BASE_URL" || k === "ANTHROPIC_API_KEY" || k === "ANTHROPIC_AUTH_TOKEN") continue;
+    env[k] = v;
+  }
+  return { ...env, SUBROUTER_OFF: "1", CLAUDE_CONFIG_DIR: dir, BROWSER: browser };
+}
+
+/** Whether `claude auth status` output shows the expected account (ISC-81). A browser already signed in as another
+ *  account authorizes that one into the slot, so every sign-in is checked by email before it counts. */
+export function signedInAs(statusJson: string, email: string): { ok: boolean; got: string | null } {
+  try {
+    const got = (JSON.parse(statusJson) as { email?: unknown }).email;
+    return typeof got === "string" ? { ok: got.toLowerCase() === email.toLowerCase(), got } : { ok: false, got: null };
+  } catch { return { ok: false, got: null }; }
+}
+
 /** The login_ends_at field for a credential's refresh end, or nothing when the credential carries none. */
 export function loginEnd(at: number | undefined): { login_ends_at?: string } {
   return typeof at === "number" && Number.isFinite(at) && at > 0 ? { login_ends_at: new Date(at).toISOString() } : {};
@@ -862,7 +884,7 @@ export function refreshText(state: PoolState, reg: Registry, reloaded: string, n
     lines.push("Pool clear: every pooled login is signed in, none ends within 3 days.");
     return { text: lines.join("\n"), code: 0 };
   }
-  lines.push(`${rows.length} account${rows.length === 1 ? "" : "s"} to sign in. Run each in a plain terminal tab (not inside a Claude session):`, "");
+  lines.push(`${rows.length} account${rows.length === 1 ? "" : "s"} to sign in. Run \`AccountPool.ts signin\` to sign them in, or run each line in a plain terminal tab (not inside a Claude session):`, "");
   for (const r of rows) lines.push(`# ${r.slug}: ${r.reason}`, loginText(reg, r.slug, state), "");
   lines.push("Then run `AccountPool.ts refresh` again to reload SubRouter and confirm.");
   return { text: lines.join("\n"), code: 3 };
@@ -927,6 +949,55 @@ async function main(argv: string[]): Promise<number> {
       console.log("\nRun in a plain terminal tab (not inside a Claude session). The browser opens on the sign-in page; pick the matching account and organization.");
       return 0;
     }
+    if (cmd === "signin") {
+      // The DA's own sign-in (ISC-80, ISC-81): run the login with a clean env, open its page in the principal's browser,
+      // wait for the one browser choice, check which account landed, then reload SubRouter and report like refresh.
+      const reg = readRegistry();
+      let slugs = argv.slice(1).filter((x) => !x.startsWith("--"));
+      if (!slugs.length) {
+        let s = readState();
+        if (!s || Date.now() - Date.parse(s.fetched_at) > POLL_TTL_MS) s = await poll();
+        slugs = signInRows(s, reg).map((r) => r.slug);
+      }
+      if (!slugs.length) { console.log("Nothing to sign in: every pooled login is signed in, none ends within 3 days."); return 0; }
+      const unknown = slugs.filter((x) => !reg.accounts.some((a) => a.slug === x));
+      if (unknown.length) { console.error(`unknown slug ${unknown.join(", ")}; known: ${reg.accounts.map((a) => a.slug).join(", ")}`); return 1; }
+      const claude = Bun.which("claude");
+      invariant(claude, "claude on PATH");
+      const state = readState();
+      let failed = 0;
+      for (const slug of slugs) {
+        const a = reg.accounts.find((x) => x.slug === slug)!;
+        const tmp = mkdtempSync(join(tmpdir(), "acct-signin-"));
+        const urlFile = join(tmp, "url");
+        const browser = join(tmp, "browser.sh");
+        writeFileSync(browser, `#!/bin/sh\nprintf '%s\\n' "$1" >> '${urlFile}'\n`, { mode: 0o700 });
+        const env = signinEnv(process.env, accountDir(reg, slug), browser);
+        const proc = Bun.spawn([claude, "auth", "login", ...(a.email ? ["--email", a.email] : [])], { env, stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+        let url = "";
+        for (let i = 0; i < 60 && !url; i++) { await Bun.sleep(500); if (existsSync(urlFile)) url = readFileSync(urlFile, "utf8").trim().split("\n")[0] ?? ""; }
+        if (!url) { proc.kill(); rmSync(tmp, { recursive: true, force: true }); console.log(`${slug}: the login never produced a sign-in page; nothing changed.`); failed++; continue; }
+        const shown = Bun.spawnSync(["bun", join(getClaudeDir(), "LIFEOS/TOOLS/ShowPrincipal.ts"), "--asked", url], { stdout: "pipe", stderr: "pipe" });
+        const pick = loginText(reg, slug, state).split("\n")[2]?.trim() ?? "";
+        console.log(`${slug}: sign-in page ${shown.exitCode === 0 ? "open in your browser" : `did not open; open it yourself: ${url}`}.`);
+        console.log(`   ${pick} If the page shows another account, click "Switch account" first.`);
+        const timer = setTimeout(() => proc.kill(), 10 * 60_000);
+        const code = await proc.exited;
+        clearTimeout(timer);
+        rmSync(tmp, { recursive: true, force: true });
+        if (code !== 0) { console.log(`${slug}: the sign-in did not finish (exit ${code}).`); failed++; continue; }
+        const who = signedInAs(Bun.spawnSync([claude, "auth", "status"], { env, stdout: "pipe", stderr: "pipe" }).stdout.toString(), a.email);
+        if (!who.ok) { console.log(`${slug}: WRONG ACCOUNT, signed in as ${who.got ?? "unknown"} instead of ${a.email}. Run signin ${slug} again and switch account on the page.`); failed++; continue; }
+        console.log(`${slug}: signed in as ${a.email}.`);
+      }
+      const bin = Bun.which("subrouter");
+      let reloaded = "skipped (no subrouter command on PATH)";
+      if (bin) { const r = Bun.spawnSync([bin, "reload"], { stdout: "pipe", stderr: "pipe" }); reloaded = r.exitCode === 0 ? "ok" : `failed (exit ${r.exitCode})`; }
+      const s = await poll({ force: true });
+      const { text, code } = refreshText(s, readRegistry(), reloaded);
+      console.log(`\n${text}`);
+      return failed ? 1 : code;
+    }
     if (cmd === "refresh") {
       // Reload first so SubRouter re-reads any sign-in that just happened, then poll fresh for the report.
       const bin = Bun.which("subrouter");
@@ -937,7 +1008,7 @@ async function main(argv: string[]): Promise<number> {
       console.log(text);
       return code;
     }
-    console.error("usage: AccountPool.ts poll [--force] [--verbose] [--json] | status [--json] | recommend [--json] | login [slug] | refresh");
+    console.error("usage: AccountPool.ts poll [--force] [--verbose] [--json] | status [--json] | recommend [--json] | login [slug] | signin [slug...] | refresh");
     return 2;
   } catch (e) { console.error(`AccountPool: ${String(e)}`); return 1; }
 }

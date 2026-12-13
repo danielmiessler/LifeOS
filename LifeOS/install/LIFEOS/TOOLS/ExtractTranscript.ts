@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 /**
- * @version 1.0.4.6
+ * @version 1.0.4.7
  * ExtractTranscript.ts
  *
  * CLI tool for extracting transcripts from audio/video files using OpenAI Whisper API
@@ -20,7 +20,7 @@ import OpenAI from "openai";
 import { existsSync, statSync, readdirSync, mkdirSync, createReadStream } from "fs";
 import { join, basename, extname, dirname } from "path";
 import { writeFile } from "fs/promises";
-import { CROSS_VENDOR } from "./models";
+import { transcriptionRequest } from "./SplitAndTranscribe";
 
 // Supported audio/video formats
 const SUPPORTED_FORMATS = [
@@ -42,6 +42,7 @@ interface Options {
   format: string;
   batch: boolean;
   outputDir?: string;
+  language?: string;
 }
 
 /**
@@ -60,6 +61,9 @@ function parseArgs(): { path: string; options: Options } {
       "  --format <format>    Output format (txt, json, srt, vtt) [default: txt]"
     );
     console.log("  --batch              Process all files in folder");
+    console.log(
+      "  --language <code>    Language of the audio, ISO-639-1 (es, ru) [default: detected]"
+    );
     console.log(
       "  --output <dir>       Output directory [default: same as input]"
     );
@@ -93,6 +97,15 @@ function parseArgs(): { path: string; options: Options } {
       i++;
     } else if (arg === "--batch") {
       options.batch = true;
+    } else if (arg === "--language" && i + 1 < args.length) {
+      options.language = args[i + 1];
+      try {
+        transcriptionRequest(null, options.format, options.language);
+      } catch (error: any) {
+        console.error(`Error: ${error.message}`);
+        process.exit(1);
+      }
+      i++;
     } else if (arg === "--output" && i + 1 < args.length) {
       options.outputDir = args[i + 1];
       i++;
@@ -160,7 +173,7 @@ async function transcribeFile(
   // OpenAI has 25MB file size limit - use local split helper for large files
   if (fileSizeMB > 25) {
     throw new Error(
-      `File size (${fileSizeMB.toFixed(2)} MB) exceeds OpenAI's 25MB limit. Run \`bun SplitAndTranscribe.ts "${filePath}" ${options.format}\`, which chunks the file and transcribes each part.`
+      `File size (${fileSizeMB.toFixed(2)} MB) exceeds OpenAI's 25MB limit. Run \`bun SplitAndTranscribe.ts "${filePath}" ${options.format}${options.language ? ` --language ${options.language}` : ""}\`, which chunks the file and transcribes each part.`
     );
   }
 
@@ -172,12 +185,9 @@ async function transcribeFile(
     const fileStream = createReadStream(filePath) as any;
 
     // Call OpenAI Whisper API
-    const transcription = await openai.audio.transcriptions.create({
-      file: fileStream,
-      model: CROSS_VENDOR.openaiTranscribe,
-      response_format: options.format === "txt" ? "text" : options.format as any,
-      language: "en",
-    });
+    const transcription = await openai.audio.transcriptions.create(
+      transcriptionRequest(fileStream, options.format, options.language) as any
+    );
 
     console.log(`✓ Transcription complete`);
 

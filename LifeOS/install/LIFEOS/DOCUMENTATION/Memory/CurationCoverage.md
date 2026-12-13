@@ -4,7 +4,7 @@ last_updated_by: da
 convention: lifeos-freshness-v1
 last_reviewed: 2026-05-25T18:45:00Z
 last_reviewed_by: principal
-version: 1.0.1.20
+version: 1.0.1.21
 ---
 
 # Curation Coverage — what LifeOS autonomic systems touch
@@ -53,11 +53,10 @@ These files are Tier D from the memory subsystem's POV (untouchable by the revie
 | File | Writer | Trigger | Cadence |
 |---|---|---|---|
 | `USER/TELOS/PRINCIPAL_TELOS.md` | `LIFEOS/TOOLS/GenerateTelosSummary.ts` | TELOS source-file change | Manual run; planned cron in P2 |
-| `USER/TELOS/LIFEOS_STATE.json` | `LIFEOS/TOOLS/UpdateLifeosState.ts` (measured progress from `IdealState.ts reconcile` first) | DerivedSync / daily `ideal-reconcile` | Daily |
 | `DOCUMENTATION/ARCHITECTURE_SUMMARY.md` | `LIFEOS/TOOLS/ArchitectureSummaryGenerator.ts` | `SessionEndMaintenance.hook.ts` (arch-summary step) on SessionEnd | Per session end |
 | `LIFEOS/MEMORY/WORK/**/ISA.md` | `hooks/ISASync.hook.ts` | Algorithm phase transitions | Per Edit (debounced 30s) |
 | `MEMORY/LEARNING/**` | `WorkCompletionLearning` and `SatisfactionCapture` hooks; `SatisfactionCapture` calls the `FailureCapture.ts` tool | SessionEnd, UserPromptSubmit | Per event |
-| `MEMORY/WISDOM/**` | Algorithm LEARN phase; otherwise hand-curated (no writer tool since 2026-10-14) | Algorithm LEARN phase | Per LEARN |
+| `MEMORY/WISDOM/**` | Hypothesis graduation in the Review queue (`graduateToFrame`, source `autonomous`); otherwise hand-curated | Graduation in Review | Per graduation |
 | `MEMORY/SECURITY/**` | `hooks/EventLogger.hook.ts` (StopFailure path; the older `Safety.hook.ts` writer was removed 2026-10-24) | Stop failures | Per event |
 | `MEMORY/OBSERVABILITY/**` | Many hooks (EventLogger, MemoryReviewer, etc.) | Tool events | Continuous |
 | `MEMORY/STATE/work.json` | `hooks/ISASync.hook.ts` | Phase transitions | Per change |

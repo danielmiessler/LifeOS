@@ -1,5 +1,5 @@
 ---
-version: 1.0.7.5
+version: 1.0.7.6
 ---
 
 # The Notification System
@@ -36,6 +36,8 @@ A finished turn is spoken only when it changes what the principal does next. `ho
 The rows are read top to bottom and the first that fits decides. On a run a peer's message opened, a blocker or failure is spoken once: the same open items or failed checks stay silent until the principal writes again (ISC-11, 2026-12-05; `wokenByPeer` in `hooks/lib/transcript-evidence.ts` reads who opened the run, and the last spoken items are kept in `MEMORY/STATE/voice-attention/`). The finish of a task the principal started is not a peer, and an opener that cannot be read keeps the ordinary rows. A closer that only asks or offers ("Want me to rename the backup too?") is not a blocker: the tab's light shows it, and it is spoken only by the other rows.
 
 A line from a tab that is not in front names the tab first, conversationally and in one or two words ("On the login redirect, okay, that's done."): `spokenHandle` drops the session name's opening verb, reads its object up to the first preposition, and keeps two words. The desktop banner's title carries the full name, because every session shares one voice and one playback queue. Whether a tab is in front comes from Rex (`rexTabWatched` in `hooks/lib/rex-status.ts`: this pane's tab is the session's active one, and Rex is the app in front). Outside Rex, on a host that cannot say which app is in front (a locked Mac, another OS), or when Rex does not answer, it cannot be told, and then nothing is read as "not watching": quick turns stay silent and no tab is named. It answers for the tab, not a pane inside it, and for the one Rex session that holds every Claude tab on a machine. A session with no name yet is spoken without one, and a voice tag that opens the closer stays ahead of the name so the voice still reads it. Turn length is the plugin's own clock in an armed session, and otherwise the time since the turn's opening prompt in the transcript.
+
+The status line's session row shows when voice mode, a mute or a live call overrides these rules (`../VoiceMode/VoiceMode.md` § What the status line shows).
 
 Nothing else is announced. The spoken working title at the start of a task and the "Running the X intent in the Y skill" line are gone, and no skill or intent announces itself (`../Skills/SkillSystem.md` § Intent anatomy). What the principal asks to hear is still spoken: voice mode (`../VoiceMode/VoiceMode.md`) speaks every reply's 🎙️ SPOKEN field, and a spoken lesson or a read-aloud is the thing the principal asked for.
 

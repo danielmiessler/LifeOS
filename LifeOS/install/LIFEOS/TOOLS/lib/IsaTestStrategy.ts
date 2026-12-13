@@ -674,7 +674,12 @@ export interface TestStrategy {
   invalid?: InvalidRow[];
   /** The ISA's `## Evals` section, parsed once with the table. */
   evals?: EvalsSection;
+  /** Advisory only: a Test Strategy table (a header row, or a criterion row with a probe type) under a heading this
+   *  parser does not read, so its rows run nowhere (public discussion #3110). Never a failure. */
+  warnings?: TableWarning[];
 }
+
+export interface TableWarning { code: "table-outside-test-strategy"; line: number; heading: string; message: string }
 
 const SEPARATOR = /^:?-+:?$/;
 
@@ -886,9 +891,13 @@ export function parseTestStrategyText(text: string, isaPath: string): TestStrate
   // as long), so a `## ` line inside a code example neither ends the section nor opens one, and a `|` line inside
   // a fence is never a row. public issue #2527, @drpaulobernardy; PR #2691, @drpaulobernardy
   let fence: string | null = null;
+  const warnings: TableWarning[] = [];
+  let heading = "";
+  let warned = false; // one warning per run of table lines outside the section
+  const lines = text.split("\n");
 
-  for (const raw of text.split("\n")) {
-    const line = raw.trim();
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!.trim();
 
     if (fence) {
       const close = /^(`{3,}|~{3,})$/.exec(line);
@@ -903,9 +912,20 @@ export function parseTestStrategyText(text: string, isaPath: string): TestStrate
       // public issue #2527, @drpaulobernardy
       inSection = /^##\s+Test Strategy\s*$/i.test(line);
       if (!inSection) { header = null; col = resolveColumns(null); }
+      heading = line.replace(/^##\s+/, "");
+      warned = false;
       continue;
     }
-    if (!inSection || !line.startsWith("|")) continue;
+    if (!inSection) {
+      if (!line.startsWith("|")) { warned = false; continue; }
+      const cells = splitRow(line);
+      if (!warned && (isTestStrategyHeader(cells) || (/^ISC-[\w.-]+$/i.test(cells[0] ?? "") && PROBE_TYPE_SET.has((cells[1] ?? "").toLowerCase())))) {
+        warned = true;
+        warnings.push({ code: "table-outside-test-strategy", line: i + 1, heading, message: `a Test Strategy table at line ${i + 1} sits under "${heading ? `## ${heading}` : "(no heading)"}", a section the parser does not read, so its rows run nowhere in ${isaPath}. Move the rows under ## Test Strategy.` });
+      }
+      continue;
+    }
+    if (!line.startsWith("|")) continue;
 
     let cells = splitRow(line);
 
@@ -1150,7 +1170,7 @@ export function parseTestStrategyText(text: string, isaPath: string): TestStrate
   for (const e of evals.errors) {
     if (!dropped.some((d) => d.reason.endsWith(e.reason))) dropped.push({ raw: e.raw, reason: `Evals block: ${e.reason}` });
   }
-  return { probes: accepted, dropped, repaired, invalid, evals };
+  return { probes: accepted, dropped, repaired, invalid, evals, warnings };
 }
 
 // Back-compat view: probes only, and STILL fail-closed on a row whose author

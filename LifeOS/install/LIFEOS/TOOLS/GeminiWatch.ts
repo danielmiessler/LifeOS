@@ -16,6 +16,7 @@
  * Usage:  bun LIFEOS/TOOLS/GeminiWatch.ts <youtube-url> [--out <file>]
  * Env:    GOOGLE_API_KEY from ~/.claude/.env; the key rides the x-goog-api-key header only.
  */
+import "./LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CROSS_VENDOR } from "./models";
@@ -25,6 +26,8 @@ import { mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { agyAllowed, agyCall, noteKeyCall, PLAN_FILE_LIMIT_BYTES } from "./lib/AgyCall";
 import { agyBin } from "./lib/AgyHome";
+import { notServed, planCatalog, planModelFor } from "./lib/AgyCatalog";
+import { addTokens, geminiApiTokens, keyBlockedReason, type PlanFailure, type Tokens } from "./lib/WorkerRun";
 
 const API = "https://generativelanguage.googleapis.com";
 // Use low media resolution to keep long videos within the context window.
@@ -94,19 +97,27 @@ export function looksSummarized(res: Pick<WatchResult, "text" | "videoTokens">):
  */
 export async function watchYoutube(url: string): Promise<WatchResult> {
   if (!isYoutubeUrl(url)) throw new Error(`not a YouTube URL: ${url}`);
-  // The plan first (Router ISA F36): fetch the video with yt-dlp and watch the file on the Antigravity plan. A video
-  // yt-dlp cannot fetch goes to the key, where Gemini reads the URL itself.
+  // Fetch the video with yt-dlp so the Antigravity plan can read the file (Router ISA F36).
   const dl = downloadForPlan(url);
-  if (dl.file) {
+  let fallback: PlanFailure;
+  if ("file" in dl) {
     try {
       const plan = await watchOnPlan(dl.file);
       if (plan.served) return plan.result;
-      noteKeyCall("GeminiWatch", CROSS_VENDOR.gemini, plan.reason);
+      fallback = plan;
     } finally { dl.cleanup(); }
-  } else if (dl.reason) noteKeyCall("GeminiWatch", CROSS_VENDOR.gemini, dl.reason);
+  } else fallback = dl;
+  const blocked = keyBlockedReason(fallback);
+  if (blocked) throw new Error(blocked);
   const key = loadKey();
   if (!key) throw new Error("GOOGLE_API_KEY missing from ~/.claude/.env");
-  return watchWithRetry({ fileUri: canonicalYoutubeUrl(url) }, key);
+  const started = Date.now();
+  let tokens: Tokens | null = null;
+  try {
+    return await watchWithRetry({ fileUri: canonicalYoutubeUrl(url) }, key, (usage) => { tokens = addTokens(tokens, usage); });
+  } finally {
+    noteKeyCall("GeminiWatch", CROSS_VENDOR.gemini, fallback.code, fallback.reason, Date.now() - started, tokens);
+  }
 }
 
 /**
@@ -118,9 +129,20 @@ export async function watchYoutube(url: string): Promise<WatchResult> {
 export async function watchFile(file: string, mimeType = "video/mp4"): Promise<WatchResult> {
   const plan = await watchOnPlan(file);
   if (plan.served) return plan.result;
-  if (plan.reason) noteKeyCall("GeminiWatch", CROSS_VENDOR.gemini, plan.reason);
+  const blocked = keyBlockedReason(plan);
+  if (blocked) throw new Error(blocked);
   const key = loadKey();
   if (!key) throw new Error("GOOGLE_API_KEY missing from ~/.claude/.env");
+  const started = Date.now();
+  let tokens: Tokens | null = null;
+  try {
+    return await watchUploadedFile(file, mimeType, key, (usage) => { tokens = addTokens(tokens, usage); });
+  } finally {
+    noteKeyCall("GeminiWatch", CROSS_VENDOR.gemini, plan.code, plan.reason, Date.now() - started, tokens);
+  }
+}
+
+async function watchUploadedFile(file: string, mimeType: string, key: string, onUsage: (tokens: Tokens | null) => void): Promise<WatchResult> {
   const H = { "x-goog-api-key": key };
   const size = statSync(file).size;
   const start = await fetch(`${API}/upload/v1beta/files`, {
@@ -158,7 +180,7 @@ export async function watchFile(file: string, mimeType = "video/mp4"): Promise<W
       if (Date.now() - t0 > TIMEOUT_MS) throw new Error(`Gemini file not ACTIVE after ${TIMEOUT_MS / 1000}s`);
       await Bun.sleep(3000);
     }
-    return await watchWithRetry({ mimeType, fileUri: uri }, key);
+    return await watchWithRetry({ mimeType, fileUri: uri }, key, onUsage);
   } finally {
     await fetch(`${API}/v1beta/${name}`, { method: "DELETE", headers: H, signal: AbortSignal.timeout(DELETE_TIMEOUT_MS) }).catch(() => {});
   }
@@ -170,21 +192,21 @@ function durationSec(file: string): number | null {
 }
 
 /** A public YouTube video fetched to a scratch file for the plan, at most 720p, or why it could not be. */
-function downloadForPlan(url: string): { file?: string; reason?: string; cleanup: () => void } {
+function downloadForPlan(url: string): { file: string; cleanup: () => void } | PlanFailure {
   const off = agyAllowed();
-  if (off) return { reason: off, cleanup: () => {} };
+  if (off) return off;
   const dir = mkdtempSync(join(realpathSync(tmpdir()), "gemini-watch-"));
   const cleanup = () => { try { rmSync(dir, { recursive: true, force: true }); } catch { /* the OS clears it */ } };
   try {
     execFileSync("yt-dlp", ["-q", "--no-playlist", "-f", "b[height<=720][ext=mp4]/bv*[height<=720]+ba/b", "--merge-output-format", "mp4", "-o", join(dir, "video.%(ext)s"), url], { stdio: "ignore", timeout: 20 * 60_000 });
     const f = readdirSync(dir).find((n) => n.startsWith("video."));
-    if (!f) { cleanup(); return { reason: "yt-dlp wrote no file", cleanup: () => {} }; }
+    if (!f) { cleanup(); return { code: "key-only", reason: "yt-dlp wrote no file, and only the API reads a video URL itself" }; }
     return { file: join(dir, f), cleanup };
-  } catch (e) { cleanup(); return { reason: `yt-dlp could not fetch it (${(e as Error).message.split("\n")[0]})`, cleanup: () => {} }; }
+  } catch (e) { cleanup(); return { code: "key-only", reason: `yt-dlp could not fetch it (${(e as Error).message.split("\n")[0]}), and only the API reads a video URL itself` }; }
 }
 
 /** What it takes to hand a video to the plan: nothing, a re-encode, or it cannot be done (Router R365). */
-export type PlanFit = { kind: "asis" } | { kind: "encode"; args: string[]; videoKbps: number } | { kind: "cannot"; reason: string };
+export type PlanFit = { kind: "asis" } | { kind: "encode"; args: string[]; videoKbps: number } | { kind: "cannot"; code: "file-too-large"; reason: string };
 
 const FIT_AUDIO_KBPS = 64;
 // Below this a 540p picture stops being readable, so a longer video goes to the key instead.
@@ -198,9 +220,9 @@ const FIT_MIN_VIDEO_KBPS = 24;
 export function planFit(sizeBytes: number, secs: number | null, src: string, dst: string, threads = 2): PlanFit {
   if (sizeBytes <= PLAN_FILE_LIMIT_BYTES) return { kind: "asis" };
   const mb = (sizeBytes / 1e6).toFixed(1);
-  if (!secs) return { kind: "cannot", reason: `the video is ${mb} MB, over the plan's 100 MB read limit, and its length could not be read to size a re-encode` };
+  if (!secs) return { kind: "cannot", code: "file-too-large", reason: `the video is ${mb} MB, over the plan's 100 MB read limit, and its length could not be read to size a re-encode` };
   const videoKbps = Math.min(1500, Math.floor((PLAN_FILE_LIMIT_BYTES * 0.8 * 8) / secs / 1000) - FIT_AUDIO_KBPS);
-  if (videoKbps < FIT_MIN_VIDEO_KBPS) return { kind: "cannot", reason: `the video is ${mb} MB and ${Math.round(secs / 60)} minutes long, too long to re-encode under the plan's 100 MB read limit` };
+  if (videoKbps < FIT_MIN_VIDEO_KBPS) return { kind: "cannot", code: "file-too-large", reason: `the video is ${mb} MB and ${Math.round(secs / 60)} minutes long, too long to re-encode under the plan's 100 MB read limit` };
   // -threads after -i caps the encoder; before it, it would only cap the decoder.
   const args = ["-y", "-loglevel", "error", "-i", src, "-vf", "scale=-2:'min(540,ih)'", "-r", "12", "-c:v", "libx264", "-preset", "veryfast", "-threads", String(threads),
     "-b:v", `${videoKbps}k`, "-maxrate", `${videoKbps}k`, "-bufsize", `${videoKbps * 2}k`, "-c:a", "aac", "-b:a", `${FIT_AUDIO_KBPS}k`, "-ac", "1", dst];
@@ -208,36 +230,40 @@ export function planFit(sizeBytes: number, secs: number | null, src: string, dst
 }
 
 /** The file the plan can read: the file itself when it fits, a re-encoded copy when it is over the limit, or why not. */
-function fitForPlan(file: string, secs: number | null): { file: string; cleanup: () => void } | { reason: string } {
+function fitForPlan(file: string, secs: number | null): { file: string; cleanup: () => void } | PlanFailure {
   let dir = "";
+  let size: number;
+  try { size = statSync(file).size; } catch (e) { return { code: "setup-failed", reason: `the file size could not be read (${(e as Error).message.split("\n")[0]})` }; }
+  if (size <= PLAN_FILE_LIMIT_BYTES) return { file, cleanup: () => {} };
   const cleanup = () => { if (dir) { try { rmSync(dir, { recursive: true, force: true }); } catch { /* the OS clears it */ } } };
   try {
-    const size = statSync(file).size;
-    if (size <= PLAN_FILE_LIMIT_BYTES) return { file, cleanup: () => {} };
     dir = mkdtempSync(join(realpathSync(tmpdir()), "gemini-fit-"));
     const dst = join(dir, "video.mp4");
     // A quarter of the cores for the encoder, without moving this whole process to background priority.
     const fit = planFit(size, secs, file, dst, Math.max(2, Math.floor(availableParallelism() / 4)));
-    if (fit.kind === "cannot") { cleanup(); return { reason: fit.reason }; }
+    if (fit.kind === "cannot") { cleanup(); return { code: fit.code, reason: fit.reason }; }
     if (fit.kind === "asis") { cleanup(); return { file, cleanup: () => {} }; }
     execFileSync("ffmpeg", fit.args, { stdio: "ignore", timeout: 20 * 60_000 });
     const out = statSync(dst).size;
-    if (out > PLAN_FILE_LIMIT_BYTES) { cleanup(); return { reason: `the video is still ${(out / 1e6).toFixed(1)} MB after re-encoding, over the plan's 100 MB read limit` }; }
+    if (out > PLAN_FILE_LIMIT_BYTES) { cleanup(); return { code: "file-too-large", reason: `the video is still ${(out / 1e6).toFixed(1)} MB after re-encoding, over the plan's 100 MB read limit` }; }
     console.error(`GeminiWatch: ${(size / 1e6).toFixed(1)} MB is over the plan's read limit, re-encoded to ${(out / 1e6).toFixed(1)} MB`);
     return { file: dst, cleanup };
-  } catch (e) { cleanup(); return { reason: `the file could not be fitted to the plan's 100 MB read limit (${(e as Error).message.split("\n")[0]})` }; }
+  } catch (e) { cleanup(); return { code: "file-too-large", reason: `the file could not be fitted to the plan's 100 MB read limit (${(e as Error).message.split("\n")[0]})` }; }
 }
 
 /** One watch on the Antigravity plan, retried once when it reads as a summary of a video this long. */
-async function watchOnPlan(file: string): Promise<{ served: true; result: WatchResult } | { served: false; reason: string }> {
+async function watchOnPlan(file: string): Promise<{ served: true; result: WatchResult } | ({ served: false } & PlanFailure)> {
   // No re-encode for a plan that cannot run: off for this process, or agy not installed.
   const off = agyAllowed();
-  if (off) return { served: false, reason: off };
-  if (!agyBin()) return { served: false, reason: "agy (Antigravity's CLI) is not installed" };
+  if (off) return { served: false, ...off };
+  // A model the plan does not serve goes to its key path before any re-encode is spent on it.
+  const catalog = await planCatalog();
+  if (!planModelFor(CROSS_VENDOR.gemini, "medium", catalog?.ids ?? null)) return { served: false, code: "model-not-on-plan", reason: notServed(CROSS_VENDOR.gemini, catalog) ?? `the plan does not serve ${CROSS_VENDOR.gemini}` };
+  if (!agyBin()) return { served: false, code: "not-installed", reason: "agy (Antigravity's CLI) is not installed" };
   const secs = durationSec(file);
   const videoTokens = secs ? Math.round(secs * LOW_RES_VIDEO_TOKENS_PER_SEC) : null;
   const fit = fitForPlan(file, secs);
-  if ("reason" in fit) return { served: false, reason: fit.reason };
+  if ("reason" in fit) return { served: false, ...fit };
   try {
     const once = async () => agyCall({ caller: "GeminiWatch", model: CROSS_VENDOR.gemini, level: "medium", prompt: PROMPT, files: [fit.file], timeoutMs: TIMEOUT_MS });
     const first = await once();
@@ -252,15 +278,15 @@ async function watchOnPlan(file: string): Promise<{ served: true; result: WatchR
   } finally { fit.cleanup(); }
 }
 
-async function watchWithRetry(fileData: { fileUri: string; mimeType?: string }, key: string): Promise<WatchResult> {
-  const first = await watchOnce(fileData, key);
+async function watchWithRetry(fileData: { fileUri: string; mimeType?: string }, key: string, onUsage: (tokens: Tokens | null) => void): Promise<WatchResult> {
+  const first = await watchOnce(fileData, key, onUsage);
   if (!looksSummarized(first)) return first;
   console.error(`GeminiWatch: ${first.text.length} chars looks summarized for ${first.videoTokens} video tokens, retrying once`);
-  const second = await watchOnce(fileData, key);
+  const second = await watchOnce(fileData, key, onUsage);
   return second.text.length > first.text.length ? second : first;
 }
 
-async function watchOnce(fileData: { fileUri: string; mimeType?: string }, key: string): Promise<WatchResult> {
+async function watchOnce(fileData: { fileUri: string; mimeType?: string }, key: string, onUsage: (tokens: Tokens | null) => void): Promise<WatchResult> {
   const model = CROSS_VENDOR.gemini;
   const r = await fetch(`${API}/v1beta/models/${model}:generateContent`, {
     method: "POST",
@@ -275,6 +301,7 @@ async function watchOnce(fileData: { fileUri: string; mimeType?: string }, key: 
     timeout: false,
   } as RequestInit);
   const data = (await r.json()) as any;
+  onUsage(geminiApiTokens(data.usageMetadata));
   if (!r.ok || data.error) throw new Error(`Gemini watch failed: ${data.error?.message ?? `HTTP ${r.status}`}`);
   const cand = data.candidates?.[0];
   const text = (cand?.content?.parts ?? []).map((p: any) => p.text ?? "").join("").trim();

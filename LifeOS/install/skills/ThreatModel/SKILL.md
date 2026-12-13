@@ -6,7 +6,7 @@ evals:
     falsifier: "the reviewer finds a material asset, boundary, scenario, or risk treatment missing or misclassified"
 metadata:
   short-description: "Map sensitive data and agent trust boundaries, model compromise scenarios, and maintain estate risks. Excludes active pentests and incident execution."
-version: 1.0.4.2
+version: 1.0.5.0
 description: "Defensive threat modeling of your own estate: sensitive-data map, trust boundaries, compromise scenarios, a scored risk register via CLI. USE WHEN run a full security audit, security audit, how exposed am I, threat model, risk register, risk assessment, external risk assessment, era, comprehensive risk assessment, cra, external attack surface, how do we look from the outside, what if X got hacked, compromise scenario, blast radius, sensitive data map, data classification, add a risk, accept a risk, injection surfaces, trust boundaries, lethal trifecta. NOT FOR pentesting (a private-only offensive skill), futures or stress-testing an idea (RedTeam, Research), running IR."
 ---
 

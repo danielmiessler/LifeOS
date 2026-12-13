@@ -1,6 +1,6 @@
 /**
  * VendorSkills — the top-level skill directories git ignores. Those are vendor-owned installs (the harness's
- * claude.ai sync under skills/synced/, an app's own skill such as the Moshi app's), written and rewritten by
+ * claude.ai sync under skills/synced/, an app's own skill such as Rex's), written and rewritten by
  * their owner, kept in no repo and never shipped, so the skill checks that hold our own skills to the standard
  * leave them out. A skill becomes vendor-owned only by a .gitignore line, which names it and says why.
  */

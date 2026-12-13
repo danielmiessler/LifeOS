@@ -9,7 +9,7 @@ evals:
     falsifier: "the reviewer finds a recommendation lacks a supporting source, duplicates current state, or cannot map to a concrete improvement"
 metadata:
   short-description: "Find actionable LifeOS improvements from harness releases, practitioner techniques, and internal reflections; filter already-adopted or rejected ideas."
-version: 1.0.6.5
+version: 1.0.6.6
 description: "Improve LifeOS from what the best practitioners are shipping around AI harnesses — Anthropic first (changelogs, docs, releases), then trusted creators, trending repos, and the system's own reflections — extracting concrete techniques and filtering them against verified current state so nothing already-done or rejected is re-recommended; also digests AI industry news, tracks AI competitors, and watches peer personal agents for features worth adding. USE WHEN upgrade, system upgrade, check Anthropic, new Claude features, algorithm upgrade, LifeOS upgrade, mine reflections, upgrade models, update models, latest models, model freshness, model profiles, which model for what, AI news, what's new in AI, smol.ai, AINews, Wes Roth, competitor tracking, what are OpenAI and Google doing, agent watch, aw, what are other agents doing, peer agents, Hermes Agent, features our agent should add. NOT FOR mining one piece of content (Harvest), releases or repo ops, or security news (SecurityUpdates)."
 ---
 

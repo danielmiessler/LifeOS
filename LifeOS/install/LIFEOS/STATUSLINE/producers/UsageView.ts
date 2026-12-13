@@ -1,12 +1,12 @@
 import { homedir } from "node:os";
-import { withFleetActivity, withFleetLoad } from "./LocalHosts";
+import { withFleetActivity, withFleetLoad, withFleetOut } from "./LocalHosts";
 import { invariant } from "../../TOOLS/Invariant";
 import { privateExtension } from "../Private";
 import { overageLine } from "../../TOOLS/UsageOverage";
 import { mtime, readJson } from "../Cache";
 import { number, object, string, type JsonObject, type State } from "../State";
 import { intPart } from "../UsageMeter";
-import { sessionUse } from "../../FLEET/lib/use";
+import { allUse } from "../../FLEET/lib/use";
 import { parseIsoEpoch, resetTimeStr, splitReset } from "../Time";
 
 /** P5: show last-known-good usage until six hours old, then hide (bash USAGE_HARD_EXPIRY). */
@@ -107,14 +107,18 @@ export function payment(state: State): Payment {
       else if (row.percent != null) live.fable = percentArg(row.percent);
     }
   }
+  // One read of the use rows per draw (Fleet ISA ISC-1551, ISC-1126): the Fleet area's runs out and this session's machines.
+  const out = allUse({ root: state.root, nowMs: state.nowMs });
   s.pay = ext.paymentSection({
     env, home: env.HOME || homedir(),
     codex: env.LIFEOS_CODEX_USAGE_CACHE ? readJson(env.LIFEOS_CODEX_USAGE_CACHE) : state.cache.json("codex-usage.json"),
     local: state.cache.json("local-hosts.json"),
-    fleet: withFleetActivity(withFleetLoad(state.cache.json("fleet-hosts.json"), state.cache.json("fleet-load.json"), state.nowMs / 1000), state.cache.json("fleet-activity.json"), state.nowMs / 1000),
+    // Fleet ISA ISC-1551: every run Fleet has out, from every session's use rows, laid over the process read.
+    fleet: withFleetOut(withFleetActivity(withFleetLoad(state.cache.json("fleet-hosts.json"), state.cache.json("fleet-load.json"), state.nowMs / 1000), state.cache.json("fleet-activity.json"), state.nowMs / 1000),
+      out, state.sessionId || undefined),
     antigravity: state.cache.json("antigravity-quota.json"),
     // Fleet ISA ISC-1126: the machines this session uses, from the same root and reader as the FLEET chip.
-    fleetMine: sessionUse(state.sessionId, { root: state.root, nowMs: state.nowMs }).map((r) => r.host),
+    fleetMine: state.sessionId ? out.filter((r) => r.session === state.sessionId).map((r) => r.host) : [],
     sessionId: state.sessionId || undefined,
     live,
     fiveResetAt: native.fiveReset ? epochMs(native.fiveReset) : null,

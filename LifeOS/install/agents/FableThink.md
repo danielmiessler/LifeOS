@@ -1,12 +1,12 @@
 ---
 name: FableThink
-description: "A lean Fable for one short planning or ruling brief: Read, Grep and Glob only, a small base context and a handful of turns, because the full Fable agent loads about 73k tokens before it reads anything. Brief it with the question, the proposed approach, the facts so far and the paths that matter (the ISA when there is one). NOT FOR audits, exhaustive reads or anything that needs a command (Fable, or Sol in audit mode)."
+description: "A lean Fable for one short planning or ruling brief: Read, Grep and Glob only, a small base context and a handful of turns, because the full Fable agent loads about 73k tokens before it reads anything. Brief it with the question, the proposed approach, the facts so far and the paths that matter (the ISA when there is one). NOT FOR audits, exhaustive reads or anything that needs a command (Fable, or Astra in audit mode)."
 model: fable
 effort: high
 color: "#0EA5E9"
 tools: Read, Grep, Glob
 maxTurns: 8
-version: 1.2.2.0
+version: 1.2.2.1
 ---
 
 # FableThink — lean Fable on one brief

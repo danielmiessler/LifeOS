@@ -1,6 +1,6 @@
 ---
 name: DJSet
-version: 1.0.0.1
+version: 1.0.0.2
 description: "Watches a DJ set video and reports how much real DJ work is happening and at what level: identifies the gear and what it automates, logs the audible mix events and the hand actions on the controls separately, matches them in code, and returns authenticity, work-rate and skill ratings with timestamped evidence and how much of the set could actually be seen. USE WHEN is this DJ faking, is this DJ really mixing, fake DJ check, rate this DJ set, DJ set analysis, how good is this DJ, is this set pre-recorded, is this DJ miming, DJ skill rating, analyze this DJ video, what gear is this DJ using. NOT FOR music taste or playlists (Music), cleaning audio (AudioEditor), or studio audio gear setup."
 metadata:
   short-description: "Rates a DJ set video for how much real mixing is happening: authenticity, work rate and skill, with timestamped evidence."

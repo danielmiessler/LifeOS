@@ -1,5 +1,5 @@
 ---
-version: 1.0.0.6
+version: 1.0.1.0
 ---
 
 # Core config (settings, rules and small switches)
@@ -15,7 +15,8 @@ Several small files sit beside them. Most do nothing until you choose to change 
 | File | What it is |
 |---|---|
 | `STANDING_FACTS.md` | A few one-line facts that are added to every turn, such as capabilities you already have, so the assistant stops rediscovering them. |
-| `replaced.json` | What you replaced or retired (a tool, an app, a project) and what took its place, added to every turn so the old thing is never described as current. Optional: with no file nothing is added. Add a row with `bun LIFEOS/TOOLS/Replaced.ts add`; `/ic` (section `replaced-live`) fails on a leftover of a replaced thing on this machine and on a replacement your memory records that the file lacks. |
+| `replaced.json` | What you replaced or retired and what took its place, added to every turn. Verification requires a readable register. A new install can start with `{"rows":[]}`. See [Replaced](#replaced) before adding a row. |
+| `runner-allow.json` | Optional JSON array of objects with `runner` (exact command, hook or MCP URL, plugin ID, directory, extension path or launchd label) and a nonempty `reason`. Use `~` for your home directory. Editor extension paths such as `~/.cursor/extensions/publisher.name` match across version and platform updates, even if the allowance includes the old version. Grant exceptions individually after review. A retired token always blocks, even for an allowed runner. |
 | `settings.user.json` | Your overlay on the harness settings. Shipped as `{}`, which changes nothing. |
 | `notifications.json` | The most unrequested interruptions per day you will accept. Shipped at 12, which is also the built-in default: a working value if you skip it. |
 | `heartbeat.json` | Quiet hours for every system that texts you (`quietHours`, 24h, in your timezone): a text due inside the window is held. Shipped as 23:30 to 07:00, a working default; change it only if your night differs. |
@@ -25,6 +26,14 @@ Several small files sit beside them. Most do nothing until you choose to change 
 | `LocalPatches.json` | A list of edits you keep on shipped files. Shipped empty, because most installs never need one. |
 
 `README.md` and `FILES.md` in the same folder describe the rest of the folder, file by file.
+
+## Replaced
+
+Preview a retirement with `bun LIFEOS/TOOLS/Replaced.ts add --old NAME --now SUCCESSOR`. Omit `--now` when there is no successor. The preview writes nothing. Review each location and action, then repeat with `--apply` to carry out the listed changes and append the row. Repeating `--host NAME` limits cleanup to those machines.
+
+LifeOS removes matching hook entries and plugin directories from the settings sources and regenerates `settings.json` with MergeSettings. Services removes the listed registrations from `services.json` and uninstalls owned launchd jobs. The installer identifies files it wrote in agent homes through `skills/LifeOS/install/RETIREMENTS.json`. Files move into a dated folder in `~/.Trash`. A sidecar registration belongs to LifeOS even when its daemon belongs to the vendor.
+
+Remove vendor apps and daemons yourself. A `--token` regex or a `--residue` path helps find leftovers and grants no removal rights. Run `bun LIFEOS/TOOLS/Replaced.ts check` afterwards. The `replaced-live` integrity check flags remaining runners, recorded paths and replacements mentioned in memory but missing from the register.
 
 ## Fill in
 

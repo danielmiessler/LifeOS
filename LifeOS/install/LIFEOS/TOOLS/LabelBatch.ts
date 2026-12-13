@@ -24,7 +24,7 @@ import { basename, join, resolve } from "node:path";
 import { invariant } from "./Invariant.ts";
 import { getLifeosDir } from "./Paths.ts";
 import { receiptDir, receiptId, type ProofReceipt } from "./lib/ProofReceipt.ts";
-import { addLabel, readLabels, PROOF_GLANCE_CALLER, PROOF_GLANCE_QUESTION, type Label, type LabelVerdict } from "./lib/LabelStore.ts";
+import { addLabel, readLabels, recordedChecks, PROOF_GLANCE_CALLER, PROOF_GLANCE_QUESTION, type Label, type LabelVerdict } from "./lib/LabelStore.ts";
 import { recordOutput } from "./lib/OutputLedger.ts";
 import { atomicWrite } from "./lib/Boundary.ts";
 import { withKernelLock } from "./lib/LedgerCore.ts";
@@ -36,7 +36,7 @@ import { readRegistry, thresholdRows, type CallerRegistry } from "../ASSAY/Regis
  * question shows what the flag is about (public issue #2763, @drpaulobernardy). passage is the line of the artifact that shares the
  * most of the criterion's key terms, read only from the same bytes the receipt proofed, and shown as a guess (passageGuess).
  */
-export type BatchItem = { n: number; receipt_id: string; check_id: string; artifact: string; artifact_sha256: string; message: string; derived_from?: string; probability?: number; passage?: string; caller?: string; question?: string; answered?: { verdict: LabelVerdict; at: string } };
+export type BatchItem = { n: number; receipt_id: string; check_id: string; artifact: string; artifact_sha256: string; message: string; derived_from?: string; probability?: number; passage?: string; caller?: string; question?: string; criterion?: string; answered?: { verdict: LabelVerdict; at: string } };
 export type Batch = { v: 1; id: string; created: string; items: BatchItem[] };
 
 /** Newest receipts scanned per batch: a store of thousands must not make `next` slow. */
@@ -73,6 +73,16 @@ function thresholdFor(item: Pick<BatchItem, "caller" | "question">, registry: Ca
 }
 
 /**
+ * A code-review finding's check id (`review:<severity>:<file>[:<line>]`, named in Review.ts writeReviewReceipt) carries its own
+ * file and line, so it is its own check, never repeats, and cannot reach the label floor; the reviewer lane earns from
+ * `calibration:code-review`, which only Review's ruling labels write. A verdict on one of these changes nothing, so the weekly
+ * batch does not ask for it (public issue #3254).
+ */
+export function isPerLineReviewCheck(check: string): boolean {
+  return /^review:[^:]+:./.test(check);
+}
+
+/**
  * Pick up to n unearned flags that have no principal label yet (receipt_id + check_id), most informative first (public issue
  * #2764, @drpaulobernardy): a flag whose Glance probability sits nearest its question's threshold ranks first, a flag with no
  * probability or threshold last, newest receipt breaking ties. No receipt or check takes more than a third of the batch while
@@ -93,7 +103,11 @@ export function pickFlags(n: number, opts: { receipts?: string; labelPath?: stri
     const receipt_id = basename(f, ".json");
     const codeDecided = new Set(r.findings.filter((x) => x.tier === "code" && x.severity === "fail" && typeof x.derived_from === "string").map((x) => x.derived_from));
     const seen = new Set<string>();
+    // The criterion key each compiled intent check was asked under (#3094), read the way the label join reads it.
+    let criteria = new Map<string, string>();
+    try { criteria = new Map(recordedChecks(r).flatMap((c) => (c.criterion ? [[c.check, c.criterion] as const] : []))); } catch { /* a receipt the join cannot read names no criterion */ }
     for (const fd of r.findings.filter(isFlag)) {
+      if (isPerLineReviewCheck(fd.check)) continue;
       if (seen.has(fd.check) || labelled.has(`${receipt_id}\u0000${fd.check}`)) continue;
       if (fd.tier === "glance" && typeof fd.derived_from === "string" && codeDecided.has(fd.derived_from)) continue;
       seen.add(fd.check);
@@ -102,6 +116,7 @@ export function pickFlags(n: number, opts: { receipts?: string; labelPath?: stri
         ...(typeof fd.derived_from === "string" && fd.derived_from.trim() ? { derived_from: fd.derived_from.replace(/\s+/g, " ").trim().slice(0, 240) } : {}),
         ...(typeof fd.probability === "number" && Number.isFinite(fd.probability) ? { probability: fd.probability } : {}),
         ...glanceKeyOf(fd),
+        ...(criteria.has(fd.check) ? { criterion: criteria.get(fd.check)! } : {}),
       };
       const thr = thresholdFor(item, registry);
       found.push({ ran: Date.parse(r.ran_at) || 0, dist: item.probability !== undefined && thr !== null ? Math.abs(item.probability - thr) : Infinity, item });
@@ -316,7 +331,7 @@ function answerLocked(p: string, id: string, answers: string[], opts: { labelPat
   invariant(new Set(parsed.map((x) => x.item.n)).size === parsed.length, "a question is answered once per call");
   const at = (opts.now ?? new Date()).toISOString();
   const written = parsed.map(({ item, verdict, labelId, saved }) => {
-    const l = saved ?? addLabel({ id: labelId, source: "principal", kind: "check", receipt_id: item.receipt_id, artifact_sha256: item.artifact_sha256, check_id: item.check_id, ...(item.caller && item.question ? { caller: item.caller, question: item.question } : {}), verdict, by: opts.by ?? "principal", note, ts: at }, { path: opts.labelPath });
+    const l = saved ?? addLabel({ id: labelId, source: "principal", kind: "check", receipt_id: item.receipt_id, artifact_sha256: item.artifact_sha256, check_id: item.check_id, ...(item.caller && item.question ? { caller: item.caller, question: item.question } : {}), ...(item.probability !== undefined ? { probability: item.probability } : {}), ...(item.criterion ? { criterion: item.criterion } : {}), verdict, by: opts.by ?? "principal", note, ts: at }, { path: opts.labelPath });
     invariant(l.verdict === verdict && l.receipt_id === item.receipt_id && l.check_id === item.check_id && l.artifact_sha256 === item.artifact_sha256, `saved label does not match question ${item.n} of ${id}`);
     item.answered = { verdict: l.verdict, at: l.ts };
     return l;

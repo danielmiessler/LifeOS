@@ -21,6 +21,7 @@
  * @version 1.0.0.0
  */
 
+import "../../../LIFEOS/TOOLS/LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { GoogleGenAI } from "@google/genai";
 import { CROSS_VENDOR } from "../../../LIFEOS/TOOLS/models";
 import { getClaudeDir, getEnvPath } from "../../../LIFEOS/TOOLS/Paths.ts";

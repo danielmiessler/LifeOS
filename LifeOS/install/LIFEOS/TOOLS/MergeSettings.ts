@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 
 /**
- * @version 1.0.3.20
+ * @version 1.0.3.21
  * Deep-merges a system settings JSON value with a user overlay.
  * Objects merge recursively while preserving system key order.
  * New user-only object keys are appended after system keys at each level.
@@ -868,6 +868,17 @@ export function sameFile(a: string, b: string): boolean {
   return real(a) === real(b);
 }
 
+/** The CLI and Replaced use the same merge. Retirement supplies the installed
+ * base with only the explicitly listed hook entries already removed. */
+export function renderSettings(system: any, user: any, existing: unknown, home: string, allowDenyRemoval = false) {
+  const warnings: string[] = [];
+  const merged = mergeSettingsPreserving(system, user, existing, warnings);
+  warnings.push(...guardPermissionOverlays(system, user, merged, allowDenyRemoval));
+  expandEnvHomeReferences(merged, home);
+  const dropped = prunePermissionRules(merged);
+  return { merged, warnings, dropped, outputJson: validateRoundTripOrThrow(merged) };
+}
+
 async function runCli(argv: string[]): Promise<number> {
   let options: CliOptions;
 
@@ -931,19 +942,11 @@ async function runCli(argv: string[]): Promise<number> {
     if (existsSync(options.mode.path)) {
       try { existingOutput = await parseJsonFileOrThrow(options.mode.path); } catch { existingOutput = null; }
     }
-    const hookWarnings: string[] = [];
-    const merged = mergeSettingsPreserving(system, user, existingOutput, hookWarnings);
-
-    const permWarnings = guardPermissionOverlays(system, user, merged, options.allowDenyRemoval);
-    for (const warning of [...hookWarnings, ...permWarnings]) {
+    const { merged, warnings, dropped, outputJson } = renderSettings(system, user, existingOutput, homedir(), options.allowDenyRemoval);
+    for (const warning of warnings) {
       process.stderr.write(`⚠️  MergeSettings: ${warning}\n`);
     }
 
-    // The harness exports env values verbatim — expand leading $HOME/${HOME}/~ so
-    // LIFEOS_DIR et al. resolve to real paths on a fresh install (#1404 / #1422).
-    expandEnvHomeReferences(merged, homedir());
-
-    const dropped = prunePermissionRules(merged);
     if (dropped.length > 0) {
       process.stderr.write(
         `⚠️  MergeSettings pruned ${dropped.length} invalid permission rule(s) the harness would reject:\n`,
@@ -955,8 +958,6 @@ async function runCli(argv: string[]): Promise<number> {
         `   Fix these at the SOURCE (settings.system.json / settings.user.json) so the warning clears.\n`,
       );
     }
-
-    const outputJson = validateRoundTripOrThrow(merged);
 
     if (options.mode.kind === "output") {
       // The installed hooks are the base whenever settings.system.json lacks hooks, so a merge that

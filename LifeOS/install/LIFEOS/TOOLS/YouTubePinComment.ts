@@ -26,13 +26,17 @@
  * badge (S119). Any API error, non-2xx status or malformed response is a failure (S120),
  * never an empty thread. Exit 0 ok · 1 gate/verify/API failure · 2 bad input.
  */
+import "./LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { join } from "node:path";
 import { getClaudeDir } from "./Paths";
 import { invariant } from "./Invariant";
+import { ledgeredFetch } from "./lib/YouTubeQuota";
 
 export type Comment = { id: string; authorChannelId: string; author: string; text: string };
 
 const API = "https://www.googleapis.com/youtube/v3";
+/** Every Data API read is recorded in the YouTube quota ledger (lib/YouTubeQuota.ts). */
+const ytFetch = ledgeredFetch("YouTubePinComment", "apikey");
 const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
 const CHANNEL_ID = /^UC[A-Za-z0-9_-]{22}$/;
 const COMMENT_ID = /^[A-Za-z0-9_.-]{1,128}$/;
@@ -44,7 +48,7 @@ async function apiGet(path: string, params: Record<string, string>, key: string)
   for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
   let res: Response;
   try {
-    res = await fetch(url, { headers: { "x-goog-api-key": key }, signal: AbortSignal.timeout(15_000) });
+    res = await ytFetch(url, { headers: { "x-goog-api-key": key }, signal: AbortSignal.timeout(15_000) });
   } catch (e) {
     throw new ApiError(`${path}: request failed: ${(e as Error).message}`);
   }

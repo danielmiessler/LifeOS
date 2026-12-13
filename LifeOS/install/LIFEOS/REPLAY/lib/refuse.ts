@@ -14,14 +14,15 @@ const SECRET_RES = [
   /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/i,
   /\bBearer\s+[A-Za-z0-9._~+/-]{16,}/i,
   /\b(?:sk|pk|ghp|glpat|csk)-[A-Za-z0-9_-]{16,}/i,
+  /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})/,
   /\b[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b/,
   /\b[a-f0-9]{40,}\b/i,
   /\b[A-Za-z0-9+/=_-]{48,}\b/,
 ];
 /** The generic long-run pattern above. A url path is judged segment by segment instead, because a news slug is a long run of words. */
 const LONG_RUN = SECRET_RES[SECRET_RES.length - 1]!;
-/** A readable path segment: short words joined by - _ . ~ +. A token is one long unbroken or mixed run, so it never matches. */
-const SLUG_SEGMENT = /^[A-Za-z0-9%]{1,24}(?:[-_.~+]+[A-Za-z0-9%]{1,24})*[-_.~+]*$/;
+/** A readable path segment: short words joined by - _ . ~ +, which may lead (a Claude Code project folder starts with -). A token is one long unbroken or mixed run, so it never matches. */
+const SLUG_SEGMENT = /^[-_.~+]*[A-Za-z0-9%]{1,24}(?:[-_.~+]+[A-Za-z0-9%]{1,24})*[-_.~+]*$/;
 const CREDENTIAL = "Credential-shaped string refused";
 
 /**

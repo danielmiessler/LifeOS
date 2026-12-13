@@ -13,7 +13,8 @@ export type LlmEvent =
 	/** Why the reply ended: end_turn, tool_use, max_tokens, refusal, or "" when the stream broke before saying. category is
 	 *  stop_details.category on a refusal (F44 ISC-460). */
 	| { type: "stop"; reason: string; category?: string };
-export type LlmStream = (req: { system: string; messages: LlmMessage[]; tools: LlmTool[]; signal: AbortSignal }) => AsyncIterable<LlmEvent>;
+/** `system` is the long, slowly changing prompt (cached); `live` is a short tail that changes every turn (never cached). */
+export type LlmStream = (req: { system: string; live?: string; messages: LlmMessage[]; tools: LlmTool[]; signal: AbortSignal }) => AsyncIterable<LlmEvent>;
 
 export async function* parseAnthropicStream(body: ReadableStream<Uint8Array>): AsyncGenerator<LlmEvent> {
 	const reader = body.getReader();

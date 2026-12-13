@@ -40,7 +40,7 @@ import { handleCameraPreviews } from "./home-camera-previews"
 import { RUN_ACTIVITY } from "../../TOOLS/ascent"
 import { aliveSessionIds } from "../../TOOLS/LiveSessions"
 import { loadLifeosConfig } from "../../TOOLS/LifeosConfig"
-import { getClaudeDir, getSkillsDir } from "../../TOOLS/Paths"
+import { claudeDirFor, getClaudeDir, getLifeosDir, getSkillsDir } from "../../TOOLS/Paths"
 import { houseCommand, houseScript, type HouseActionBody } from "./house-skill"
 import { hasRealContent } from "../../TOOLS/GenerateTelosSummary"
 import { exciseRegions, parseRegions } from "../../TOOLS/TelosRegions"
@@ -224,9 +224,9 @@ function existsSafe(path: string): boolean {
 
 function getDashboardDir(): string {
   const dir = config.dashboard_dir ?? DEFAULT_DASHBOARD_DIR
-  // Resolve relative paths against Pulse directory
+  // Resolve relative paths against the install root's Pulse directory (public PR #3156, @photomohsen)
   if (!dir.startsWith("/")) {
-    return join(HOME, ".claude", "LIFEOS", "PULSE", dir)
+    return join(LIFEOS_DIR, "PULSE", dir)
   }
   return dir
 }
@@ -695,6 +695,28 @@ export function isTestFixtureSession(slug: string): boolean {
 }
 
 /** True when the last event (tool call or work update) falls inside the ceiling; no event time means no. */
+/**
+ * One running session works on one thing at a time (Pulse ISA ISC-1489). A long-open session touches many ISAs, and
+ * each of those rows used to read alive for as long as its terminal stayed open, so nine sessions drew as twenty.
+ * Among the rows of one running session only the most recently touched stays alive and active; the others read as
+ * resumable, the way they would if that session had moved on. Rows with no session, or whose session is not running,
+ * are left as they are.
+ */
+export function oneLiveRowPerSession<T extends { sessionUUID?: string; alive?: boolean; active: boolean; phaseStartedAt: number }>(rows: T[]): T[] {
+  const latest = new Map<string, T>()
+  for (const r of rows) {
+    if (r.alive !== true || !r.sessionUUID) continue
+    const cur = latest.get(r.sessionUUID)
+    if (!cur || r.phaseStartedAt > cur.phaseStartedAt) latest.set(r.sessionUUID, r)
+  }
+  for (const r of rows) {
+    if (r.alive !== true || !r.sessionUUID || latest.get(r.sessionUUID) === r) continue
+    r.alive = false
+    r.active = false
+  }
+  return rows
+}
+
 export function hasEventWithin(lastEventMs: number, nowMs: number, ceilingMs: number = ACTIVE_EVENT_CEILING_MS): boolean {
   return lastEventMs > 0 && nowMs - lastEventMs <= ceilingMs
 }
@@ -834,6 +856,8 @@ function buildAlgorithmStatePayload(): { algorithms: any[]; active: boolean; pul
         ...(isOver && !isActive ? { completedAt: lastActivity } : {}),
       }
     })
+
+    oneLiveRowPerSession(algorithms as any[])
 
     // Merge sessions with same sessionUUID
     const uuidMap = new Map<string, any[]>()
@@ -1200,7 +1224,7 @@ function registryTitle(sessionId: string): string | null {
 
 let identity: ReturnType<typeof fsIdentity> | null = null
 function eventIdentity() {
-  identity ??= fsIdentity({ registryTitle, projectsDir: join(HOME, ".claude", "projects") })
+  identity ??= fsIdentity({ registryTitle, projectsDir: join(claudeDirFor(process.env, HOME), "projects") })
   return identity
 }
 
@@ -1466,7 +1490,8 @@ function readWorkflowsConfigValue(key: string): string {
 // (`attack_surface_workflow`, `scan_schedule`); these are the names and cadence the shipped scanner uses.
 const DEFAULT_ATTACK_SURFACE_SYNC_WORKFLOW = "attacksurfacesync"
 const DEFAULT_SCAN_SCHEDULE = "0 * * * * — hourly (UTC)"
-const WORKFLOWS_DIR = join(HOME, ".claude", "LIFEOS", "USER", "WORKFLOWS")
+// Under the install root's LIFEOS tree, $HOME/.claude/LIFEOS on a default install (public PR #3156, @photomohsen).
+const WORKFLOWS_DIR = join(LIFEOS_DIR, "USER", "WORKFLOWS")
 
 /** Formats daily schedules, such as `0 0,6,12,18 * * *` as `4×/day at 00:00, 06:00, 12:00, 18:00`. Other shapes stay as raw cron. */
 export function describeCron(cron: string): string {
@@ -2686,7 +2711,8 @@ function readDirMdFiles(dir: string): { name: string, content: string, sections:
 
 function handleUserIndexApi(filter: string | null): Response {
   try {
-    const LIFEOS_DIR = process.env.LIFEOS_DIR || join(homedir(), ".claude", "LIFEOS")
+    // LIFEOS_DIR still relocates LIFEOS within an install; the root variables outrank it, as in getLifeosDir (public PR #3156, @photomohsen).
+    const LIFEOS_DIR = getLifeosDir()
     const indexPath = join(LIFEOS_DIR, "PULSE", "state", "user-index.json")
     const raw = Bun.file(indexPath)
     if (!raw.size) {
@@ -4493,7 +4519,7 @@ export function pickBulletValue(content: string, key: string): string | null {
 // `cur: null` means nothing measures the dimension (LIFEOS_STATE.json `pct: null`,
 // UpdateLifeosState 1.0.6.0): the dashboard draws a dash, never 0 and never the
 // articulation score (Loop ISA ISC-61).
-export function buildDimensionsFromIdealState(): Array<{ id: string; label: string; cur: number | null; ideal: number; velo: number; color: string }> {
+export function buildDimensionsFromIdealState(): Array<{ id: string; label: string; cur: number | null; ideal: number; velo: number | null; color: string }> {
   const idealDir = join(TELOS_DIR, "IDEAL_STATE")
   if (!existsSync(idealDir)) return []
 
@@ -4540,7 +4566,9 @@ export function buildDimensionsFromIdealState(): Array<{ id: string; label: stri
 
   return surfaces
     .filter((s) => s.sources.some((f) => existsSync(join(idealDir, f))))
-    .map(({ sources: _sources, ...rest }) => ({ ...rest, ideal: 100, velo: 0 }))
+    // No dated history of a dimension's value is kept anywhere (LIFEOS_STATE.json holds only the latest), so its velocity is
+    // unknown, never zero: the page shows no trend instead of "steady" (public issue #3188).
+    .map(({ sources: _sources, ...rest }) => ({ ...rest, ideal: 100, velo: null }))
 }
 
 // Reads the unified TELOS.md and splits it into a map of {sectionTitle:
@@ -4824,9 +4852,11 @@ function buildPreferencesFromTelos(sections: Record<string, string>): {
   hobbies: string[]
   literature: string[]
 } | null {
-  const books = parseBullets(telosSectionOrFile(sections, "books", "BOOKS.md")).slice(0, 8)
-  const movies = parseBullets(telosSectionOrFile(sections, "movies", "MOVIES.md")).slice(0, 8)
-  const authors = parseBullets(telosSectionOrFile(sections, "authors", "AUTHORS.md")).slice(0, 8)
+  // The template's `(sample)` rows are placeholders, not the reader's books (public issue #3194).
+  const real = (file: string, name: string): string[] => parseBullets(telosSectionOrFile(sections, name, file)).filter((s) => !isSampleEntry(s)).slice(0, 8)
+  const books = real("BOOKS.md", "books")
+  const movies = real("MOVIES.md", "movies")
+  const authors = real("AUTHORS.md", "authors")
   if (books.length === 0 && movies.length === 0 && authors.length === 0) return null
   return {
     books,
@@ -5024,6 +5054,24 @@ function buildIdealStateBullets(idealRaw: string): Array<{ label: string; value:
       if (para) value = stripIdTrace(cleanInlineMarkdown(para))
     }
     if (value && value.length > 0) bullets.push({ label, value })
+  }
+  // The shipped template writes flat `- Health: text` bullets with no H3 blocks (public issue #3187).
+  if (positions.length === 0) return buildIdealStateBulletsFromFlatList(idealRaw)
+  return bullets.length > 0 ? bullets : null
+}
+
+// Flat-bullet form of `## Ideal State`: one `- Label: text` (or `- **Label:** text`) bullet per dimension. Shipped
+// `(sample)` placeholders are the template, not the reader's ideal state, so they draw nothing.
+function buildIdealStateBulletsFromFlatList(idealRaw: string): Array<{ label: string; value: string }> | null {
+  const bullets: Array<{ label: string; value: string }> = []
+  for (const line of idealRaw.split("\n")) {
+    const m = line.match(/^[-*]\s+(?:\*\*)?([^:*\n]+?)(?::\*\*|\*\*:|:)\s*(.+?)\s*$/)
+    if (!m) continue
+    const label = m[1].replace(/\s*\(.*\)\s*$/, "").trim()
+    const raw = m[2].trim()
+    if (!label || isSampleEntry(raw)) continue
+    const value = cleanInlineMarkdown(raw).replace(/\s*\((?:ties|relates|maps)\s+to\s+[^)]*\)\s*/gi, " ").replace(/\s+/g, " ").trim().replace(/[.;]$/, "")
+    if (value.length > 0) bullets.push({ label, value })
   }
   return bullets.length > 0 ? bullets : null
 }

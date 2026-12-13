@@ -18,12 +18,13 @@ import { join } from "node:path";
 import type { Adapter } from "./types";
 import type { AnswerInput } from "../Store";
 import type { Question } from "../Registry";
+import { getClaudeDir } from "../../TOOLS/Paths";
 
 const VERSION = "backups/1.1.0";
 const MAX_AGE_H = 48;
 
 /** The install root, read at call time so a CLAUDE_CONFIG_DIR install never reads the default install. */
-const claudeDir = () => process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude");
+const claudeDir = () => getClaudeDir();
 
 /** A path from USER/CONFIG/backups.json, ~ expanded; null when unset or the file is unreadable. */
 function configured(key: "backups_manifest_dir" | "backups_log"): string | null {

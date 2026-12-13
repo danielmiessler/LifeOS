@@ -1,5 +1,5 @@
 /**
- * @version 1.0.4.23
+ * @version 1.0.4.24
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -221,7 +221,7 @@ export function loadWorkConfig(): WorkConfig {
 // ── gh re-verification ──────────────────────────────────────────────────────
 
 type RevalidateResult =
-  | { ok: true; isPrivate: boolean; visibility: "PRIVATE" | "PUBLIC" | "INTERNAL" }
+  | { ok: true; isPrivate: boolean; visibility: "PRIVATE" | "PUBLIC" | "INTERNAL" | "NOT_PRIVATE" }
   | { ok: false; reason: string };
 
 function readVerificationState(): VerificationState | null {
@@ -234,20 +234,34 @@ function readVerificationState(): VerificationState | null {
   }
 }
 
+function ghRepoJson(repo: string, fields: string): { ok: true; data: any } | { ok: false; reason: string } {
+  // Bun's spawnSync — fast, no async required from the loader.
+  const proc = Bun.spawnSync(
+    ["gh", "repo", "view", repo, "--json", fields],
+    { stdout: "pipe", stderr: "pipe", timeout: 8000 },
+  );
+  const text = (v: unknown): string => v instanceof Uint8Array ? new TextDecoder().decode(v) : String(v ?? "");
+  if (!proc || proc.exitCode !== 0) {
+    const stderr = text(proc?.stderr).trim().replace(/\s+/g, " ").slice(0, 200);
+    return { ok: false, reason: `gh exit ${proc?.exitCode ?? "unknown"}${stderr ? `: ${stderr}` : ""}` };
+  }
+  return { ok: true, data: JSON.parse(text(proc.stdout)) };
+}
+
 function revalidatePrivate(repo: string): RevalidateResult {
   try {
-    // Bun's spawnSync — fast, no async required from the loader.
-    const proc = Bun.spawnSync(
-      ["gh", "repo", "view", repo, "--json", "visibility,isPrivate"],
-      { stdout: "pipe", stderr: "pipe", timeout: 8000 },
-    );
-    if (!proc || proc.exitCode !== 0) {
-      return { ok: false, reason: `gh exit ${proc?.exitCode ?? "unknown"}` };
+    const full = ghRepoJson(repo, "visibility,isPrivate");
+    if (full.ok === false) {
+      // gh before the "visibility" JSON field (2.23.0, Debian bookworm's package) exits 1 on the pair; isPrivate
+      // alone still answers the one question this check asks (public issue #3270). It cannot tell PUBLIC from
+      // INTERNAL, so a non-private answer is recorded as NOT_PRIVATE.
+      const only = ghRepoJson(repo, "isPrivate");
+      if (only.ok === false) return { ok: false, reason: full.reason };
+      if (only.data?.isPrivate === true) return { ok: true, isPrivate: true, visibility: "PRIVATE" };
+      if (only.data?.isPrivate === false) return { ok: true, isPrivate: false, visibility: "NOT_PRIVATE" };
+      return { ok: false, reason: `missing isPrivate after ${full.reason}` };
     }
-    const out = proc.stdout instanceof Uint8Array
-      ? new TextDecoder().decode(proc.stdout)
-      : String(proc.stdout ?? "");
-    const data = JSON.parse(out);
+    const data = full.data;
     if (data?.visibility === "PUBLIC" || data?.visibility === "INTERNAL") {
       return { ok: true, isPrivate: false, visibility: data.visibility };
     }

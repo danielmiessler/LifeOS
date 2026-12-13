@@ -9,7 +9,7 @@
     "status": "bash manage.sh status"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "^0.1.0",
+    "@anthropic-ai/claude-agent-sdk": "^0.3.0",
     "jose": "^5.0.0",
     "minisearch": "^7.0.0",
     "smol-toml": "^1.9.1",

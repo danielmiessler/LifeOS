@@ -1,5 +1,5 @@
 ---
-version: 1.0.3.11
+version: 1.0.3.12
 ---
 
 # Errata — the complaint ledger
@@ -98,15 +98,7 @@ Fresh installs can run the shipped `errata-daily` workflow manually with `bun LI
 `errata daily` runs unattended on the OpenAI low lane, never the Anthropic subscription. Its fault-isolated stages run in order starting with mine, enrich, label (audit labels into `audit/labels-v3.jsonl`), triage and report, followed by the v4 pass. Both shipped workflows call Errata with `--json` and receive one `{ok, failed, stages}` value on stdout. The two that shape the ledger:
 
 1. **Enrich** a bounded daily batch of eligible entries whose `enrichment` is null, newest first. The run stops at 150 entries or ten minutes, excludes unauthorized tenant sources, and validates each model reply against the schema; a malformed reply leaves the entry null.
-2. **Triage** groups enriched entries by system and class and writes
-   `LIFEOS/USER/ERRATA/reports/triage-YYYY-MM-DD.md`, which opens with `references: historical` frontmatter (it quotes paths as they stood that day, so the reference check skips it by that marker; `bun LIFEOS/ERRATA/Triage.ts --mark-reports` adds the marker to older reports). The daily run passes
-   `file: false`, so it closes every entry as `triaged` and files nothing. The
-   weekly v4 pass does file (see v4 below). A manual `errata triage`
-   (`/er triage`) still files one Upgrades record (`source: errata`) per cluster
-   with two or more entries or any entry at `how_upset` 3, sets
-   `links.upgrade_id` and `status: upgrade-filed`, and Upgrades dedupes by claim
-   hash, so a re-run files nothing twice. `errata misses --land` (the
-   `errata-misses-daily` workflow) drafts a check for each Assay false pass and lands it as a shadow standing check for the output's skill when the check fires on that output's own bytes; it files nothing, and a draft it cannot prove is named in its report with the reason. A shadow check only ever flags. `errata misses --file-upgrades` still files one approval item per false pass for a manual review. A false pass is a complaint attributed to the one output it is about, whose receipt passed (the line's own receipt, or the newest one for the same bytes); a complaint about none or several outputs (everything the turn delivered) does not say which one, so it names none.
+2. **Triage** groups enriched entries by system and class and writes `LIFEOS/USER/ERRATA/reports/triage-YYYY-MM-DD.md`, which opens with `references: historical` frontmatter (it quotes paths as they stood that day, so the reference check skips it by that marker; `bun LIFEOS/ERRATA/Triage.ts --mark-reports` adds the marker to older reports). The daily run passes `file: false`, so it closes every entry as `triaged` and files nothing. The weekly v4 pass does file (see v4 below). A manual `errata triage` (`/er triage`) still files one Upgrades record (`source: errata`) per cluster with two or more entries or any entry at `how_upset` 3, sets `links.upgrade_id` and `status: upgrade-filed`, and Upgrades dedupes by claim hash, so a re-run files nothing twice. `errata misses --land` drafts a check for each Assay false pass and lands it as a shadow standing check for the output's skill when the check fires on that output's own bytes; it files nothing, and a draft it cannot prove is named in its report with the reason. A shadow check only ever flags. `errata misses --file-upgrades` still files one approval item per false pass for a manual review. A false pass is a complaint attributed to the one output it is about, whose receipt passed (the line's own receipt, or the newest one for the same bytes); a complaint about none or several outputs (everything the turn delivered) does not say which one, so it names none.
 3. **Report** (`Report.ts`, `errata report [--json --dry-run]`, the daily run's report stage) is Errata's own state, told once a day. It counts the last seven days of entries by system and kind (inferred `detected` rows never count) and the entries still in `new` or `enriched` after 48 hours that the daily run should have moved (backfill, detected and tenant rows are not part of that pipeline, and neither are incident mirrors, the rows the incident loop files for its own record, which `incidentMirrorOf` names). It emits one roll-up event to Vigil, medium while any entry is stuck and low otherwise, and one high event the first day an applied or verified assay-miss fix is seen to have raised its skill's complaint rate. The same counts go to `state.json` in the state directory, the file the Current State region reads. Only counts and ids leave the module, never entry text. `--dry-run` computes the state and the events and writes and emits nothing.
 
 ## Where a complaint's record goes after capture

@@ -35,7 +35,7 @@ export function vendorOfId(id: string): Vendor {
   if (id.startsWith("grok-")) return "xai";
   if (/^sonar\b/.test(id)) return "perplexity";
   if (id.startsWith("chirp-")) return "suno";
-  if (id.startsWith("eleven_")) return "elevenlabs"; // ElevenLabs TTS models
+  if (id.startsWith("eleven_") || /^scribe_v\d/.test(id)) return "elevenlabs"; // ElevenLabs TTS models, and Scribe speech-to-text
   // Detect local Ollama tags and MLX weights before the Replicate owner/model pattern.
   if (/^(qwen|nemotron|inkling)[\w.:-]*$/.test(id) || id.startsWith("mlx-community/")) return "local";
   if (/^[a-z0-9-]+\/[a-z0-9._-]+$/.test(id)) return "replicate";

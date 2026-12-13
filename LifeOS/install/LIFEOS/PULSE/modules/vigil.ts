@@ -1,4 +1,5 @@
 /** Vigil Pulse module — read-only local event surface. @version 0.0.9.0 */
+import "../../TOOLS/LoadSecrets.ts"; // keys from the secrets file, not Bun's automatic dotenv load (#3286)
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -268,13 +269,43 @@ class OutboxIndex {
 }
 /** A tail that only counts the lines it accepts. */
 class CountTail { count = 0; readonly tail: JsonlTail; constructor(accepts: (line: string) => boolean) { this.tail = new JsonlTail(() => { this.count = 0; }, (lines) => { for (const line of lines) if (accepts(line)) this.count++; }); } }
+/**
+ * digest.jsonl is append-only and never drained: the brief takes the rows queued after the last brief (REPLAY/views/vigil-ledger.ts
+ * legacy_digest, `raw.ts > last_brief`). So pending is that window, not the file's line count, which had grown to every row since
+ * 2026-09-22 (114,637 on 2026-12-10 while the next brief held 664). Read by appended bytes only, like every tail here (ISC-21c).
+ * Stamps more than two days older than the newest row are dropped, since the last brief is never older than a day; a row with no readable
+ * ts is counted as pending, because when it queued cannot be known.
+ */
+class DigestTail {
+  total = 0; unstamped = 0; newest = Number.NEGATIVE_INFINITY; stamps: number[] = [];
+  readonly tail = new JsonlTail(() => { this.total = 0; this.unstamped = 0; this.newest = Number.NEGATIVE_INFINITY; this.stamps = []; }, (lines) => {
+    for (const line of lines) {
+      let row: unknown; try { row = JSON.parse(line); } catch { continue; }
+      this.total++;
+      const ts = row && typeof row === "object" ? Date.parse(String((row as { ts?: unknown }).ts ?? "")) : Number.NaN;
+      if (!Number.isFinite(ts)) { this.unstamped++; continue; }
+      this.stamps.push(ts);
+      if (ts > this.newest) this.newest = ts;
+    }
+    const floor = this.newest - 2 * DAY_MS;
+    if (this.stamps.length && this.stamps[0]! < floor) this.stamps = this.stamps.filter((ts) => ts >= floor);
+  });
+  pendingAfter(lastBriefMs: number): number { return this.unstamped + this.stamps.filter((ts) => ts > lastBriefMs).length; }
+}
+/** When the last brief went out, by the ledger's rule: the newest tick that sent one, else the most recent digest hour (local). */
+export function lastBriefMs(nowMs: number, digestHour: number, ticks: Array<Record<string, unknown>>): number {
+  const d = new Date(nowMs); d.setHours(digestHour, 0, 0, 0); if (d.getTime() > nowMs) d.setDate(d.getDate() - 1);
+  let last = d.getTime();
+  for (const t of ticks) if (t.brief_sent === true) { const ms = Date.parse(String(t.ts)); if (Number.isFinite(ms) && ms > last && ms <= nowMs) last = ms; }
+  return last;
+}
 /** A tail that keeps every parsed row; for the small files (ticks.jsonl keeps a week). */
 class RowTail { rows: unknown[] = []; readonly tail = new JsonlTail(() => { this.rows = []; }, (lines) => { for (const line of lines) { try { this.rows.push(JSON.parse(line)); } catch { /* a torn line */ } } }); }
-type Files = { dir: string; outbox: OutboxIndex; digest: CountTail; pulled: CountTail; ticks: RowTail };
+type Files = { dir: string; outbox: OutboxIndex; digest: DigestTail; pulled: CountTail; ticks: RowTail };
 let files: Files | null = null;
 function filesFor(nowMs: number): Files {
   const here = dir();
-  if (files?.dir !== here) files = { dir: here, outbox: new OutboxIndex(nowMs - OUTBOX_RETAIN_MS), digest: new CountTail(isJson), pulled: new CountTail(() => true), ticks: new RowTail() };
+  if (files?.dir !== here) files = { dir: here, outbox: new OutboxIndex(nowMs - OUTBOX_RETAIN_MS), digest: new DigestTail(), pulled: new CountTail(() => true), ticks: new RowTail() };
   return files;
 }
 function* sidecarSteps(f: Files): Generator<void> { yield* f.digest.tail.catchUp(join(f.dir, "digest.jsonl")); yield* f.pulled.tail.catchUp(join(f.dir, "pulled.jsonl")); yield* f.ticks.tail.catchUp(join(f.dir, "ticks.jsonl")); }
@@ -314,7 +345,7 @@ function composeFrom(index: OutboxIndex, f: Files, now: Date): Payload {
   const subjectOf = subjectLookup(index), notices = recent.filter((event) => event.source === "vigil" && event.kind === "notification");
   if (index.pruned && notices.length < LEDGER_ROWS) throw new Uncovered("the kept outbox rows hold fewer than " + LEDGER_ROWS + " notifications");
   const ledger = notices.slice(0, 50).flatMap((notice) => { const decision = notice.title?.match(/Vigil notification (sent|failed|held)$/)?.[1] as "sent" | "failed" | "held" | undefined; if (!decision) return []; const subject = notice.ref ? subjectOf(notice.ref) : undefined; return [{ ts: notice.ts, decision, reason: String(notice.meta?.reason ?? notice.summary ?? ""), event: { id: String(subject?.id ?? notice.ref ?? notice.id ?? ""), source: String(subject?.source ?? "unknown"), severity: String(subject?.severity ?? "info"), title: String(subject?.title ?? "Unknown event") }, state_inputs: notice.meta?.state_inputs ?? {} }]; });
-  const tickStore = json<{ checked_at?: string; reachable?: boolean; rows?: number | null; latency_ms?: number | null; stats?: Record<string, unknown> | null }>(join("cursors", "store.json"), {}), store = live.last && live.last.checked_at > (tickStore.checked_at ?? "") ? live.last : tickStore, recentNotices = notices.filter((event) => stamp(event.ts) >= cutoff && stamp(event.ts) <= nowMs), digest_pending = f.digest.count, held_24h = recentNotices.filter((event) => event.title === "Vigil notification held").length;
+  const tickStore = json<{ checked_at?: string; reachable?: boolean; rows?: number | null; latency_ms?: number | null; stats?: Record<string, unknown> | null }>(join("cursors", "store.json"), {}), store = live.last && live.last.checked_at > (tickStore.checked_at ?? "") ? live.last : tickStore, recentNotices = notices.filter((event) => stamp(event.ts) >= cutoff && stamp(event.ts) <= nowMs), digest_pending = f.digest.pendingAfter(lastBriefMs(nowMs, Number.isInteger(policy.digest_hour_local) ? policy.digest_hour_local : 8, f.ticks.rows as Array<Record<string, unknown>>)), held_24h = recentNotices.filter((event) => event.title === "Vigil notification held").length;
   const tickRows = f.ticks.rows as Array<Record<string, unknown> & { ts: string }>;
   const extra = store.stats ?? {}, rows_1h = num(extra.rows_1h), rows_24h = num(extra.rows_24h);
   const storeHealth: StoreHealth = { configured: Boolean(process.env.VIGIL_URL), reachable: typeof store.reachable === "boolean" ? store.reachable : null, rows: num(store.rows), checked_at: store.checked_at ?? null, latency_ms: num(store.latency_ms), query_ms: num(extra.query_ms), rows_1h, rows_24h, oldest_ts: typeof extra.oldest_ts === "string" ? extra.oldest_ts : null, newest_ts: typeof extra.newest_ts === "string" ? extra.newest_ts : null, db_size_bytes: num(extra.db_size_bytes), emitters: num(extra.emitters), events_per_minute_1h: rows_1h === null ? null : rows_1h / 60, events_per_minute_24h: rows_24h === null ? null : rows_24h / 1440 };

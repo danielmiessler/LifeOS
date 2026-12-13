@@ -11,11 +11,11 @@
  * Route: GET /api/doctor → { manifest, heartbeat, reconcile }
  */
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
+import { getClaudeDir } from "../../TOOLS/Paths";
 
 const MODULE_NAME = "doctor";
-const CONFIG_ROOT = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+const CONFIG_ROOT = getClaudeDir();
 const LIFEOS_DIR = join(CONFIG_ROOT, "LIFEOS");
 const STATE_DIR = join(LIFEOS_DIR, "MEMORY", "STATE");
 const MANIFEST_PATH = join(STATE_DIR, "capabilities.json");

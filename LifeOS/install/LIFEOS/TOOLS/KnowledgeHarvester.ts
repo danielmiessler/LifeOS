@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.3.32
+ * @version 1.0.3.33
  */
 // Normalize env path vars Claude Code may inject unexpanded — literal $HOME/${HOME}
 // in LIFEOS_DIR/LIFEOS_CONFIG_DIR/PROJECTS_DIR resolves to a shadow dir (#1404 / PR #1451, author jbmml).
@@ -49,7 +49,7 @@ import { assertAnswerArtifact } from "./AnswerArtifact";
 import { invariant } from "./Invariant";
 import { confinedPath } from "./lib/Boundary";
 import { foldAccents } from "./lib/FoldText"; // public issue #2505, @drpaulobernardy
-import { ErrataStore } from "../ERRATA/Store";
+import { scriptSuffix, wordTokens } from "./lib/UnicodeKey"; // public discussion #3107
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
 for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -286,8 +286,9 @@ function scanWorkRoot(workRoot: string, project: string | null, state: HarvestSt
     // Quality filter: only harvest completed work
     if (frontmatter.phase !== "complete" && frontmatter.phase !== "learn") continue;
 
-    // Check for explicit knowledge flags (legacy v3.16.0 ISAs — v3.17.0+ writes directly to KNOWLEDGE/)
-    // Explicit flags bypass sentiment filtering — the Algorithm already decided this is worth archiving
+    // Harvest only an explicit `## Knowledge` section written by the Algorithm LEARN phase (legacy v3.16.0 ISAs;
+    // v3.17.0+ writes directly to KNOWLEDGE/). An ISA without one is skipped: Decisions and Verification are session
+    // bookkeeping, and harvesting them filed junk seedlings (public PR #3242, @asdf8675309).
     const knowledgeSection = extractSection(content, "Knowledge");
     if (knowledgeSection && !knowledgeSection.includes("SKIP")) {
       // Parse explicit flags: "- NEW technology/slug — description" or "- UPDATED domain/slug — description"
@@ -310,28 +311,7 @@ function scanWorkRoot(workRoot: string, project: string | null, state: HarvestSt
           });
         }
       }
-      continue; // Explicit flags found — don't also scan Decisions/Verification
     }
-
-    // No explicit flags — apply sentiment filter before falling back to section scanning
-    const sentiment = getSentimentForSession(dir);
-    if (sentiment !== null && sentiment < 7) continue;
-
-    // Fallback: extract Decisions/Verification sections (pre-v3.16.0 ISAs)
-    const decisions = extractSection(content, "Decisions");
-    const verification = extractSection(content, "Verification");
-    if (!decisions && !verification) continue; // Nothing worth archiving
-
-    const domain = classifyDomain(content, frontmatter);
-    candidates.push({
-      sourcePath: isaPath,
-      title: frontmatter.task || dir,
-      content: [decisions, verification].filter(Boolean).join("\n\n"),
-      domain,
-      type: "idea",
-      tags: extractTags(content),
-      sourceProject: project ?? undefined,
-    });
   }
   return candidates;
 }
@@ -521,46 +501,11 @@ function extractSection(content: string, heading: string): string | null {
   return match ? match[1].trim() : null;
 }
 
-function getSentimentForSession(dirName: string): number | null {
-  // Extract timestamp from dir name: YYYYMMDD-HHMMSS_description
-  // Match by session_id if available in ISA, otherwise by hour-level timestamp
-  const dateTimePrefix = dirName.substring(0, 15); // YYYYMMDD-HHMMSS
-  const dateFormatted = dateTimePrefix.replace(
-    /(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})/,
-    "$1-$2-$3T$4:$5"
-  ); // "2031-01-01T12:00"
-  const dateOnly = dateTimePrefix.substring(0, 8).replace(
-    /(\d{4})(\d{2})(\d{2})/,
-    "$1-$2-$3"
-  ); // For example, "20310101" becomes "2031-01-01".
-  try {
-    const entries = new ErrataStore().all().filter((entry) => entry.rating !== null).slice(-50).reverse();
-    // Check last 50 Errata ratings — prefer minute-level match, fall back to averaging same-day
-    const sameDayRatings: number[] = [];
-    for (const entry of entries) {
-        const ts = entry.ts;
-        const rating = entry.rating;
-        if (rating === null) continue;
-        // Minute-level match: most precise
-        if (ts.includes(dateFormatted)) return rating;
-        // Collect same-day ratings for averaging
-        if (ts.includes(dateOnly)) sameDayRatings.push(rating);
-    }
-    // No minute-level match — average same-day ratings instead of taking the worst one
-    if (sameDayRatings.length > 0) {
-      return Math.round(sameDayRatings.reduce((a, b) => a + b, 0) / sameDayRatings.length);
-    }
-  } catch { /* file read error */ }
-  return null; // No rating found — allow harvest (don't filter)
-}
-
 function toKebabCase(str: string): string {
-  return foldAccents(str) // "ação" → "acao", not "ao" (public issues #2131, #2505, @drpaulobernardy)
-    .replace(/[^a-z0-9\s-]/g, "")
-    .replace(/\s+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "")
-    .substring(0, 60);
+  // "ação" → "acao", not "ao" (public issues #2131, #2505, @drpaulobernardy); a non-Latin title keeps a hash suffix (public discussion #3107)
+  const suffix = scriptSuffix(str);
+  const stem = foldAccents(str).replace(/[^a-z0-9\s-]/g, "").replace(/\s+/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "").substring(0, 60 - suffix.length);
+  return suffix ? `${stem.replace(/-+$/, "") || "u"}${suffix}` : stem;
 }
 
 function isDuplicate(candidate: HarvestCandidate, state: HarvestState): boolean {
@@ -1001,7 +946,7 @@ export const FUZZY_MIN_SHARED_TOKENS = 3;
 export const FUZZY_MIN_JACCARD = 0.7;
 
 function normKey(s: string): string {
-  return foldAccents(s).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  return wordTokens(s).join(" ");
 }
 
 /**
@@ -1106,7 +1051,7 @@ export function matchOrphanTarget(target: string, notes: LinkNote[], domains: re
 
   // The fuzzy tokens drop every symbol, so a target that carries one (`C++ memory`, `foo.bar.baz`) could
   // land on a page with a different meaning; such a target is matched exactly or not at all.
-  if (/[^a-z0-9 ]/.test(key)) return none("no match");
+  if (/[^\p{L}\p{N} ]/u.test(key)) return none("no match");
   const T = tokensOf(normKey(rest));
   if (T.size < FUZZY_MIN_SHARED_TOKENS) return none("no match");
   const shared = new Map<number, number>();

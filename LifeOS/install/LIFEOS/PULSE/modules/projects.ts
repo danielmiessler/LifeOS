@@ -22,9 +22,10 @@ import { join } from "node:path";
 import { conform } from "../../TOOLS/lib/IsaTemplate";
 import { cacheDir, isStale, readCopy, type Saved } from "./apple-apps";
 import { isSampleEntry } from "../lib/scaffold";
+import { getClaudeDir } from "../../TOOLS/Paths";
 
 const MODULE_NAME = "projects";
-const USER_DIR = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "LIFEOS", "USER");
+const USER_DIR = join(getClaudeDir(), "LIFEOS", "USER");
 export const PROJECTS_PATH = join(USER_DIR, "PROJECTS.md");
 
 /** Every project source Pulse knows about — one tab each on the dashboard. */
@@ -131,6 +132,9 @@ function cleanName(raw: string): string {
   return s.replace(/\s+/g, " ").trim();
 }
 
+/** Sentence punctuation that follows a URL in a table cell ("a.example; b.example", "see a.example,") is not part of it. */
+const stripTrailingPunctuation = (url: string): string => url.replace(/[;,.:]+$/, "");
+
 /** Extract the first real https(s) href from a URL cell, or null. */
 function deriveHref(urlCell: string): string | null {
   const cell = urlCell.trim();
@@ -139,13 +143,13 @@ function deriveHref(urlCell: string): string | null {
   if (/^~~/.test(cell)) return null;
   // Already a full URL?
   const full = cell.match(/https?:\/\/[^\s)]+/i);
-  if (full) return full[0];
+  if (full) return stripTrailingPunctuation(full[0]);
   // A bare domain / host[:port][/path] token — first one wins.
   const domain = cell.match(/\b((?:[a-z0-9-]+\.)+[a-z]{2,}|localhost)(?::\d+)?(?:\/[^\s),]*)?/i);
   if (!domain) return null;
   const host = domain[0];
   const scheme = /^localhost(?::|\/|$)/i.test(host) ? "http://" : "https://";
-  return scheme + host;
+  return stripTrailingPunctuation(scheme + host);
 }
 
 /** Collect the normalized leading labels of every Open Session row. */

@@ -13,6 +13,7 @@ import { cannotPlay } from "./heads";
 import { FLEET_PATH as HEAD_PATH, keepAwake } from "../lib/probe";
 import { lifeosDir, sshTransport } from "../lib/roster";
 import { beginUse } from "../lib/use";
+import { leasesPath, releaseLease, startLocalLeaseHeartbeat, tryAcquireLocal } from "../lib/leases";
 import { invariant } from "../../TOOLS/Invariant";
 import { SECRET_VALUE_SHAPES } from "../../../hooks/lib/egress-shapes";
 import type { Sink } from "../lib/sink";
@@ -113,6 +114,7 @@ export interface RunOptions {
   local: number;              // units the coordinator plays at once; fallbacks still play here at 0
   /** When given, a local slot takes a unit only while this says yes, and waits otherwise; a playing unit finishes (ISC-54). */
   localGate?: () => boolean;
+  localLeasePath?: string;
   transport?: Transport;
   statuses: HeadStatus[];     // each head's status at run start, from `fleet check`
   unitTimeoutMs?: number;
@@ -130,6 +132,7 @@ type Outcome = { ok: true; record: unknown; executedModel?: string } | { ok: fal
 
 export async function run(adapter: Adapter, cfg: HeadsConfig, o: RunOptions): Promise<RunSummary> {
   const transport = o.transport ?? sshTransport;
+  const leasePath = o.localLeasePath ?? leasesPath();
   const say = o.say ?? ((s: string) => console.error(s));
   const statuses = o.statuses;
   const statusOf = new Map(statuses.map((s) => [s.name, s]));
@@ -275,18 +278,30 @@ export async function run(adapter: Adapter, cfg: HeadsConfig, o: RunOptions): Pr
   const localSlot = async (takesQueue: boolean) => {
     for (;;) {
       const open = !o.localGate || o.localGate();
-      const f = open ? fallback.shift() : undefined;
-      const unit = f?.unit ?? (open && takesQueue ? queue.shift() : undefined);
-      if (!unit) {
+      const f = fallback[0];
+      const unit = f?.unit ?? (takesQueue ? queue[0] : undefined);
+      const lease = open && unit ? tryAcquireLocal(`${adapter.name}:${unit.id}`, process.pid, { path: leasePath }) : null;
+      if (!lease || !unit) {
         if (inFlight === 0 && fallback.length === 0 && (takesQueue ? queue.length === 0 : headsRunning === 0)) return;
         if (!open && !waitSaid) { waitSaid = true; say("fleet: local slots wait: this machine is in use, or its idle time cannot be read"); }
         await Bun.sleep(open ? 100 : 2000);
         continue;
       }
+      if (f) fallback.shift();
+      else queue.shift();
       inFlight++;
       const t0 = Date.now();
-      try { const rec = await adapter.playLocal(unit); record(unit, rec, "local", Date.now() - t0, !!f); }
-      catch (e) { say(`fleet: ${unit.id} failed locally: ${String(e)}`); summary.unrecorded.push(unit.id); }
+      try {
+        const stopHeartbeat = startLocalLeaseHeartbeat(lease.id, leasePath);
+        let rec: unknown;
+        try { rec = await adapter.playLocal(unit); }
+        finally {
+          stopHeartbeat();
+          try { releaseLease(lease.id, leasePath); }
+          catch (e) { say(`fleet: release of ${unit.id}'s local lease failed: ${String(e)}`); }
+        }
+        record(unit, rec, "local", Date.now() - t0, !!f);
+      } catch (e) { say(`fleet: ${unit.id} failed locally: ${String(e)}`); summary.unrecorded.push(unit.id); }
       finally { inFlight--; }
     }
   };

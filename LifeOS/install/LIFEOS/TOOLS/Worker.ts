@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * @version 1.0.8.1
+ * @version 1.0.8.2
  * Worker.ts — hand one task to a codex worker in ONE call, with no Claude wrapper in between.
  *
  * The router must pass work through to completion: the Sol agent is a Claude wrapper whose only
@@ -11,7 +11,7 @@
  * the same brief sections, the same helper, the same lane registry, and nothing to wander.
  *
  * Usage (run it as a background Bash call so a long codex run is never killed by the 10-minute foreground cap):
- *   bun ~/.claude/LIFEOS/TOOLS/Worker.ts <sol|astra|neon|carbon|argon> --slug <run-slug> --cwd <absolute task dir> [--mode build|audit|ask] [--effort low|medium|high|xhigh] [--timeout-ms N] [--parent-run run_<uuid>] [--net local] [--host <fleet machine>|auto] <<'TASK'
+ *   bun ~/.claude/LIFEOS/TOOLS/Worker.ts <sol|astra|neon|carbon> --slug <run-slug> --cwd <absolute task dir> [--mode build|audit|ask] [--effort low|medium|high|xhigh] [--timeout-ms N] [--parent-run run_<uuid>] [--net local] [--host <fleet machine>|auto] <<'TASK'
  *
  * `--host` (2026-11-21, Fleet ISA F11) runs a codex lane on a fleet machine: `auto` picks the least loaded one that has
  * codex signed in and can sandbox it. Only the task folder travels (no credential files, no .git), the run's files and its
@@ -54,8 +54,9 @@
 import main, { runFiles, slugDirFor } from "./CodexProgress";
 import geminiMain from "./GeminiProgress";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { attribution } from "../../hooks/lib/run-attribution";
+import { endMind, laneMind, recordMind, runState } from "../ROUTER/Minds";
 
 /**
  * Luna and Terra were retired 2026-10-07 (HAI-4): the low and medium rungs are the in-session Haiku agent at its routed effort,
@@ -88,7 +89,6 @@ export const WORKERS: Record<string, { name: string; lane: string; runner: Runne
   astra: { name: "Astra", lane: "astra", runner: "codex", effort: "high", timeoutMs: 1_800_000 },
   neon: { name: "Neon", lane: "neon", runner: "gemini", effort: "high", timeoutMs: 1_800_000 },
   carbon: { name: "Carbon", lane: "carbon", runner: "gemini", effort: "high", timeoutMs: 1_800_000 },
-  argon: { name: "Argon", lane: "argon", runner: "gemini", effort: "high", timeoutMs: 1_800_000 },
   // Fleet ISA F16 (ISC-128): Claude Code on a fleet machine, under that machine's own token, inside the OS sandbox. --host only.
   opus: { name: "Opus", lane: "opus", runner: "claude", effort: "high", timeoutMs: 1_800_000 },
   sonnet: { name: "Sonnet", lane: "sonnet", runner: "claude", effort: "high", timeoutMs: 1_800_000 },
@@ -101,18 +101,16 @@ export function buildBrief(task: string, worker = "sol", mode: Mode = "build"): 
   // the codex lanes since 2026-12-09, Harness model usage ISA ISC-13, after Sol audits came back with a "files changed" report).
   if (mode === "audit") return reviewBrief(task);
   if (WORKERS[worker.toLowerCase()]?.runner === "gemini") return googleBuildBrief(task);
-  const executor = worker.toLowerCase() !== "astra"; // an audit never reaches here: it took the review brief above
   return [
     "# Worker task",
     "",
-    ...(executor
-      ? [
+    // Every codex builder executes a decided approach, Astra too since it took the exact-spec builds (Router ISA F48, 2026-12-13).
+    ...[
           "## How to read this",
           "You are executing a decision that is already made. The approach below was chosen by the caller; follow it rather than re-deciding it, and do not redesign, re-scope or improve on it.",
           "If you hit a choice this brief does not settle and the answer would change the result, stop and return `{\"verdict\":\"needs-judgment\",\"question\":\"<the one open choice>\"}` with what you completed so far. Guessing is the failure; asking is free.",
           "",
-        ]
-      : []),
+        ],
     "## Constraints",
     "- TypeScript over anything else; bun/bunx, never npm/npx.",
     "- Edit only inside the current directory. Do not stage, commit, push, deploy, or touch .env, secrets, or credentials.",
@@ -272,6 +270,20 @@ export function parseWorkerArgs(argv: string[]): WorkerArgs {
   return { worker, slug, timeoutMs, effort, parentRun, cwd, mode, host, net, ...(style !== undefined ? { style } : {}), ...(schema !== undefined ? { schema } : {}) };
 }
 
+/**
+ * Fleet ISA ISC-1543, widened by ISC-1545 (fleet first, whatever the load): a codex lane given a --cwd outside the
+ * private trees and no --host goes to --host auto when a machine qualifies right then. Returns the line to say, or null to run here as asked. Pure given
+ * its readers, which are injected so the rule is testable.
+ */
+export function busyAutoHost(parsed: Pick<WorkerArgs, "host" | "cwd"> & { worker: { runner: string } }, o: { busy?: () => boolean; privateWhy: (cwd: string) => string | null; pick: () => { ok: true; why: string } | { ok: false; reason: string } }): string | null {
+  if (parsed.host !== null || parsed.cwd === null || parsed.worker.runner !== "codex") return null;
+  try {
+    if (o.privateWhy(parsed.cwd) !== null) return null;
+    const p = o.pick();
+    return p.ok ? `Worker.ts: the run goes to the fleet (--host auto: ${p.why}).` : null;
+  } catch { return null; }
+}
+
 /** The helper argv for one parsed launch (CodexProgress.ts or GeminiProgress.ts by the worker's runner), with `--cwd` exactly as given. Pure. */
 export function helperArgs(parsed: WorkerArgs, task: string): string[] {
   const { worker, slug, timeoutMs, effort, cwd, mode, host } = parsed;
@@ -285,7 +297,7 @@ export function helperArgs(parsed: WorkerArgs, task: string): string[] {
     ...(worker.runner === "gemini" && mode === "ask" ? ["--framing", "none"] : []), // GeminiProgress otherwise adds a worker line after the prompt
     ...(parsed.style !== undefined ? ["--style", parsed.style] : []),
     ...(parsed.schema !== undefined ? ["--output-schema", parsed.schema] : []),
-    "--timeout-ms", String(timeoutMs), "--prompt", buildBrief(task, worker.lane, mode),
+    "--timeout-ms", String(timeoutMs), "--prompt", buildBrief(task, worker.lane, mode), // the runner adds the agent card (StartupContext withAgentCard)
   ];
 }
 
@@ -488,12 +500,38 @@ if (import.meta.main && process.argv[2] === "check-handback") {
   process.exit(waitExitCode(report.state));
 } else if (import.meta.main) {
   try {
-    const parsed = parseWorkerArgs(process.argv.slice(2));
+    const asked = parseWorkerArgs(process.argv.slice(2));
+    const busyLine = busyAutoHost(asked, {
+      privateWhy: (cwd) => (require("../FLEET/lib/worker") as typeof import("../FLEET/lib/worker")).privateTreeRefusal(cwd),
+      pick: () => (require("../FLEET/lib/worker") as typeof import("../FLEET/lib/worker")).pickWorkerHost("auto", { runner: "codex" }),
+    });
+    if (busyLine) console.error(busyLine);
+    const parsed = busyLine ? { ...asked, host: "auto" } : asked;
     const { parentRun } = parsed;
     const task = await Bun.stdin.text();
     if (!task.trim()) throw new Error("the task arrives on stdin (quoted heredoc); it was empty");
     applyParentRun(parentRun); // the codex child inherits LIFEOS_PARENT_RUN_ID, so a run it logs names this one as its parent
-    process.exit(await (parsed.worker.runner === "gemini" ? geminiMain : main)(helperArgs(parsed, task)));
+    // Router ISA F46 (R433): the SESSION line's minds chip. A lane run is recorded running when it starts and ok or failed when it
+    // ends, from the helper's own result file; no session, or a lane that is not a second mind, records nothing. Display only.
+    const session = process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_CODE_SESSION_ID;
+    const mind = session ? laneMind(parsed.worker.lane) : null;
+    const startedMs = Date.now();
+    let ended: "ok" | "failed" = "failed";
+    let noted = !(session && mind);
+    // Also on exit: a runner that stops itself calls process.exit, which skips everything after the await.
+    const finish = (): void => { if (noted) return; noted = true; try { endMind(session!, mind!, ended, undefined, process.pid); } catch { /* the chip is display only */ } };
+    if (!noted) { try { recordMind(session!, mind!, "running", undefined, process.pid); } catch { /* the chip is display only */ } process.on("exit", finish); }
+    const code = await (parsed.worker.runner === "gemini" ? geminiMain : main)(helperArgs(parsed, task));
+    if (!noted) try {
+      // Only this run's own result counts: a regular file written since the run began, never a pipe and never an older run's file on a reused slug.
+      const st = lstatSync(runFiles(slugDirFor(parsed.slug), parsed.worker.name).resultFile);
+      if (st.isFile() && st.mtimeMs >= startedMs) {
+        const look = inspectRun(slugDirFor(parsed.slug), parsed.worker.name);
+        if (look.kind === "result") ended = runState(look.result.verdict, look.result.final_message);
+      }
+    } catch { /* no result file: the run failed */ }
+    finish();
+    process.exit(code);
   } catch (e) {
     console.error(`Worker.ts: ${e instanceof Error ? e.message : String(e)}`);
     process.exit(2);

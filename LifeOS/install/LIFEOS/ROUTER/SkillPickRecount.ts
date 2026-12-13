@@ -4,9 +4,10 @@
 import { readFileSync } from "fs";
 import { join } from "path";
 import { zonedMidnight } from "../LOCATION/Plans";
+import { THINKING_SKILLS } from "./Minds";
 import { principalTimezone } from "../TOOLS/lib/Timezone";
 const OBS = join(import.meta.dir, "../MEMORY/OBSERVABILITY");
-const THINK = new Set(["FirstPrinciples","Superior","SystemsThinking","IterativeDepth","ApertureOscillation","RedTeam","Council","Science","BeCreative","RootCauseAnalysis","Unify","Simplify","BitterLessonEngineering","Novelty"]);
+const THINK = new Set<string>(THINKING_SKILLS);
 const rows = (f: string) => readFileSync(join(OBS, f), "utf8").split("\n").filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
 const days = Number(process.argv[2] ?? 7);
 const endDate = process.argv[3];

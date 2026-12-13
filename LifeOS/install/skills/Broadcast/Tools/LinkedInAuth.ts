@@ -36,8 +36,8 @@ import { getEnvPath } from "../../../LIFEOS/TOOLS/Paths";
 import { readSkillConfig } from "../src/skill-config";
 
 const CREDS_PATH = join(homedir(), ".broadcast", "credentials.json");
-// Same resolution as src/config.ts: LIFEOS_CONFIG_DIR, else the install's env file (honours CLAUDE_CONFIG_DIR).
-const ENV_PATH = process.env.LIFEOS_CONFIG_DIR ? join(process.env.LIFEOS_CONFIG_DIR, ".env") : getEnvPath();
+// Same resolution as src/config.ts: the install's env file (honours CLAUDE_CONFIG_DIR), never $LIFEOS_CONFIG_DIR/.env.
+const ENV_PATH = getEnvPath();
 const SCOPE = "openid profile w_member_social"; // NEVER change casually — scope change kills all tokens
 const AUTH_URL = "https://www.linkedin.com/oauth/v2/authorization";
 const TOKEN_URL = "https://www.linkedin.com/oauth/v2/accessToken";

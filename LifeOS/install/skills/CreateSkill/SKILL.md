@@ -11,7 +11,7 @@ evals:
   manual:
     reason: "a maintainer judges whether generated skill instructions are useful and correctly scoped"
     falsifier: "the maintainer rejects the reviewed generated skill artifact"
-version: 1.0.2.11
+version: 1.0.2.12
 description: "Mandatory orchestrator for all LifeOS skill work: scaffold, edit, validate, canonicalize, test, and improve any skill; handrolling skill files is forbidden. USE WHEN create skill, new skill, make a skill, build a skill, set up a skill, private skill, make a X skill, add an intent, add a tool, edit/change/update/rename a skill, skill frontmatter, validate skill, check skill, canonicalize, scaffold skill, test skill, improve skill, optimize description, skill not triggering, overtriggering. NOT FOR TypeScript CLI generation (CreateCLI)."
 ---
 

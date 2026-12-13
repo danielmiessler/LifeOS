@@ -1128,6 +1128,26 @@ function resolveDir(raw: string, base: string, home: string): string {
 }
 
 /**
+ * Each `cd` that runs as a command. Found on the text with quoted strings and heredoc bodies blanked, so a `cd` line a
+ * heredoc writes into a script moves nothing; the target is read back from the raw text at the same offsets. A line
+ * break ends a command the way `;` does (public issue #3163).
+ */
+function cdCommands(command: string): { index: number; end: number; target: string }[] {
+  // A shell -c payload (bash -c "...", sh -c '...') runs as code, so it is put back before the search; every other
+  // quoted string and heredoc body stays blanked. blankShellData keeps offsets, so the views line up character for character.
+  let view = blankShellData(command);
+  for (const m of command.matchAll(/\b(?:ba|z|k|da)?sh\s+-[a-zA-Z]*c[a-zA-Z]*\s+("((?:[^"\\]|\\.)*)"|'([^']*)')/g)) {
+    const start = m.index! + m[0].length - m[1]!.length + 1;
+    const len = (m[2] ?? m[3] ?? "").length;
+    view = view.slice(0, start) + command.slice(start, start + len) + view.slice(start + len);
+  }
+  return [...view.matchAll(/(?:^|[;&|\n("']\s*)cd\s+("[^"]*"|'[^']*'|[^\s;&|)]+)/g)].map((m) => {
+    const end = m.index! + m[0].length;
+    return { index: m.index!, end, target: command.slice(end - m[1]!.length, end) };
+  });
+}
+
+/**
  * Never `git add -A`, `-a`, or `.` in the private trees (PREFERENCES § Repo conventions).
  * Judged where EACH git command runs: the `cd <path>` in effect where it sits in the command (a later `cd` does not
  * move an earlier git), and its own `git -C <path>`, else the session cwd; a session rooted here that cds into a
@@ -1140,12 +1160,12 @@ function privateGitSubs(command: string, cwd: string, claudeDir: string, extraRo
   const under = (dir: string, root: string) => dir === root || dir.startsWith(root + "/");
   const isPrivate = (dir: string) => under(dir, claude) || /\/\.config\/LIFEOS\/USER(\/|$)/.test(dir) || extraRoots.some((r) => under(dir, r.replace(/\/+$/, "")));
   // Cut the command at each `cd`: the text before the first runs in cwd, the text after the Nth cd in that cd's directory.
-  const cds = [...command.matchAll(/(?:^|[;&|]\s*)cd\s+("[^"]*"|'[^']*'|[^\s;&|]+)/g)];
+  const cds = cdCommands(command);
   const segments: { text: string; dir: string }[] = [{ text: command.slice(0, cds[0]?.index ?? command.length), dir: cwd }];
   let dir = cwd;
-  cds.forEach((m, i) => {
-    dir = resolveDir(m[1], dir, home);
-    segments.push({ text: command.slice(m.index! + m[0].length, cds[i + 1]?.index ?? command.length), dir });
+  cds.forEach((c, i) => {
+    dir = resolveDir(c.target, dir, home);
+    segments.push({ text: command.slice(c.end, cds[i + 1]?.index ?? command.length), dir });
   });
   const out: { sub: string; args: string[] }[] = [];
   for (const seg of segments) {
@@ -1164,9 +1184,9 @@ function privateGitSubs(command: string, cwd: string, claudeDir: string, extraRo
 
 /** True when the cd or -C target that decides where git runs is a shell variable or substitution: it can't be resolved before the command runs, so it counts as the private tree. */
 function gitTargetUnresolved(command: string): boolean {
-  const cds = [...command.matchAll(/(?:^|[;&|]\s*)cd\s+("[^"]*"|'[^']*'|[^\s;&|]+)/g)];
+  const cds = cdCommands(command);
   const gitC = command.match(/\bgit\s+-C\s+("[^"]*"|'[^']*'|[^\s;&|]+)/);
-  const target = gitC?.[1] ?? cds[cds.length - 1]?.[1];
+  const target = gitC?.[1] ?? cds[cds.length - 1]?.target;
   return !!target && /[$`]/.test(target);
 }
 const UNRESOLVED_NOTE = "This command's repo path is a shell variable, which can't be resolved before it runs, so it counts as the private tree. If it is another repo, give the path literally. ";
