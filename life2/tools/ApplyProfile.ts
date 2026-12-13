@@ -273,7 +273,7 @@ export function applyProfile(opts: {
       : which === "session-end"
         ? mergeSessionEnd(settings, configRoot)
         : which === "data-home"
-          ? mergeDataHome(settings, dataHome)
+          ? mergeDataHome(settings, dataHome, configRoot)
           : mergeWeatherOff(settings);
   const loadSettings = (): Record<string, unknown> => {
     const text = readOrNull(settingsPath);

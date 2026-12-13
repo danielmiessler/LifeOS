@@ -614,12 +614,16 @@ describe("mergeZoneGuard", () => {
     expect((r.settings.hooks as any).PreToolUse).toHaveLength(1);
   });
 
-  test("mergeDataHome points env.LIFEOS_CONFIG_DIR at the data home and is idempotent", () => {
-    const a = mergeDataHome({ env: { LIFEOS_CONFIG_DIR: "$HOME/.config/LIFEOS", OTHER: "1" } }, "/h/.config/life2");
+  test("mergeDataHome points env.LIFEOS_CONFIG_DIR at the data home and LIFEOS_DIR at the install, idempotently", () => {
+    const a = mergeDataHome({ env: { LIFEOS_CONFIG_DIR: "$HOME/.config/LIFEOS", LIFEOS_DIR: "$HOME/.claude/LIFEOS", OTHER: "1" } }, "/h/.config/life2", "/h/.claude-life2");
     expect(a.changed).toBe(true);
-    expect(a.settings.env).toEqual({ LIFEOS_CONFIG_DIR: "/h/.config/life2", OTHER: "1" });
-    expect(mergeDataHome(a.settings, "/h/.config/life2").changed).toBe(false);
-    expect(() => mergeDataHome({ env: [] }, "/x")).toThrow("settings.env must be an object");
+    expect(a.settings.env).toEqual({ LIFEOS_CONFIG_DIR: "/h/.config/life2", LIFEOS_DIR: "/h/.claude-life2/LIFEOS", OTHER: "1" });
+    expect(mergeDataHome(a.settings, "/h/.config/life2", "/h/.claude-life2").changed).toBe(false);
+    // ADR-044: a right data home with the upstream install path still changes.
+    const b = mergeDataHome({ env: { LIFEOS_CONFIG_DIR: "/h/.config/life2", LIFEOS_DIR: "$HOME/.claude/LIFEOS" } }, "/h/.config/life2", "/h/.claude-life2");
+    expect(b.changed).toBe(true);
+    expect((b.settings.env as Record<string, string>).LIFEOS_DIR).toBe("/h/.claude-life2/LIFEOS");
+    expect(() => mergeDataHome({ env: [] }, "/x", "/y")).toThrow("settings.env must be an object");
   });
 
   test("weather off is idempotent and keeps other preferences", () => {
