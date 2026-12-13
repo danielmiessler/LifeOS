@@ -707,9 +707,14 @@ export function ruleRegex(pattern: string, kind: "path" | "command"): RegExp {
     if (p[i] === "*") { out += kind === "path" ? "[^/]*" : ".*"; continue; }
     out += esc(p[i]);
   }
-  // a Bash rule without a wildcard binds the whole simple command; trailing args are still that command.
+  // a multi-word Bash rule without a wildcard binds the whole simple command; trailing args are still that
+  // command (`rm -rf /` also refuses `rm -rf / --no-preserve-root`). A one-word rule names a bare program and
+  // binds only the bare command, as Claude Code does ("A rule with no `*` matches one exact command"), so
+  // `Bash(python3)` stops a bare or piped interpreter without refusing `python3 script.py`; the inline forms
+  // keep their own rules (`Bash(python3 -c *)`, `Bash(python3 <<*)`).
   // Paths match case-insensitively: the default APFS volume is case-insensitive, so ~/.claude/.ENV opens .env.
-  return new RegExp(kind === "command" ? `^${out}(?:\\s.*)?$` : `^${out}$`, kind === "path" ? "i" : "");
+  const bareProgram = kind === "command" && !/[\s*]/.test(p.trim());
+  return new RegExp(kind === "command" ? (bareProgram ? `^${out}$` : `^${out}(?:\\s.*)?$`) : `^${out}$`, kind === "path" ? "i" : "");
 }
 
 /**
