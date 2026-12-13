@@ -596,9 +596,14 @@ const DOTENV_SHOWN = /\.(example|sample|template|dist)$/;
  */
 export function runDenies(home: string = homeDir(), codexHome?: string | null): string[] {
   const real = (p: string): string => { try { return realpathSync(p); } catch { return p; } };
+  const isLink = (p: string): boolean => { try { return lstatSync(p).isSymbolicLink(); } catch { return false; } };
   const d = credentialReadDenies(home), agy = agyHome(process.env, home);
   const signIn = join(codexHome ?? process.env.CODEX_HOME ?? join(home, ".codex"), "auth.json");
-  const all = [...new Set([...d.subpath, ...d.literal, ...[agy, agyRunsRoot(agy), join(home, ".claude.json"), lifeosPath("USER", "SECURITY")].map(real), ...(existsSync(signIn) ? [signIn, real(signIn)] : [])])];
+  // Every path resolved: bwrap cannot create a mount point under a symlinked parent (LIFEOS/USER links into ~/.config).
+  const all = [...new Set([...d.subpath.map(real), ...d.literal.map(real), ...[agy, agyRunsRoot(agy), join(home, ".claude.json"), lifeosPath("USER", "SECURITY")].map(real), ...(existsSync(signIn) ? (isLink(signIn) ? [real(signIn)] : [signIn]) : [])])];
+  // The isolated home links auth.json to the real sign-in, often through a second link (~/.codex/auth.json into an
+  // accounts folder). Masking the link itself fails on Linux: bwrap cannot create a mount point at a path whose
+  // target sits in a folder it has already masked. Denying the resolved file covers the same bytes.
   // A path inside a folder that is already denied adds nothing, and on Linux it stops the sandbox starting: bwrap
   // cannot put a file into a folder it has just masked.
   return all.filter((p) => !all.some((o) => o !== p && p.startsWith(`${o}/`)));
