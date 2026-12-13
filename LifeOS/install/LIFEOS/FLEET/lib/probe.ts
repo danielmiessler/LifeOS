@@ -29,6 +29,8 @@ export const keepAwake = (cmd: string): string =>
 export const MAC_MEM_LEVEL = 2;
 /** Linux: percent of the last minute some task stalled waiting for memory, CPU or IO. */
 export const PSI_MEM = 10, PSI_CPU = 60, PSI_IO = 40;
+/** The busiest whole disk's busy share over one second at which IO pressure counts on its own. */
+export const DISK_BUSY = 40;
 /** Free GB under the job root below which a machine is almost out of disk (a percentage would flag a large, mostly full disk with 100 GB left). */
 export const DISK_MIN_GB = 20;
 /** Load per core at or above which work is queued for the CPU, where pressure-stall readings are absent. */
@@ -82,6 +84,10 @@ export const PROBE = [
   ...LOAD_LINUX,
   // Pressure-stall information (ISC-248): the "some avg60" share for memory, CPU and IO; absent on a kernel without PSI.
   `  for k in memory cpu io; do [ -r /proc/pressure/$k ] && awk -v k=$k '/^some/{split($3,a,"="); print "psi" k "=" a[2]}' /proc/pressure/$k; done`,
+  // IO pressure's second signal: threads stuck in uninterruptible sleep, and the busiest whole disk's busy share over one
+  // second. Some kernels count an idle io_uring wait (a terminal's render thread) as IO pressure with neither (2026-12-13).
+  `  echo "iostuck=$(ps -eLo stat= 2>/dev/null | grep -c '^D')"`,
+  `  d1=$(awk '$3~/^(sd[a-z]+|nvme[0-9]+n[0-9]+|vd[a-z]+|xvd[a-z]+|mmcblk[0-9]+)$/{printf "%s:%s ", $3, $13}' /proc/diskstats 2>/dev/null); sleep 1; awk -v a="$d1" 'BEGIN{n=split(a,x," "); for(i=1;i<=n;i++){split(x[i],y,":"); p[y[1]]=y[2]}} ($3 in p){d=($13-p[$3])/10; if(d>m)m=d} END{print "diskbusy=" int(m+0)}' /proc/diskstats 2>/dev/null`,
   `  if command -v bwrap >/dev/null 2>&1; then echo "bwrap=$(bwrap --version 2>/dev/null | awk '{print $2}')"; e=$(bwrap --unshare-all --ro-bind / / /bin/true 2>&1 >/dev/null) && echo bwrapok=yes || echo "bwraperr=$(printf %s "$e" | tr '\\n' ' ' | cut -c1-200)"; fi`,
   // The Claude worker lane's own shape (claude-play.ts sandboxPrefix: system dirs bound read-only on an empty root, no bind of /): no network namespace, so a box whose kernel refuses one still qualifies (ISC-127).
   `  if command -v bwrap >/dev/null 2>&1; then bwrap --ro-bind-try /usr /usr --ro-bind-try /bin /bin --ro-bind-try /sbin /sbin --ro-bind-try /lib /lib --ro-bind-try /lib32 /lib32 --ro-bind-try /lib64 /lib64 --ro-bind-try /libx32 /libx32 --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache --dev /dev --proc /proc --tmpfs /tmp --unshare-pid --unshare-ipc --unshare-uts --die-with-parent --new-session /bin/true >/dev/null 2>&1 && echo bwrapworker=yes; fi`,
@@ -200,10 +206,13 @@ export function parseProbe(out: string): Omit<Facts, "modelServer"> {
 function pressureOf(kv: Map<string, string>): Facts["pressure"] | undefined {
   const p: NonNullable<Facts["pressure"]> = {};
   const lvl = num(kv.get("mplevel")), m = num(kv.get("psimemory")), c = num(kv.get("psicpu")), i = num(kv.get("psiio"));
+  const stuck = num(kv.get("iostuck")), busy = num(kv.get("diskbusy"));
   if (lvl != null) p.memLevel = lvl;
   if (m != null) p.memSome60 = m;
   if (c != null) p.cpuSome60 = c;
   if (i != null) p.ioSome60 = i;
+  if (stuck != null) p.ioStuck = stuck;
+  if (busy != null) p.diskBusyPct = busy;
   return Object.keys(p).length ? p : undefined;
 }
 
@@ -221,7 +230,10 @@ export function deriveTrouble(f: Facts | null): Trouble | null {
   // with a few threads over its cores can reach during normal operation.
   const queued = !!(f.load && f.cores && f.load.load1 >= OVERLOAD_PER_CORE * f.cores);
   if (p.cpuSome60 != null && p.cpuSome60 >= PSI_CPU && queued) return { kind: "overloaded", detail: `overloaded: work waited for a free core ${Math.round(p.cpuSome60)}% of the last minute (load ${f.load?.load1} on ${f.cores} cores)` };
-  if (p.ioSome60 != null && p.ioSome60 >= PSI_IO) return { kind: "overloaded", detail: `overloaded: work waited for the disk ${Math.round(p.ioSome60)}% of the last minute` };
+  // Like CPU, IO pressure needs a second signal when the probe has one: a stuck thread (a hung disk moves little data)
+  // or a busy disk. A probe without them (macOS, an older probe) keeps the pressure-only rule.
+  const ioReal = p.ioStuck == null && p.diskBusyPct == null ? true : (p.ioStuck ?? 0) > 0 || (p.diskBusyPct ?? 0) >= DISK_BUSY;
+  if (p.ioSome60 != null && p.ioSome60 >= PSI_IO && ioReal) return { kind: "overloaded", detail: `overloaded: work waited for the disk ${Math.round(p.ioSome60)}% of the last minute` };
   if (p.cpuSome60 == null && queued) return { kind: "overloaded", detail: `overloaded: load ${f.load?.load1} on ${f.cores} cores` };
   return null;
 }
