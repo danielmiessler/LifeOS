@@ -13,20 +13,25 @@ const STAGE_PREFIX = 'rich-format-engine-'
 
 type Entry = { source?: unknown; strict?: unknown; [k: string]: unknown }
 
-/** The marketplace entry whose source is this folder, from the nearest marketplace file above it. */
-function findEntry(): Entry {
-  for (let dir = dirname(MOD_DIR); ; dir = dirname(dir)) {
+/** The mod's manifest. A release install carries it in the folder (`.claude-plugin/plugin.json`, loaded as
+ * `@skills-dir`); a source checkout keeps it as the marketplace entry whose source is this folder, in the nearest
+ * marketplace file above it. Without the first branch every engine check failed on a release install with
+ * "no marketplace entry found". */
+export function findEntry(modDir: string = MOD_DIR): Entry {
+  const own = join(modDir, ".claude-plugin", "plugin.json")
+  if (existsSync(own)) return JSON.parse(readFileSync(own, "utf8")) as Entry
+  for (let dir = dirname(modDir); ; dir = dirname(dir)) {
     const file = join(dir, '.claude-plugin', 'marketplace.json')
     if (existsSync(file)) {
       const plugins = (JSON.parse(readFileSync(file, 'utf8')) as { plugins?: Entry[] }).plugins ?? []
       const hit = plugins.find(p => {
         if (typeof p.source !== 'string') return false
         const at = resolve(dir, p.source)
-        return existsSync(at) && realpathSync(at) === MOD_DIR
+        return existsSync(at) && realpathSync(at) === modDir
       })
       if (hit) return hit
     }
-    if (dirname(dir) === dir) throw new Error(`no marketplace entry found for ${MOD_DIR}`)
+    if (dirname(dir) === dir) throw new Error(`no marketplace entry found for ${modDir}`)
   }
 }
 
