@@ -17,6 +17,7 @@ import { getISOTimestamp } from '../lib/time';
 import { isValidVoiceCompletion, getVoiceFallback } from '../lib/output-validators';
 import { findActiveSessionByUUID } from '../lib/isa-utils';
 import { withTabName } from '../lib/voice-policy';
+import { currentTerminal, type TerminalTarget } from '../lib/terminal-target';
 import { appendPrivateRecord } from '../lib/event-capture';
 import { redactThenCut } from '../lib/label-redact';
 import { stripPrivateContent } from '../../LIFEOS/TOOLS/CaptureEnvelope';
@@ -35,6 +36,8 @@ interface NotificationPayload {
   volume?: number;
   /** Voice mode: the server stops this clip when a talk mic opens, and answers once it is queued. */
   interruptible?: boolean;
+  /** This session's terminal: Pulse raises the banner there, so a click brings back this tab. */
+  terminal?: TerminalTarget;
 }
 
 interface VoiceEvent {
@@ -197,6 +200,8 @@ export async function handleVoice(parsed: ParsedTranscript, sessionId: string, o
     voice_id: DA_IDENTITY.mainDAVoiceID,
     ...(opts?.interruptible ? { interruptible: true } : {}),
   };
+  const terminal = currentTerminal();
+  if (terminal) payload.terminal = terminal;
 
   return sendNotification(payload, sessionId, { reason: opts?.reason, tab: opts?.tab, onHeard: opts?.onHeard });
 }
