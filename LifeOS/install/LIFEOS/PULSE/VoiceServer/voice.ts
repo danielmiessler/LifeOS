@@ -27,6 +27,7 @@ import { spawn } from "child_process"
 import { dirname, join } from "path"
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs"
 import { log } from "../lib"
+import { parseTerminal, showTerminalBanner, type TerminalTarget } from "./terminal-banner.ts"
 import { callerRefusedResponse, moduleCallerRefusal, pulsePort } from "../lib/module-caller.ts"
 import { loadTailnetAccess } from "../lib/tailnet-identity.ts"
 import { principalPronunciations } from "../../TOOLS/Pronounce"
@@ -724,6 +725,9 @@ async function sendNotification(
   bypassMute = false,
   // Voice mode: barge-in watch on, and the caller is answered once playback is queued.
   interruptible = false,
+  // The caller's own terminal: the banner is raised there so it carries the terminal's icon and a
+  // click brings back the tab that spoke (terminal-banner.ts). Null keeps the osascript banner.
+  terminal: TerminalTarget | null = null,
 ): Promise<{ voicePlayed: boolean; voiceError?: string }> {
   const gen = playGen
   const titleValidation = validateInput(title)
@@ -777,8 +781,13 @@ async function sendNotification(
     }
   }
 
-  // Desktop banner. Pausing the voice pauses the banner too (Pulse ISA ISC-6.2).
-  if (!muted) await showDesktopNotification(safeTitle, stripVoiceTags(safeMessage))
+  // Desktop banner. Pausing the voice pauses the banner too (Pulse ISA ISC-6.2). The caller's own
+  // terminal raises it when it can; otherwise the osascript banner, credited to Script Editor.
+  if (!muted) {
+    const bannerText = stripVoiceTags(safeMessage)
+    const onTerminal = voiceConfig.desktopNotifications && showTerminalBanner(terminal, safeTitle, bannerText)
+    if (!onTerminal) await showDesktopNotification(safeTitle, bannerText)
+  }
 
   return { voicePlayed, voiceError }
 }
@@ -961,7 +970,7 @@ export async function handleVoiceRequest(req: Request, peerAddress?: string | nu
         voiceId: voiceId || defaultVoiceId,
       })
 
-      const result = await sendNotification(title, message, voiceEnabled, voiceId, volume, false, data.interruptible === true)
+      const result = await sendNotification(title, message, voiceEnabled, voiceId, volume, false, data.interruptible === true, parseTerminal(data.terminal))
 
       if (result.voicePlayed) {
         try { recordInterruption({ kind: "voice", source: "pulse/voice", summary: message }) } catch {}
