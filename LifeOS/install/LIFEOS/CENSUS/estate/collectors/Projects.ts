@@ -35,6 +35,15 @@ export function hostsFromUrlCell(cell: string): string[] {
   return out;
 }
 
+/** The projects table's data rows: the first table and any later ones under the same `##` section. */
+export function mainTableRows(md: string): string[] {
+  const lines = md.split("\n");
+  const first = lines.findIndex((l) => l.startsWith("|"));
+  if (first < 0) return [];
+  const end = lines.findIndex((l, i) => i > first && /^## /.test(l));
+  return lines.slice(first, end < 0 ? undefined : end).filter((l) => l.startsWith("|")).slice(2); // drop header + separator
+}
+
 export const projects: Collector = {
   name: "projects",
   async collect(): Promise<CollectResult> {
@@ -48,9 +57,7 @@ export const projects: Collector = {
     const assets: AssetObs[] = [];
     const edges: EdgeObs[] = [];
 
-    // Main table only (stop at "## Routing Aliases").
-    const main = md.split(/^## Routing Aliases/m)[0];
-    const rows = main.split("\n").filter((l) => /^\|/.test(l)).slice(2); // drop header + separator
+    const rows = mainTableRows(md);
 
     for (const row of rows) {
       const cells = row.split("|").map((c) => c.trim()).filter((_, i, a) => i > 0 && i < a.length - 1);
