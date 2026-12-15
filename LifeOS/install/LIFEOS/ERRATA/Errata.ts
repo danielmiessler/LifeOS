@@ -216,8 +216,12 @@ export async function weekly(store: ErrataStore, deps: WeeklyDependencies = {}, 
   try {
     say("report", { path: (deps.report ?? report)(store) });
   } catch (error) {
-    failures++; failed.push(`report threw: ${String((error as Error)?.message ?? error).slice(0, 160)}`);
-    say("report", stageError("weekly report", error));
+    if (isUnconfiguredCaller(error)) {
+      say("report", skippedStage("weekly report", error));
+    } else {
+      failures++; failed.push(`report threw: ${String((error as Error)?.message ?? error).slice(0, 160)}`);
+      say("report", stageError("weekly report", error));
+    }
   }
   // The v4 pass files its surviving recommendations to Upgrades (source errata, inside that source's budget), each
   // record listing the errata it answers (Errata ISA ISC-242, ISC-243). Same isolation as daily: a v4 fault is logged
