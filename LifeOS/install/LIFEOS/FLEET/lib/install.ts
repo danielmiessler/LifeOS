@@ -16,7 +16,8 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { invariant } from "../../TOOLS/Invariant";
 import { checkAll } from "./check";
-import { coordinator, FLEET_INSTALL_VERSION, INSTALL_PRELUDE, installStatus, MANIFEST, manifestProbe, parseInstallReadings, piecesFor, RECORD_PATH, REX_ABSENT, REX_BUNDLE, ULVIM_MARK, type Piece, type Tier } from "./manifest";
+import { coordinator, FLEET_INSTALL_VERSION, INSTALL_PRELUDE, installStatus, piecesFor, RECORD_PATH, REX_ABSENT, REX_BUNDLE, ULVIM_MARK, type Piece, type Tier } from "./manifest";
+import { machineManifest } from "./prerequisites";
 import { checkMachine } from "./probe";
 import { loadRoster, runOn, transportFor } from "./roster";
 import { shQuote } from "./skiff";
@@ -69,12 +70,10 @@ export function coordinatorUlvim(home = homedir()): string | null {
 
 /** The machine's facts with the readings of these pieces' sh checks (the probe carries the manifest's own already). */
 async function readMachine(m: Machine, o: Opts, pieces: readonly Piece[]): Promise<{ facts: Facts | null; error?: string }> {
-  const st = await checkMachine(m, { transport: o.transport, deep: false, fetcher: o.fetcher, host: o.host });
+  const st = await checkMachine(m, { transport: o.transport, deep: false, fetcher: o.fetcher, host: o.host, pieces });
   if (!st.reachable || !st.facts) return { facts: null, error: st.error ?? "unreachable" };
-  if (pieces === MANIFEST) return { facts: st.facts };
-  const r = await runOn(o.transport ?? transportFor(m), m, manifestProbe(pieces), 60_000).catch((e) => ({ code: 255, out: "", err: String(e) }));
-  if (r.code !== 0) return { facts: null, error: `the manifest checks did not run (exit ${r.code})` };
-  return { facts: { ...st.facts, install: parseInstallReadings(r.out) } };
+  if (!st.facts.install) return { facts: null, error: "the manifest checks did not run" };
+  return { facts: st.facts };
 }
 
 /** A step's own report lines (`FLEET_NOTE <text>`): what it changed beyond the piece itself, such as the ~/.zshrc lines
@@ -216,7 +215,7 @@ async function writeRecord(m: Machine, o: Opts, rec: InstallRecord): Promise<boo
  *  install it or only report it (a sign-in, a builtin, a harness patch never installs). Reads the machine; writes nothing. */
 export async function installPlan(m: Machine, o: Opts): Promise<{ name: string; reachable: boolean; error?: string; steps: { id: string; name: string; tier: Tier; status: PieceStatus; have: string | null; want: string; action: "install" | "report"; why?: string }[] }> {
   if (m.self) return { name: m.name, reachable: true, error: "this machine is the coordinator: the source of the install, never its target", steps: [] };
-  const pieces = o.pieces ?? MANIFEST;
+  const pieces = o.pieces ?? (await machineManifest(m, o.transport)).pieces;
   const before = await readMachine(m, o, pieces);
   if (!before.facts) return { name: m.name, reachable: false, error: before.error, steps: [] };
   const byId = new Map(piecesFor(before.facts, pieces).map((p) => [p.id, p]));
@@ -231,9 +230,10 @@ export async function installPlan(m: Machine, o: Opts): Promise<{ name: string; 
 /** Brings one machine to the official install, or says piece by piece why not. */
 export async function installMachine(m: Machine, o: Opts): Promise<InstallOutcome> {
   const version = o.version ?? FLEET_INSTALL_VERSION;
-  const pieces = o.pieces ?? MANIFEST;
   const base = { name: m.name, mode: o.mode, version, complete: false, pieces: [] as PieceResult[] };
   if (m.self) return { ...base, reachable: true, error: "this machine is the coordinator: the source of the install, never its target" };
+  // Freeze the resolved pins across the preflight, installation and postflight probes.
+  const pieces = o.pieces ?? (await machineManifest(m, o.transport)).pieces;
   const before = await readMachine(m, o, pieces);
   if (!before.facts) return { ...base, reachable: false, error: before.error };
   const status0 = installStatus(before.facts, { pieces, version })!;

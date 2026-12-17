@@ -9,6 +9,7 @@
  * @version 1.0.0.1
  */
 import { hostname } from "node:os";
+import { firstSecretShape } from "../../../hooks/lib/egress-shapes";
 import { readFileSync } from "node:fs";
 import { invariant, InvariantViolation } from "../Invariant";
 
@@ -47,7 +48,23 @@ export type WorkerRun = {
   host?: string;
   /** Why a run left the plan for the API key, or why the plan did not serve it (Router R449). */
   reason?: string;
+  /** The commit the run's folder sat on when it started; null when the folder is not in a git checkout. */
+  base_commit?: string | null;
+  /** The last test, typecheck and lint commands the run executed, with exit codes (checkRuns). */
+  checks?: CheckRun[];
+  /** Fleet's own checks in one word (checksStatus); absent when Fleet ran none. */
+  checks_status?: "pass" | "fail" | "unknown" | "partial";
 };
+
+/** The HEAD commit of the checkout holding `dir` as a 12-character short hash (Replay refuses a 40-hex run as credential-shaped), or null. Never throws. */
+export function baseCommit(dir: string | null | undefined): string | null {
+  if (!dir) return null;
+  try {
+    const r = Bun.spawnSync(["git", "-C", dir, "rev-parse", "--verify", "-q", "HEAD"], { stdout: "pipe", stderr: "ignore", timeout: 5000 });
+    const sha = r.exitCode === 0 ? r.stdout.toString().trim() : "";
+    return /^[0-9a-f]{40}$/.test(sha) ? sha.slice(0, 12) : null; // --short may print more than 12
+  } catch { return null; }
+}
 
 const count = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.round(v) : 0);
 
@@ -122,4 +139,105 @@ export function recordWorkerRun(run: WorkerRun, env: Record<string, string | und
     if (e instanceof InvariantViolation) throw e;
     return `unavailable: ${e instanceof Error ? e.message : String(e)}`;
   }
+}
+
+export type CheckRun = { kind: "test" | "typecheck" | "lint" | "build"; command: string; exit: number | null; source?: "fleet" | "reported"; outcome?: string; partial?: boolean };
+
+/**
+ * The checks Fleet ran itself after the agent, from this run's own `fleet.check` events (one per finished
+ * check, so a run cut short keeps what it had), or null when nothing was configured and nothing came back. Events from
+ * another run sharing the log are ignored by run id, and a configured check with no result reads `lost`, never pass. Pure.
+ */
+export function fleetChecks(lines: string[], runId?: string, configured: { kind: CheckRun["kind"]; script: string }[] = [], requireFinal = false): CheckRun[] | null {
+  const got = new Map<string, CheckRun>();
+  let completed = false;
+  const take = (c: { dir?: unknown; partial?: unknown; kind?: unknown; script?: unknown; outcome?: unknown; exit?: unknown }) => {
+    if (!(c.kind === "test" || c.kind === "typecheck" || c.kind === "lint" || c.kind === "build") || typeof c.script !== "string" || typeof c.outcome !== "string") return;
+    const name = typeof c.dir === "string" ? `${c.script} @ ${c.dir}` : c.script;
+    got.set(name, { kind: c.kind, command: `fleet-check ${name}`, ...(c.partial === true && { partial: true }), exit: c.outcome === "pass" ? 0 : typeof c.exit === "number" && c.exit !== 0 ? c.exit : null, source: "fleet", outcome: c.outcome });
+  };
+  for (const line of lines) {
+    if (!line.includes('"fleet.check')) continue;
+    let e: { type?: string; run?: unknown; check?: unknown; checks?: unknown }; try { e = JSON.parse(line); } catch { continue; }
+    if (runId !== undefined && e.run !== runId) continue;
+    if (e.type === "fleet.check" && e.check && typeof e.check === "object") take(e.check as Record<string, unknown>);
+    else if (e.type === "fleet.checks" && Array.isArray(e.checks)) {
+      for (const c of e.checks) take(c);
+      completed = true;
+    }
+  }
+  if (!requireFinal) for (const c of configured) if (!got.has(c.script)) got.set(c.script, { kind: c.kind, command: `fleet-check ${c.script}`, exit: null, source: "fleet", outcome: "lost" });
+  if (requireFinal && (!completed || !got.size)) got.set("verification", {
+    kind: "test", command: "fleet-check verification", exit: null, source: "fleet", outcome: "lost",
+  });
+  if (!got.size) return null;
+  const order = configured.map((c) => c.script);
+  return [...got.values()].sort((a, b) => (order.indexOf(a.command.slice(12)) + 1 || 1e9) - (order.indexOf(b.command.slice(12)) + 1 || 1e9));
+}
+
+/** One word for Fleet's own checks: fail if any failed or timed out, unknown if any did not run cleanly, pass only when all passed. */
+export function checksStatus(checks: CheckRun[] | undefined): "pass" | "fail" | "unknown" | "partial" | undefined {
+  const mine = (checks ?? []).filter((c) => c.source === "fleet");
+  if (!mine.length) return undefined;
+  if (mine.some((c) => c.outcome === "fail" || c.outcome === "timeout")) return "fail";
+  if (mine.some(c => c.outcome !== "pass" && c.outcome !== "partial")) return "unknown";
+  return mine.some(c => c.partial || c.outcome === "partial") ? "partial" : "pass";
+}
+// Matched only as the program a command segment runs, so a name inside an echo, a path or a string never counts.
+const LEAD = String.raw`^(?:\w+=\S*\s+)*(?:(?:npx|bunx|exec|time|command)\s+)*`;
+const CHECK_KINDS: [CheckRun["kind"], RegExp][] = [
+  ["typecheck", new RegExp(LEAD + String.raw`(?:tsc|vue-tsc|svelte-check|turbo\s+(?:run\s+)?(?:typecheck|check-types|type-check)|(?:npm|bun|pnpm|yarn)\s+(?:run\s+)?(?:typecheck|check-types|type-check))\b`)],
+  ["lint", new RegExp(LEAD + String.raw`(?:eslint|oxlint|stylelint|biome\s+(?:check|lint)|turbo\s+(?:run\s+)?lint|(?:npm|bun|pnpm|yarn)\s+(?:run\s+)?lint)\b`)],
+  ["test", new RegExp(LEAD + String.raw`(?:vitest|jest|mocha|playwright\s+test|bun\s+test|turbo\s+(?:run\s+)?test|(?:npm|bun|pnpm|yarn)\s+(?:run\s+)?test)\b`)],
+];
+/**
+ * The last test, typecheck and lint command a run executed, read from its event lines: Claude
+ * stream-json Bash calls and codex command_execution items. Every check in a compound command (; || && | & or more
+ * lines) gets null, since the shell's status belongs to the control flow; only a check run alone, or "cd <dir> && <check>"
+ * that exited 0, keeps its exit code. A Claude error result with no "Exit code N" gives null, never a guessed code. A command
+ * holding a credential shape is withheld, since this list is printed and stored. Pure.
+ */
+const STRICT = new RegExp(String.raw`^(?:\w+=[\w./:-]*\s+)*(?:(?:npx|bunx)\s+)?(?:vitest(?:\s+run)?|jest|tsc|eslint|bun\s+test|turbo\s+run\s+[\w:-]+|(?:npm|bun|pnpm|yarn)\s+(?:run\s+)?(?:test|lint|typecheck|check-types|type-check))(?:\s+(?:--?[A-Za-z][\w-]*(?:=[\w@./:,*-]+)?|[\w@./:,*-]+))*$`);
+export function checkRuns(lines: string[]): CheckRun[] {
+  const pending = new Map<string, string>(), last = new Map<CheckRun["kind"], CheckRun>();
+  const note = (command: string, exit: number | null) => {
+    const bare = command.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, "''");
+    const masked = /\|\|\s*(true|:)\b|;\s*(true|:)\s*$/.test(bare);
+    const parts = bare.replace(/\d*[<>]&\d*-?|&>>?/g, " ").split(/(&&|\|\||;|\||&|\n)/);
+    const shown = firstSecretShape(command) ? "[withheld: credential-shaped]" : command.slice(0, 300);
+    for (let i = 0; i < parts.length; i += 2) {
+      const seg = parts[i].trim().replace(/^\(+/, "");
+      // Which checks a segment touches: any turbo invocation names its tasks (anywhere before `--`), else the first check command.
+      const turbo = new RegExp(LEAD + String.raw`turbo\s+(?:run\s+)?(.*)`).exec(seg.split(/\s--(?=\s|$)/)[0]);
+      const tasks = turbo ? turbo[1].split(/[\s<>|&;]+/).filter((t) => /^[\w:-]+$/.test(t)) : [];
+      const kinds = new Set<CheckRun["kind"]>(tasks.flatMap((t) => (/^(?:typecheck|check-types|type-check)$/.test(t) ? ["typecheck"] : t === "lint" || t === "test" ? [t] : [])));
+      if (!turbo) { const first = CHECK_KINDS.find(([, re]) => re.test(seg))?.[0]; if (first) kinds.add(first); }
+      if (!kinds.size) continue;
+      // Fail closed: an exit code counts only for one plain check the parser fully reads,
+      // with no forwarded args, redirection, help, graph or dry run. Anything else touched is recorded as unknown.
+      const alone = parts.every((p, j) => (j % 2 === 1 ? p !== "&" : j === i || !p.trim()));
+      const cdThen = exit === 0 && i === 2 && parts[1] === "&&" && parts.length === 3 && /^cd\s/.test(parts[0].trim());
+      const plain = (kinds.size === 1 || exit === 0) && STRICT.test(seg) && !/(?:^|\s)(?:-h|--help|--graph|--dry(?:-run)?)(?:[=\s]|$)/.test(seg);
+      const known = !masked && (alone || cdThen) && plain;
+      for (const kind of kinds) last.set(kind, { kind, command: shown, exit: known ? exit : null });
+    }
+  };
+  for (const line of lines) {
+    let e: any; try { e = JSON.parse(line); } catch { continue; }
+    if (e?.type === "item.completed" && e.item?.type === "command_execution" && typeof e.item.command === "string") {
+      const inner = /^\/bin\/(?:ba|z)?sh -l?c '([\s\S]*)'$/.exec(e.item.command)?.[1] ?? e.item.command;
+      note(inner, typeof e.item.exit_code === "number" ? e.item.exit_code : null);
+      continue;
+    }
+    for (const c of Array.isArray(e?.message?.content) ? e.message.content : []) {
+      if (c?.type === "tool_use" && c.name === "Bash" && typeof c.input?.command === "string") pending.set(c.id, c.input.command);
+      if (c?.type === "tool_result" && pending.has(c.tool_use_id)) {
+        const text = typeof c.content === "string" ? c.content : Array.isArray(c.content) ? c.content.map((x: any) => x?.text ?? "").join("") : "";
+        const m = /Exit code (\d+)/.exec(text);
+        note(pending.get(c.tool_use_id)!, c.is_error ? (m ? Number(m[1]) : null) : 0);
+        pending.delete(c.tool_use_id);
+      }
+    }
+  }
+  return (["test", "typecheck", "lint"] as const).flatMap((k) => (last.has(k) ? [last.get(k)!] : []));
 }

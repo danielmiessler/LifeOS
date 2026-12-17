@@ -22,6 +22,31 @@
  *   fleet skiff list|strike <name> [--all]       show or strike the skiffs on a machine (F12)
  *   fleet signin <name…>                         start each machine's own Claude sign-in and print its link (ISC-122)
  *   fleet signin <name> --code <code>            finish it there: token written on the machine, one test job (ISC-123)
+ *   fleet signin <name> --code <code> --account <slug>  the same, as one more pool account on that machine
+ *   fleet signin <name> --code <code> [--account <slug>] --box  the same for an account the Mac holds; refused without --box
+ *   fleet accounts [<name>|mac] [--json]        read Claude and Codex usage and the Mac's Morph daily allowance into the pool
+ *                                                Each row says where its sign-in is held, mac or box, never a value
+ *   fleet accounts --held [--json]              list the accounts and where each is held, reading nothing
+ *   fleet account add claude <slug>             mint a setup-token here and print its link; held on the Mac (2026-12-15)
+ *   fleet account add claude <slug> --code <code>   finish it: the token goes into the key store, one test call
+ *   fleet account add codex <slug>              a dedicated codex login in its own private home here, never ~/.codex
+ *   fleet account import claude <slug> --from <name> [--remove]   move a box's token into the key store over ssh;
+ *                                                --remove deletes the box copy once the key store holds it
+ *   fleet reattach <runId>                    follow and collect an existing Linux worker run
+ *   fleet resume [--dry-run]                    re-dispatch parked runs whose accounts have reset
+ *   fleet quality <run-dir> [--checkout <dir> --base <branch>] [--rereview] [--no-run-tests] [--json]  pre-PR gates on a
+ *                                                finished run's patch and worktree: cross-lineage review, simplify, fail-before
+ *                                                proof, timeout raises, marker tests; the result goes
+ *                                                beside the run's report, and with --checkout it is recorded for that checkout's
+ *                                                HEAD, which `fleet policy open-pr` requires
+ *   fleet orchestrate poll --dry [--repo <owner/name>]   triage open issues and reconcile the ledger (ORCHESTRATOR.md)
+ *   fleet orchestrate sweep [--repo <owner/name>] [--dry-run]   release checkouts for merged or closed PRs
+ *   fleet orchestrate run --repo <owner/name> [--once] [--max-units N]   the live loop: poll, place builds through
+ *                                                Worker.ts, gate and publish their patches through fleet policy (lib/live.ts)
+ *   fleet orchestrate questions                  what waits for the principal: questions and refused actions
+ *   fleet orchestrate answer <id> <words>        the principal's answer or yes, verified verbatim on GitHub or in Claude Code
+ *   fleet orchestrate digest [--force]          write the day's run digest from the ledger
+ *   fleet orchestrate triage <owner/name#N> <verdict> --reason <why>   override the judge's verdict
  *
  * Exit codes: 0 ok · 1 refused or failed · 2 usage.
  */
@@ -35,12 +60,13 @@ import { carried, FLEET_INSTALL_VERSION, installStatus, MANIFEST, pinWords } fro
 import { describePatch, patchAll } from "./lib/patch";
 import { loadRoster, loadState, runOn, saveRoster, setPreference, transportFor } from "./lib/roster";
 import { idleSeconds } from "./lib/probe";
-import { ReplaySink } from "./lib/sink";
 import { jobHeads, localPlan, troubleReader } from "./jobs/heads";
-import { CLEAN_COMMAND, run } from "./jobs/run";
+import { batchCleanCommand, CLEAN_COMMAND, newBatchId, run } from "./jobs/run";
+import { chargeLoad } from "./lib/leases";
 import type { Adapter, MachineState } from "./lib/types";
 import { commandFromArgv, skiffBase, skiffList, skiffRun, skiffStrike } from "./lib/skiff";
-import { signinFinish, signinStart } from "./lib/signin";
+import { signinStart } from "./lib/signin";
+import { dueRuns, loadAccounts, resumePark, parkedRuns, SLUG_RE } from "./lib/accounts";
 
 export function signinSummary({ ok, code }: { ok: boolean; code: number }): string {
   return ok ? "Saved and verified" : `Sign-in check failed (exit ${code})`;
@@ -49,9 +75,33 @@ export function signinSummary({ ok, code }: { ok: boolean; code: number }): stri
 const [cmd, ...rest] = process.argv.slice(2);
 const flag = (f: string) => rest.includes(f);
 const opt = (f: string) => { const i = rest.indexOf(f); return i >= 0 ? rest[i + 1] : undefined; };
-const positional = () => rest.filter((a, i) => !a.startsWith("--") && !(i > 0 && ["--ssh", "--local", "--run", "--code"].includes(rest[i - 1]!)));
+const positional = () => rest.filter((a, i) => !a.startsWith("--") && !(i > 0 && ["--ssh", "--local", "--run", "--code", "--account"].includes(rest[i - 1]!)));
 
 async function main(): Promise<number> {
+  if (cmd === "reattach") {
+    if (rest.length !== 1) { console.error("usage: fleet reattach <runId>"); return 2; }
+    try { return await (await import("../TOOLS/CodexProgress")).reattach(rest[0]!); }
+    catch (error) { console.error(String(error)); return 1; }
+  }
+  if (cmd === "quality") return (await import("./lib/quality")).qualityCli(rest);
+  if (cmd === "resume") {
+    const due = dueRuns(undefined, undefined, loadAccounts());
+    let failures = 0;
+    for (const p of due) {
+      console.log(`${flag("--dry-run") ? "would resume" : "resuming"} ${p.id}: parked ${p.at} (${p.reason})`);
+      if (flag("--dry-run")) continue;
+      try {
+        const pid = resumePark(p);
+        console.log(pid === null ? `  ${p.id} skipped, already claimed or changed` : `  pid ${pid}`);
+      } catch (error) {
+        failures++;
+        console.error(`  ${p.id} remains pending: ${String(error)}`);
+      }
+    }
+    if (!due.length) console.log(`no parked run is due (${parkedRuns().length} still waiting)`);
+    return failures ? 1 : 0;
+  }
+  const { ReplaySink } = await import("./lib/sink");
   if (cmd === "skiff") {
     const [sub, name] = rest;
     const m = loadRoster().machines.find((x) => x.name === name);
@@ -101,6 +151,7 @@ async function main(): Promise<number> {
   }
   if (cmd === "check") {
     const [only] = positional();
+    if (only && !loadRoster().machines.some((m) => m.name === only)) { console.error(`${only} is not enrolled (fleet enroll ${only} --ssh <alias> --owned)`); return 1; }
     const s = await checkAll({ deep: flag("--deep"), sink: new ReplaySink(), only });
     if (flag("--json")) console.log(JSON.stringify(s, null, 2));
     else for (const m of s.machines.filter((x) => !only || x.name === only)) console.log(line(m));
@@ -113,7 +164,7 @@ async function main(): Promise<number> {
     if (!roster.machines.length) { console.log("no machines enrolled (fleet enroll <name> --ssh <alias> --owned)"); return 0; }
     console.log(`checked ${state?.at ?? "never"}`);
     // The install status is re-read against the manifest as it stands now, so a version bumped since the check shows.
-    const now = (s: MachineState): MachineState => { const install = installStatus(s.facts, { self: s.self }); const { install: _was, ...rest } = s; return install ? { ...rest, install } : rest; };
+    const now = (s: MachineState): MachineState => { const install = installStatus(s.facts, { self: s.self, previous: s.install }); const { install: _was, ...rest } = s; return install ? { ...rest, install } : rest; };
     for (const m of roster.machines) console.log((by.has(m.name) ? line(now(by.get(m.name)!)) : `${m.name.padEnd(8)} unchecked`) + (m.prefer ? `\n${"".padEnd(18)}placement: ${m.prefer}` : ""));
     return 0;
   }
@@ -145,7 +196,7 @@ async function main(): Promise<number> {
     const code = opt("--code");
     const roster = loadRoster().machines;
     const picked = names.map((n) => roster.find((m) => m.name === n));
-    if (!names.length || picked.some((m) => !m) || (code && names.length !== 1)) { console.error("usage: fleet signin <name…> | fleet signin <name> --code <code>"); return 2; }
+    if (!names.length || picked.some((m) => !m) || (code && names.length !== 1)) { console.error("usage: fleet signin <name…> | fleet signin <name> --code <code> [--account <slug>] [--box]"); return 2; }
     if (picked.some((m) => m!.self)) { console.error("the coordinator signs in through SubRouter, never fleet signin"); return 1; }
     const sink = new ReplaySink();
     if (!code) {
@@ -155,13 +206,25 @@ async function main(): Promise<number> {
       return bad ? 1 : 0;
     }
     const m = picked[0]!;
-    const r = await signinFinish(m, code);
+    const account = opt("--account") ?? "default";
+    if (!SLUG_RE.test(account)) { console.error("--account must be a short lowercase name (a-z, 0-9, -)"); return 2; }
+    const r = await (await import("./lib/credentials")).signinBox(m, code, account, flag("--box"));
+    if ("refused" in r) { console.error(`${m.name}: ${r.refused}`); return 1; }
     const summary = signinSummary(r);
     sink.write({ what: "signin", severity: r.ok ? "info" : "medium", title: `${m.name}: Claude sign-in ${r.ok ? "saved and tested" : "failed"}`,
-      summary, dedupKey: `fleet-signin-${m.name}-${Date.now()}`, meta: { machine: m.name, ok: r.ok } });
+      summary, dedupKey: `fleet-signin-${m.name}-${Date.now()}`, meta: { machine: m.name, ok: r.ok, account } });
     console.log(`${m.name.padEnd(8)} ${summary}`);
     return r.ok ? 0 : 1;
   }
+  if (cmd === "policy") {
+    // lib/act.ts is the one credentialed executor for push, PR, review reply and merge; it derives repo and
+    // subject from the operation itself and gates itself. Exit 0 allowed, 3 off, 4 waiting on the principal, 2 bad use.
+    // policyCli parses its own --unit flag; positional() would strip the flag and leave its value as a stray argument.
+    return (await import("./lib/act")).policyCli(rest);
+  }
+  if (cmd === "orchestrate") return (await import("./lib/orchestrator")).orchestrateCli(rest);
+  if (cmd === "accounts") return (await import("./lib/credentials")).accountsCli(rest);
+  if (cmd === "account") return (await import("./lib/credentials")).accountCli(rest);
   if (cmd === "patch") {
     const [only] = positional();
     // Always exits 0 once it ran: each machine's failure is a medium Replay row, and the deep check after it must still run.
@@ -241,20 +304,23 @@ async function main(): Promise<number> {
     const adapter = await make(args);
     const sink = new ReplaySink();
     const state = await checkAll({ deep: false, sink });
-    const { cfg, statuses } = jobHeads(loadRoster(), state);
+    const roster = loadRoster();
+    const { cfg, statuses } = jobHeads(roster, state);
     // With a self machine enrolled and no --local given, this machine plays only while you are away from it (ISC-54):
     // its earned slots when it serves jobs, none otherwise, and each local slot re-reads the idle time before a unit.
-    const selfM = loadRoster().machines.find((m) => m.self);
+    const selfM = roster.machines.find((m) => m.self);
     const selfSt = selfM ? state.machines.find((m) => m.name === selfM.name) : undefined;
     const { local, localGate } = localPlan({ given, self: selfM, selfState: selfSt, idle: idleSeconds });
+    const batch = newBatchId();
     process.on("SIGINT", () => {
-      for (const h of cfg.heads) Bun.spawnSync(transportFor(h)(h, CLEAN_COMMAND).argv, { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+      for (const h of cfg.heads) Bun.spawnSync(transportFor(h)(h, batchCleanCommand(batch)).argv, { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
       process.exit(130);
     });
     const log = join(import.meta.dir, "runs", `${new Date().toISOString().replace(/[:.]/g, "-")}.jsonl`);
     // Each slot re-reads trouble before a unit (ISC-249), from the state the five-minute check keeps, at most every 30 s.
     const troubled = troubleReader(() => loadState());
-    const s = await run(adapter, cfg, { local, localGate, sink, log, statuses, troubled });
+    const charge = (machine: string | undefined) => chargeLoad(machine, { item: `batch ${batch}` });
+    const s = await run(adapter, cfg, { batch, local, self: selfM?.name, localGate, sink, log, statuses, troubled, charge });
     console.log(JSON.stringify({ ...s, log }, null, 2));
     return s.unrecorded.length ? 1 : 0;
   }
@@ -269,7 +335,7 @@ async function main(): Promise<number> {
     for (const [h, n] of by) console.log(`  ${h.padEnd(8)} ${n}`);
     return 0;
   }
-  console.error("usage: fleet enroll <name> --ssh <alias> --owned | remove <name> | list [--json] | prefer [<name> prefer|normal|less|manual] | check [<name>] [--deep] [--json] | patch [<name>] [--json] | install <name…> [--json] | manifest [--json] | signin <name…> [--code <code>] | clean | run <adapter.ts> [--local N] | report --run <log>");
+  console.error("usage: fleet reattach <runId> | enroll <name> --ssh <alias> --owned | remove <name> | list [--json] | prefer [<name> prefer|normal|less|manual] | check [<name>] [--deep] [--json] | patch [<name>] [--json] | install <name…> [--json] | manifest [--json] | signin <name…> [--code <code> [--box]] | accounts [--held] | account add|import … | quality <run-dir> | clean | run <adapter.ts> [--local N] | report --run <log> | orchestrate poll --dry|sweep [--repo owner/name] [--dry-run]|run|questions|answer|digest|triage");
   return 2;
 }
 

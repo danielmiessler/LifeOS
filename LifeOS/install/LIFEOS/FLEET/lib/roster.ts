@@ -1,14 +1,17 @@
 /**
- * The roster and the check state (ISA ISC-2, ISC-3, ISC-4). The roster is one USER file written only through
- * `fleet enroll`, `fleet update` and `fleet remove`; the check state is a derived file the check rewrites. Fleet's code
- * holds no host name, address or user name: every machine is reached through the principal's own SSH aliases.
+ * The roster and the check state. Set maxLoad, maxMemoryPct and maxLoadAgeSec
+ * in USER/CONFIG/fleet.json for the fleet or override each independently on a machines[] row.
+ * Defaults are cores minus two (five-minute average), 75% memory and 180 seconds between load readings.
+ * Admission caps maxLoad at twice the core count and requires maxMemoryPct below 100.
+ * Fleet reaches each machine through the principal's own SSH aliases.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { invariant } from "../../TOOLS/Invariant";
 import { lifeosDirFor } from "../../TOOLS/Paths";
-import type { FleetState, Machine, Preference, Roster, Transport } from "./types";
+import { checkedCaps } from "./run-caps";
+import type { AdmissionLimits, FleetState, Machine, Preference, Roster, Transport } from "./types";
 
 /** The placement preferences `fleet prefer` writes (ISC-263); normal is the absence of one. */
 export const PREFERENCES: readonly Preference[] = ["prefer", "less", "manual"];
@@ -20,6 +23,29 @@ export const stateFile = (env: NodeJS.ProcessEnv = process.env): string => env.F
 const NAME = /^[a-z0-9-]+$/;
 const ALIAS = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
+export function checkedLimits({ maxLoad, maxMemoryPct, maxLoadAgeSec }: Partial<Record<keyof AdmissionLimits, unknown>>): AdmissionLimits {
+  const limits: AdmissionLimits = {};
+  if (maxLoad !== undefined) {
+    invariant(typeof maxLoad === "number" && Number.isFinite(maxLoad) && maxLoad >= 0, "maxLoad must be a nonnegative number");
+    limits.maxLoad = maxLoad;
+  }
+  if (maxMemoryPct !== undefined) {
+    invariant(typeof maxMemoryPct === "number" && maxMemoryPct >= 0 && maxMemoryPct < 100, "maxMemoryPct must be at least 0 and below 100");
+    limits.maxMemoryPct = maxMemoryPct;
+  }
+  if (maxLoadAgeSec !== undefined) {
+    invariant(typeof maxLoadAgeSec === "number" && Number.isSafeInteger(maxLoadAgeSec) && maxLoadAgeSec > 0, "maxLoadAgeSec must be a positive integer");
+    limits.maxLoadAgeSec = maxLoadAgeSec;
+  }
+  return limits;
+}
+
+export function workerCount(value: unknown) {
+  invariant(typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= 65536,
+    "checkWorkers and checkBudget must be positive integers up to 65536");
+  return value;
+}
+
 function validMachine(m: Record<string, unknown>): Machine {
   invariant(typeof m.name === "string" && NAME.test(m.name), `machine name ${JSON.stringify(m.name)} is not a short lowercase label`);
   invariant(typeof m.ssh === "string" && ALIAS.test(m.ssh), `machine ${m.name} names no plain ssh alias`);
@@ -28,13 +54,22 @@ function validMachine(m: Record<string, unknown>): Machine {
   invariant(typeof m.enrolled === "string" && !Number.isNaN(Date.parse(m.enrolled)), `machine ${m.name} has no enrollment time`);
   invariant(m.self === undefined || m.self === true, `machine ${m.name} has self ${String(m.self)}; it is true or absent`);
   invariant(m.prefer === undefined || PREFERENCES.includes(m.prefer as Preference), `machine ${m.name} has prefer ${String(m.prefer)}; it is prefer, less, manual or absent`);
-  return { name: m.name, ssh: m.ssh, os: m.os, owned: true, enrolled: m.enrolled, ...(m.self ? { self: true as const } : {}), ...(m.prefer ? { prefer: m.prefer as Preference } : {}) };
+  return { name: m.name, ssh: m.ssh, os: m.os, owned: true, enrolled: m.enrolled, ...checkedLimits(m),
+    ...(m.checkWorkers === undefined ? {} : { checkWorkers: workerCount(m.checkWorkers) }),
+    ...(m.checkBudget === undefined ? {} : { checkBudget: workerCount(m.checkBudget) }),
+    ...(m.runCaps === undefined ? {} : { runCaps: checkedCaps(m.runCaps) }), ...(m.self ? { self: true as const } : {}), ...(m.prefer ? { prefer: m.prefer as Preference } : {}) };
+}
+
+function exclusions(value: unknown): string[] | undefined {
+  if (value === undefined) return;
+  invariant(Array.isArray(value) && value.every(name => typeof name === "string" && NAME.test(name)), "exclude must be a list of Fleet machine names");
+  return [...new Set(value)];
 }
 
 /** The roster, or an empty one when no file exists yet. */
 export function loadRoster(path = rosterFile()): Roster {
   if (!existsSync(path)) return { machines: [] };
-  const raw = JSON.parse(readFileSync(path, "utf8")) as { machines?: unknown; aliases?: unknown };
+  const raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
   invariant(Array.isArray(raw.machines), `${path} has no machines list`);
   const names = new Set<string>();
   const machines = raw.machines.map((m) => {
@@ -45,7 +80,8 @@ export function loadRoster(path = rosterFile()): Roster {
   });
   invariant(machines.filter((m) => m.self).length <= 1, `${path} lists more than one self machine; only the coordinator is self (ISC-52)`);
   const aliases = raw.aliases && typeof raw.aliases === "object" ? raw.aliases as Record<string, string> : undefined;
-  return { machines, ...(aliases ? { aliases } : {}) };
+  const exclude = exclusions(raw.exclude);
+  return { machines, ...checkedLimits(raw), ...(exclude ? { exclude } : {}), ...(aliases ? { aliases } : {}) };
 }
 
 /**
@@ -70,7 +106,7 @@ export function saveRoster(r: Roster, path = rosterFile()): void {
   const names = new Set<string>();
   for (const m of r.machines) { validMachine(m as unknown as Record<string, unknown>); invariant(!names.has(m.name), `machine ${m.name} twice`); names.add(m.name); }
   invariant(r.machines.filter((m) => m.self).length <= 1, "more than one self machine; only the coordinator is self (ISC-52)");
-  writeAtomic(path, JSON.stringify({ machines: r.machines, ...(r.aliases ? { aliases: r.aliases } : {}) }, null, 2) + "\n");
+  writeAtomic(path, JSON.stringify({ machines: r.machines, ...checkedLimits(r), exclude: exclusions(r.exclude), ...(r.aliases ? { aliases: r.aliases } : {}) }, null, 2) + "\n");
 }
 
 export function loadState(path = stateFile()): FleetState | null {
