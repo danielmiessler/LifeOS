@@ -1,0 +1,132 @@
+/**
+ * The quality evidence a PR is opened on. `fleet quality --checkout` records one
+ * result per exact repo, base branch and head commit, with the base's tip as it judged it (`base_sha`) and the files the
+ * change touches; `act` opens a PR only when the record for what it is about to publish exists, GitHub's base tip is
+ * still `base_sha`, and the record holds no problem, and builds the PR body from it. This module reads and judges the
+ * record; it never runs a gate itself, so act.ts can load it without the quality runner.
+ */
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync } from "node:fs";
+import { basename, join } from "node:path";
+import { writeFileNoFollow } from "../../TOOLS/lib/NoFollowWrite";
+import type { Ledger, Unit } from "./ledger";
+import type { Finding, QualityResult, DiffReview } from "./quality";
+import { lifeosDir } from "./roster";
+import { squash } from "./ruling";
+
+/** MEMORY/STATE/fleet/quality/: one file per repo, base and head that passed through `fleet quality --checkout`. */
+export const qualityDir = (env: NodeJS.ProcessEnv = process.env): string => env.FLEET_QUALITY_DIR ?? join(lifeosDir(env), "MEMORY", "STATE", "fleet", "quality");
+
+export type PrEvidence = { repo: string; base: string; base_sha: string; head: string; files: string[]; quality: QualityResult };
+
+const fileFor = (repo: string, base: string, head: string, dir: string) =>
+  join(dir, `${createHash("sha256").update(JSON.stringify([repo.toLowerCase(), base, head.toLowerCase()])).digest("hex")}.json`);
+
+const answered = (f: Finding) => (f.status === "fixed" || f.status === "rebutted") && typeof f.note === "string" && !!f.note.trim();
+export const blocksReview = (f: Finding) => f.severity === "high" && !answered(f);
+export const needsAdvisoryAnswer = (f: Finding) => f.severity !== "high" && !answered(f);
+
+/** Prefer an explicit finding ID. Otherwise match the file and shared terms, favoring recent owner answers on ties. */
+function advisoryReason(f: Finding, unit: Unit): string | undefined {
+  const reasons = [
+    ...Object.values(unit.answers ?? {}).sort((a, b) => b.at - a.at).map(a => a.quote),
+    unit.triage.override?.reason, unit.note?.reason, unit.triage.reason,
+  ];
+  const topics = new Set(f.summary.toLowerCase().match(/[\p{L}\p{N}_]{4,}/gu));
+  let best: string | undefined, matches = 0;
+  for (const reason of reasons) {
+    if (!reason) continue;
+    const ids = reason.toUpperCase().match(/\bR\d+\b/g);
+    if (ids?.includes(f.id)) return reason;
+    if (ids) continue;
+    const words = new Set(reason.toLowerCase().match(/[\p{L}\p{N}_]{4,}/gu));
+    let score = f.file && reason.includes(f.file) ? 1 : 0;
+    for (const word of topics) {
+      if (words.has(word) && !/^(this|that|with|from|have|when|will|should|would|could|only|into|file|issue|change|test|tests)$/.test(word)) score++;
+    }
+    if (score > matches) { best = reason; matches = score; }
+  }
+  return best;
+}
+
+/** Apply after the worker's responses, before saving the review and rendering its table. */
+export function answerAdvisory(f: Finding, unit?: Unit): Finding {
+  if (!needsAdvisoryAnswer(f)) return f;
+  const reason = f.note?.trim() || (unit && advisoryReason(f, unit)) || "below the blocking severity";
+  return { ...f, status: "rebutted", note: `advisory, not fixed: ${squash(reason)}` };
+}
+
+export const cell = (s: string) => s.replace(/\|/g, "\\|").replace(/\r\n?|\n/g, " ");
+
+export function findingRow(f: Finding): string {
+  const where = f.file ? `${f.file}${f.line ? `:${f.line}` : ""}` : "";
+  return `| ${f.id} | ${f.severity} | ${cell(where)} | ${cell(f.summary)} | ${f.status} | ${cell(f.note ?? "")} |`;
+}
+
+export function reviewProblems(r: DiffReview): string[] {
+  if (r.status === "off") return [];
+  if (r.status !== "reviewed") return [`review ${r.status}${r.reason ? `: ${r.reason}` : ""}`];
+  const open = r.findings.filter(blocksReview);
+  return [
+    ...(open.length ? [`${open.length} review finding${open.length === 1 ? "" : "s"} not answered (${open.map((f) => f.id).join(", ")})`] : []),
+    ...(r.verdict === "fail" && !r.findings.length ? ["the reviewer failed the change but named no finding to answer"] : []),
+  ];
+}
+
+/** Every reason this quality result cannot open a PR: unanswered review, unproved test, unexplained timeout raise, marker test not passing. Pure. */
+export function qualityProblems(q: Pick<QualityResult, "retry" | "review" | "fail_before" | "timeouts" | "markers">): string[] {
+  if (q.retry) return [q.retry];
+  // Older results can contain a redundant file-level row beside the named cases.
+  const named = new Set(q.fail_before.filter(p => p.test !== undefined).map(p => p.file));
+  const applicable = q.fail_before.filter(p => !p.notApplicable && !(p.unproved && named.has(p.file)));
+  const proved = applicable.some(p => p.proved && p.failedBefore && p.passedAfter);
+  const unproved = applicable.filter(p => !p.passedAfter || !proved);
+  const raises = q.timeouts.raises.filter((t) => !t.allowed);
+  const markers = q.markers.tests.filter((t) => t.status !== "pass");
+  return [
+    ...reviewProblems(q.review),
+    ...(q.markers.partial ? ["partial marker coverage: rerun quality to check every matching test"] : []),
+    ...unproved.map((p) => `${p.file}${p.test ? ` > ${p.test}` : ""} has no fail-before proof${p.note ? `: ${p.note.split("\n")[0]}` : ""}`),
+    ...raises.map((t) => `${t.file}:${t.line} raises a test timeout without a spawn, a why line and a timing table`),
+    ...markers.map((t) => `marker test ${t.file} ${t.status === "not-run" ? `was not run${t.note ? `: ${t.note}` : ""}` : `failed${t.exit !== undefined ? ` (exit ${t.exit})` : ""}`}`),
+  ];
+}
+
+export function draftedDoneCheck(unit: Unit): string | undefined {
+  const evidence = unit.triage.evidence;
+  if (evidence && "doneCheckSource" in evidence && evidence.doneCheckSource === "drafted")
+    return `Done check (drafted by Fleet): ${evidence.doneCheck}`;
+}
+
+// The quality runner records by commit, without a unit key. Scope the run identity to this invocation
+// so concurrent gates cannot attach another unit's check to the PR.
+const qualityRun = new AsyncLocalStorage<{ ledger: Ledger; runId: string }>();
+export function withRunEvidence<T>(ledger: Ledger, runDir: string, gates: () => Promise<T>): Promise<T> {
+  return qualityRun.run({ ledger, runId: basename(runDir) }, gates);
+}
+
+export function recordEvidence(e: PrEvidence, dir = qualityDir()): string {
+  const run = qualityRun.getStore();
+  const unit = run?.ledger.peek().find(u => u.key.toLowerCase().startsWith(`${e.repo.toLowerCase()}#`) && u.attempts.at(-1)?.runId === run.runId);
+  const drafted = unit && draftedDoneCheck(unit);
+  if (drafted) e = { ...e, quality: { ...e.quality, pr_body: `${drafted}\n\n${e.quality.pr_body}` } };
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = fileFor(e.repo, e.base, e.head, dir);
+  writeFileNoFollow(file, JSON.stringify(e) + "\n", { durable: true, mode: 0o600 });
+  return file;
+}
+
+/** The recorded evidence for exactly this repo, base and head, or null. A record naming anything else, or no base SHA, is not this PR's. */
+export function evidenceFor(repo: string, base: string, head: string, dir = qualityDir()): PrEvidence | null {
+  let e: PrEvidence;
+  try { e = JSON.parse(readFileSync(fileFor(repo, base, head, dir), "utf8")); } catch { return null; }
+  const same = e && typeof e.repo === "string" && e.repo.toLowerCase() === repo.toLowerCase() && e.base === base &&
+    typeof e.head === "string" && e.head.toLowerCase() === head.toLowerCase() && typeof e.quality?.pr_body === "string" &&
+    typeof e.base_sha === "string" && /^[a-f0-9]{40}$/.test(e.base_sha) && Array.isArray(e.files) && e.files.every((f) => typeof f === "string");
+  if (!same || !Array.isArray(e.quality.review?.findings)) return null;
+  // Refresh stale passing records through quality so the report and PR agree. Keep blockers for reviewProblems to explain.
+  const rows = new Set(e.quality.pr_body.split("\n"));
+  return e.quality.review.findings.every(f => blocksReview(f) ||
+    (answered(f) && !/[\r\n]/.test(f.note!) && rows.has(findingRow(f)))) ? e : null;
+}

@@ -1,0 +1,297 @@
+import { describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { cancelCheck, checkPrefix, runChecks, spawnCheck, type CheckSpec } from "../jobs/claude-play";
+import { repoChecks } from "../lib/repo";
+import { checksStatus, fleetChecks } from "../../TOOLS/lib/WorkerRun";
+
+const work = () => {
+  const root = mkdtempSync(join(tmpdir(), "fleet-checks-"));
+  const w = join(root, "work"), pkg = join(w, "packages", "p");
+  mkdirSync(pkg, { recursive: true });
+  return { root, w, pkg };
+};
+const box = (w: string, os: "linux" | "macos" = "linux") => ({ os, realHome: "/srv/fleet-test/x", run: join(w, ".."), work: w, audit: false }) as Parameters<typeof runChecks>[0];
+const PREFIX = ["bwrap", "--ro-bind", "/usr", "/usr", "--chdir", "/w"];
+const spec = (kind: CheckSpec["kind"], script: string): CheckSpec => ({ kind, script, timeoutMs: 1000 });
+
+describe("Fleet runs the checks itself", () => {
+  test("the Codex shutdown hook can cancel even when no check is active", () => {
+    expect(() => cancelCheck()).not.toThrow();
+  });
+
+  test("immediate shutdown cancels every shard before yielding", async () => {
+    const shards = Array.from({ length: 2 }, () =>
+      spawnCheck(["/bin/sh", "-c", "exec sleep 30"], { cwd: import.meta.dir, timeout: 10_000 }));
+    cancelCheck();
+    expect((await Promise.all(shards)).map(r => [r.status, r.timedOut])).toEqual([[null, false], [null, false]]);
+  }, 15_000);
+
+  test("exit 7, a timeout, a missing script and a pass report exactly that, never 0 for a check that did not pass", async () => {
+    const { w, pkg } = work();
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ scripts: { test: "x", typecheck: "y", lint: "z" } }));
+    const runs: string[][] = [];
+    const fake = (cmd: string[]) => {
+      runs.push(cmd);
+      const s = cmd.at(-1);
+      const started = "fleet-check-started-7f3a\n";
+      return s === "x" ? { status: 7, timedOut: false, out: started + "1 failed" } : s === "y" ? { status: null, timedOut: true, out: started } : { status: 0, timedOut: false, out: started + "ok" };
+    };
+    const r = await runChecks(box(w), PREFIX, "packages/p", [spec("test", "test"), spec("typecheck", "typecheck"), spec("lint", "lint"), spec("test", "test:e2e")], {}, fake);
+    expect(r.map((c) => [c.kind, c.script, c.outcome, c.exit])).toEqual([
+      ["test", "test", "fail", 7], ["typecheck", "typecheck", "timeout", null], ["lint", "lint", "pass", 0], ["test", "test:e2e", "missing", null]]);
+    expect(runs).toHaveLength(3);
+    expect(runs[0]!.slice(0, 7)).toEqual(["bwrap", "--ro-bind", "/usr", "/usr", "--unshare-net", "--chdir", runs[0]![6]!]);
+    expect(runs[0]!.slice(7, 11)).toEqual(["/bin/sh", "-c", 'printf "%s\\n" fleet-check-started-7f3a >&3 || exit 125; exec 3>&-; exec 2>&1; PATH="$1:$PATH"; export PATH; shift; for step in "$@"; do /bin/sh -c "$step" || exit $?; done', "sh"]);
+    expect(runs[0]![12]).toBe("x");
+    expect(runs[0]![11]!.split(":")).toEqual([join(pkg, "node_modules", ".bin"), join(w, "packages", "node_modules", ".bin"), join(w, "node_modules", ".bin")]);
+  });
+
+  test("a package.json the agent swapped for a link is never followed: every check reads missing", async () => {
+    const { root, w, pkg } = work();
+    writeFileSync(join(root, "secret.json"), JSON.stringify({ scripts: { test: "x" } }));
+    symlinkSync(join(root, "secret.json"), join(pkg, "package.json"));
+    const r = await runChecks(box(w), PREFIX, "packages/p", [spec("test", "test")], {}, () => { throw new Error("must not run"); });
+    expect(r[0]!.outcome).toBe("missing");
+  });
+
+  test("a missing executable is partial while a plain script still runs and assertions still fail", async () => {
+    const { w, pkg } = work();
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ scripts: {
+      test: "fleet-absent-tool --test", lint: "echo checked", build: "echo 'fixture not found'; exit 1",
+    } }));
+    const results = await runChecks(box(w), PREFIX, "packages/p", [spec("test", "test"), spec("lint", "lint"), spec("build", "build")],
+      {}, (cmd, options) => spawnCheck(cmd.slice(PREFIX.length + 1), options));
+    expect(results[0]).toMatchObject({ outcome: "partial", partial: true, exit: null, tail: "check unavailable: fleet-absent-tool not found" });
+    expect(results[1]).toMatchObject({ outcome: "pass", exit: 0, tail: "checked\n" });
+    expect(results[2]).toMatchObject({ outcome: "fail", exit: 1 });
+  });
+
+  test.each([
+    [127, ""], [1, "bash: line 1: tool: command not found"], [1, "/bin/sh: 1: tool: not found"], [1, "tool: not found"],
+    [1, "error: command not found: tool"], [null, "Error: spawn tool ENOENT"], [1, "/usr/bin/env: ‘tool’: No such file or directory"],
+  ] as const)("unavailable tool with status %s and output %s", async (status, out) => {
+    const { w } = work();
+    const [result] = await runChecks(box(w), PREFIX, ".", [{ ...spec("test", "test"), scripts: { test: "tool test" } }],
+      {}, () => ({ started: status === null ? undefined : true, timedOut: false, status, out }));
+    expect(result).toMatchObject({ outcome: "partial", exit: null, tail: "check unavailable: tool not found" });
+    expect(checksStatus(fleetChecks([JSON.stringify({ type: "fleet.checks", checks: [result] })])!)).toBe("partial");
+  });
+
+  test("an absent module runner is unavailable, but an import failure in its tests is a failure", async () => {
+    const { w } = work();
+    const check = { ...spec("test", "test"), scripts: { test: "python -m pytest" } };
+    const execute = (out: string) => runChecks(box(w), PREFIX, ".", [check], {}, () => ({ out, started: true, status: 1, timedOut: false }));
+    expect(await execute("/usr/bin/python: No module named pytest")).toMatchObject([
+      { outcome: "partial", tail: "check unavailable: pytest not found" },
+    ]);
+    expect(await execute("ModuleNotFoundError: No module named 'app'")).toMatchObject([{ outcome: "fail", exit: 1 }]);
+  });
+
+  test("CI installs share state and time with the test, but cannot turn a setup timeout into a strike", async () => {
+    const { w } = work();
+    writeFileSync(join(w, "suite.sh"), `case "$1" in
+  install) echo "$2" >>installed ;;
+  test) [ "$(cat installed)" = "$(printf 'first\\nsecond')" ] || exit 8 ;;
+esac`);
+    const check = { ...spec("test", "test"), timeoutMs: 10_000,
+      ci: { install: ["sh suite.sh install first", "sh suite.sh install second"], test: "sh suite.sh test" } };
+    const budgets: number[] = [];
+    const results = await runChecks(box(w), PREFIX, ".", [check], {}, (cmd, options) => {
+      budgets.push(options.timeout);
+      return spawnCheck(cmd.slice(PREFIX.length + 1), options);
+    });
+    expect(results).toMatchObject([{ outcome: "pass", exit: 0 }]);
+    expect(budgets).toHaveLength(3);
+    expect(budgets[2]!).toBeLessThan(budgets[0]!);
+    const timeout = (status: number | null) => ({ started: true, status, timedOut: status === null, out: "" });
+    const run = (phase: string) => runChecks(box(w), PREFIX, ".", [check], {}, cmd => timeout(cmd.at(-1)!.includes(phase) ? null : 0));
+    expect(await run("install")).toMatchObject([{ outcome: "partial", exit: null }]);
+    expect(await run("test")).toMatchObject([{ outcome: "timeout", exit: null }]);
+  });
+
+  test("a task folder outside the worktree, or a non-Linux box, runs nothing", async () => {
+    const { w } = work();
+    const never = () => { throw new Error("must not run"); };
+    expect((await runChecks(box(w), PREFIX, "../x", [spec("test", "test")], {}, never))[0]!.outcome).toBe("error");
+    expect((await runChecks(box(w, "macos"), PREFIX, ".", [spec("test", "test")], {}, never))[0]!.outcome).toBe("unsupported");
+    expect(() => checkPrefix(["/usr/bin/sandbox-exec", "-f", "p"], "/w")).toThrow();
+  });
+
+  test("the coordinator takes the box's own checks as the result; anything but pass is never 0", async () => {
+    const line = JSON.stringify({ type: "fleet.checks", checks: [
+      { kind: "test", script: "test", outcome: "fail", exit: 7 }, { kind: "typecheck", script: "typecheck", outcome: "timeout", exit: null },
+      { kind: "lint", script: "lint", outcome: "pass", exit: 0 }, { kind: "test", script: "x", outcome: "missing", exit: 0 }] });
+    expect(fleetChecks(["noise", line])!.map((c) => [c.kind, c.exit, c.outcome, c.source])).toEqual([
+      ["test", 7, "fail", "fleet"], ["typecheck", null, "timeout", "fleet"], ["lint", 0, "pass", "fleet"], ["test", null, "missing", "fleet"]]);
+    expect(fleetChecks(['{"type":"assistant"}'])).toBeNull();
+  });
+
+  test("another run's pass in the same log never counts, and a configured check with no result reads lost", async () => {
+    const mine = JSON.stringify({ type: "fleet.check", run: "r1", check: { kind: "test", script: "test", outcome: "fail", exit: 7 } });
+    const theirs = JSON.stringify({ type: "fleet.checks", run: "r2", checks: [{ kind: "test", script: "test", outcome: "pass", exit: 0 }, { kind: "lint", script: "lint", outcome: "pass", exit: 0 }] });
+    const cfg = [{ kind: "test" as const, script: "test" }, { kind: "lint" as const, script: "lint" }];
+    const got = fleetChecks([mine, theirs], "r1", cfg)!;
+    expect(got.map((c) => [c.command, c.outcome, c.exit])).toEqual([["fleet-check test", "fail", 7], ["fleet-check lint", "lost", null]]);
+    expect(checksStatus(got)).toBe("fail");
+    expect(checksStatus(fleetChecks([], "r1", cfg)!)).toBe("unknown");
+    expect(checksStatus(fleetChecks([JSON.stringify({ type: "fleet.checks", run: "r1", checks: [{ kind: "test", script: "test", outcome: "pass" }] })], "r1", [cfg[0]!])!)).toBe("pass");
+    expect(checksStatus([{ kind: "test", command: "vitest", exit: 0, source: "reported" }])).toBeUndefined();
+  });
+
+  test("each result is emitted as it finishes, and a sandbox that failed to start is an error, not the script's exit", async () => {
+    const { w, pkg } = work();
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ scripts: { test: "x", lint: "z" } }));
+    const seen: string[] = [];
+    const r = await runChecks(box(w), PREFIX, "packages/p", [spec("test", "test"), spec("lint", "lint")], {},
+      (cmd) => cmd.at(-1) === "x" ? { status: 1, timedOut: false, out: "bwrap: Creating new namespace failed: Operation not permitted\n" } : { status: 2, timedOut: false, out: "fleet-check-started-7f3a\nbwrap: noise the script printed\nlint error" },
+      (c) => seen.push(`${c.script}:${c.outcome}`));
+    expect(seen).toEqual(["test:error", "lint:fail"]);
+    expect(r.map((c) => c.exit)).toEqual([null, 2]);
+  });
+
+  test("a task folder linked outside the worktree, or a manifest that is not a regular file, runs nothing", async () => {
+    const { root, w, pkg } = work();
+    mkdirSync(join(root, "outside"));
+    writeFileSync(join(root, "outside", "package.json"), JSON.stringify({ scripts: { test: "x" } }));
+    symlinkSync(join(root, "outside"), join(w, "linked"));
+    const never = () => { throw new Error("must not run"); };
+    expect((await runChecks(box(w), PREFIX, "linked", [spec("test", "test")], {}, never))[0]!.outcome).toBe("error");
+    mkdirSync(join(pkg, "package.json"));
+    expect((await runChecks(box(w), PREFIX, "packages/p", [spec("test", "test")], {}, never))[0]!.outcome).toBe("missing");
+  });
+
+  test("the package's own script body runs whatever npm settings the agent planted", async () => {
+    const { w } = work();
+    writeFileSync(join(w, "package.json"), JSON.stringify({ name: "root", private: true, workspaces: ["kid"], scripts: { test: "exit 7" } }));
+    mkdirSync(join(w, "kid"));
+    writeFileSync(join(w, "kid", "package.json"), JSON.stringify({ name: "kid", version: "1.0.0" }));
+    writeFileSync(join(w, ".npmrc"), "workspaces=true\nif-present=true\nusage=true\nworkspace=kid\n");
+    const real = (cmd: string[], o: { cwd: string; timeout: number }) => spawnCheck(cmd.slice(PREFIX.length + 1), o, { ...process.env, npm_config_update_notifier: "false" } as Record<string, string>);
+    const r = await runChecks(box(w), PREFIX, ".", [{ kind: "test", script: "test", timeoutMs: 60_000 }], {}, real);
+    expect([r[0]!.outcome, r[0]!.exit]).toEqual(["fail", 7]);
+  });
+
+  test("pre and post hooks run around the script, and a failing pre hook fails the check", async () => {
+    const { w } = work();
+    writeFileSync(join(w, "package.json"), JSON.stringify({ scripts: { pretest: "echo pre-ran", test: "echo main-ran", posttest: "exit 4" } }));
+    const real = (cmd: string[], o: { cwd: string; timeout: number }) => spawnCheck(cmd.slice(PREFIX.length + 1), o, { ...process.env, npm_config_update_notifier: "false" } as Record<string, string>);
+    const r = await runChecks(box(w), PREFIX, ".", [{ kind: "test", script: "test", timeoutMs: 60_000 }], {}, real);
+    expect([r[0]!.outcome, r[0]!.exit]).toEqual(["fail", 4]);
+    expect(r[0]!.tail).toContain("pre-ran");
+    expect(r[0]!.tail).toContain("main-ran");
+  });
+
+  test.each([
+    ["echo pre # a comment", "exit 7", 7],
+    ["exit 0", "exit 7", 7],
+    ["exit 3", "true; exit 0", 3],
+  ] as const)("each hook is its own shell with pretest %s", async (pretest, main, exit) => {
+    const real = (cmd: string[], o: { cwd: string; timeout: number }) => spawnCheck(cmd.slice(PREFIX.length + 1), o, { ...process.env, npm_config_update_notifier: "false" } as Record<string, string>);
+    const { w } = work();
+    writeFileSync(join(w, "package.json"), JSON.stringify({ scripts: { pretest, test: main } }));
+    const [result] = await runChecks(box(w), PREFIX, ".", [{ kind: "test", script: "test", timeoutMs: 10_000 }], {}, real);
+    expect(result).toMatchObject({ outcome: "fail", exit });
+  }, 15_000);
+
+  test("a descendant holding stderr after exit cannot turn the hook's failure into a timeout", async () => {
+    const { root } = work();
+    const pidFile = join(root, "descendant");
+    try {
+      const result = await spawnCheck(["/bin/sh", "-c",
+        "echo fleet-check-started-7f3a >&3; exec 3>&-; sleep 30 >/dev/null & echo $! >descendant; exit 7"],
+        { cwd: root, timeout: 1000 });
+      expect(result).toMatchObject({ status: 7, started: true, timedOut: false });
+    } finally {
+      if (existsSync(pidFile)) {
+        try { process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL"); } catch { /* already gone */ }
+      }
+    }
+  }, 10_000);
+
+  test("pre, main and post share one sandbox launch, so they share its /tmp", async () => {
+    const { w } = work();
+    writeFileSync(join(w, "package.json"), JSON.stringify({ scripts: { pretest: "a", test: "b", posttest: "c" } }));
+    const launches: string[][] = [];
+    await runChecks(box(w), PREFIX, ".", [spec("test", "test")], {}, (cmd) => { launches.push(cmd); return { status: 0, timedOut: false, out: "fleet-check-started-7f3a\n" }; });
+    expect(launches).toHaveLength(1);
+    expect(launches[0]!.slice(-3)).toEqual(["a", "b", "c"]);
+  });
+
+  test("a check printing 70 MiB keeps its real exit in bounded memory, tail in emission order, start signal on its own descriptor", async () => {
+    const { root } = work();
+    // Linux checks must also support tools that reopen stdout. Sandboxed macOS can only duplicate the descriptor.
+    const redirect = process.platform === "linux" ? "> /dev/stdout" : ">&1";
+    const r = await spawnCheck(["/bin/sh", "-c", "printf go >&3; exec 3>&-; exec 2>&1; echo first; : " + redirect + "; head -c 73400320 /dev/zero | tr '\\0' x; echo; echo err-late >&2; echo out-last; exit 7"], { cwd: root, timeout: 120_000 });
+    expect([r.status, r.timedOut]).toEqual([7, false]);
+    expect(r.out.startsWith("first")).toBe(true);
+    expect(r.out.endsWith("err-late\nout-last\n")).toBe(true);
+    expect(r.out.length).toBeLessThan(4000);
+    const quiet = await spawnCheck(["/bin/sh", "-c", "echo only-out; exit 2"], { cwd: root, timeout: 10_000 });
+    expect([quiet.status, quiet.started, quiet.out]).toEqual([2, false, "only-out\n"]);
+    const slow = await spawnCheck(["/bin/sh", "-c", "sleep 5"], { cwd: root, timeout: 300 });
+    expect([slow.status, slow.timedOut]).toEqual([null, true]);
+  }, 60_000); // 70 MiB through a pipe takes over 5 s on a loaded laptop
+
+  test("without the start signal even exit 0 is an error, and a stopped run starts no further check", async () => {
+    const { w } = work();
+    writeFileSync(join(w, "package.json"), JSON.stringify({ scripts: { test: "a", lint: "b" } }));
+    const r = await runChecks(box(w), PREFIX, ".", [spec("test", "test")], {}, () => ({ status: 0, timedOut: false, out: "", started: false }));
+    expect([r[0]!.outcome, r[0]!.exit]).toEqual(["error", null]);
+    let stopped = false;
+    const launched: string[] = [];
+    const s2 = await runChecks(box(w), PREFIX, ".", [spec("test", "test"), spec("lint", "lint")], {},
+      (cmd) => { launched.push(cmd.at(-1)!); stopped = true; return { status: 0, timedOut: false, out: "", started: true }; }, () => {}, () => stopped);
+    expect(launched).toEqual(["a"]);
+    expect(s2.map((c) => c.outcome)).toEqual(["pass", "error"]);
+  });
+
+  test("the real wrapper stops before any step when it cannot send the start signal", async () => {
+    const { root } = work();
+    const r = await spawnCheck(["/bin/sh", "-c", 'exec 3>&-; printf "%s\\n" fleet-check-started-7f3a >&3 || exit 125; touch ran; exit 0'], { cwd: root, timeout: 10_000 });
+    expect([r.status, r.started]).toEqual([125, false]);
+    expect(existsSync(join(root, "ran"))).toBe(false);
+  });
+
+  test("a blank script body never runs and never passes (npm would exit 0 without running anything)", async () => {
+    const { w, pkg } = work();
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ scripts: { test: "   " } }));
+    expect((await runChecks(box(w), PREFIX, "packages/p", [spec("test", "test")], {}, () => { throw new Error("must not run"); }))[0]!.outcome).toBe("missing");
+  });
+
+  test("checks come only from the registry, as plain script names", async () => {
+    const { root } = work();
+    const f = join(root, "repos.json");
+    writeFileSync(f, JSON.stringify({ repos: ["git@h:o/r.git"], checks: { "git@h:o/r.git": [{ kind: "test", script: "test" }] } }));
+    expect(repoChecks("git@h:o/r", f)).toEqual([{ kind: "test", script: "test", timeoutMs: 1_800_000 }]);
+    expect(repoChecks("git@h:o/other", f)).toEqual([]);
+    writeFileSync(f, JSON.stringify({ checks: { "git@h:o/r": [{ kind: "test", script: "test && curl x" }] } }));
+    expect(() => repoChecks("git@h:o/r", f)).toThrow();
+    writeFileSync(f, JSON.stringify({ checks: { "git@h:o/r": [{ kind: "test", script: "test" }, { kind: "test", script: "test" }] } }));
+    expect(() => repoChecks("git@h:o/r", f)).toThrow(/twice/);
+    writeFileSync(f, JSON.stringify({ checks: { "git@h:o/r": [{ kind: "test", script: "test", timeoutMs: 1.5 }] } }));
+    expect(() => repoChecks("git@h:o/r", f)).toThrow(/whole number/);
+  });
+});
+
+test("cancelling a run terminates all concurrently running check groups", async () => {
+  const { root } = work();
+  const names = ["first", "second"];
+  const ready = Promise.withResolvers<void>();
+  const poll = setInterval(() => {
+    if (names.every(name => existsSync(join(root, name)))) ready.resolve();
+  }, 10);
+  const pending = names.map(name => spawnCheck(["/bin/sh", "-c", 'exec 3>&-; : > "$1"; exec sleep 30', "sh", name],
+    { cwd: root, timeout: 10_000 }));
+  try {
+    await Promise.race([ready.promise, ...pending.map(p => p.then(() => { throw new Error("group exited before cancellation"); }))]);
+  } finally {
+    clearInterval(poll);
+    cancelCheck();
+  }
+  for (const result of await Promise.all(pending)) {
+    expect(result.timedOut).toBe(false);
+    expect(result.status).toBeNull();
+  }
+}, 15_000);

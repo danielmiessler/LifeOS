@@ -7,7 +7,7 @@
 import { invariant } from "../../TOOLS/Invariant";
 import type { InstallOutcome } from "./install";
 import { checkMachine } from "./probe";
-import { loadRoster, loadState, saveRoster, saveState } from "./roster";
+import { checkedLimits, loadRoster, loadState, saveRoster, saveState } from "./roster";
 import type { Sink } from "./sink";
 import type { Machine, MachineState, Transport } from "./types";
 
@@ -77,6 +77,8 @@ export async function enroll(
     else if (state.facts.uid === 0) refused.push("the alias logs in as root; enroll through a non-root alias");
     else probeMachine.os = state.facts.os;
     if (!refused.length) {
+      const previous = roster.machines.find((m) => m.name === a.name);
+      if (previous) Object.assign(probeMachine, checkedLimits(previous));
       const others = roster.machines.filter((m) => m.name !== a.name);
       invariant(a.self || !others.some((m) => m.ssh === a.ssh), `alias ${a.ssh} is already enrolled under another name`);
       saveRoster({ ...roster, machines: [...others, probeMachine].sort((x, y) => x.name.localeCompare(y.name)) }, o.roster);

@@ -30,7 +30,7 @@ function flock(): FlockFn | null {
   return flockFn;
 }
 
-export type KernelLockTry = { status: "held"; release: () => void } | { status: "busy" } | { status: "unavailable" };
+export type KernelLockTry = { status: "held"; fd: number; release: () => void } | { status: "busy" } | { status: "unavailable" };
 
 /** One non-blocking attempt. "busy" means another live process holds the lock. */
 export function tryKernelLock(lockPath: string): KernelLockTry {
@@ -49,7 +49,7 @@ export function tryKernelLock(lockPath: string): KernelLockTry {
   }
   let released = false;
   return {
-    status: "held",
+    status: "held", fd,
     release: () => {
       if (released) return;
       released = true;

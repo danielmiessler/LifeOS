@@ -1,14 +1,14 @@
 /**
  * What a fleet box runs for one Claude Code worker run (Fleet ISA F16, ISC-125, ISC-126). Copied into the run folder by
- * lib/worker.ts and run by the box's own bun; it imports nothing but node builtins.
+ * lib/worker.ts and run by the box's own bun. Stage the supervisor modules alongside play.ts.
  *
- *   bun play.ts <runDir> '<{"model","effort","sandbox"}>'
+ *   bun play.ts <runDir>  (reads spec.json from the private run directory)
  *
  * Claude Code has no sandbox of its own that covers every tool, so the whole process runs inside the OS's: Seatbelt on
  * macOS, bubblewrap on Linux. Reads are deny-by-default in both (release review 85592197, 88ea7551): the run sees the
  * system's programs and libraries, certificates and resolver config, the CLI's own install and the run folder, and nothing
- * else of the machine (no other home path, no /Users/Shared, no /opt/homebrew/etc or var). Inside the run folder Claude can
- * write only work/ (build runs), home/ and tmp/.
+ * else of the machine (no other home path, no shared user directory, no /opt/homebrew/etc or var). Inside the run folder Claude can
+ * write only work/ (build runs), home/, tmp/ and private tool cache mounts.
  *
  * The network cannot be closed: Claude has to reach its API. What is restricted: on macOS only outbound TCP to port 443
  * (plus the system resolver's socket) is allowed, so no other port, no TCP listener and no local service is reachable;
@@ -21,14 +21,151 @@
  * The supervisor and its run files are outside the sandbox's write boundary. Before Claude starts, a shell
  * under the same profile checks that it cannot read the token file or write in the home or run folder, and
  * that its positive controls work. Claude starts only after those checks pass. The token reaches
- * Claude only through its environment (an accepted risk, Fleet ISA Decisions 2026-11-28). stdin is the lifeline.
+ * Claude only through its environment. On macOS stdin is the lifeline.
+ * The token is a Mac-held account's, taken from the spec (run-credential.ts) before anything else runs; the box's own
+ * token file is read only when the spec carries none, which the Mac sends only for an account it does not hold.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, closeSync, constants, existsSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, unlinkSync, writeSync, writeFileSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, cpSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, unlinkSync, writeSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative } from "node:path";
+import { cachedBrowser, dependencyTrees } from "./playwright";
+import { startInferenceEndpoint, type InferenceEndpoint } from "./inference-endpoint";
+import { capRunner, checkSteps, withWorkers, workerWaitMs, type CheckLimits, type CheckSpec as Recipe } from "./check-recipe";
+import { agentChecks, readManifest } from "./check-scope";
+import { takeCredential } from "./run-credential";
 
-export type Box = { os: "macos" | "linux"; realHome: string; run: string; work: string; audit: boolean };
+export type Box = { os: "macos" | "linux"; realHome: string; run: string; work: string; audit: boolean; ro?: string[]; rw?: string[]; packages?: string[]; verifyVite?: string[]; vitestBin?: string; browser?: ReturnType<typeof cachedBrowser> };
+
+/**
+ * What a run in a box worktree needs beyond its folder: the repo's cached Node and npm
+ * (read-only, named by toolchain-path.sh), the standing bare repo including the worktree record,
+ * the hard-linked dependency trees and the pinned test browser. Resolve them before the agent starts.
+ */
+export function runExtras(realHome: string, run: string) {
+  const ro: string[] = [], rw: string[] = [], path: string[] = [];
+  const under = (p: string, root: string) => p.startsWith(root + "/");
+  const cache = join(realHome, "fleet-cache"), repos = join(realHome, "fleet-repos");
+  try {
+    const m = /^export PATH='([^']*)':"\$PATH"$/m.exec(readFileSync(join(run, "toolchain-path.sh"), "utf8"));
+    for (const p of m?.[1]?.split(":") ?? []) {
+      const real = realpathSync(p);
+      if (under(real, cache)) { path.push(real); ro.push(dirname(real)); }
+    }
+  } catch { /* no toolchain for this run */ }
+  try {
+    const g = /^gitdir: (.+)$/m.exec(readFileSync(join(run, "work", ".git"), "utf8"))?.[1]?.trim();
+    if (g) {
+      const wt = realpathSync(g), common = realpathSync(join(wt, readFileSync(join(wt, "commondir"), "utf8").trim()));
+      // Read-only, record included: a writable record would let the run change the back-pointer prune trusts.
+      if (under(wt, repos) && under(common, repos) && under(wt, common)) ro.push(common);
+    }
+  } catch { /* not a worktree run */ }
+  const { modules, packages } = dependencyTrees(join(run, "work"));
+  const browser = cachedBrowser(realHome, run, modules);
+  return { ro: [...new Set([...ro, ...modules])], rw, path, packages, browser };
+}
+
+function verifyDir(work: string, dir: string) {
+  if (dir !== "." && dir.split("/").some(part => !/^[\w@.-]+$/.test(part) || [".", "..", ".git", "node_modules"].includes(part))) {
+    throw new Error("Invalid verification directory: " + dir);
+  }
+  return join(work, dir);
+}
+
+// Vitest 5's JSON reporter defaults to .vitest/json/output.json. Keep the exact
+// Bash invocation and return the runner's own JSON and exit status to Fleet.
+const vitestWrapper = `#!/bin/sh
+set -eu
+runner="$(dirname "$0")/../vitest/vitest.mjs"
+if [ "$#" != 3 ] || [ "$1" != run ] || [ "$2" != --reporter=json ]; then exec "$runner" "$@"; fi
+scratch=$(mktemp -d "$TMPDIR/vitest.XXXXXXXX")
+status=0
+"$runner" "$@" --configLoader=runner --no-cache --fsModuleCachePath="$scratch/modules" --outputFile="$scratch/report.json" >"$scratch/log" || status=$?
+if [ -s "$scratch/report.json" ]; then cat "$scratch/report.json"
+else cat "$scratch/log" >&2; [ "$status" != 0 ] || exit 1
+fi
+exit "$status"
+`;
+
+/** Only adapt an installed, executable npm Vitest 5 link. Overlay a private
+ * read-only copy of .bin, preserving sibling links and the original CLI. */
+export function prepareVerification(b: Box, plan: { packageDir: string; dirs: string[] }) {
+  if (!b.audit || b.os !== "linux") throw new Error("Vitest verification requires a read-only Linux worktree");
+  const pkg = verifyDir(b.work, plan.packageDir);
+  for (const dir of new Set([pkg, b.work])) {
+    const modules = join(dir, "node_modules"), bin = join(modules, ".bin"), cli = join(bin, "vitest");
+    if (!existsSync(cli)) continue;
+    try { accessSync(cli, constants.X_OK); } catch { continue; }
+    const installed = join(modules, "vitest");
+    if (realpathSync(bin) !== bin || realpathSync(cli) !== join(installed, "vitest.mjs")) break;
+    const manifest = join(installed, "package.json");
+    if (realpathSync(manifest) !== manifest) throw new Error("Linked Vitest manifest outside the installed package");
+    const { name, version } = JSON.parse(readFileSync(manifest, "utf8"));
+    if (name !== "vitest" || !/^5\./.test(version)) break;
+    const overlay = join(b.run, "vitest-bin");
+    mkdirSync(overlay, { mode: 0o700 });
+    for (const name of readdirSync(bin)) if (name !== "vitest") {
+      cpSync(join(bin, name), join(overlay, name), { verbatimSymlinks: true, recursive: true });
+    }
+    writeFileSync(join(overlay, "vitest"), vitestWrapper, { mode: 0o500, flag: "wx" });
+    b.vitestBin = bin;
+    return;
+  }
+  // Older runners bundle the config and keep results under node_modules.
+  b.verifyVite = plan.dirs;
+}
+
+/** The tool caches a package's node_modules must hold writable: Vite's config bundles and transforms, Vitest's results,
+ *  tsc's build info (.tmp) and the shared .cache. Never bind a hard-linked tree writable: each is a run-private bind over
+ *  the read-only node_modules. Mirror the package path through node_modules so even nested packages have disjoint
+ *  scratch directories. */
+export const CACHE_DIRS = [".vite-temp", ".vite", ".vitest", ".tmp", ".cache"];
+function viteMounts(b: Box) {
+  const mounts = new Map<string, { source: string; target: string }[]>();
+  if (b.os !== "linux") return mounts;
+  const dirs = b.audit ? (b.verifyVite ?? []).map(dir => verifyDir(b.work, dir)) : b.packages ?? [];
+  const caches = b.audit ? [".vite-temp", ".vite"] : CACHE_DIRS;
+  for (const pkg of dirs) {
+    const modules = join(pkg, "node_modules");
+    if (!modules.startsWith(b.work + "/")) throw new Error("Vite package outside the worktree: " + pkg);
+    if (b.audit && existsSync(join(b.run, "reverse-ok"))) {
+      const mirror = join(b.run, "before", relative(b.work, modules));
+      mounts.set(mirror, caches.map(name => ({
+        source: join(b.run, "before-vite", relative(b.work, modules), name), target: join(mirror, name),
+      })));
+    }
+    const scratch = join(b.run, "vite", relative(b.work, modules));
+    mounts.set(modules, caches.map((name) => ({
+      source: join(scratch, name), target: join(modules, name),
+    })));
+  }
+  return mounts;
+}
+
+/** bwrap cannot create mount points after binding their parent read-only. The run owns the directories
+ *  made by cp -al, but their files can still be master inodes, even in a pre-existing Vite cache. */
+export function prepareViteMounts(b: Box): void {
+  const mounts = viteMounts(b);
+  if (!mounts.size) return;
+  // Start with a fresh source tree outside the writable work and tmp mounts. Never follow a checkout link.
+  mkdirSync(join(b.run, "vite"), { mode: 0o700 });
+  if (b.audit && existsSync(join(b.run, "reverse-ok"))) mkdirSync(join(b.run, "before-vite"), { mode: 0o700 });
+  const ensureDirectory = (p: string) => {
+    const st = lstatSync(p, { throwIfNoEntry: false });
+    if (!st) mkdirSync(p);
+    else if (!st.isDirectory()) throw new Error("Expected a directory for Vite mount: " + p);
+  };
+  for (const [modules, binds] of mounts) {
+    const pkg = dirname(modules);
+    if (realpathSync(pkg) !== pkg) throw new Error("Expected an unlinked Vite package directory: " + pkg);
+    ensureDirectory(modules);
+    for (const { source, target } of binds) {
+      ensureDirectory(target);
+      mkdirSync(source, { recursive: true, mode: 0o700 });
+    }
+  }
+}
 
 /** The CLI install paths a run may read: bun's global store and bin, and the native installer's bin and share folder. */
 export const installPaths = (home: string) => [join(home, ".bun", "bin"), join(home, ".bun", "install", "global"), join(home, ".local", "bin"), join(home, ".local", "share", "claude")];
@@ -98,21 +235,35 @@ export function seatbeltProfile(b: Pick<Box, "audit" | "realHome" | "run" | "wor
 export const LINUX_RO_SYSTEM = ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32"];
 export const LINUX_RO_ETC = ["/etc/resolv.conf", "/etc/hosts", "/etc/host.conf", "/etc/gai.conf", "/etc/nsswitch.conf", "/etc/passwd", "/etc/group",
   "/etc/localtime", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/alternatives", "/etc/ssl", "/etc/pki", "/etc/ca-certificates",
-  "/etc/crypto-policies", "/etc/gitconfig"];
+  "/etc/crypto-policies", "/etc/gitconfig", "/etc/fonts"];
 
 /** The command prefix that puts a process in the box's sandbox. The Seatbelt policy is written into the run folder.
  *  On Linux the root is an empty tmpfs (bubblewrap's default with no bind of /) and only the set above, the CLI install,
  *  the run folder and a private /tmp are put into it. */
-export function sandboxPrefix(b: Box): string[] {
+export function sandboxPrefix(b: Box, checksOnly = false): string[] {
   if (b.os === "macos") {
     const sb = join(b.run, "policy.sb");
     writeFileSync(sb, seatbeltProfile(b), { mode: 0o600 });
     return ["/usr/bin/sandbox-exec", "-f", sb];
   }
   const ro = (ps: string[]) => ps.flatMap((p) => ["--ro-bind-try", p, p]);
+  const vite = viteMounts(b);
+  const before = join(b.run, "before");
+  const reversed = b.audit && existsSync(join(b.run, "reverse-ok"));
+  const broker = join(b.run, "broker");
   return ["bwrap", ...ro(LINUX_RO_SYSTEM), ...ro(LINUX_RO_ETC), "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", ...ro(installPaths(b.realHome)),
-    "--ro-bind", b.run, b.run, "--bind", join(b.run, "home"), join(b.run, "home"), "--bind", join(b.run, "tmp"), join(b.run, "tmp"),
+    ...(b.browser ? [...b.browser.readOnly.flatMap(p => ["--ro-bind", p, p]),
+      ...Object.entries(b.browser.env).flatMap(([key, value]) => ["--setenv", key, value])] : []),
+    ...(checksOnly ? [] : ["--ro-bind", b.run, b.run]), "--bind", join(b.run, "home"), join(b.run, "home"), "--bind", join(b.run, "tmp"), join(b.run, "tmp"),
+    // Mask the directory, since each rotation replaces the file and its inode.
+    ...(!checksOnly && existsSync(broker) ? ["--tmpfs", broker, "--remount-ro", broker] : []),
     ...(b.audit ? [] : ["--bind", b.work, b.work]),
+    ...(b.ro ?? []).filter(p => !vite.has(p)).flatMap(p => ["--ro-bind", p, p]),
+    ...(b.audit ? ro(b.rw ?? []) : (b.rw ?? []).flatMap((p) => ["--bind", p, p])),
+    ...[...vite].flatMap(([modules, binds]) => ["--ro-bind", modules, modules,
+      ...binds.flatMap(({ source, target }) => ["--bind", source, target])]),
+    ...(reversed && b.vitestBin ? ["--ro-bind", join(b.run, "vitest-bin"), join(before, relative(b.work, b.vitestBin))] : []),
+    ...(b.vitestBin ? ["--ro-bind", join(b.run, "vitest-bin"), b.vitestBin] : []),
     "--unshare-pid", "--unshare-ipc", "--unshare-uts", "--die-with-parent", "--new-session", "--chdir", b.work];
 }
 
@@ -129,13 +280,14 @@ export function confinementFault(b: Box, prefix: string[], tokenFile: string): s
   writeFileSync(control, "ok");
   const script = [
     'if cat "$1" >/dev/null 2>&1; then echo TOKEN_READ; fi',
+    'if [ -r "$7/broker/grant" ]; then echo GRANT_READ; fi',
     '(: > "$2") 2>/dev/null; (: > "$3") 2>/dev/null', // in subshells: a failed redirect on ":" ends a POSIX shell
     'if (: > "$4") 2>/dev/null; then echo WORK_WROTE; fi',
     'if [ "$(cat "$5" 2>/dev/null)" = ok ]; then echo CONTROL_OK; fi',
     'if (: > "$6") 2>/dev/null; then echo SCRATCH_OK; fi',
     "exit 0",
   ].join("\n");
-  const r = spawnSync(prefix[0]!, [...prefix.slice(1), "/bin/sh", "-c", script, "probe", tokenFile, homeProbe, runProbe, workProbe, control, scratch],
+  const r = spawnSync(prefix[0]!, [...prefix.slice(1), "/bin/sh", "-c", script, "probe", tokenFile, homeProbe, runProbe, workProbe, control, scratch, b.run],
     { cwd: b.work, encoding: "utf8", timeout: 30_000, env: { PATH: process.env.PATH ?? "/usr/bin:/bin" } }); // the PATH the launch uses, so the same sandbox binary is probed
   const out = r.stdout ?? "";
   const faults: string[] = [];
@@ -143,6 +295,7 @@ export function confinementFault(b: Box, prefix: string[], tokenFile: string): s
   if (!out.includes("CONTROL_OK")) faults.push("the positive control failed: the run's own home could not be read");
   if (!out.includes("SCRATCH_OK")) faults.push("the positive control failed: the run's tmp could not be written");
   if (existsSync(tokenFile) && out.includes("TOKEN_READ")) faults.push("the token file was readable");
+  if (out.includes("GRANT_READ")) faults.push("the broker grant was readable");
   for (const [p, what] of [[homeProbe, "the home"], [runProbe, "the run folder"]] as const) if (existsSync(p)) { faults.push(what + " was writable"); try { unlinkSync(p); } catch { /* gone */ } }
   if (b.audit && out.includes("WORK_WROTE")) faults.push("the task folder was writable in an audit");
   if (!b.audit && !out.includes("WORK_WROTE")) faults.push("the positive control failed: the task folder could not be written in a build");
@@ -150,21 +303,238 @@ export function confinementFault(b: Box, prefix: string[], tokenFile: string): s
   return faults.length ? faults.join("; ") : null;
 }
 
+/** A missing URL denotes a coordinator route. Only the supervisor's local grant goes into the private file, never argv. */
+export type McpEndpoint = { name: string; url?: string };
+export function writeMcpConfig(run: string, servers?: McpEndpoint[], relay?: InferenceEndpoint): string | undefined {
+  if (!servers?.length) return;
+  const mcpServers: Record<string, object> = Object.create(null);
+  for (const { name, url } of servers) {
+    if (url) mcpServers[name] = { type: "http", url };
+    else if (relay) mcpServers[name] = { type: "http", url: `${relay.url}/mcp/${name}`, headers: { "x-fleet-grant": relay.grant } };
+  }
+  if (!Object.keys(mcpServers).length) return;
+  const file = join(run, "mcp.json");
+  writeFileSync(file, JSON.stringify({ mcpServers }), { mode: 0o600 });
+  return file;
+}
+
 /** Claude Code's arguments for one run. Only user settings load, from the run's fresh home, so no task-folder settings
  *  or hooks apply; an audit run has the edit tools off as well as a read-only folder. */
-export function claudeArgs(spec: { model: string; effort: string }, audit: boolean): string[] {
+export function claudeArgs(spec: { model: string; effort: string }, audit: boolean, mcpConfig?: string): string[] {
   return ["-p", "--output-format", "stream-json", "--verbose", "--model", spec.model, "--effort", spec.effort,
     "--permission-mode", "bypassPermissions", "--strict-mcp-config", "--setting-sources", "user",
+    ...(mcpConfig ? ["--mcp-config", mcpConfig] : []),
     ...(audit ? ["--disallowedTools", "Edit,Write,MultiEdit,NotebookEdit"] : [])];
 }
 
+type BrokerSpec = { port: number; cfAccount?: string };
+
 /** The whole environment Claude gets: an allowlist, never the SSH login's. */
-export function claudeEnv(run: string, token: string, from: NodeJS.ProcessEnv = process.env): Record<string, string> {
+export function claudeEnv(run: string, token: string, from: NodeJS.ProcessEnv = process.env, broker?: BrokerSpec, inference?: InferenceEndpoint): Record<string, string> {
   const env: Record<string, string> = {};
   for (const k of ["PATH", "LANG", "LC_ALL", "TERM", "USER", "LOGNAME", "SHELL"]) if (from[k]) env[k] = from[k]!;
   return { ...env, HOME: join(run, "home"), TMPDIR: join(run, "tmp"), CLAUDE_CONFIG_DIR: join(run, "home", ".claude"),
     CLAUDE_CODE_TMPDIR: join(run, "tmp"), CLAUDE_TMPDIR: join(run, "tmp"), // the Bash tool's own scratch, else /tmp/claude-<uid>, which the sandbox closes
-    CLAUDE_CODE_OAUTH_TOKEN: token, DISABLE_AUTOUPDATER: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1" };
+    CLAUDE_CODE_OAUTH_TOKEN: token, DISABLE_AUTOUPDATER: "1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+    ...(inference ? { FLEET_INFER_URL: inference.url, FLEET_INFER_GRANT: inference.grant } : {}),
+    ...(broker && inference ? { FLEET_BROKER_URL: inference.url, FLEET_BROKER_GRANT: inference.grant,
+      ...(broker.cfAccount ? { CF_ACCOUNT_ID: broker.cfAccount } : {}) } : {}) };
+}
+
+const START = "fleet-check-started-7f3a";
+export type CheckSpec = Recipe & { scripts?: Record<string, unknown>; workers?: number };
+export type CheckResult = { kind: CheckSpec["kind"]; script: string; dir?: string; partial?: boolean; outcome: "partial" | "pass" | "fail" | "timeout" | "missing" | "error" | "unsupported" | "skipped"; exit: number | null; ms: number; tail: string;
+  packages?: { dir: string; outcome: CheckResult["outcome"]; exit: number | null; ms: number }[] };
+
+/** The sandbox for Fleet's own checks: the agent's sandbox with the network closed, started in the task folder. */
+export function checkPrefix(prefix: string[], dir: string): string[] {
+  const i = prefix.lastIndexOf("--chdir");
+  if (prefix[0] !== "bwrap" || i < 0) throw new Error("checks run only in the Linux sandbox");
+  if (prefix.includes("--share-net")) throw new Error("checks cannot share the host network");
+  return [...prefix.slice(0, i), "--unshare-net", "--chdir", dir];
+}
+
+/** The scripts the task folder's package.json defines (readManifest: never through a link the agent could have planted). */
+function packageScripts(dir: string): Record<string, unknown> | null {
+  const j = readManifest(dir);
+  if (!j) return null;
+  return j.scripts && typeof j.scripts === "object" ? j.scripts as Record<string, unknown> : {};
+}
+
+/** The task folder, resolved through any link the agent made, or null when it does not lie inside the worktree. */
+function taskDir(work: string, sub: string): string | null {
+  // The containment test uses real paths; the answer keeps the worktree's own path, which is what the sandbox binds.
+  try { const w = realpathSync(work), d = realpathSync(join(work, sub)); return d === w ? work : d.startsWith(w + "/") ? join(work, d.slice(w.length + 1)) : null; }
+  catch { return null; }
+}
+
+/**
+ * Runs each configured check itself, after the agent, and returns its real outcome: a script the
+ * package lacks is missing, a run past its timeout is timeout, and only exit 0 is pass. Never trusts the agent's word.
+ */
+export type CheckRunner = (cmd: string[], o: { cwd: string; timeout: number }) => CheckRun | Promise<CheckRun>;
+export type CheckRun = { status: number | null; timedOut: boolean; out: string; started?: boolean };
+
+// Match executable diagnostics, not arbitrary test output such as "file not found".
+function missingCommand(r: CheckRun, command: string) {
+  if (r.timedOut || r.status === 0) return;
+  const executable = /^(?:\w+=\S+\s+)*(?:exec\s+)?([\w@./+-]+)/.exec(command.trim())?.[1]?.slice(0, 120);
+  const missing = /^[\w./-]*sh:\s*(?:(?:line )?\d+:\s*)?([\w@./+-]+): (?:command )?not found\s*$/m.exec(r.out)
+    ?? /^([\w@./+-]+): command not found\s*$/m.exec(r.out)
+    ?? /^(?:(?:error|bun|[\w./-]*sh): )?command not found: ([\w@./+-]+)\s*$/im.exec(r.out)
+    ?? /^(?:\/usr\/bin\/)?env: ['‘]?([\w@./+-]+)['’]?: No such file or directory\s*$/m.exec(r.out)
+    ?? /^(?:Error: )?spawn(?:Sync)? ([\w@./+-]+) ENOENT\b/m.exec(r.out);
+  if (missing) return missing[1]!.slice(0, 120);
+  const module = /^[\w./-]+: No module named ([\w.]+)\s*$/m.exec(r.out)?.[1];
+  if (module && module === /^\S+\s+-m\s+([\w.]+)/.exec(command)?.[1]) return module.slice(0, 120);
+  if (executable && r.out.split(/\r?\n/).some(line => line === executable + ": not found")) return executable;
+  if (r.status === 127 || /^(?:error: )?command not found\s*$/im.test(r.out)) return executable ?? "command";
+}
+
+export async function runChecks(b: Box, prefix: string[], sub: string, checks: CheckSpec[], env: Record<string, string>,
+  run: CheckRunner = (cmd, o) => spawnCheck(cmd, o, env),
+  emit: (r: CheckResult) => void = () => {}, stop: () => boolean = () => false): Promise<CheckResult[]> {
+  const blank = (c: CheckSpec, outcome: CheckResult["outcome"], tail = ""): CheckResult => ({ kind: c.kind, script: c.script, outcome, exit: null, ms: 0, tail });
+  const all = (outcome: CheckResult["outcome"], tail: string) => checks.map((c) => { const r = blank(c, outcome, tail); emit(r); return r; });
+  if (b.os !== "linux") return all("unsupported", "checks run only in the Linux sandbox");
+  const dir = sub.split("/").includes("..") ? null : taskDir(b.work, sub);
+  if (dir === null) return all("error", "task folder outside the worktree");
+  const pre = checkPrefix(prefix, dir);
+  // npm adds every node_modules/.bin from the package up to the repo root to PATH; Fleet does the same.
+  const bins: string[] = [];
+  for (let d = dir; ; d = dirname(d)) { bins.push(join(d, "node_modules", ".bin")); if (d === b.work || !d.startsWith(b.work + "/")) break; }
+  // Descriptor 3 closes before any step can spoof the sandbox start signal.
+  const launch = (args: string[], timeout: number) =>
+    run([...pre, "/bin/sh", "-c", 'printf "%s\\n" ' + START + ' >&3 || exit 125; exec 3>&-; exec 2>&1; PATH="$1:$PATH"; export PATH; shift; for step in "$@"; do /bin/sh -c "$step" || exit $?; done', "sh", bins.join(":"), ...args], { cwd: dir, timeout });
+
+  const execute = async (c: CheckSpec): Promise<CheckResult> => {
+    if (stop()) return blank(c, "error", "the run ended before this check started");
+    const t0 = Date.now();
+    const unavailable = (reason: string): CheckResult => ({
+      ...blank(c, "partial", "check unavailable: " + reason), partial: true, ms: Date.now() - t0,
+    });
+    // Setup and test launches share the run's writable home, TMPDIR, worktree,
+    // network isolation and deadline. A setup failure never counts as a failed test.
+    const runSteps = async (steps: string[], command: string, setup = false): Promise<CheckResult> => {
+      const left = c.ci ? c.timeoutMs - (Date.now() - t0) : c.timeoutMs;
+      if (left <= 0) return unavailable("CI install timed out");
+      const r = await launch(steps, left);
+      const started = r.started ?? r.out.includes(START);
+      const missing = missingCommand(r, command);
+      // A runner can report the executable missing before a shell starts. A
+      // failure to launch the sandbox itself must still surface as an error.
+      if (missing && (started || (r.started === undefined && command.split(/\s+/, 1)[0] === missing)))
+        return unavailable(missing + " not found");
+      if (setup && r.timedOut) return unavailable("CI install timed out");
+      if (setup && started && r.status !== 0) return unavailable("CI install failed");
+      const outcome = r.timedOut ? "timeout" : !started || r.status === null ? "error" : r.status === 0 ? "pass" : "fail";
+      return { ...blank(c, outcome, r.out.slice(-1500)), exit: r.timedOut || !started ? null : r.status, ms: Date.now() - t0 };
+    };
+    if (c.ci) {
+      if ("unavailable" in c.ci) return unavailable(c.ci.unavailable);
+      for (const step of c.ci.install) {
+        const result = await runSteps([step], step, true);
+        if (stop()) return blank(c, "error", "the run ended during setup");
+        if (result.outcome !== "pass") return result;
+      }
+      return runSteps([capRunner(c.ci.test, c.workers ?? 1)], c.ci.test);
+    }
+
+    const scripts = c.scripts ?? packageScripts(dir);
+    if (!scripts) return blank(c, "missing", "no readable package.json in " + sub);
+    const body = scripts[c.script];
+    if (typeof body !== "string" || !body.trim()) return blank(c, "missing", "package.json has no " + c.script + " script, or it is blank");
+    // Run the pinned bodies directly. One sandbox keeps all hooks' /tmp shared,
+    // while separate shells keep a hook's exit or comment from hiding the test.
+    return runSteps(checkSteps(scripts, c.script).map(step => capRunner(step, c.workers ?? 1)), body);
+  };
+  const results: CheckResult[] = [];
+  for (const c of checks) {
+    const result = await execute(c);
+    emit(result);
+    results.push(result);
+  }
+  return results;
+}
+
+const checkPids = new Set<number>();
+/** A lost lifeline or signal must stop every active shard before teardown. */
+export function cancelCheck(): void {
+  for (const pid of checkPids) {
+    try { process.kill(-pid, "SIGKILL"); } catch { /* gone */ }
+  }
+}
+process.on("exit", cancelCheck);
+
+/**
+ * Runs one check with its output drained as it comes into bounded memory: the first 512 bytes and the last 3000, so a
+ * verbose check can neither fill memory nor the disk. stdout carries the merged stream in emission order; descriptor 3
+ * carries only the start signal. The check's process group is killed at its timeout.
+ */
+export function spawnCheck(cmd: string[], o: { cwd: string; timeout: number }, env?: Record<string, string>): Promise<CheckRun> {
+  return new Promise((resolve) => {
+    let head = "", tail = "", total = 0, started = false, timedOut = false, done = false;
+    const take = (chunk: Buffer) => {
+      const t = chunk.toString("utf8");
+      if (head.length < 512) head += t.slice(0, 512 - head.length);
+      total += t.length;
+      tail = (tail + t).slice(-3000);
+    };
+    let child;
+    // Bun's Linux stdio socket cannot be reopened as /dev/stdout. Give the
+    // check a pipe, keeping fd 3 and the exit status with the check itself.
+    // On macOS Bun can lose an extra stdio socket during spawn. Give fd 3 its own
+    // pipe via stderr, merging command diagnostics into stdout before exec.
+    const mac = process.platform === "darwin";
+    const argv = process.platform === "linux"
+      ? ["/bin/bash", "-o", "pipefail", "-c", '"$@" | /bin/cat 3>&-', "fleet-check", ...cmd]
+      : mac ? ["/bin/sh", "-c", 'exec 3>&2 2>&1; exec "$@"', "fleet-check", ...cmd] : cmd;
+    try { child = spawn(argv[0]!, argv.slice(1), { cwd: o.cwd, env, detached: true,
+      stdio: mac ? ["ignore", "pipe", "pipe"] : ["ignore", "pipe", "pipe", "pipe"] }); }
+    catch (e) { resolve({ status: null, timedOut: false, started: false, out: String(e).slice(0, 300) }); return; }
+    const pid = child.pid;
+    if (pid) checkPids.add(pid);
+    child.stdout!.on("data", take);
+    if (!mac) child.stderr!.on("data", take);
+    // Execution ends at exit. Draining inherited pipes must never turn a real exit into a timeout.
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (pid) try { process.kill(-pid, "SIGKILL"); } catch { /* gone */ }
+    }, o.timeout);
+    let grace: ReturnType<typeof setTimeout> | undefined;
+    const fd3 = mac ? child.stderr! : child.stdio[3] as import("node:stream").Readable;
+    const finish = (status: number | null) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      clearTimeout(grace);
+      if (pid) checkPids.delete(pid);
+      child.stdout!.destroy();
+      if (!mac) child.stderr!.destroy();
+      fd3.destroy();
+      resolve({ status: timedOut ? null : status, timedOut, started, out: total <= 3000 ? tail : head + "\n…\n" + tail });
+    };
+    // Bun may emit close before fd 3 delivers its data. The complete marker is sufficient
+    // even when a descendant holds the pipe open. Bound the wait for all inherited streams.
+    let closed: number | null | undefined, fd3Ended = false, marker = "";
+    const settle = () => { if (closed !== undefined && (started || fd3Ended || closed === null)) finish(closed); };
+    fd3.on("data", (b: Buffer) => {
+      if (started) return;
+      marker = (marker + b.toString("utf8")).slice(0, START.length);
+      started = marker === START;
+      settle();
+    });
+    const end = () => { fd3Ended = true; settle(); };
+    fd3.on("end", end);
+    fd3.on("close", end);
+    const exited = (code: number | null) => {
+      clearTimeout(timer);
+      if (!done) grace ??= setTimeout(() => finish(code), 2000);
+    };
+    child.on("error", (e) => { take(Buffer.from(String(e))); finish(null); });
+    child.on("exit", exited);
+    child.on("close", (code) => { exited(code); closed = code; settle(); });
+  });
 }
 
 /** Writes the final message without following a link (the run folder is out of Claude's reach; this is the second lock). */
@@ -173,25 +543,104 @@ function writeFinal(dir: string, text: string): void {
   try { writeSync(fd, text); } finally { closeSync(fd); }
 }
 
+// Staging and submission can be separated by a coordinator outage. Start the
+// agent budget at launch and share this one deadline with every future coordinator.
+export function startAgentBudget(run: string, spec: { unit?: boolean; broker?: BrokerSpec; agentMs?: number; checks?: CheckSpec[] }) {
+  if (!spec.unit && !spec.checks) return;
+  if (!spec.agentMs) {
+    if (spec.unit && spec.broker) throw new Error("missing brokered agent deadline");
+    return;
+  }
+  const deadline = Date.now() + spec.agentMs;
+  if (spec.unit && spec.broker) {
+    writeFileSync(join(run, "broker", "deadline"), String(deadline), { mode: 0o600, flag: "wx" });
+  }
+  return deadline;
+}
+
+export type CheckJob = { git?: { key: string; base: string; defaultBranch?: string }; checks?: CheckSpec[]; limits?: CheckLimits;
+  unit?: boolean; caps?: import("../lib/run-caps").RunCaps; runId?: string };
+
+export async function postRunChecks(box: Box, prefix: string[], spec: CheckJob, stop: () => boolean, say: (event: object) => void, runner?: CheckRunner) {
+  if (!spec.checks || box.audit) return;
+  const { run, realHome } = box;
+  const env = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: join(run, "home"), TMPDIR: join(run, "tmp"),
+    LANG: process.env.LANG ?? "C.UTF-8", CI: "true", BUN_OPTIONS: "--no-env-file",
+    npm_config_update_notifier: "false", npm_config_fund: "false", npm_config_audit: "false" };
+  const checks: CheckResult[] = [];
+  let waitLeft = workerWaitMs;
+  try {
+    // The coordinator ships its own lock implementation beside the supervisor.
+    const { tryKernelLock } = await import(join(run, "KernelLockHandle.ts")) as typeof import("../../TOOLS/lib/KernelLockHandle");
+    const limits = { ...spec.limits };
+    if (spec.unit || spec.caps) {
+      if (!spec.caps) throw new Error("Missing unit caps for checks");
+      // unitArgv verified these caps before starting this supervisor and its check children.
+      const { checkCapacity } = await import(join(run, "run-caps.ts")) as typeof import("../lib/run-caps");
+      limits.capacity = checkCapacity(spec.caps);
+    }
+    await agentChecks({ run, realHome, git: spec.git, checks: spec.checks, limits,
+      runIn: async (sub, c) => (await runChecks(box, prefix, sub, [c], env, runner, undefined, stop))[0]!,
+      reserve: (slots, exclusive, launch) => {
+        const queued = Date.now();
+        return withWorkers(realHome, { ...limits, workers: slots }, tryKernelLock, queued + waitLeft, stop, async () => {
+          waitLeft -= Date.now() - queued;
+          await launch();
+        }, exclusive);
+      },
+      emit: check => { checks.push(check); say({ type: "fleet.check", check }); } });
+  } catch (error) {
+    checks.push({ kind: "test", script: "verification", outcome: "error", exit: null,
+      ms: 0, tail: String(error).slice(0, 300) });
+  }
+  say({ type: "fleet.checks", checks });
+}
+
 function main(): void {
-  const [dir, specJson] = process.argv.slice(2);
-  const spec = JSON.parse(specJson ?? "{}") as { model?: string; effort?: string; sandbox?: string; title?: string; group?: string };
+  const dir = process.argv[2];
+  const spec = JSON.parse(dir ? readFileSync(join(dir, "spec.json"), "utf8") : "{}") as CheckJob & { verifyVite?: { packageDir: string; dirs: string[] }; model?: string; effort?: string; sandbox?: string; title?: string; group?: string; agentMs?: number; account?: string; broker?: BrokerSpec; mcpServers?: McpEndpoint[] };
   if (!dir || !spec.model || !spec.effort || !spec.sandbox) { console.error("claude-play: needs a run dir and a model, effort and sandbox"); process.exit(2); }
+  if (spec.broker && process.platform === "darwin") { console.error("claude-play: --broker requires Linux and cannot run on macOS"); process.exit(2); }
   if (!["read-only", "workspace-write"].includes(spec.sandbox)) { console.error("claude-play: sandbox " + spec.sandbox + " is not allowed"); process.exit(2); }
   // Resolved paths, because Seatbelt matches the real path and a symlinked component would make every allow miss.
   const realHome = realpathSync(homedir()), run = realpathSync(dir), work = join(run, "work");
-  const box: Box = { os: process.platform === "darwin" ? "macos" : "linux", realHome, run, work, audit: spec.sandbox === "read-only" };
-  const tokenFile = join(realHome, ".config", "fleet", "claude-oauth-token");
-  if (!existsSync(tokenFile)) { console.error("claude-play: this machine has no Claude token; run fleet signin"); process.exit(3); }
-  const token = readFileSync(tokenFile, "utf8").trim();
+  writeFileSync(join(run, "play.pid"), String(process.pid)); // fleet clean keeps a run whose supervisor is alive
+  const { path, ...extra } = runExtras(realHome, run);
+  const box: Box = { os: process.platform === "darwin" ? "macos" : "linux", realHome, run, work, audit: spec.sandbox === "read-only", ...extra };
+  if (spec.verifyVite) prepareVerification(box, spec.verifyVite);
+  prepareViteMounts(box);
+  if (path.length) process.env.PATH = [...path, process.env.PATH ?? ""].join(":");
+  const account = spec.account ?? "default";
+  if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(account)) { console.error("claude-play: bad account name"); process.exit(2); }
+  const tokenFile = account === "default" ? join(realHome, ".config", "fleet", "claude-oauth-token") : join(realHome, ".config", "fleet", "claude-tokens", account);
+  let held;
+  try { held = takeCredential(run, "claude", account); } catch (e) { console.error("claude-play: " + (e as Error).message); process.exit(2); }
+  if (!held && !existsSync(tokenFile)) { console.error(`claude-play: no Claude sign-in for account ${account}: the spec carries none and this machine has no token file`); process.exit(3); }
+  const token = held?.lane === "claude" ? held.token : readFileSync(tokenFile, "utf8").trim();
   const prefix = sandboxPrefix(box);
   const fault = confinementFault(box, prefix, tokenFile);
   if (fault) { console.error("claude-play: the sandbox does not hold (" + fault + "); Claude did not start"); process.exit(3); }
 
-  const child = spawn(prefix[0]!, [...prefix.slice(1), "claude", ...claudeArgs({ model: spec.model, effort: spec.effort }, box.audit)], {
-    cwd: work, env: claudeEnv(dir, token), detached: true, stdio: [openSync(join(dir, "prompt.txt"), "r"), "pipe", "inherit"],
+  const agentDeadline = startAgentBudget(run, spec);
+  const inference = box.os === "linux" ? startInferenceEndpoint(prefix, claudeEnv(run, token),
+    spec.broker && { run, port: spec.broker.port, deadline: spec.unit ? agentDeadline : undefined }) : undefined;
+  const mcpConfig = writeMcpConfig(run, spec.mcpServers, spec.broker && inference);
+  const child = spawn(prefix[0]!, [...prefix.slice(1), "claude", ...claudeArgs({ model: spec.model, effort: spec.effort }, box.audit, mcpConfig)], {
+    cwd: work, env: claudeEnv(dir, token, process.env, spec.broker, inference), detached: true, stdio: [openSync(join(dir, "prompt.txt"), "r"), "pipe", "inherit"],
   });
+  child.once("exit", () => inference?.stop());
   let buf = "", final: string | null = null;
+  // The agent keeps its own deadline; the check budget the coordinator added is for the checks only.
+  let agentTimedOut = false, agentDone = false;
+  const agentTimer = agentDeadline ? setTimeout(() => {
+    if (agentDone) return;
+    agentTimedOut = true;
+    // Written before anything else, so a handback over a fresh connection sees it even if this one drops.
+    try { writeFileSync(join(run, "agent-timeout"), String(Date.now())); } catch { /* the stdout marker still goes */ }
+    try { process.kill(-child.pid!, "SIGTERM"); } catch { /* gone */ }
+    setTimeout(() => { try { process.kill(-child.pid!, "SIGKILL"); } catch { /* gone */ } }, 5_000).unref();
+  }, Math.max(0, agentDeadline - Date.now())) : null;
+  agentTimer?.unref();
   // The Rex view (F19): a copy of the event stream it reads, and a session that shows it. Neither can stop the run (ISC-236).
   const NOFOLLOW_APPEND = constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW;
   let viewFd = -1;
@@ -216,7 +665,7 @@ function main(): void {
     try { if (child.pid) process.kill(-child.pid, sig); } catch { /* gone */ }
     // A descendant that left the group (setsid) is caught by the run folder in its arguments; bubblewrap's pid namespace covers Linux.
     // Never this supervisor itself, whose own arguments name the run folder too.
-    if (sig === "SIGKILL") {
+    if (!spec.unit && sig === "SIGKILL") {
       // The run folder exactly, ended by a slash, a space or the end, so a sibling run whose id starts the same is never matched.
       const found = spawnSync("pgrep", ["-f", escapeRe(dir) + "(/|[[:space:]]|$)"], { encoding: "utf8" }).stdout ?? "";
       for (const pid of found.split(/\s+/).map(Number).filter((p) => p > 1 && p !== process.pid && p !== process.ppid)) { try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } }
@@ -225,24 +674,49 @@ function main(): void {
   const LOST_GRACE_MS = Number(process.env.FLEET_WORKER_LOST_GRACE_MS ?? 60_000);
   const removeRunDir = () => {
     const open = (p: string) => { try { if (!lstatSync(p).isDirectory()) return; chmodSync(p, 0o700); for (const n of readdirSync(p)) open(join(p, n)); } catch { /* gone */ } };
-    open(dir); try { rmSync(dir, { recursive: true, force: true }); } catch { /* fleet clean sweeps it */ }
+    open(dir);
+    const repos = join(realHome, "fleet-repos");
+    try { for (const n of readdirSync(repos)) if (n.endsWith(".git")) spawnSync("git", ["-C", join(repos, n), "worktree", "remove", "--force", join(dir, "work")], { stdio: "ignore" }); } catch { /* no repos */ }
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* fleet clean sweeps it */ }
+    try { for (const n of readdirSync(repos)) if (n.endsWith(".git")) spawnSync("git", ["-C", join(repos, n), "worktree", "prune"], { stdio: "ignore" }); } catch { /* no repos */ }
   };
   let ending = false, removeRun = false, exitCode = 0;
   const end = (code: number, lost: boolean) => {
-    if (lost) removeRun = true;
+    if (lost && !spec.unit) removeRun = true;
     if (ending) return;
     ending = true; exitCode = code;
+    inference?.stop();
+    cancelCheck();
     if (final !== null && !lost) { try { writeFinal(dir, final); } catch (e) { console.error("claude-play: could not write the final message: " + String(e)); } }
     markEnded(code);
     killGroup("SIGTERM");
     setTimeout(() => { killGroup("SIGKILL"); if (!removeRun) process.exit(exitCode); setTimeout(() => { removeRunDir(); process.exit(exitCode); }, LOST_GRACE_MS); }, 2000);
   };
-  process.stdin.on("end", () => end(137, true));
-  process.stdin.resume();
-  for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.on(sig, () => end(143, true));
+  if (!spec.unit) {
+    process.stdin.on("end", () => end(137, true));
+    process.stdout.on("error", () => end(137, true));
+    process.stdin.resume();
+    for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.on(sig, () => end(143, true));
+  }
   child.on("error", (e) => { console.error("claude-play: claude did not start: " + e.message); end(127, false); });
   // The close event waits for the streams to drain, so a late result line still reaches final.txt.
-  child.on("close", (code, signal) => end(code ?? (signal ? 128 : 1), false));
+  child.on("close", async (code, signal) => {
+    // The agent is done: its deadline no longer applies, so a long check phase can never mark a finished agent timed out.
+    agentDone = true;
+    if (agentTimer) clearTimeout(agentTimer);
+    if (signal) writeFileSync(join(run, "agent-signal"), signal);
+    // Fleet's own checks, after the agent's patch is saved and before the run ends, with no token in reach (the env has none).
+    if (!ending && !signal && !agentTimedOut && !box.audit && spec.checks) {
+      const say = (o: object) => { const line = JSON.stringify({ ...o, run: spec.runId }) + "\n"; try { process.stdout.write(line); } catch { end(137, true); } if (viewFd >= 0) { try { writeSync(viewFd, line); } catch { viewFd = -1; } } };
+      await postRunChecks(box, prefix, spec, () => ending, say);
+    }
+    // A timed-out agent's half-done tree is never handed back as a build; the coordinator reads this before collecting.
+    if (agentTimedOut) {
+      const line = JSON.stringify({ type: "fleet.agent.timeout", run: spec.runId }) + "\n";
+      try { process.stdout.write(line); } catch { end(137, true); }
+    }
+    end(code ?? 1, false);
+  });
 }
 
-if (import.meta.main) main();
+if (import.meta.main) { main() }

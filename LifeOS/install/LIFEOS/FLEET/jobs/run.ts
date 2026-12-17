@@ -9,6 +9,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, normalize } from "node:path";
+import { gcCommand } from "../lib/toolchain";
+import { DEPS_CACHE_BYTES, FINISHED_BYTES, LEASE_MINUTES } from "../lib/retention";
 import { cannotPlay } from "./heads";
 import { FLEET_PATH as HEAD_PATH, keepAwake } from "../lib/probe";
 import { lifeosDir, sshTransport } from "../lib/roster";
@@ -16,6 +18,7 @@ import { beginUse } from "../lib/use";
 import { leasesPath, releaseLease, startLocalLeaseHeartbeat, tryAcquireLocal } from "../lib/leases";
 import { invariant } from "../../TOOLS/Invariant";
 import { SECRET_VALUE_SHAPES } from "../../../hooks/lib/egress-shapes";
+import type { Charge } from "../lib/leases";
 import type { Sink } from "../lib/sink";
 import type { Adapter, Bundle, FileBytes, HeadSpec, HeadsConfig, HeadStatus, InfraFault, Payload, Transport, Unit } from "../lib/types";
 
@@ -101,16 +104,62 @@ function runHeld(transport: Transport, head: HeadSpec, command: string, timeoutM
   });
 }
 
-const putTreeCommand = (hash: string) =>
-  `set -e; R="$HOME/fleet/trees"; mkdir -p "$R"; d="$R/${hash}"; if [ -d "$d" ]; then cat >/dev/null; exit 0; fi; ` +
+/** A batch run's id: its unit and tree folders on a head are its own, so two batches never remove each other's files. */
+export const newBatchId = (): string => randomBytes(6).toString("hex");
+const BATCH_ID = /^[a-f0-9]{12}$/;
+const batchDirs = (batch: string) => {
+  invariant(BATCH_ID.test(batch), `batch id ${JSON.stringify(batch)} is not ${BATCH_ID}`);
+  return { units: `$HOME/fleet/u/${batch}`, trees: `$HOME/fleet/trees/${batch}` };
+};
+const putTreeCommand = (batch: string, hash: string) =>
+  `set -e; R="${batchDirs(batch).trees}"; mkdir -p "$R"; d="$R/${hash}"; if [ -d "$d" ]; then cat >/dev/null; exit 0; fi; ` +
   `t=$(mktemp -d "$R/.in.XXXXXX"); tar -xf - -C "$t"; if [ -d "$d" ]; then rm -rf "$t"; else mv "$t" "$d"; fi`;
-const putUnitCommand = (dir: string) => `set -e; u="$HOME/fleet/u/${dir}"; rm -rf "$u"; mkdir -p "$u"; tar -xf - -C "$u"`;
-const playCommand = (dir: string, hash: string) =>
-  `export PATH=${HEAD_PATH}; u="$HOME/fleet/u/${dir}"; ${keepAwake(`bun "$u/play.ts" "$u" "$HOME/fleet/trees/${hash}"`)}`;
-export const CLEAN_COMMAND = `rm -rf "$HOME/fleet"`;
+const putUnitCommand = (batch: string, dir: string) => `set -e; u="${batchDirs(batch).units}/${dir}"; rm -rf "$u"; mkdir -p "$u"; tar -xf - -C "$u"`;
+const playCommand = (batch: string, dir: string, hash: string) =>
+  `export PATH=${HEAD_PATH}; u="${batchDirs(batch).units}/${dir}"; ${keepAwake(`bun "$u/play.ts" "$u" "${batchDirs(batch).trees}/${hash}"`)}`;
+/**
+ * One batch run's own folders only: another batch on the same head keeps its units and trees, and worker runs under
+ * $HOME/fleet/worker belong to other coordinators' live runs. A batch interrupted before its own clean leaves its
+ * folders to `fleet clean`.
+ */
+export const batchCleanCommand = (batch: string): string => { const d = batchDirs(batch); return `rm -rf "${d.units}" "${d.trees}"`; };
+/** How long a worker run's lease protects its folder from `fleet clean` once its supervisor is gone (staging to handback). */
+export { LEASE_MINUTES };
+/**
+ * Keep live, leased and recoverable runs. Apply the retention budgets to completed runs and caches.
+ * Run under /bin/sh whatever the login shell, so the login shell's glob rules never apply; hidden names and dangling links
+ * are covered. A failed removal fails the command. Refuses when $HOME/fleet or its worker folder is a link, so nothing outside Fleet is touched.
+ */
+export function cleanCommand(results = FINISHED_BYTES): string {
+  const script = [
+    `F="$HOME/fleet"; W="$F/worker"`,
+    `if [ -L "$F" ] || [ -L "$W" ]; then echo "refusing: $F or $W is a link" >&2; exit 3; fi`,
+    `export PATH="$HOME/.bun/bin:$PATH"`,
+    `if [ -d "$F" ]; then find "$F" -mindepth 1 -maxdepth 1 ! -name worker -exec rm -rf {} + || exit 4; fi`,
+    // Globs (under /bin/sh) hand each name over whole: a newline in a name never splits it into a second path.
+    `rc=0; if [ -d "$W" ]; then for d in "$W"/* "$W"/.[!.]* "$W"/..?*; do [ -e "$d" ] || [ -L "$d" ] || continue`,
+    `  if [ -d "$d" ] && [ ! -L "$d" ]; then`,
+    // Let retention distinguish a finished unit from a recoverable interruption.
+    `    if [ -f "$d/ended" ] || [ -f "$d/exit" ] || [ -f "$d/unit.result" ] || [ -f "$d/out.jsonl" ] || { [ -f "$d/spec.json" ] && [ -f "$d/run-caps.ts" ]; }; then continue; fi`,
+    `    p=$(cat "$d/play.pid" 2>/dev/null); if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then echo "kept live run \${d##*/}"; continue; fi`,
+    `    if [ -n "$(find "$d/lease" -mmin -${LEASE_MINUTES} 2>/dev/null)" ]; then echo "kept leased run \${d##*/}"; continue; fi`,
+    `    [ -d "$d" ] && find "$d" -type d -exec chmod u+rwx {} + 2>/dev/null`,
+    `  fi`,
+    `  rm -rf "$d" || rc=5`,
+    `done; fi`,
+    `if command -v bun >/dev/null || [ -d "$HOME/fleet-cache" ]; then ${gcCommand(DEPS_CACHE_BYTES, undefined, results)} || rc=6; fi`,
+    `[ -d "$HOME/fleet-repos" ] && find "$HOME/fleet-repos" -mindepth 1 -maxdepth 1 -type d -name "*.git" -exec git -C {} worktree prune \\;`,
+    `rmdir "$W" "$F" 2>/dev/null; exit $rc`,
+  ].join("\n");
+  return `/bin/sh -c '${script.replace(/'/g, `'\\''`)}'`;
+}
+export const CLEAN_COMMAND = cleanCommand();
 
 // ── the run ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 export interface RunOptions {
+  /** This run's batch id (newBatchId); a fresh one when absent. */
+  batch?: string;
+  self?: string;
   local: number;              // units the coordinator plays at once; fallbacks still play here at 0
   /** When given, a local slot takes a unit only while this says yes, and waits otherwise; a playing unit finishes (ISC-54). */
   localGate?: () => boolean;
@@ -124,6 +173,9 @@ export interface RunOptions {
   /** Whether a head is in trouble now (ISC-249); a slot re-asks before each unit, and once it says yes that head takes no
    *  more units for the rest of this run. */
   troubled?: (head: string) => string | null;
+  /** Charges one unit against a machine's load ceiling before it starts: a head by name,
+   *  this machine by `self`. A refused slot takes no more units this run; the slots already charged carry the queue. */
+  charge: (machine: string | undefined) => Charge;
 }
 
 export interface RunSummary { units: number; recorded: number; remote: Record<string, number>; local: number; fallbacks: number; faulted: string[]; unrecorded: string[] }
@@ -148,8 +200,9 @@ export async function run(adapter: Adapter, cfg: HeadsConfig, o: RunOptions): Pr
     event("head-down", "medium", `Fleet head ${h.name} is unreachable at run start`, { head: h.name, error: s?.error ?? null });
     return false;
   });
-  // A run interrupted before it settled left its files; nothing from it is reused.
-  for (const h of live) await runHeld(transport, h, CLEAN_COMMAND, 60_000);
+  const batch = o.batch ?? newBatchId();
+  const batchClean = batchCleanCommand(batch);
+  for (const h of live) await runHeld(transport, h, batchClean, 60_000);
 
   const bundle: Bundle = await adapter.bundle();
   // The bundle travels to every head, so it passes the same rule as a unit's payload (ISC-15): no credential-named file, no USER or MEMORY path.
@@ -197,7 +250,7 @@ export async function run(adapter: Adapter, cfg: HeadsConfig, o: RunOptions): Pr
       const up = (async () => {
         const dir = join(stageRoot, `tree-${randomBytes(6).toString("hex")}`);
         mkdirSync(dir);
-        try { writeDir(dir, p.tree); await tarTo(transport, head, dir, putTreeCommand(hash)); }
+        try { writeDir(dir, p.tree); await tarTo(transport, head, dir, putTreeCommand(batch, hash)); }
         finally { rmSync(dir, { recursive: true, force: true }); }
       })();
       trees.set(key, up);
@@ -214,11 +267,11 @@ export async function run(adapter: Adapter, cfg: HeadsConfig, o: RunOptions): Pr
       writeFileSync(join(dir, "unit.json"), JSON.stringify({ unit, entry: bundle.entry }));
       writeFileSync(join(dir, "play.ts"), readFileSync(PLAY_SOURCE));
       Bun.spawnSync(["cp", "-R", bundleDir, join(dir, "bundle")]);
-      await tarTo(transport, head, dir, putUnitCommand(name));
+      await tarTo(transport, head, dir, putUnitCommand(batch, name));
     } catch (e) { return { ok: false, reason: `unit copy: ${String(e)}`, fault: { kind: "transport", detail: String(e) } }; }
     finally { rmSync(dir, { recursive: true, force: true }); }
 
-    const r = await runHeld(transport, head, playCommand(name, hash), o.unitTimeoutMs ?? 2 * 60 * 60_000);
+    const r = await runHeld(transport, head, playCommand(batch, name, hash), o.unitTimeoutMs ?? 2 * 60 * 60_000);
     const line = r.out.split("\n").reverse().find((l) => l.startsWith("FLEET "));
     if (!line) return { ok: false, reason: `no result (exit ${r.code}): ${r.err.trim().slice(-300)}` };
     let msg: { unit?: string; record?: unknown; executedModel?: string; fault?: InfraFault; error?: string };
@@ -244,7 +297,8 @@ export async function run(adapter: Adapter, cfg: HeadsConfig, o: RunOptions): Pr
     return pick < 0 ? undefined : queue.splice(pick, 1)[0];
   };
 
-  const troubleSaid = new Set<string>();
+  const troubleSaid = new Set<string>(), refusalSaid = new Set<string>();
+  const refused = (reason: string) => { if (!refusalSaid.has(reason)) { refusalSaid.add(reason); say(`fleet: a slot takes no more units this run: ${reason}`); } };
   const headSlot = async (head: HeadSpec) => {
     while (!faulted.has(head.name)) {
       // A head that fell into trouble mid-run takes no more units; the others and the local slots carry the queue.
@@ -253,8 +307,10 @@ export async function run(adapter: Adapter, cfg: HeadsConfig, o: RunOptions): Pr
         if (!troubleSaid.has(head.name)) { troubleSaid.add(head.name); say(`fleet: ${head.name} takes no more units this run: ${trouble}`); }
         return;
       }
+      const charged = o.charge(head.name);
+      if (!charged.ok) { refused(charged.reason); return; }
       const unit = takeFor(head);
-      if (!unit) return;
+      if (!unit) { charged.release(); return; }
       inFlight++; busy.set(head.name, busy.get(head.name)! + 1);
       invariant(busy.get(head.name)! <= head.slots, `${head.name} runs more units than its ${head.slots} slots`);
       const t0 = Date.now();
@@ -270,13 +326,18 @@ export async function run(adapter: Adapter, cfg: HeadsConfig, o: RunOptions): Pr
             event("head-fault", "medium", `Fleet head ${head.name} faulted and takes no more units this run`, { head: head.name, kind: out.fault.kind, detail: out.fault.detail.slice(0, 300) });
           }
         }
-      } finally { inFlight--; busy.set(head.name, busy.get(head.name)! - 1); }
+      } finally { inFlight--; busy.set(head.name, busy.get(head.name)! - 1); charged.release(); }
     }
   };
 
   let waitSaid = false;
   const localSlot = async (takesQueue: boolean) => {
     for (;;) {
+      const refusal = o.self && o.troubled?.(o.self);
+      if (o.self && refusal) {
+        if (!troubleSaid.has(o.self)) { troubleSaid.add(o.self); say(`fleet: local slots stopped: ${refusal}`); }
+        return;
+      }
       const open = !o.localGate || o.localGate();
       const f = fallback[0];
       const unit = f?.unit ?? (takesQueue ? queue[0] : undefined);
@@ -287,22 +348,25 @@ export async function run(adapter: Adapter, cfg: HeadsConfig, o: RunOptions): Pr
         await Bun.sleep(open ? 100 : 2000);
         continue;
       }
-      if (f) fallback.shift();
-      else queue.shift();
-      inFlight++;
-      const t0 = Date.now();
+      let charged: Charge | undefined;
       try {
+        charged = o.charge(o.self);
+        if (!charged.ok) { refused(charged.reason); return; }
+        if (f) fallback.shift();
+        else queue.shift();
+        inFlight++;
+        const t0 = Date.now();
         const stopHeartbeat = startLocalLeaseHeartbeat(lease.id, leasePath);
-        let rec: unknown;
-        try { rec = await adapter.playLocal(unit); }
-        finally {
-          stopHeartbeat();
-          try { releaseLease(lease.id, leasePath); }
-          catch (e) { say(`fleet: release of ${unit.id}'s local lease failed: ${String(e)}`); }
-        }
-        record(unit, rec, "local", Date.now() - t0, !!f);
-      } catch (e) { say(`fleet: ${unit.id} failed locally: ${String(e)}`); summary.unrecorded.push(unit.id); }
-      finally { inFlight--; }
+        try {
+          const rec = await adapter.playLocal(unit);
+          record(unit, rec, "local", Date.now() - t0, !!f);
+        } catch (e) { say(`fleet: ${unit.id} failed locally: ${String(e)}`); summary.unrecorded.push(unit.id); }
+        finally { stopHeartbeat(); inFlight--; }
+      } finally {
+        try { releaseLease(lease.id, leasePath); }
+        catch (e) { say(`fleet: release of ${unit.id}'s local lease failed: ${String(e)}`); }
+        if (charged?.ok) charged.release();
+      }
     }
   };
 
@@ -318,10 +382,11 @@ export async function run(adapter: Adapter, cfg: HeadsConfig, o: RunOptions): Pr
     // Units no live head could take and no local slot drained (--local 0): play them here, one at a time.
     while (queue.length) fallback.push({ unit: queue.shift()!, reason: "no head can play it" });
     await localSlot(false);
+    for (const { unit } of fallback) summary.unrecorded.push(unit.id);
   } finally {
     for (const end of endUse.values()) end();
     rmSync(stageRoot, { recursive: true, force: true });
-    for (const h of live) await runHeld(transport, h, CLEAN_COMMAND, 60_000).catch(() => undefined);
+    for (const h of live) await runHeld(transport, h, batchClean, 60_000).catch(() => undefined);
     await adapter.close?.();
   }
   return summary;

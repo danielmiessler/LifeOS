@@ -6,15 +6,18 @@
  * heartbeat instead of the placement timeout.
  */
 import { randomUUID } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { invariant } from "../../TOOLS/Invariant";
 import { RESOURCE_LIMITS } from "../../WORKFLOWS/engine/admission";
+import { tryKernelLock } from "../../TOOLS/lib/KernelLockHandle";
+import { hostReading, loadRefusal, workerSnapshot } from "./placement";
 import { lifeosDir } from "./roster";
-import { pickWorkerHost, RUN_SIZE, type HostPick, type WorkerRunner } from "./worker";
-import type { FleetState, Machine } from "./types";
+import { packageSize, type RunCaps } from "./run-caps";
+import { pickWorkerHost, RUN_SIZE, type HostPick, type WorkerOptions, type WorkerRunner } from "./worker";
+import type { FleetState, Transport } from "./types";
 
-export interface Lease { id: string; item: string; host: string; runner: WorkerRunner; pid: number | null; cores: number; ramGb: number; at: string }
+export interface Lease { exclusive?: true; id: string; item: string; host: string; runner: WorkerRunner | "batch"; pid: number | null; cores: number; ramGb: number; at: string }
 export interface LocalLease { id: string; item: string; pid: number; at: string; heartbeat: string }
 interface LeaseFile { leases: Lease[]; local: LocalLease[] }
 export type Alive = (pid: number) => boolean;
@@ -25,7 +28,6 @@ export const LOCAL_HEARTBEAT_MS = 60_000;
 /** A lease with no holder process yet is dropped after five minutes; any lease after the longest a worker run may take. */
 const NO_HOLDER_MS = 5 * 60_000;
 const LONGEST_MS = 6 * 3_600_000;
-const LOCK_STALE_MS = 10_000;
 
 /** Every coordinator runs as this user, so EPERM means the id now belongs to another user's process: the holder is gone. */
 export const pidAlive: Alive = (pid) => {
@@ -42,22 +44,33 @@ export function liveLeases(all: Lease[], nowMs: number, alive: Alive = pidAlive)
   });
 }
 
+function validateLeases(leases: Lease[]): void {
+  invariant(Array.isArray(leases), "expected a Fleet lease ledger");
+  for (const l of leases) {
+    invariant(l && typeof l.id === "string" && !!l.id && typeof l.item === "string" && typeof l.host === "string" && !!l.host
+      && (l.exclusive === undefined || l.exclusive === true) && ["batch", "command", "codex", "claude"].includes(l.runner)
+      && typeof l.at === "string" && Number.isFinite(Date.parse(l.at)) && (l.pid === null || (Number.isSafeInteger(l.pid) && l.pid > 0))
+      && [l.cores, l.ramGb].every(n => Number.isFinite(n) && n > 0), "invalid Fleet lease");
+  }
+  invariant(new Set(leases.map(l => l.id)).size === leases.length, "lease ids are unique");
+}
+
 export function readLeases(path = leasesPath()): Lease[] {
-  try { return readLeaseFile(path).leases; } catch { return []; }
+  return readLeaseFile(path).leases;
 }
 
 function readLeaseFile(path: string): LeaseFile {
-  try {
-    const v = JSON.parse(readFileSync(path, "utf8")) as Partial<LeaseFile>;
-    return { leases: Array.isArray(v.leases) ? v.leases : [], local: Array.isArray(v.local) ? v.local : [] };
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-    return { leases: [], local: [] };
-  }
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (!stat) return { leases: [], local: [] };
+  if (!stat.isFile()) throw new Error("expected a regular Fleet lease ledger");
+  const ledger = JSON.parse(readFileSync(path, "utf8"));
+  validateLeases(ledger?.leases);
+  invariant(ledger.local === undefined || Array.isArray(ledger.local), "expected local heavy leases");
+  return { leases: ledger.leases, local: ledger.local ?? [] };
 }
 
 function writeLeases(path: string, { leases, local }: LeaseFile): void {
-  for (const l of leases) invariant(typeof l.id === "string" && typeof l.host === "string" && l.host !== "" && !Number.isNaN(Date.parse(l.at)), "every lease names its machine and time");
+  validateLeases(leases);
   for (const l of local) invariant(typeof l.id === "string" && l.item.length > 0 && validPid(l.pid) && Number.isFinite(Date.parse(l.at)) && Number.isFinite(Date.parse(l.heartbeat)), "every local lease names its item, holder and heartbeat");
   invariant(local.length <= RESOURCE_LIMITS.heavy, "local leases fit the heavy cap");
   invariant(new Set([...leases, ...local].map((l) => l.id)).size === leases.length + local.length, "lease ids are unique");
@@ -72,26 +85,17 @@ function writeLeases(path: string, { leases, local }: LeaseFile): void {
 
 const pause = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
-/** Run `fn` holding the lease lock. A lock older than ten seconds belongs to a holder that died mid-change, and is taken. */
 export function withLeaseLock<T>(path: string, fn: () => T): T;
 export function withLeaseLock<T>(path: string, fn: () => T, tryOnly: true): T | null;
 export function withLeaseLock<T>(path: string, fn: () => T, tryOnly = false): T | null {
-  mkdirSync(dirname(path), { recursive: true });
-  const lock = `${path}.lock`;
   for (let i = 0; i < 300; i++) {
-    let fd: number;
-    try { fd = openSync(lock, "wx"); }
-    catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-      try { if (Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS) rmSync(lock, { force: true }); } catch { /* gone already */ }
-      if (tryOnly) return null;
-      pause(10);
-      continue;
+    const lock = tryKernelLock(path + ".lock");
+    if (lock.status === "unavailable") throw new Error("the Fleet lease lock is unavailable");
+    if (lock.status === "held") {
+      try { return fn(); } finally { lock.release(); }
     }
-    try {
-      try { writeSync(fd, String(process.pid)); } finally { closeSync(fd); }
-      return fn();
-    } finally { rmSync(lock, { force: true }); }
+    if (tryOnly) return null;
+    pause(10);
   }
   throw new Error("the Fleet lease lock stayed held for three seconds");
 }
@@ -102,19 +106,21 @@ export type Reserved = HostPick & { lease?: Lease };
  * Pick a machine for one run and lease it, in one step under the lock, so the next run's pick already counts this one.
  * `item` names the run (its slug and lane); a second reservation for an item still leased is refused.
  */
-export function reserveHost(want: string, o: { item: string; runner?: WorkerRunner; pid?: number | null; roster?: Machine[]; state?: FleetState | null; nowMs?: number; alive?: Alive; path?: string; size?: { cores: number; ramGb: number }; os?: "macos" | "linux" }): Reserved {
+export function reserveHost(want: string, o: WorkerOptions & { item: string; pid?: number | null; alive?: Alive; path?: string; packageCaps?: RunCaps }): Reserved {
   invariant(o.item.trim() !== "", "a lease names its run");
   const path = o.path ?? leasesPath();
-  const nowMs = o.nowMs ?? Date.now();
-  const size = o.size ?? RUN_SIZE;
+  const requested = o.packageCaps ? packageSize(o.packageCaps) : o.size;
+  const snapshot = workerSnapshot(want, o);
   return withLeaseLock(path, () => {
+    const nowMs = o.nowMs ?? Date.now();
     const file = readLeaseFile(path);
     const held = liveLeases(file.leases, nowMs, o.alive);
     const dup = held.find((l) => l.item === o.item);
     if (dup) return { ok: false as const, reason: `${o.item} already runs on ${dup.host}` };
-    const pick = pickWorkerHost(want, { roster: o.roster, state: o.state, nowMs, runner: o.runner, placed: held, size, os: o.os });
+    const pick = pickWorkerHost(want, { ...o, nowMs, placed: held, size: requested }, snapshot);
     if (!pick.ok) { writeLeases(path, { ...file, leases: held }); return pick; }
-    const lease: Lease = { id: randomUUID(), item: o.item, host: pick.host.name, runner: o.runner ?? "codex", pid: o.pid ?? null, cores: size.cores, ramGb: size.ramGb, at: new Date(nowMs).toISOString() };
+    const size = requested ?? RUN_SIZE;
+    const lease: Lease = { ...(o.exclusive && { exclusive: true as const }), id: randomUUID(), item: o.item, host: pick.host.name, runner: o.runner ?? "codex", pid: o.pid ?? null, cores: size.cores, ramGb: size.ramGb, at: new Date(nowMs).toISOString() };
     writeLeases(path, { ...file, leases: [...held, lease] });
     return { ...pick, lease };
   });
@@ -196,4 +202,31 @@ export function startLocalLeaseHeartbeat(id: string, path = leasesPath()): () =>
   }, LOCAL_HEARTBEAT_MS / 4);
   timer.unref();
   return () => clearInterval(timer);
+}
+
+export type Charge = { ok: true; release: () => void } | { ok: false; reason: string };
+
+/**
+ * Charge one batch unit, remote or local, against its machine's load ceiling before it starts: its last
+ * reading plus live leases the reading does not yet cover, decided and leased in one step under
+ * the lease lock, so concurrent starts never all pass on one reading. Missing or stale readings require a successful
+ * light probe. The lease holds until `release`, or until its holder process is gone.
+ */
+export function chargeLoad(host: string | undefined, o: { item: string; state?: FleetState | null; pid?: number; nowMs?: number; alive?: Alive; path?: string; size?: { cores: number; ramGb: number }; transport?: Transport }): Charge {
+  if (!host) return { ok: false, reason: "this machine is not enrolled in Fleet, so its load is unknown" };
+  const path = o.path ?? leasesPath();
+  const size = o.size ?? RUN_SIZE;
+  const reading = hostReading(host, o);
+  return withLeaseLock(path, () => {
+    const nowMs = o.nowMs ?? Date.now();
+    const file = readLeaseFile(path);
+    const held = liveLeases(file.leases, nowMs, o.alive);
+    const placed = held.filter(l => l.host === host);
+    const why = placed.some(l => l.exclusive) ? "is reserved exclusively" : reading.refusal ?? loadRefusal(reading.machine, placed, reading.limits, nowMs);
+    if (why) { writeLeases(path, { ...file, leases: held }); return { ok: false as const, reason: `${host} ${why}` }; }
+    const lease: Lease = { id: randomUUID(), item: o.item, host, runner: "batch", pid: o.pid ?? process.pid, cores: size.cores, ramGb: size.ramGb, at: new Date(nowMs).toISOString() };
+    writeLeases(path, { ...file, leases: [...held, lease] });
+    // A release that cannot take the lock leaves the lease charged until this process exits: over-counted, never under.
+    return { ok: true as const, release: () => { try { releaseLease(lease.id, path); } catch { /* see above */ } } };
+  });
 }

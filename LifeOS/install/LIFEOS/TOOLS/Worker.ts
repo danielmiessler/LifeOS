@@ -11,11 +11,10 @@
  * the same brief sections, the same helper, the same lane registry, and nothing to wander.
  *
  * Usage (run it as a background Bash call so a long codex run is never killed by the 10-minute foreground cap):
- *   bun ~/.claude/LIFEOS/TOOLS/Worker.ts <sol|astra|neon|carbon> --slug <run-slug> --cwd <absolute task dir> [--mode build|audit|ask] [--effort low|medium|high|xhigh] [--timeout-ms N] [--parent-run run_<uuid>] [--net local] [--host <fleet machine>|auto] <<'TASK'
+ *   bun ~/.claude/LIFEOS/TOOLS/Worker.ts <sol|astra|opus|sonnet|neon|carbon> --slug <run-slug> --cwd <absolute task dir> [--mode build|audit|ask] [--effort low|medium|high|xhigh] [--timeout-ms N] [--parent-run run_<uuid>] [--net local] [--host <fleet machine>|auto] <<'TASK'
  *
- * `--host` (2026-11-21, Fleet ISA F11) runs a codex lane on a fleet machine: `auto` picks the least loaded one that has
- * codex signed in and can sandbox it. Only the task folder travels (no credential files, no .git), the run's files and its
- * Replay row stay here with the machine named, and the Google lanes refuse it.
+ * `--host` runs a Codex or Claude lane on a fleet machine. By default only the task folder travels.
+ * `--worktree` uses a checkout on the machine for Claude runs. Replay records the host here.
  *
  * `--net local` (Agents ISA ISC-154) lets a codex lane's run start a server on this machine's loopback and
  * reach it, so a build can run the app and the tests it wrote; every address off the machine stays refused. Off unless
@@ -229,14 +228,17 @@ export function applyParentRun(explicit?: string | null, env: NodeJS.ProcessEnv 
 }
 
 export type Mode = "build" | "audit" | "ask";
-export type WorkerArgs = { worker: (typeof WORKERS)[string]; slug: string; timeoutMs: number; effort: Effort; parentRun: string | null; cwd: string | null; mode: Mode; host: string | null; net: "off" | "local"; style?: string; schema?: string };
+export type WorkerArgs = { worker: (typeof WORKERS)[string]; slug: string; timeoutMs: number; effort: Effort; parentRun: string | null; cwd: string | null; mode: Mode; host: string | null; worktree?: boolean; oomRetry?: boolean; verifyVite?: string; verifyReverse?: string; broker?: string; net: "off" | "local"; style?: string; schema?: string };
 
 /** Parse `<worker> --slug S [--cwd DIR] [--effort E] [--timeout-ms N] [--parent-run RUN_ID]`. Throws on anything else. Pure. */
 export function parseWorkerArgs(argv: string[]): WorkerArgs {
   const [key, ...rest] = argv;
   const worker = workerFor(key);
   let slug = "", timeoutMs = worker.timeoutMs, effort: Effort = worker.effort, parentRun: string | null = null, cwd: string | null = null, mode: Mode = "build", host: string | null = null, net: "off" | "local" = "off", style: string | undefined, schema: string | undefined;
+  let worktree = false, oomRetry = false, broker: string | undefined, verifyVite: string | undefined, verifyReverse: string | undefined;
   for (let i = 0; i < rest.length; i += 2) {
+    if (rest[i] === "--oom-retry") { oomRetry = true; i -= 1; continue; }
+    if (rest[i] === "--worktree") { worktree = true; i -= 1; continue; } // takes no value
     const [flag, value] = [rest[i], rest[i + 1]];
     if (value === undefined) throw new Error(`${flag} needs a value`);
     if (flag === "--slug") slug = value;
@@ -245,7 +247,10 @@ export function parseWorkerArgs(argv: string[]): WorkerArgs {
     else if (flag === "--parent-run") { if (!PARENT_RUN_ID.test(value)) throw new Error("--parent-run must be a run id (run_<uuid>)"); parentRun = value; }
     else if (flag === "--host") { if (!/^[a-z0-9-]+$/.test(value)) throw new Error("--host must be a Fleet machine name or auto"); host = value; }
     else if (flag === "--mode") { if (value !== "build" && value !== "audit" && value !== "ask") throw new Error("--mode must be build, audit or ask"); mode = value; }
+    else if (flag === "--verify-reverse") verifyReverse = value;
+    else if (flag === "--verify-vite") verifyVite = value;
     else if (flag === "--net") { if (value !== "off" && value !== "local") throw new Error("--net must be off or local"); net = value; }
+    else if (flag === "--broker") { if (!/^[a-z-]+(,[a-z-]+)*$/.test(value)) throw new Error("--broker takes a comma list of provider ids"); broker = value; }
     else if (flag === "--style") style = value; // an answer style for an ask (Ask.ts ASK_STYLE), kept apart from the question
     else if (flag === "--schema") schema = value; // a JSON Schema file the final answer must follow (Harness model usage ISA ISC-20)
     else if (flag === "--effort") { if (!(EFFORTS as readonly string[]).includes(value)) throw new Error(`--effort must be one of: ${EFFORTS.join(", ")}`); effort = value as Effort; }
@@ -255,7 +260,7 @@ export function parseWorkerArgs(argv: string[]): WorkerArgs {
   if (effort === "low" && worker.runner !== "gemini") throw new Error("--effort low runs only on a Gemini lane; a codex worker takes medium, high or xhigh");
   if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) throw new Error("--timeout-ms must be a positive integer");
   // Fleet ISA F11: the Google lanes stay here, because their API key is a secret no fleet machine holds.
-  if (host !== null && worker.runner === "gemini") throw new Error(`--host runs only the codex lanes (sol, astra) and the Claude lanes (opus, sonnet); ${worker.lane} stays on this machine, since its API key never goes to a fleet machine`);
+  if (host !== null && worker.runner === "gemini") throw new Error(`--host runs only the codex and Claude lanes; ${worker.lane} stays on this machine, since its API key never goes to a fleet machine`);
   if (host === null && worker.runner === "claude") throw new Error(`${worker.lane} runs only on a fleet machine: pass --host <machine|auto> (Claude Code is never started nested here)`);
   if (host !== null && cwd === null) throw new Error("--host needs --cwd: only a named task folder travels");
   if (net === "local" && worker.runner !== "codex") throw new Error(`--net local goes only with the codex lanes (sol, astra); ${worker.lane} keeps its own sandbox`);
@@ -267,7 +272,12 @@ export function parseWorkerArgs(argv: string[]): WorkerArgs {
     try { parsedSchema = JSON.parse(readFileSync(schema, "utf8")); } catch (e) { throw new Error(`--schema could not be read as JSON: ${e instanceof Error ? e.message : String(e)}`); }
     if (!parsedSchema || typeof parsedSchema !== "object" || Array.isArray(parsedSchema)) throw new Error("--schema must hold a JSON Schema object");
   }
-  return { worker, slug, timeoutMs, effort, parentRun, cwd, mode, host, net, ...(style !== undefined ? { style } : {}), ...(schema !== undefined ? { schema } : {}) };
+  if (oomRetry && (!worktree || mode !== "build")) throw new Error("--oom-retry needs a worktree build");
+  if (worktree && host === null) throw new Error("--worktree needs --host: it runs in a fleet machine's own checkout");
+  if (verifyReverse !== undefined && (!/^[a-f0-9]{40}$/.test(verifyReverse) || !verifyVite)) throw new Error("--verify-reverse needs a merge SHA and a verification run");
+  if (verifyVite !== undefined && (!worktree || mode !== "ask" || worker.runner !== "claude")) throw new Error("--verify-vite needs a Claude --worktree --mode ask run");
+  if (broker !== undefined && (host === null || worker.runner !== "claude")) throw new Error("--broker goes only with --host on a Claude lane (opus, sonnet)");
+  return { worker, slug, timeoutMs, effort, parentRun, cwd, mode, host, net, ...(worktree ? { worktree } : {}), ...(oomRetry && { oomRetry }), ...(verifyReverse && { verifyReverse }), ...(verifyVite !== undefined ? { verifyVite } : {}), ...(broker !== undefined ? { broker } : {}), ...(style !== undefined ? { style } : {}), ...(schema !== undefined ? { schema } : {}) };
 }
 
 /**
@@ -293,6 +303,11 @@ export function helperArgs(parsed: WorkerArgs, task: string): string[] {
     "--reasoning-effort", effort, "--sandbox", mode === "build" ? "workspace-write" : "read-only",
     ...(worker.runner === "codex" ? ["--codex-home", "isolated"] : []),
     ...(host !== null ? ["--host", host] : []),
+    ...(parsed.oomRetry ? ["--oom-retry"] : []),
+    ...(parsed.worktree ? ["--worktree"] : []),
+    ...(parsed.verifyReverse ? ["--verify-reverse", parsed.verifyReverse] : []),
+    ...(parsed.verifyVite !== undefined ? ["--verify-vite", parsed.verifyVite] : []),
+    ...(parsed.broker !== undefined ? ["--broker", parsed.broker] : []),
     ...(parsed.net === "local" ? ["--net", "local"] : []),
     ...(worker.runner === "gemini" && mode === "ask" ? ["--framing", "none"] : []), // GeminiProgress otherwise adds a worker line after the prompt
     ...(parsed.style !== undefined ? ["--style", parsed.style] : []),
@@ -334,6 +349,7 @@ export type WaitReport = {
   verdict?: string; final_message?: string; co_authored_by?: string; final_file?: string; events_file?: string; reason?: string;
   /** the answer is what a run had found when it reached its time limit (Agents ISA F18) */
   partial?: boolean;
+  checks_status?: string; checks?: unknown[];
 };
 
 /** What one look at a run's files shows: its result, a live helper, nothing alive, or a result that is not a run result. */
@@ -387,6 +403,9 @@ export function reportFromResult(result: Record<string, unknown>, base: Pick<Wai
   }
   // Agents ISA F18: an answer handed back at the time limit is marked, so no reader takes it for a finished one.
   if (result.partial === true) report.partial = true;
+  // A successful agent can still have failed checks, so the wait report carries them.
+  if (typeof result.checks_status === "string") report.checks_status = result.checks_status;
+  if (Array.isArray(result.checks)) report.checks = result.checks;
   if (state !== "done" && !report.reason) report.reason = `the helper's verdict was ${verdict}`;
   return report;
 }
