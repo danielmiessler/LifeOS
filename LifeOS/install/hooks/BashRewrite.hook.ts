@@ -19,6 +19,8 @@
  *   - ISC-1523 / ISC-1524 fast scanners: a recursive grep or a tree-walking find is refused, and the reason names the
  *     whole command with rg / fd in its place (hooks/lib/fast-scan-core.ts). Refused, not rewritten: the flags are
  *     not 1:1.
+ *   - Gateway sessions (ANTHROPIC_BASE_URL not api.anthropic.com): no rewrite at all, because a changed input voids auto
+ *     mode's server verdict and the fallback classifier is refused by the gateway; the rm guard becomes a refusal (onGateway).
  * Fail-open: any error leaves the command as written. Prints nothing when nothing changed.
  */
 import { existsSync, realpathSync, statSync } from "node:fs";
@@ -47,6 +49,30 @@ export function rewriteBash(command: string, toolUseId: string, rtkOnPath: boole
   }
   if (busy && out.trim() && !out.startsWith(YIELD_PREFIX)) out = YIELD_PREFIX + out;
   return out === command ? null : out;
+}
+
+/**
+ * Whether this session talks to Claude through an LLM gateway or proxy (ANTHROPIC_BASE_URL set to any host but
+ * api.anthropic.com). There, auto mode's server review judges the call as first written; a changed input voids that
+ * verdict and Claude Code falls back to its own classifier request, which many gateways refuse (403 on
+ * claude-sonnet-5, 400 on the redact-thinking beta), so every reviewed Bash call is blocked (reproduced
+ * 2026-12-17). Unparseable values count as a gateway: the safe side is not rewriting.
+ */
+export function onGateway(env: Record<string, string | undefined> = process.env): boolean {
+  const base = env.ANTHROPIC_BASE_URL?.trim();
+  if (!base) return false;
+  try { return new URL(base).hostname !== "api.anthropic.com"; } catch { return true; }
+}
+
+/**
+ * The hook's output for one call on a gateway, where it must never change the command (see onGateway). Speed-only
+ * rewrites (yield prefix, rtk, Fleet route) are dropped. The rm guard is a safety rewrite, so it becomes a refusal that
+ * names the guarded command; the model reruns that form and auto mode reviews it as written. Null: run as written.
+ */
+export function gatewayDecision(command: string): { permissionDecision: "deny"; permissionDecisionReason: string } | null {
+  const guarded = guardRmVars(command);
+  if (!guarded || guarded === command) return null;
+  return { permissionDecision: "deny", permissionDecisionReason: `An unguarded variable in an rm path could delete from /. Run it in this form instead, exactly: ${guarded}` };
 }
 
 /**
@@ -134,6 +160,9 @@ if (import.meta.main) {
       const refusal = slowScanRefusal(command, isFileFrom(typeof input.cwd === "string" ? input.cwd : process.cwd()));
       if (refusal) {
         process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: refusal } }));
+      } else if (onGateway()) {
+        const decision = gatewayDecision(command);
+        if (decision) process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", ...decision } }));
       } else {
         const busy = machineBusy();
         const cwd = typeof input.cwd === "string" ? input.cwd : process.cwd();
