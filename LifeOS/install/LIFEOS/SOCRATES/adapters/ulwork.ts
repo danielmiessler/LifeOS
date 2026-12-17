@@ -26,6 +26,9 @@ interface Attention {
   overdue: Array<{ number: number; title: string }>;
   stale_p1?: Array<{ number: number; title: string; idle_days: number }>;
   stale_projects: string[];
+  projects_found?: number;
+  projects_checked?: number;
+  projects_unavailable?: number;
 }
 
 export const ulwork: Adapter = {
@@ -57,8 +60,15 @@ export const ulwork: Adapter = {
         return { question_id: q.id, verdict: n === 0 ? ("pass" as const) : ("fail" as const), value: n, evidence: n ? ev.join(", ") : "no overdue issues, no idle P1s", computed_from, closer_version: VERSION };
       }
       if (ref === "stale-projects") {
+        if (att.projects_checked === undefined) {
+          return { question_id: q.id, verdict: "unknown" as const, evidence: "digest predates the projects_checked field — wait for the next sweep", computed_from, closer_version: VERSION };
+        }
+        if (att.projects_checked === 0) {
+          const why = att.projects_found ? `${att.projects_unavailable ?? att.projects_found} project(s) found, none could be inspected` : "no project rows in PROJECTS.md";
+          return { question_id: q.id, verdict: "unknown" as const, value: 0, evidence: `nothing checked — ${why}`, computed_from, closer_version: VERSION };
+        }
         const n = att.stale_projects.length;
-        return { question_id: q.id, verdict: n === 0 ? ("pass" as const) : ("fail" as const), value: n, evidence: n ? att.stale_projects.slice(0, 8).join(", ") : "every project committed inside 14d", computed_from, closer_version: VERSION };
+        return { question_id: q.id, verdict: n === 0 ? ("pass" as const) : ("fail" as const), value: n, evidence: n ? att.stale_projects.slice(0, 8).join(", ") : `all ${att.projects_checked} checked project(s) committed inside 14d`, computed_from, closer_version: VERSION };
       }
       return { question_id: q.id, verdict: "unknown" as const, evidence: `unrecognized ref '${ref}'`, computed_from: { touched: [], untouched: ["worksweep:work-attention.json"] }, closer_version: VERSION };
     });
