@@ -14,8 +14,8 @@
  * kind's first state in the same bucket (active → active, stale → open, else
  * active, expired → gone), with Atlas's word kept as data.sourceState.
  *
- * Edges → links on the source RES (`rel` is the edge kind lowercased). Expired
- * edges are left out; an edge whose end is skipped or unmapped is counted.
+ * Edges → links on the source RES (`rel` is the edge kind lowercased). Only
+ * active edges become links; an edge whose end is skipped or unmapped is counted.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { ATLAS_KIND_MAP, GENERA, canonicalState, type Bucket } from "../genera";
@@ -121,7 +121,7 @@ export const atlas: Adapter = {
 
       let dropped = 0;
       for (const e of snap.edges) {
-        if (e.status === "expired") continue;
+        if (e.status !== "active") continue;
         const from = idByAsset.get(e.src);
         const to = idByAsset.get(e.dst);
         if (!from || !to) {
