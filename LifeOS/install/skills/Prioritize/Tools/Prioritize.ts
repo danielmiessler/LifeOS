@@ -289,7 +289,16 @@ export function riskItems(json: string, now = Date.now()): Item[] {
     .map((r) => {
       const due = typeof r.review_by === "string" ? Date.parse(r.review_by) : NaN;
       const overdue = Number.isFinite(due) && due < now;
-      const pdr = ["prevent", "detect", "respond"].map((k) => `${k} ${r[k]?.state ?? "?"}`).join(", ");
+      // The state word alone hides what is actually done: "respond: partial —
+      // checklist written; not yet rehearsed" needs the note in front of the
+      // model, and a note-only edit must change the fingerprint (#3509).
+      const pdr = ["prevent", "detect", "respond"]
+        .map((k) => {
+          const leg = r[k];
+          const note = clean(leg?.text, 80);
+          return `${k} ${leg?.state ?? "?"}${note ? ` — ${note}` : ""}`;
+        })
+        .join(", ");
       return {
         ref: `RISK-${r.id}`,
         identity: `risk:${r.id}`,
