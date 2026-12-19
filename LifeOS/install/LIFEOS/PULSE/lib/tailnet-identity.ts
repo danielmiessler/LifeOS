@@ -78,8 +78,26 @@ function hostName(hostPort: string): string {
 }
 
 /**
+ * One `frontDoors` entry as the Host header a browser sends through that door: lower-cased, with a
+ * default port (443, 80) dropped and any other port kept. null for anything but a bare `host[:port]`
+ * (no scheme, path, user, wildcard, or a port outside 1-65535).
+ */
+export function frontDoorHost(entry: unknown): string | null {
+  if (typeof entry !== "string") return null;
+  const h = entry.trim().toLowerCase();
+  const m = /^(\[[0-9a-f:.]+\]|[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::(\d{1,5}))?$/.exec(h);
+  if (!m) return null;
+  const port = m[2] === undefined ? null : Number(m[2]);
+  if (port !== null && (port < 1 || port > 65535)) return null;
+  return port === null || port === 443 || port === 80 ? m[1] : `${m[1]}:${port}`;
+}
+
+/**
  * Builds Pulse's access list from the bridge config's JSON. `publicHosts` carry the bridge's own
  * port (`box.tailnet.ts.net:8443`); Pulse keeps the names and puts its own port on them.
+ * `frontDoors` name any other proxy or tunnel that forwards to Pulse (tailscale serve on 443, a
+ * reverse proxy, a tunnel), each as the browser addresses it; Pulse admits that Host exactly.
+ * Admitting a Host does not admit a caller: the identity checks still apply to every request.
  */
 export function parseTailnetAccess(raw: unknown, port: number): TailnetAccess {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -103,12 +121,18 @@ export function parseTailnetAccess(raw: unknown, port: number): TailnetAccess {
       if (name) hosts.add(`${name}:${port}`);
     }
   }
+  if (Array.isArray(c.frontDoors)) {
+    for (const d of c.frontDoors) {
+      const host = frontDoorHost(d);
+      if (host) hosts.add(host);
+    }
+  }
   const problem = !principalLogin
     ? "tailnet access file has no principalLogin"
     : deviceIps.size === 0
       ? "tailnet access file lists no allowed devices"
       : hosts.size === 0
-        ? "tailnet access file lists no publicHosts"
+        ? "tailnet access file lists no publicHosts or frontDoors"
         : null;
   return { principalLogin, deviceIps, hosts, problem };
 }
