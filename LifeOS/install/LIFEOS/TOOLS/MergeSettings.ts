@@ -940,7 +940,13 @@ async function runCli(argv: string[]): Promise<number> {
     // verifies what --output would write to that same file, so it must preserve them too.
     let existingOutput: unknown = null;
     if (existsSync(options.mode.path)) {
-      try { existingOutput = await parseJsonFileOrThrow(options.mode.path); } catch { existingOutput = null; }
+      try {
+        existingOutput = await parseJsonFileOrThrow(options.mode.path);
+      } catch (error) {
+        throw new Error(
+          `Refusing to overwrite unreadable ${path.resolve(options.mode.path)}: ${formatErrorMessage(error)}. Fix the JSON, or move the file away and merge again.`,
+        );
+      }
     }
     const { merged, warnings, dropped, outputJson } = renderSettings(system, user, existingOutput, homedir(), options.allowDenyRemoval);
     for (const warning of warnings) {
