@@ -1,13 +1,14 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { jobHeads, troubleReader } from "../jobs/heads";
-import { enroll } from "../lib/enroll";
-import { chargeLoad, readLeases, reserveHost } from "../lib/leases";
+import "./offline";
+const { jobHeads, troubleReader } = await import("../jobs/heads");
+const { enroll } = await import("../lib/enroll");
+const { chargeLoad, readLeases, reserveHost } = await import("../lib/leases");
 import { assertPlacementAllowed, limitsFor } from "../lib/placement";
 import { loadRoster, loadState, saveRoster, saveState, setPreference } from "../lib/roster";
 import type { Machine, MachineState, Roster } from "../lib/types";
-import { pickWorkerHost } from "../lib/worker";
+const { pickWorkerHost } = await import("../lib/worker");
 
 const at = new Date().toISOString();
 const row: Machine = { name: "maple", ssh: "maple", os: "linux", owned: true, enrolled: at };
@@ -62,7 +63,7 @@ const machine = { name: row.name, at, reachable: true, capabilities: { jobs: tru
     load: { load1: 15, load5: 9, cpuPct: 94, memUsedGb: 38.4, memPct: 60 } } } as MachineState;
 const state = { at, machines: [machine] };
 
-test("a percentage entered as maxLoad is capped against each host's cores", () => {
+test("a percentage entered as maxLoad is capped against each host's cores", async () => {
   const path = join(dir, "leases.json");
   const facts = machine.facts!;
   for (const cores of [8, 16]) {
@@ -71,7 +72,7 @@ test("a percentage entered as maxLoad is capped against each host's cores", () =
     saveRoster(roster);
     saveState({ at, machines: [{ ...machine, facts: { ...facts, cores, load: { ...facts.load!, load5 } } }] });
     const denied = { ok: false, reason: expect.stringContaining(`load ${load5} over ${2 * cores}`) };
-    expect(reserveHost(row.name, { item: "worker", roster, path })).toMatchObject(denied);
+    expect(await reserveHost(row.name, { item: "worker", roster, path })).toMatchObject(denied);
     expect(chargeLoad(row.name, { item: "batch", path })).toMatchObject(denied);
   }
   expect(readLeases(path)).toEqual([]);
@@ -88,7 +89,7 @@ exit ${code}
 `, { mode: 0o700 });
 }
 
-for (const kind of ["legacy", "stale"]) test(`${kind} load triggers a light probe before every placement gate`, () => {
+for (const kind of ["legacy", "stale"]) test(`${kind} load triggers a light probe before every placement gate`, async () => {
   const m = structuredClone(machine);
   if (kind === "legacy") Reflect.deleteProperty(m.facts!.load!, "load5");
   else m.at = new Date(Date.now() - 181_000).toISOString();
@@ -99,19 +100,19 @@ for (const kind of ["legacy", "stale"]) test(`${kind} load triggers a light prob
   expect(jobHeads(loadRoster(), loadState()).cfg.heads).toHaveLength(1);
   expect(troubleReader(() => loadState())(row.name)).toBeNull();
   expect(() => assertPlacementAllowed(row.name)).not.toThrow();
-  expect(reserveHost("auto", { path, item: "worker" })).toMatchObject({ ok: true,
+  expect(await reserveHost("auto", { path, item: "worker" })).toMatchObject({ ok: true,
     host: { linux: { machine: { at: m.at, facts: { load: { load5: 3, memPct: 12.5 } } } } } });
   expect(chargeLoad(row.name, { path, item: "batch" }).ok).toBe(true);
   expect(loadState()?.machines[0]).toEqual(m);
   fakeProbe("load5=14");
   const denied = { ok: false, reason: expect.stringContaining("14 measured + 2 reserved") };
-  expect(reserveHost(row.name, { path, item: "third" })).toMatchObject(denied);
+  expect(await reserveHost(row.name, { path, item: "third" })).toMatchObject(denied);
   expect(chargeLoad(row.name, { path, item: "third" })).toMatchObject(denied);
   expect(readLeases(path)).toHaveLength(2);
   expect(readFileSync(process.env.FLEET_STATE + ".calls", "utf8").trim().split("\n")).toHaveLength(7);
 });
 
-test("failed or incomplete light probes leave stale readings refused despite a fresh state file", () => {
+test("failed or incomplete light probes leave stale readings refused despite a fresh state file", async () => {
   const path = join(dir, "leases.json");
   saveRoster({ maxLoadAgeSec: 30, machines: [row] });
   saveState({ at, machines: [{ ...machine, at: new Date(Date.now() - 60_000).toISOString() }] });
@@ -119,7 +120,7 @@ test("failed or incomplete light probes leave stale readings refused despite a f
     fakeProbe(code ? "load5=0" : "load5=", code);
     const denied = { ok: false, reason: expect.stringContaining("stale") };
     expect(chargeLoad(row.name, { path, item: "batch" })).toMatchObject(denied);
-    expect(reserveHost("auto", { path, item: "worker" })).toMatchObject(denied);
+    expect(await reserveHost("auto", { path, item: "worker" })).toMatchObject(denied);
     expect(() => assertPlacementAllowed(row.name)).toThrow(/stale/);
     expect(jobHeads(loadRoster(), loadState()).cfg.heads).toHaveLength(0);
     expect(troubleReader(() => loadState())(row.name)).toContain("stale");
@@ -127,12 +128,12 @@ test("failed or incomplete light probes leave stale readings refused despite a f
   expect(readLeases(path)).toEqual([]);
 });
 
-test("a worker sees a batch lease acquired while its stale load is being probed", () => {
+test("a worker sees a batch lease acquired while its stale load is being probed", async () => {
   const path = join(dir, "leases.json");
   saveRoster({ machines: [row] });
   const stale = { ...machine, at: new Date(Date.now() - 240_000).toISOString() };
   let charged = false;
-  const pick = reserveHost(row.name, { item: "worker", path, state: { at, machines: [stale] },
+  const pick = await reserveHost(row.name, { item: "worker", path, state: { at, machines: [stale] },
     transport: () => {
       charged = chargeLoad(row.name, { path, item: "batch", state }).ok;
       return { argv: ["echo", "cores=16\nmembytes=68719476736\nmemused=0\nload=1\nload5=14"] };
@@ -143,15 +144,15 @@ test("a worker sees a batch lease acquired while its stale load is being probed"
   expect(readLeases(path).map(l => l.item)).toEqual(["batch"]);
 });
 
-test("a full roster passed to reserveHost applies inherited and overridden limits", () => {
+test("a full roster passed to reserveHost applies inherited and overridden limits", async () => {
   const path = join(dir, "leases.json");
-  const roster = { maxLoad: 8, maxMemoryPct: 65, machines: [row] };
+  const roster = { maxLoad: 8, maxMemoryPct: 66.25, machines: [row] };
   const opts = { path, state, item: "worker", roster };
-  expect(reserveHost(row.name, opts)).toMatchObject({ ok: false, reason: expect.stringContaining("load 9 over 8") });
+  expect(await reserveHost(row.name, opts)).toMatchObject({ ok: false, reason: expect.stringContaining("load 9 over 8") });
   roster.machines = [{ ...row, maxLoad: 10, maxMemoryPct: 59 }];
-  expect(reserveHost("auto", opts)).toMatchObject({ ok: false, reason: expect.stringContaining("memory 60% over 59%") });
+  expect(await reserveHost("auto", opts)).toMatchObject({ ok: false, reason: expect.stringContaining("memory 60% over 59%") });
   roster.machines = [{ ...row, maxLoad: 10 }];
-  expect(reserveHost("auto", opts).ok).toBe(true);
+  expect((await reserveHost("auto", opts)).ok).toBe(true);
 });
 
 for (const [config, reason] of [
@@ -159,14 +160,14 @@ for (const [config, reason] of [
   [{ maxLoad: 11, machines: [{ ...row, maxLoad: 7 }] }, "load 9 over 7"],
   [{ maxMemoryPct: 55, machines: [{ ...row, maxLoad: 12 }] }, "memory 60% over 55%"],
   [{ maxMemoryPct: 80, machines: [{ ...row, maxMemoryPct: 58 }] }, "memory 60% over 58%"],
-] as [Roster, string][]) test(`all admission paths apply ${reason}`, () => {
+] as [Roster, string][]) test(`all admission paths apply ${reason}`, async () => {
   saveRoster(config);
   saveState(state);
   const path = join(dir, "leases.json");
   const rejected = { ok: false, reason: expect.stringContaining(reason) };
   for (const want of ["auto", row.name]) {
     expect(pickWorkerHost(want)).toMatchObject(rejected);
-    expect(reserveHost(want, { item: "worker", path })).toMatchObject(rejected);
+    expect(await reserveHost(want, { item: "worker", path })).toMatchObject(rejected);
   }
   expect(() => assertPlacementAllowed(row.name)).toThrow(reason);
   expect(jobHeads(loadRoster(), state).cfg.heads).toEqual([]);
@@ -178,8 +179,21 @@ for (const [config, reason] of [
 test("explicit host limits can also raise both fleet and built-in limits", () => {
   saveRoster({ maxLoad: 8, maxMemoryPct: 55, machines: [{ ...row, maxLoad: 15, maxMemoryPct: 80 }] });
   const facts = machine.facts!;
-  saveState({ at, machines: [{ ...machine, facts: { ...facts, load: { ...facts.load!, load5: 15, memPct: 80, memUsedGb: 51.2 } } }] });
+  saveState({ at, machines: [{ ...machine, facts: { ...facts, load: { ...facts.load!, load5: 14, memPct: 73.75, memUsedGb: 47.2 } } }] });
   expect(pickWorkerHost("auto").ok).toBe(true);
   expect(() => assertPlacementAllowed(row.name)).not.toThrow();
   expect(chargeLoad(row.name, { item: "batch", path: join(dir, "leases.json") }).ok).toBe(true);
+});
+
+test("saving preferences keeps notes and unrelated keys with their original machine", () => {
+  const file = process.env.FLEET_ROSTER!;
+  const elm = { ...row, name: "elm", ssh: "elm" };
+  const config = { machines: [{ ...row, _whyRunSize: "fits the cache" }, elm], _why_runSizeExamples: ["small"] };
+  writeFileSync(file, JSON.stringify(config));
+  const edit = setPreference(loadRoster(), "maple", "less");
+  if (!edit.ok) throw new Error(edit.why);
+  writeFileSync(file, JSON.stringify({ ...config, inventory: 4, machines: [{ ...config.machines[0], rack: 2 }, elm] }));
+  saveRoster({ ...edit.roster, machines: edit.roster.machines.reverse() });
+  expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ _why_runSizeExamples: ["small"], inventory: 4,
+    machines: [elm, { ...row, prefer: "less", _whyRunSize: "fits the cache", rack: 2 }] });
 });

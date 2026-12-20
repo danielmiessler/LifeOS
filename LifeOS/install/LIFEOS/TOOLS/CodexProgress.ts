@@ -65,7 +65,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import process from "node:process";
 import { CROSS_VENDOR } from "./models";
 import { morphKey } from "./MorphUsage";
-import { executionBudgetMs, perPackageChecks, workerWaitMs, type CheckSpec } from "../FLEET/jobs/check-recipe";
+import { checkBrief, executionBudgetMs, perPackageChecks, workerWaitMs, type CheckSpec } from "../FLEET/jobs/check-recipe";
 import { isMorphModel, morphCodexConfig } from "../FLEET/jobs/morph";
 export { isMorphModel };
 import { PULSE_BASE } from "../PULSE/endpoint";
@@ -113,15 +113,16 @@ export function claudeMcp(servers: import("../FLEET/lib/repo").McpServer[], comm
 export async function remoteBuildSpec(staged: Pick<import("../FLEET/lib/worker").Staged, "host" | "git" | "id">,
   spec: import("../FLEET/lib/worker").RemoteSpec, agentMs: number) {
   const g = staged.git;
-  if (!g || spec.sandbox !== "workspace-write") return spec;
+  if (!g) return spec;
+  const git = { key: g.key, base: g.base, defaultBranch: g.defaultBranch };
+  if (spec.sandbox !== "workspace-write") return { ...spec, git };
   const registry = await import("../FLEET/lib/repo");
-  // An empty override list requests discovery. Absent checks mean a read-only or copied run.
   return { ...spec, checks: registry.repoChecks(g.url), limits: registry.checkLimits(g.url, staged.host.name),
-    git: { key: g.key, base: g.base, defaultBranch: g.defaultBranch }, runId: staged.id, agentMs };
+    git: { ...git, ...(g.checkBase && { checkBase: g.checkBase }) }, runId: staged.id, agentMs };
 }
 
 type CodexHome = "mounted" | "isolated";
-type Args = { slug: string; cwd?: string; prompt?: string; model: string; lane?: string; effort: string; sandbox: string; net: RunNet; timeoutMs: number; pulseUrl: string; agent: string; codexHome: CodexHome; host?: string; worktree?: boolean; oomRetry?: boolean; verifyVite?: string[]; verifyReverse?: string; runner?: "codex" | "claude"; outputSchema?: string; broker?: string[]; parkId?: string };
+type Args = { slug: string; cwd?: string; prompt?: string; model: string; lane?: string; effort: string; sandbox: string; net: RunNet; timeoutMs: number; pulseUrl: string; agent: string; codexHome: CodexHome; host?: string; worktree?: boolean; oomRetry?: boolean; verifyVite?: string[]; verifyReverse?: string; checkBase?: string; runner?: "codex" | "claude"; outputSchema?: string; broker?: string[]; parkId?: string };
 type JsonRecord = Record<string, unknown>;
 type RingEntry = { raw: JsonRecord; type: string };
 type RunState = { startMs: number; childAlive: boolean; timedOut: boolean; interrupted: boolean; /** the thread this run's own child reported on its stdout */ threadId?: string | null };
@@ -238,7 +239,12 @@ export function stampBinding(line: string, binding: RunBinding | null, brokerRow
 }
 
 /** The commit trailer that attributes a codex-built diff to the model that built it. Read by the Velocity collector; the DA carries it into any commit that lands this work. */
-export const coAuthorTrailer = (model: string) => `Co-Authored-By: ${model} <noreply@${isMorphModel(model) ? "morphllm.com" : "openai.com"}>`;
+const MORPH_MAKERS: Array<[RegExp, string, string]> = [[/^morph-ds/, "DeepSeek", "deepseek.com"], [/^morph-kimi/, "Kimi", "moonshot.ai"]];
+export const coAuthorTrailer = (model: string) => {
+  if (!isMorphModel(model)) return `Co-Authored-By: ${model} <noreply@openai.com>`;
+  const maker = MORPH_MAKERS.find(([re]) => re.test(model));
+  return maker ? `Co-Authored-By: ${maker[1]} <noreply@${maker[2]}>` : `Co-Authored-By: ${model.replace(/^morph-/, "")} <noreply@users.noreply.github.com>`;
+};
 
 /** One `codex-runs.jsonl` record. Router R67: it carries the effort the child started with, so the drawn rows show that, not the model's rank. Pure. */
 export function runRecord(r: { startMs: number; agent: string; slug: string; threadId: string | null; model: string; effort: string; observed: string | null; verdict: string; durationMs: number; dispatchId?: string; summary?: string }): CodexRun {
@@ -276,6 +282,7 @@ export function parseArgs(argv: string[]): Args {
       case "--prompt": args.prompt = nonEmpty(flag, value); break;
       case "--cwd": args.cwd = nonEmpty(flag, value); break;
       case "--verify-reverse": args.verifyReverse = nonEmpty(flag, value); break;
+      case "--check-base": args.checkBase = nonEmpty(flag, value); break;
       case "--verify-vite": {
         const dirs = JSON.parse(value);
         if (!Array.isArray(dirs) || dirs.some(d => typeof d !== "string")) throw new Error("--verify-vite needs a list of directories");
@@ -301,6 +308,9 @@ export function parseArgs(argv: string[]): Args {
   if (!args.slug) throw new Error("--slug is required");
   if (args.oomRetry && (!args.host || !args.worktree || args.sandbox !== "workspace-write")) throw new Error("--oom-retry needs a Fleet worktree build");
   if (args.verifyReverse && (!/^[a-f0-9]{40}$/.test(args.verifyReverse) || !args.verifyVite)) throw new Error("--verify-reverse requires a merge SHA and a verification run");
+  if (args.checkBase && (!/^[a-f0-9]{40}$/.test(args.checkBase) || !args.worktree || !args.host || args.sandbox !== "workspace-write")) {
+    throw new Error("--check-base needs a commit SHA and a Fleet worktree build");
+  }
   if (args.verifyVite && (!args.worktree || !args.host || args.runner !== "claude" || args.sandbox !== "read-only")) {
     throw new Error("--verify-vite needs a read-only Claude Fleet worktree");
   }
@@ -316,6 +326,7 @@ export function parkedArgv(a: Args): string[] {
     "timeout-ms": a.timeoutMs, "pulse-url": a.pulseUrl, runner: a.runner, host: a.host,
     broker: a.broker?.join(","), "output-schema": a.outputSchema,
     "verify-reverse": a.verifyReverse,
+    "check-base": a.checkBase,
     "verify-vite": a.verifyVite && JSON.stringify(a.verifyVite),
   };
   const argv = Object.entries(options).flatMap(([flag, value]) => value === undefined ? [] : [`--${flag}=${value}`]);
@@ -326,7 +337,8 @@ export function parkedArgv(a: Args): string[] {
 
 export function placementOptions(args: Args) {
   return { item: `${args.slug}/${args.agent.toLowerCase()}`, runner: args.runner ?? ("codex" as const),
-    pid: process.pid, morph: isMorphModel(args.model), linuxOnly: Boolean(args.worktree || args.broker?.length) };
+    pid: process.pid, morph: isMorphModel(args.model), linuxOnly: Boolean(args.worktree || args.broker?.length),
+    worktree: Boolean(args.worktree) };
 }
 
 function nonEmpty(flag: string, value: string): string { if (value.length === 0) throw new Error(`${flag} must not be empty`); return value; }
@@ -1180,12 +1192,14 @@ export async function reattach(id: string): Promise<number> {
     `--model=${settings.model}`, `--reasoning-effort=${settings.effort}`, `--runner=${staged.runner}`,
     `--timeout-ms=${settings.timeoutMs}`, `--net=${settings.net}`, build ? "--sandbox=workspace-write" : "--sandbox=read-only",
     ...(settings.verifyReverse ? ["--verify-reverse=" + settings.verifyReverse] : []),
+    ...(settings.checkBase ? ["--check-base=" + settings.checkBase] : []),
     ...(settings.verifyVite ? ["--verify-vite=" + JSON.stringify(settings.verifyVite)] : []),
     ...(settings.oomRetry ? ["--oom-retry"] : []), ...(staged.git ? ["--worktree"] : []), ...(settings.broker ? ["--broker=" + settings.broker.join(",")] : [])]);
   return main([], { ...recovery, args: { ...args, lane: settings.lane, parkId: settings.parkId } });
 }
 
-export default async function main(argv: string[], recovery?: Recovery & { args: Args }): Promise<number> {
+/** `deadRun`: the id of this agent's previous run on the slug, which status found dead, so its record no longer blocks the launch. */
+export default async function main(argv: string[], recovery?: Recovery & { args: Args }, deadRun?: string): Promise<number> {
   let resultFile: string | null = null; // set once the slug dir is confined; every exit after that leaves a result a waiter can read
   let binding: RunBinding | null = null;
   // Brokered calls neither written nor spooled. A process can run main more than once.
@@ -1253,15 +1267,12 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
       finish(JSON.stringify({ verdict: "refused", reason: error.message }), null); return 2;
     }
     const paths = runFiles(slugDir, args.agent);
-    let records: typeof import("../FLEET/lib/run-record") | undefined;
     // Own this agent's paths before even clearing stale output. A losing launch can only report to stdout.
-    if (args.host) {
-      records = await import("../FLEET/lib/run-record");
-      runLock = records.lockRun(slugDir, args.agent, recovery);
-      saved = record = recovery?.record;
-      // lockRun rereads the record in case another coordinator advanced it since findRun.
-      brokerRowsLost = saved?.brokerRowsLost ?? 0;
-    }
+    const records = await import("../FLEET/lib/run-record");
+    runLock = records.lockRun(slugDir, args.agent, recovery, recovery ? undefined : deadRun);
+    saved = record = recovery?.record;
+    // lockRun rereads the record in case another coordinator advanced it since findRun.
+    brokerRowsLost = saved?.brokerRowsLost ?? 0;
     const retryResult = (id: string) => join(slugDir, `fleet-${id}-result.json`);
     async function releasePublished(r: import("../FLEET/lib/run-record").RunRecord) {
       if (!r.published || !runLock) throw new Error("cannot release an unpublished Fleet run");
@@ -1308,7 +1319,8 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
     let remote: { staged: import("../FLEET/lib/worker").CollectSource; sessionsHome: string; checks?: import("../FLEET/lib/repo").CheckSpec[] } | null = null;
     let picked: import("../FLEET/lib/worker").HostPick | null = null;
     let git: import("../FLEET/lib/repo").GitSource | undefined;
-    let caps = saved?.caps, packagePrefix = saved?.packagePrefix;
+    let packageCaps = saved?.packageCaps ?? (saved?.packagePrefix && !args.oomRetry ? saved.caps : undefined);
+    let packagePrefix = saved?.packagePrefix, packageSize = saved?.packageSize;
     if (fleet) {
       const priv = fleet.privateTreeRefusal(workDir.dir);
       if (saved && (workDir.dir !== saved.cwd || priv)) throw new Error("Fleet task directory changed or is private");
@@ -1318,13 +1330,13 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
       // --worktree: the run starts in the box's own worktree of this checkout's HEAD.
       // Resolve the package before reserving room. Interrupted staging already owns its original cap and host.
       try {
-        if (args.runner !== "claude") throw new Error("--worktree runs only on Claude lanes for now: Codex runs get neither the repo's pinned Node/npm nor the read-only deps binds");
         const g = (await import("../FLEET/lib/repo")).gitSource(workDir.dir);
         if (!g.ok) throw new Error(`--worktree: ${g.why}`);
-        git = g.src;
+        git = { ...g.src, ...(args.checkBase && { checkBase: args.checkBase }) };
         if (saved?.staged.git && git.base !== saved.staged.git.base) throw new Error("checkout changed during Fleet staging");
+        if (!saved) packageSize = g.packageSize;
         if (!saved && g.packageCap) {
-          caps = g.packageCap.caps;
+          packageCaps = g.packageCap.caps;
           packagePrefix = g.packageCap.prefix;
         }
       } catch (error) {
@@ -1333,11 +1345,12 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
         return 2;
       }
     }
+    let caps = saved?.caps ?? packageCaps;
     async function reserveWorker(want: string) {
       // Fleet ISA ISC-246: the pick and its lease happen in one step, so a run that starts a moment later counts this one.
       const { reserveHost, releaseLease } = await import("../FLEET/lib/leases");
-      const reserved = reserveHost(want, { ...placementOptions(args), repoKey: git?.key,
-        exclusive: args.oomRetry, packageCaps: args.oomRetry || packagePrefix === undefined ? undefined : caps });
+      const reserved = await reserveHost(want, { ...placementOptions(args), repoKey: git?.key,
+        exclusive: args.oomRetry, size: packageSize, packageCaps });
       if (reserved.ok && reserved.lease) {
         const leaseId = reserved.lease.id;
         releaseHost = function release() {
@@ -1371,12 +1384,15 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
     const morph = isMorphModel(args.model);
     const morphSecret = morph ? morphApiKey()?.trim() : undefined;
     if (morph && !saved && !morphSecret) { finish('{"verdict":"unavailable","reason":"MORPH_API_KEY not in the environment or the install .env"}'); return 2; }
-    const briefFile = runLock ? runLock.path + ".brief" : "";
+    const briefFile = runLock.path + ".brief";
     if (saved?.staging && !isRegularFile(briefFile)) throw new Error("missing staging brief");
     const asked = saved?.staging ? readFileSync(briefFile, "utf8") : saved ? "" : await readPrompt(args.prompt);
     if (saved?.staging && Buffer.byteLength(asked) !== saved.promptBytes) throw new Error("incomplete staging brief");
     if (!saved && asked.length === 0) throw new Error("no prompt provided; pass --prompt or pipe stdin data");
     const prompt = saved ? asked : withAgentCard(asked, { remote: Boolean(args.host) });
+    if (!saved && args.host && (fleet?.textHoldsSecret(Buffer.from(asked)) || (morphSecret && asked.includes(morphSecret)))) {
+      finish(JSON.stringify({ verdict: "refused", reason: "credential-shaped brief refused" })); return 2;
+    }
     const fleetRunId = saved?.runId ?? `${args.slug}-${args.agent.toLowerCase()}-${process.pid}-${crypto.randomUUID().slice(0, 8)}`.slice(-120); // two coordinators can share a pid
     // Morph uses the same park/resume queue, but its allowance belongs to the broker.
     const poolLane = fleet && !saved && picked?.ok ? (morph ? "morph" : args.runner ?? "codex") : null;
@@ -1504,7 +1520,7 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
         // Charge the attempt durably before dispatch. A SIGKILL leaves the charge
         // in place, and only a recorded or spooled Replay row earns it back.
         onAttempt: caps ? () => {
-          if (!record || !records || !runLock || !log) throw new Error("missing Fleet broker checkpoint");
+          if (!record || !runLock || !log) throw new Error("missing Fleet broker checkpoint");
           const next = brokerRowsLost + 1;
           records.saveRun(runLock.path, { ...record, brokerRowsLost: next });
           record.brokerRowsLost = brokerRowsLost = next;
@@ -1527,7 +1543,7 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
           // log.local checkpoints the count with the event cursor. During staging there is no log yet.
           if (record && record.brokerRowsLost !== brokerRowsLost) {
             record.brokerRowsLost = brokerRowsLost;
-            if (!log) records!.saveRun(runLock!.path, record);
+            if (!log) records.saveRun(runLock!.path, record);
           }
           const line = `${JSON.stringify({ type: "fleet.broker.call", ...c, cost_usd, ts: new Date().toISOString() })}\n`;
           if (log) log.local(line);
@@ -1541,7 +1557,7 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
           last = last === undefined ? boxPort : freshPort(last);
           if (record && record.brokerPort !== last) {
             record.brokerPort = last;
-            records!.saveRun(runLock!.path, record);
+            records.saveRun(runLock!.path, record);
           }
           return last;
         } };
@@ -1553,23 +1569,29 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
     }
     if (fleet && picked?.ok) {
       const id = fleetRunId;
+      // A build in a registered repo's worktree gets that repo's checks, which the box runs itself after the agent.
+      const g = git;
+      const build = await remoteBuildSpec({ host: picked.host, git, id }, {
+        verifyVite: g && args.verifyVite?.length ? { packageDir: g.sub, dirs: args.verifyVite } : undefined,
+        model: args.model, effort: args.effort, sandbox: args.sandbox, net: args.net, title: `${args.agent} · ${args.slug}`,
+        ...(!morph && account ? { account: account.slug, ...(account.held === "mac" ? { accountHeld: "mac" as const } : {}) } : {}),
+        ...(credential ? { credential } : {}),
+      }, args.timeoutMs);
       let staged: import("../FLEET/lib/worker").Staged;
       try {
-        if (!saved && picked.host.linux && (!caps || args.oomRetry)) {
+        if (!saved && picked.host.linux) {
           const { runCaps } = await import("../FLEET/lib/run-caps");
           const { caps: hostCaps, machine } = picked.host.linux;
-          const limits = runCaps(hostCaps, machine, args.oomRetry);
-          // On an exclusive retry the host supplies memory, while the package keeps its CPU quota.
-          caps = caps ? { ...caps, memoryMax: limits.memoryMax } : limits;
+          caps = runCaps(packageCaps ?? hostCaps, machine, args.oomRetry);
         }
         if (caps && !saved) {
           if (fleet.textHoldsSecret(Buffer.from(prompt))) throw new Error("credential-shaped brief refused");
           writeFileNoFollow(briefFile, prompt, { mode: 0o600, durable: true });
-          const staging = records!.runRecordFor({ host: picked.host, id, runner: args.runner, git, shipped: [], stayed: [], bytes: 0 }, args,
-            { cwd: workDir.dir, build: args.sandbox === "workspace-write", caps, packagePrefix, staging: true, stagingOwner: crypto.randomUUID(), account: account?.slug, accountHeld: account?.held, accountId: lentAccountId, binding,
+          const staging = records.runRecordFor({ host: picked.host, id, runner: args.runner, git, shipped: [], stayed: [], bytes: 0 }, args,
+            { cwd: workDir.dir, build: args.sandbox === "workspace-write", caps, packageCaps, packagePrefix, packageSize, staging: true, stagingOwner: crypto.randomUUID(), account: account?.slug, accountHeld: account?.held, accountId: lentAccountId, binding,
               startMs: state.startMs, startCommit, eventsStart, promptBytes: Buffer.byteLength(prompt),
               parkOwner: parkId ? process.ppid : undefined, localBytes: statSync(paths.eventsFile).size });
-          records!.saveRun(runLock!.path, staging);
+          records.saveRun(runLock!.path, staging);
           record = staging;
           // From here the record can send the login to the box.
           await spendLogin(id);
@@ -1581,7 +1603,7 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
             console.error(`CodexProgress: ${note}`);
             appendFileNoFollow(paths.eventsFile, JSON.stringify({ type: "fleet.worker.toolchain", runId: id, note, ts: new Date().toISOString() }) + "\n");
           },
-          unit: !!caps, verify: !!args.verifyVite, verifyReverse: args.verifyReverse, stagingOwner: record?.stagingOwner, host: picked.host, id, cwd: workDir.dir, prompt: mcp.brief + prompt, runner: args.runner ?? "codex", git, account: account?.slug, macHeld: account?.held === "mac" });
+          unit: !!caps, verify: !!args.verifyVite, verifyReverse: args.verifyReverse, stagingOwner: record?.stagingOwner, host: picked.host, id, cwd: workDir.dir, prompt: mcp.brief + checkBrief(build.checks) + prompt, runner: args.runner ?? "codex", git, account: account?.slug, macHeld: account?.held === "mac" });
         remote = { staged, sessionsHome: join(codexHomesRoot(), `${args.agent.toLowerCase()}-${picked.host.name}`) };
         const f = fleet, s = staged;
         if (!caps) pendingRemoteCleanup = () => f.cleanup({ host: s.host, id: s.id });
@@ -1592,14 +1614,6 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
       appendFileNoFollow(paths.eventsFile, `${JSON.stringify({ type: "fleet.worker.placed",
         ...(caps ? { runId: id, caps, caps_source: args.oomRetry ? "oom-retry" : packagePrefix ? `package:${packagePrefix}` : "machine" } : {}),
         host: picked.host.name, why: picked.why, account: account?.slug ?? null, account_held: account?.held ?? null, account_why: account?.why ?? null, sent_files: remote.staged.shipped.length, sent_bytes: remote.staged.bytes, kept_here: remote.staged.stayed, ts: new Date().toISOString() })}\n`);
-      // A build in a registered repo's worktree gets that repo's checks, which the box runs itself after the agent.
-      const g = staged.git;
-      const build = await remoteBuildSpec(staged, {
-        verifyVite: g && args.verifyVite?.length ? { packageDir: g.sub, dirs: args.verifyVite } : undefined,
-        model: args.model, effort: args.effort, sandbox: args.sandbox, net: args.net, title: `${args.agent} · ${args.slug}`,
-        ...(!morph && account ? { account: account.slug, ...(account.held === "mac" ? { accountHeld: "mac" as const } : {}) } : {}),
-        ...(credential ? { credential } : {}),
-      }, args.timeoutMs);
       parkEntry.checkBudgetMs = checkBudgetMs(build.checks);
       if (parkId) setClaimBudget?.(parkId, parkEntry.checkBudgetMs);
       const brokerSpec = await connectBroker(staged.host, id);
@@ -1610,12 +1624,12 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
         const unitSpec = { ...spec, agentMs: args.timeoutMs, runId: id };
         launch = unitArgv(id, unitSpec, parkEntry.checkBudgetMs, caps);
         await fleet.writeSpec(staged.host, id, unitSpec, caps);
-        record = records!.runRecordFor(staged, args, { caps, packagePrefix, brokerRowsLost, brokerPort: brokerSpec?.port, brokerVersion: brokerSpec ? 2 : undefined, cwd: workDir.dir, build: args.sandbox === "workspace-write",
+        record = records.runRecordFor(staged, args, { caps, packageCaps, packagePrefix, packageSize, brokerRowsLost, brokerPort: brokerSpec?.port, brokerVersion: brokerSpec ? 2 : undefined, cwd: workDir.dir, build: args.sandbox === "workspace-write",
           checks: remote.checks, account: account?.slug, accountHeld: account?.held, accountId: lentAccountId, binding, startMs: state.startMs, startCommit, eventsStart,
           promptBytes: Buffer.byteLength(prompt), parkOwner: parkId ? saved?.parkOwner ?? process.ppid : undefined, localBytes: statSync(paths.eventsFile).size });
-        records!.saveRun(runLock!.path, record);
+        records.saveRun(runLock!.path, record);
         clearStale(briefFile);
-        log = records!.eventLog(paths.eventsFile, runLock!.path, record);
+        log = records.eventLog(paths.eventsFile, runLock!.path, record);
       } else {
         await spendLogin(id);
         child = await fleet.spawnRemote(staged, spec, transport) as unknown as ChildProcessWithoutNullStreams;
@@ -1625,7 +1639,7 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
       }
     } else if (saved) {
       clearStale(briefFile);
-      log = records!.eventLog(paths.eventsFile, runLock!.path, saved);
+      log = records.eventLog(paths.eventsFile, runLock!.path, saved);
       if ((saved.settings.broker?.length || macCodex || morph || (saved.brokerPort && mcp.routes.length)) && !saved.streamEnded) {
         if (saved.brokerPort) await connectBroker({ name: saved.host, ssh: saved.ssh }, saved.runId);
         else console.error("CodexProgress: this older run has no recorded broker port, following without a broker");
@@ -1707,7 +1721,7 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
       try { unlinkSync(paths.pidFile); } catch (_error: unknown) { /* already gone */ }
       for (const s of STOP_SIGNALS) process.off(s, noteSignal);
     } else {
-      if (!remote || !log || !runLock || !record || !records) throw new Error("Linux run has no event log");
+      if (!remote || !log || !runLock || !record) throw new Error("Linux run has no event log");
       const { followUnit, unitArgv } = await import("../FLEET/lib/unit");
       const note = eventObserver(ring, args, state), poller = startProgressPoller(ring, args);
       const sink = log, { id, host } = remote.staged;
@@ -1790,19 +1804,22 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
           remoteFault ??= record.collected.fault;
           codexHome = record.collected.sessionsDir;
         } else {
-          const got = await fleet.collect({ staged: remote.staged, cwd: workDir.dir, limitOutput,
+          const got = await fleet.collect({ staged: remote.staged, cwd: workDir.dir, limitOutput, events,
             loginExpiredDir: remoteFault === "login-expired" && args.sandbox === "workspace-write" ? slugDir : undefined,
+            partialDir: args.sandbox === "workspace-write" ? slugDir : undefined,
             build: !remoteFault && !exitInfo.signal && args.sandbox === "workspace-write" && !state.timedOut && !state.interrupted, sessionsHome: remote.sessionsHome });
           accountLimited = !!got.limited;
           if (!remoteFault && got.agentTimedOut) state.timedOut = true;
           if (got.signal) remoteFault ??= `Fleet runner killed by ${got.signal}`;
           if (got.final) writeFileNoFollow(paths.finalFile, got.final, { durable: true });
           // fleet quality --checkout names this run as a commit's builder only when this patch, on the base, is that commit.
-          if (got.patch?.length) writeFileNoFollow(paths.resultFile.replace(/-result\.json$/, "-run.patch"), got.patch, { durable: true });
+          if (got.patch && (got.patch.length || args.checkBase)) {
+            writeFileNoFollow(paths.resultFile.replace(/-result\.json$/, "-run.patch"), got.patch, { durable: true });
+          }
           if (got.sessionsDir) codexHome = got.sessionsDir;
           if (record) {
             record.collected = { limited: accountLimited, timedOut: state.timedOut, sessionsDir: codexHome, fault: remoteFault };
-            records!.saveRun(runLock!.path, record);
+            records.saveRun(runLock!.path, record);
           }
           appendFileNoFollow(paths.eventsFile, `${JSON.stringify({ type: "fleet.worker.collected", host: remote.staged.host.name, changed: got.changed, removed: got.removed, skipped: got.skipped, ts: new Date().toISOString() })}\n`);
         }
@@ -1882,7 +1899,7 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
     const reason = failureReason({ verdict, timeoutMs: args.timeoutMs, partial, interrupted: state.interrupted, durationMs, exitCode, signal: exitInfo.signal, runner: args.runner, remoteFault, spawnError: exitInfo.error?.message ?? null, vendorError: args.runner === "claude" ? null : lastErrorEvent(paths.eventsFile, eventsStart), stdoutError: (stdoutError as Error | null)?.message ?? null, stderrTail });
     const line = formatFinalLine({ verdict, exitCode, eventsFile: paths.eventsFile, finalFile: paths.finalFile, durationMs, finalMessage, model: args.model, observed, runner: args.runner ?? "codex", reason, partial, checks: runChecks, account: account?.slug, limited });
     if (record) {
-      if (!record.collected || !runLock || !records || !fleet || !remote) throw new Error("cannot publish an uncollected Fleet run");
+      if (!record.collected || !runLock || !fleet || !remote) throw new Error("cannot publish an uncollected Fleet run");
       const stamped = stampBinding(line, binding, brokerRowsLost);
       // The re-dispatched run writes this slug's result, so a waiter keeps waiting for it.
       writeResult(retryPark ? retryResult(record.runId) : paths.resultFile, stamped);
@@ -1905,7 +1922,9 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
   } catch (error: unknown) {
     await stopBroker();
     // A submitted unit may still be running. Only pre-launch failures consume the staging retry.
-    if (record?.staging && runLock) {
+    // A busy host (another run holds it exclusively, or no room) is capacity, not a staging failure: wait for the next pass.
+    const busy = /cannot share an exclusive reservation|has no room for/.test(String(error));
+    if (record?.staging && runLock && !busy) {
       const failure = Bun.SHA256.hash(String(error), "hex");
       if (record.stagingFailure === failure) {
         const reason = `Staging on ${record.host} failed twice: ${String(error)}`;

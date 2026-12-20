@@ -1,32 +1,104 @@
-/** Coordinator-only orchestration settings in fleet-repos.json. See ORCHESTRATOR.md for the migration guide. */
+/** Coordinator-only orchestration settings in fleet-repos.json. See ORCHESTRATOR.md for the migration example. */
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute } from "node:path";
 import { invariant } from "../../TOOLS/Invariant";
+import { WORKERS } from "../../TOOLS/lib/WorkerLanes";
 import { expandPathFrom } from "../../TOOLS/Paths";
 import { checkedProof, type ProofConfig } from "./close-proof";
 import { reposFile } from "./repo";
 
 type DependencyPrs = { branchPrefixes: string[]; authors?: string[] };
+/** `judgeModel` and a delta review's `model` route name one of these TOOLS/Inference.ts run levels. */
+export const INFERENCE_LEVELS = ["low", "medium", "high", "max"] as const;
+function inferenceLevel(value: unknown, label: string): asserts value is typeof INFERENCE_LEVELS[number] {
+  invariant(INFERENCE_LEVELS.some(level => level === value), `${label} must be an inference level: ${INFERENCE_LEVELS.join(", ")}`);
+}
+export type DeltaRoute = { lane: string } | { model: string };
+export type DeltaReview = { lane: string; name: string; fallbacks?: DeltaRoute[] };
 export type MergeGate = {
   maxRounds?: number;
-  requestReview?: { comment?: string; reviewers?: string[] };
+  /** `waitMinutes`: how long a head short of reviews goes without a new review before Fleet asks. */
+  requestReview?: { comment?: string; reviewers?: string[]; waitMinutes?: number };
   queueDepth?: number;
-  deltaReview?: { lane: string; name: string };
+  queueReruns?: number;
+  queueEntriesPerDay?: number;
+  verifyChangedTests?: boolean;
+  stalledPasses?: number;
+  stickyBots?: string[];
+  ignoreBots?: string[];
+  deltaReview?: DeltaReview;
   reviewers?: string[];
   exactHead?: boolean;
   verdicts?: { pattern: string; name: string; minSha?: number }[];
   blockingSeverity?: string[];
 };
-export type RepoOrchestration = { repo: string; proof?: ProofConfig; clone: string; priority: string[]; hold: string[]; slots: string[]; rulesFile?: string; offLimits?: string[]; contextOnly?: string[]; dependencyPrs?: DependencyPrs; mergeGate?: MergeGate };
+/** Issues filed from a feedback widget: the label it applies, and a title pattern whose first group names the app area. */
+export type Feedback = { label: string; titlePrefix?: string };
+/** Where a repo's workspaces live, each a path whose `*` segments match one folder name. */
+export const DEFAULT_AREAS = ["apps/*", "packages/*"];
+export const DEFAULT_BUILD_LANES = ["opus", "sonnet"] as const;
+export const VERIFY_LANES = ["opus", "sonnet"] as const;
+export const WORKTREE_LANES = DEFAULT_BUILD_LANES;
+export const SECOND_LOOK_LANES = ["opus", "sonnet", "astra", "sol"] as const;
+export type RepoOrchestration = {
+  repo: string; proof?: ProofConfig; clone: string; priority: string[]; batching?: boolean; hold: string[]; slots: string[];
+  rulesFile?: string; offLimits?: string[]; contextOnly?: string[]; dependencyPrs?: DependencyPrs; mergeGate?: MergeGate;
+  advisor?: string[]; memorySearch?: string[]; secondLook?: { lanes: string[] }; buildLanes?: string[]; retriage?: Retriage; feedback?: Feedback; areas?: string[];
+  /** Hours one hold may stand on one PR head before the unit is reported stalled. */
+  stalledHours?: number;
+};
+/** How many stale blocked units each live pass triages again, and how old their last triage must be. */
+export type Retriage = { perPass: number; olderThanMs: number };
+export const RETRIAGE: Retriage = { perPass: 5, olderThanMs: 3 * 86_400_000 };
 export type OrchestrateConfig = { pollIntervalSec: number; digestAt: string; repos: RepoOrchestration[]; judgeModel?: string };
 
 const SLUG = /^[A-Za-z0-9][A-Za-z0-9-]*\/[\w.][\w.-]*$/;
+const LANE = /^[a-z0-9][a-z0-9_-]*$/;
 export const SLOT_NAME = /^[a-z0-9][a-z0-9:._-]*$/;
 
 function strings(value: unknown, label: string): string[] {
   invariant(Array.isArray(value) && value.every(v => typeof v === "string" && v.trim()), `${label} must be a list of names`);
   return value as string[];
+}
+
+function command(value: unknown, label: string): string[] {
+  invariant(Array.isArray(value) && value.length && value.every(arg => typeof arg === "string" && !arg.includes("\0")) &&
+    value[0].trim(), `${label} needs an argv array starting with an executable`);
+  return value;
+}
+
+function secondLook(value: unknown, label: string) {
+  invariant(value && typeof value === "object" && "lanes" in value, `${label} needs lanes`);
+  const lanes = strings(value.lanes, `${label} lanes`);
+  invariant(lanes.length > 0 && lanes.every(lane => SECOND_LOOK_LANES.some(name => name === lane)),
+    `${label} needs one or more box worktree lanes (${SECOND_LOOK_LANES.join(", ")})`);
+  return { lanes };
+}
+
+function buildLanes(value: unknown, label: string) {
+  const lanes = strings(value, label);
+  invariant(lanes.length > 0, `${label} needs at least one builder lane`);
+  invariant(new Set(lanes).size === lanes.length, `${label} must not repeat a builder lane`);
+  const available = Object.keys(WORKERS).filter(name => WORKERS[name]!.runner !== "gemini");
+  invariant(lanes.every(lane => LANE.test(lane) && Object.hasOwn(WORKERS, lane) && WORKERS[lane]!.runner !== "gemini"),
+    `${label} must name Fleet builder lanes (${available.join(", ")})`);
+  return lanes;
+}
+
+/** A span such as `3d` or `12h`, in milliseconds. */
+export function durationMs(text: string): number | undefined {
+  const match = /^([1-9]\d*)([hd])$/.exec(text);
+  return match ? Number(match[1]) * (match[2] === "d" ? 86_400_000 : 3_600_000) : undefined;
+}
+
+function retriage(value: unknown, label: string): Retriage {
+  invariant(value !== null && typeof value === "object" && !Array.isArray(value), `${label} must be an object`);
+  const { perPass = RETRIAGE.perPass, olderThan } = value as Record<string, unknown>;
+  invariant(typeof perPass === "number" && Number.isSafeInteger(perPass) && perPass >= 0, `${label} perPass must be a nonnegative integer`);
+  const olderThanMs = olderThan === undefined ? RETRIAGE.olderThanMs : typeof olderThan === "string" ? durationMs(olderThan) : undefined;
+  invariant(olderThanMs !== undefined, `${label} olderThan must be a span such as 3d or 12h`);
+  return { perPass, olderThanMs };
 }
 
 function dependencyPrs(value: unknown, label: string): DependencyPrs {
@@ -50,10 +122,37 @@ export function reviewerLogins(value: unknown, label = "reviewers"): string[] {
   return logins;
 }
 
+function feedback(value: unknown, label: string): Feedback {
+  invariant(value !== null && typeof value === "object" && !Array.isArray(value), `${label} must be an object`);
+  const { label: name, titlePrefix } = value as Record<string, unknown>;
+  invariant(typeof name === "string" && name.trim(), `${label} needs the label the feedback widget applies`);
+  return { label: name.trim(), ...(titlePrefix !== undefined && { titlePrefix: checkedPattern(titlePrefix, `${label} titlePrefix`) }) };
+}
+
+function areas(value: unknown, label: string): string[] {
+  const patterns = strings(value, label).map(p => p.trim().replace(/\/+$/, ""));
+  invariant(patterns.length > 0 && patterns.every(p => p && !p.startsWith("/") && !p.split("/").some(part => !part || part === "." || part === "..")),
+    `${label} needs repo-relative folder patterns such as apps/*`);
+  return patterns;
+}
+
 function mergeGate(value: unknown, label: string): MergeGate {
   invariant(value !== null && typeof value === "object" && !Array.isArray(value), `${label} must be an object`);
-  const { reviewers, exactHead, verdicts, blockingSeverity, maxRounds, requestReview, queueDepth, deltaReview } = value as Record<string, unknown>;
+  const { reviewers, exactHead, verdicts, blockingSeverity, maxRounds, requestReview, queueDepth, queueReruns, queueEntriesPerDay, deltaReview,
+    verifyChangedTests, stalledPasses, stickyBots, ignoreBots } = value as Record<string, unknown>;
   const gate: MergeGate = {};
+  if (verifyChangedTests !== undefined) {
+    invariant(typeof verifyChangedTests === "boolean", `${label} verifyChangedTests must be boolean`);
+    gate.verifyChangedTests = verifyChangedTests;
+  }
+  if (stalledPasses !== undefined) {
+    invariant(typeof stalledPasses === "number" && Number.isSafeInteger(stalledPasses) && stalledPasses > 0, `${label} stalledPasses must be a positive integer`);
+    gate.stalledPasses = stalledPasses;
+  }
+  if (stickyBots !== undefined)
+    gate.stickyBots = Array.isArray(stickyBots) && !stickyBots.length ? [] : reviewerLogins(stickyBots, `${label} stickyBots`);
+  if (ignoreBots !== undefined)
+    gate.ignoreBots = Array.isArray(ignoreBots) && !ignoreBots.length ? [] : reviewerLogins(ignoreBots, `${label} ignoreBots`);
   if (maxRounds !== undefined) {
     invariant(typeof maxRounds === "number" && Number.isSafeInteger(maxRounds) && maxRounds >= 0, `${label} maxRounds must be a nonnegative integer`);
     gate.maxRounds = maxRounds;
@@ -61,7 +160,7 @@ function mergeGate(value: unknown, label: string): MergeGate {
   if (requestReview !== undefined) {
     const at = `${label} requestReview`;
     invariant(requestReview && typeof requestReview === "object" && !Array.isArray(requestReview), `${at} must be an object`);
-    const { comment, reviewers } = requestReview as Record<string, unknown>;
+    const { comment, reviewers, waitMinutes } = requestReview as Record<string, unknown>;
     invariant(comment !== undefined || reviewers !== undefined, `${at} needs a comment or reviewers`);
     gate.requestReview = {};
     if (comment !== undefined) {
@@ -69,17 +168,45 @@ function mergeGate(value: unknown, label: string): MergeGate {
       gate.requestReview.comment = comment.trim();
     }
     if (reviewers !== undefined) gate.requestReview.reviewers = reviewerLogins(reviewers, `${at} reviewers`);
+    if (waitMinutes !== undefined) {
+      invariant(typeof waitMinutes === "number" && Number.isSafeInteger(waitMinutes) && waitMinutes >= 0, `${at} waitMinutes must be a nonnegative integer`);
+      gate.requestReview.waitMinutes = waitMinutes;
+    }
   }
   if (queueDepth !== undefined) {
     invariant(typeof queueDepth === "number" && Number.isSafeInteger(queueDepth) && queueDepth > 0, `${label} queueDepth must be a positive integer`);
     gate.queueDepth = queueDepth;
   }
+  if (queueReruns !== undefined) {
+    invariant(typeof queueReruns === "number" && Number.isSafeInteger(queueReruns) && queueReruns >= 0, `${label} queueReruns must be a nonnegative integer`);
+    gate.queueReruns = queueReruns;
+  }
+  if (queueEntriesPerDay !== undefined) {
+    invariant(typeof queueEntriesPerDay === "number" && Number.isSafeInteger(queueEntriesPerDay) && queueEntriesPerDay > 0,
+      `${label} queueEntriesPerDay must be a positive integer`);
+    gate.queueEntriesPerDay = queueEntriesPerDay;
+  }
   if (deltaReview !== undefined) {
     invariant(deltaReview && typeof deltaReview === "object" && !Array.isArray(deltaReview), `${label} deltaReview must be an object`);
-    const { lane, name } = deltaReview as Record<string, unknown>;
-    invariant(typeof lane === "string" && /^[a-z0-9][a-z0-9_-]*$/.test(lane), `${label} deltaReview needs a lane`);
+    const { lane, name, fallbacks } = deltaReview as Record<string, unknown>;
+    invariant(typeof lane === "string" && LANE.test(lane), `${label} deltaReview needs a lane`);
     invariant(typeof name === "string" && name.trim() && !/[\r\n\0]/.test(name), `${label} deltaReview needs a single-line name`);
     gate.deltaReview = { lane, name: name.trim() };
+    if (fallbacks !== undefined) {
+      const at = `${label} deltaReview.fallbacks`;
+      invariant(Array.isArray(fallbacks), `${at} must be a list`);
+      invariant(fallbacks.length <= 2, `${at} allows at most two entries because the ledger limits each head to three attempts`);
+      gate.deltaReview.fallbacks = fallbacks.map((route, i) => {
+        invariant(route && typeof route === "object" && !Array.isArray(route) && Object.keys(route).length === 1 &&
+          ("lane" in route || "model" in route), `${at}[${i}] needs exactly one of lane or model`);
+        if ("lane" in route) {
+          invariant(typeof route.lane === "string" && LANE.test(route.lane), `${at}[${i}].lane must be a Worker lane`);
+          return { lane: route.lane };
+        }
+        inferenceLevel(route.model, `${at}[${i}].model`);
+        return { model: route.model };
+      });
+    }
   }
   if (reviewers !== undefined) gate.reviewers = strings(reviewers, `${label} reviewers`).map(s => s.trim());
   if (exactHead !== undefined) {
@@ -111,7 +238,7 @@ function path(value: unknown, label: string, home: string) {
 export function parseOrchestrate(block: unknown, home: string): OrchestrateConfig {
   invariant(block !== null && typeof block === "object" && !Array.isArray(block), "fleet-repos.json orchestrate must be an object");
   const { pollIntervalSec, digestAt, repos, judgeModel } = block as Record<string, unknown>;
-  invariant(judgeModel === undefined || (typeof judgeModel === "string" && ["low", "medium", "high", "max"].includes(judgeModel)), "orchestrate judgeModel must be an inference level (low, medium, high, max)");
+  if (judgeModel !== undefined) inferenceLevel(judgeModel, "orchestrate judgeModel");
   invariant(typeof pollIntervalSec === "number" && Number.isInteger(pollIntervalSec) && pollIntervalSec >= 60 && pollIntervalSec <= 300,
     `orchestrate pollIntervalSec must be a whole number 60..300, got ${String(pollIntervalSec)}`);
   invariant(typeof digestAt === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(digestAt), `orchestrate digestAt must be HH:MM, got ${String(digestAt)}`);
@@ -126,17 +253,35 @@ export function parseOrchestrate(block: unknown, home: string): OrchestrateConfi
       invariant(typeof entry.repo === "string" && SLUG.test(entry.repo), `${at} repo must be owner/name`);
       invariant(!seen.has(entry.repo.toLowerCase()), `${at} lists ${entry.repo} twice`);
       seen.add(entry.repo.toLowerCase());
-      const priority = strings(entry.priority ?? [], `${at} priority`).map(p => p.replace(/\/+$/, ""));
-      invariant(priority.every(p => !p.startsWith("/") && !p.split("/").includes("..")), `${at} priority holds repo-relative prefixes`);
+      const priority = strings(entry.priority ?? [], `${at} priority`).map(p => {
+        if (p.startsWith("label:")) {
+          invariant(p.slice(6).trim(), `${at} priority needs a label name`);
+          return p;
+        }
+        invariant(!p.startsWith("/") && !p.split("/").includes(".."), `${at} priority needs repo-relative paths`);
+        return p.replace(/\/+$/, "");
+      });
+      invariant(entry.batching === undefined || typeof entry.batching === "boolean", `${at} batching must be boolean`);
+      invariant(entry.stalledHours === undefined || (typeof entry.stalledHours === "number" && Number.isFinite(entry.stalledHours) && entry.stalledHours > 0),
+        `${at} stalledHours must be a positive number`);
       const slots = strings(entry.slots === undefined ? [] : entry.slots, `${at} slots`);
       invariant(slots.every(name => SLOT_NAME.test(name)), `${at} slots must be lowercase slot names`);
       return {
         repo: entry.repo,
+        ...(entry.advisor !== undefined && { advisor: command(entry.advisor, `${at} advisor`) }),
+        ...(entry.memorySearch !== undefined && { memorySearch: command(entry.memorySearch, `${at} memorySearch`) }),
+        ...(entry.secondLook !== undefined && { secondLook: secondLook(entry.secondLook, `${at} secondLook`) }),
+        ...(entry.buildLanes !== undefined && { buildLanes: buildLanes(entry.buildLanes, `${at} buildLanes`) }),
+        ...(entry.retriage !== undefined && { retriage: retriage(entry.retriage, `${at} retriage`) }),
         ...(entry.mergeGate !== undefined && { mergeGate: mergeGate(entry.mergeGate, `${at} mergeGate`) }),
         ...(entry.dependencyPrs !== undefined && { dependencyPrs: dependencyPrs(entry.dependencyPrs, `${at} dependencyPrs`) }),
+        ...(entry.feedback !== undefined && { feedback: feedback(entry.feedback, `${at} feedback`) }),
+        ...(entry.areas !== undefined && { areas: areas(entry.areas, `${at} areas`) }),
         ...(entry.proof !== undefined && { proof: checkedProof(entry.proof) }),
         clone: path(entry.clone, `${at} clone`, home),
         priority,
+        ...(entry.batching !== undefined && { batching: entry.batching }),
+        ...(entry.stalledHours !== undefined && { stalledHours: entry.stalledHours }),
         hold: strings(entry.hold ?? [], `${at} hold`),
         slots,
         ...(entry.rulesFile !== undefined && { rulesFile: path(entry.rulesFile, `${at} rulesFile`, home) }),

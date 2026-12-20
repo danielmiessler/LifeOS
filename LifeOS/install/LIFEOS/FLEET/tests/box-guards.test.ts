@@ -7,7 +7,8 @@ import { gitSource } from "../lib/repo";
 import { FINISHED_BYTES, LEASE_MINUTES } from "../lib/retention";
 import { gcCommand } from "../lib/toolchain";
 import type { Transport } from "../lib/types";
-import { cleanup, collect, stage } from "../lib/worker";
+import { cleanup, collect, stage, sweepCommand } from "../lib/worker";
+import { USE_LONGEST_MS } from "../lib/use";
 
 const roots: string[] = [];
 afterAll(() => {
@@ -183,5 +184,86 @@ describe("a finished run stays on the box until the coordinator has collected it
     expect(readFileSync(join(repo, "a.ts"), "utf8")).toBe("export const a = 2;\n");
     expect(existsSync(join(runDir, "handed-back"))).toBe(false);
     await cleanup({ host: b.host, id, transport: b.transport });
+  });
+});
+
+describe("a run's folder never outlives its run on the box", () => {
+  /** A run folder whose top level was last touched `hoursAgo`. */
+  function folder(home: string, name: string, hoursAgo: number, files: Record<string, string> = {}) {
+    const d = join(home, "fleet/worker", name);
+    write(join(d, "work/a.txt"), "a");
+    write(join(d, "lease"), "");
+    for (const [file, text] of Object.entries(files)) write(join(d, file), text);
+    const t = Date.now() / 1000 - hoursAgo * 3600;
+    for (const entry of ["work", "lease", ...Object.keys(files)]) utimesSync(join(d, entry), t, t);
+    utimesSync(d, t, t);
+    return d;
+  }
+  const longest = USE_LONGEST_MS / 3_600_000;
+
+  test("staging removes ended runs idle past the longest run, and keeps live, active, recent and unreadable ones", async () => {
+    const b = box();
+    // This stand-in box reports one unit as still running and every other one as ended.
+    write(join(b.home, ".bun/bin/systemctl"), '#!/bin/sh\ncase "$3" in fleet-run-unit-live.service) echo ActiveState=active ;; *) echo ActiveState=inactive ;; esac\n', 0o755);
+    const sleeper = Bun.spawn(["/bin/sh", "-c", "sleep 60"], { stdout: "ignore", stderr: "ignore" });
+    try {
+      const dead = folder(b.home, "dead", longest + 1, { exit: "0", "out.jsonl": "" });
+      const lost = folder(b.home, "lost-mac", longest + 1, { "play.pid": "999999" });
+      const staging = folder(b.home, "staging", longest + 2);
+      const live = folder(b.home, "live", longest + 1, { "play.pid": String(sleeper.pid) });
+      const active = folder(b.home, "unit-live", longest + 1, { "out.jsonl": "" });
+      const recent = folder(b.home, "recent", longest - 1, { exit: "1" });
+      const cwd = temp("fleet-sweeptask-");
+      write(join(cwd, "a.txt"), "a");
+      const id = `guard-sweep-${Date.now()}`;
+      await stage({ host: b.host, id, cwd, prompt: "x", transport: b.transport });
+      expect([dead, lost, staging].map(existsSync)).toEqual([false, false, false]);
+      expect([live, active, recent, join(b.home, "fleet/worker", id)].map(existsSync)).toEqual([true, true, true, true]);
+      await cleanup({ host: b.host, id, transport: b.transport });
+
+      write(join(b.home, ".bun/bin/systemctl"), "#!/bin/sh\necho 'Failed to connect to bus' >&2\nexit 1\n", 0o755);
+      const unknown = folder(b.home, "unknown", longest + 1, { "out.jsonl": "" });
+      const r = Bun.spawnSync(["/bin/sh", "-c", `export PATH="$HOME/.bun/bin:/usr/bin:/bin"; ${sweepCommand()}`], { env: { HOME: b.home }, stderr: "pipe" });
+      expect(r.exitCode).toBe(0);
+      expect(existsSync(unknown)).toBe(true);
+    } finally { sleeper.kill(); await sleeper.exited; }
+  });
+
+  test("a swept run's worktree record is pruned from the shared repo", async () => {
+    const b = box();
+    write(join(b.home, ".bun/bin/systemctl"), "#!/bin/sh\necho ActiveState=inactive\n", 0o755);
+    const bare = join(b.home, "fleet-repos/r.git"), seed = temp("fleet-sweepseed-");
+    git(seed, "init", "-q");
+    write(join(seed, "a.txt"), "a");
+    git(seed, "add", "-A"); git(seed, "commit", "-qm", "c1");
+    Bun.spawnSync(["git", "clone", "-q", "--bare", seed, bare]);
+    const d = join(b.home, "fleet/worker/old");
+    git(bare, "worktree", "add", "-q", "--detach", join(d, "work"));
+    folder(b.home, "old", longest + 1, { exit: "0" });
+    const r = Bun.spawnSync(["/bin/sh", "-c", `export PATH="$HOME/.bun/bin:/usr/bin:/bin"; ${sweepCommand()}`], { env: { HOME: b.home }, stderr: "pipe" });
+    expect(r.exitCode).toBe(0);
+    expect(existsSync(d)).toBe(false);
+    expect(git(bare, "worktree", "list", "--porcelain")).not.toContain(d);
+  });
+
+  test("a link in place of the worker folder is refused and nothing is removed", () => {
+    const b = box(), elsewhere = temp("fleet-sweepelsewhere-");
+    folder(elsewhere, "old", longest + 1);
+    mkdirSync(join(b.home, "fleet"), { recursive: true });
+    symlinkSync(join(elsewhere, "fleet/worker"), join(b.home, "fleet/worker"));
+    const r = Bun.spawnSync(["/bin/sh", "-c", sweepCommand()], { env: { HOME: b.home, PATH: "/usr/bin:/bin" }, stderr: "pipe" });
+    expect(r.exitCode).toBe(3);
+    expect(existsSync(join(elsewhere, "fleet/worker/old"))).toBe(true);
+  });
+
+  test.skipIf(!Bun.which("zsh"))("the sweep runs under a zsh login shell with an empty or stale worker folder", () => {
+    const empty = box();
+    mkdirSync(join(empty.home, "fleet/worker"), { recursive: true });
+    const sweep = (home: string) => Bun.spawnSync(["zsh", "-c", sweepCommand()], { env: { HOME: home, PATH: "/usr/bin:/bin" }, stderr: "pipe" });
+    expect(sweep(empty.home).exitCode).toBe(0);
+    const stale = box();
+    folder(stale.home, "old", longest + 1);
+    expect(sweep(stale.home).exitCode).toBe(0);
+    expect(existsSync(join(stale.home, "fleet/worker/old"))).toBe(false);
   });
 });

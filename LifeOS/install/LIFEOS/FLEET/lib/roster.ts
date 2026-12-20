@@ -10,7 +10,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { invariant } from "../../TOOLS/Invariant";
 import { lifeosDirFor } from "../../TOOLS/Paths";
-import { checkedCaps } from "./run-caps";
+import { assertFits, checkedCaps, checkedSize, type RunSize } from "./run-caps";
 import type { AdmissionLimits, FleetState, Machine, Preference, Roster, Transport } from "./types";
 
 /** The placement preferences `fleet prefer` writes (ISC-263); normal is the absence of one. */
@@ -46,7 +46,17 @@ export function workerCount(value: unknown) {
   return value;
 }
 
-function validMachine(m: Record<string, unknown>): Machine {
+export function configKeys(value: object, allowed: string[], label: string) {
+  for (const key of Object.keys(value))
+    invariant(allowed.includes(key) || key.startsWith("_why"), `${label} has unknown key ${key}`);
+}
+
+const commonKeys = ["maxLoad", "maxMemoryPct", "maxLoadAgeSec", "runSize"];
+const machineKeys = [...commonKeys, "name", "ssh", "os", "owned", "enrolled", "self", "prefer", "checkWorkers", "checkBudget", "runCaps"];
+const rosterKeys = [...commonKeys, "machines", "autoCatchUp", "transcriptDir", "exclude", "aliases"];
+
+function validMachine(m: Record<string, unknown>, fleetSize?: RunSize): Machine {
+  configKeys(m, machineKeys, "fleet.json machine");
   invariant(typeof m.name === "string" && NAME.test(m.name), `machine name ${JSON.stringify(m.name)} is not a short lowercase label`);
   invariant(typeof m.ssh === "string" && ALIAS.test(m.ssh), `machine ${m.name} names no plain ssh alias`);
   invariant(m.os === "macos" || m.os === "linux", `machine ${m.name} has os ${String(m.os)}; Fleet knows macos and linux`);
@@ -54,10 +64,14 @@ function validMachine(m: Record<string, unknown>): Machine {
   invariant(typeof m.enrolled === "string" && !Number.isNaN(Date.parse(m.enrolled)), `machine ${m.name} has no enrollment time`);
   invariant(m.self === undefined || m.self === true, `machine ${m.name} has self ${String(m.self)}; it is true or absent`);
   invariant(m.prefer === undefined || PREFERENCES.includes(m.prefer as Preference), `machine ${m.name} has prefer ${String(m.prefer)}; it is prefer, less, manual or absent`);
+  const runSize = m.runSize === undefined ? undefined : checkedSize(m.runSize);
+  const runCaps = m.runCaps === undefined ? undefined : checkedCaps(m.runCaps);
+  const reservation = runSize ?? fleetSize;
+  if (runCaps && reservation) assertFits(reservation, runCaps, `machine ${m.name}`);
   return { name: m.name, ssh: m.ssh, os: m.os, owned: true, enrolled: m.enrolled, ...checkedLimits(m),
     ...(m.checkWorkers === undefined ? {} : { checkWorkers: workerCount(m.checkWorkers) }),
     ...(m.checkBudget === undefined ? {} : { checkBudget: workerCount(m.checkBudget) }),
-    ...(m.runCaps === undefined ? {} : { runCaps: checkedCaps(m.runCaps) }), ...(m.self ? { self: true as const } : {}), ...(m.prefer ? { prefer: m.prefer as Preference } : {}) };
+    ...(runSize && { runSize }), ...(runCaps && { runCaps }), ...(m.self ? { self: true as const } : {}), ...(m.prefer ? { prefer: m.prefer as Preference } : {}) };
 }
 
 function exclusions(value: unknown): string[] | undefined {
@@ -66,14 +80,28 @@ function exclusions(value: unknown): string[] | undefined {
   return [...new Set(value)];
 }
 
+function transcriptSetting(value: unknown): Pick<Roster, "transcriptDir"> {
+  if (value === undefined) return {};
+  invariant(typeof value === "string" && value.trim().length > 0, "transcriptDir must be a nonempty path");
+  return { transcriptDir: value };
+}
+
+function catchUpSetting(value: unknown): Pick<Roster, "autoCatchUp"> {
+  if (value === undefined) return {};
+  invariant(typeof value === "boolean", "autoCatchUp must be a boolean");
+  return { autoCatchUp: value };
+}
+
 /** The roster, or an empty one when no file exists yet. */
 export function loadRoster(path = rosterFile()): Roster {
   if (!existsSync(path)) return { machines: [] };
   const raw = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+  configKeys(raw, rosterKeys, "fleet.json");
   invariant(Array.isArray(raw.machines), `${path} has no machines list`);
   const names = new Set<string>();
+  const runSize = raw.runSize === undefined ? undefined : checkedSize(raw.runSize);
   const machines = raw.machines.map((m) => {
-    const v = validMachine(m as Record<string, unknown>);
+    const v = validMachine(m as Record<string, unknown>, runSize);
     invariant(!names.has(v.name), `machine ${v.name} is listed twice`);
     names.add(v.name);
     return v;
@@ -81,7 +109,7 @@ export function loadRoster(path = rosterFile()): Roster {
   invariant(machines.filter((m) => m.self).length <= 1, `${path} lists more than one self machine; only the coordinator is self (ISC-52)`);
   const aliases = raw.aliases && typeof raw.aliases === "object" ? raw.aliases as Record<string, string> : undefined;
   const exclude = exclusions(raw.exclude);
-  return { machines, ...checkedLimits(raw), ...(exclude ? { exclude } : {}), ...(aliases ? { aliases } : {}) };
+  return { machines, ...(runSize && { runSize }), ...checkedLimits(raw), ...catchUpSetting(raw.autoCatchUp), ...transcriptSetting(raw.transcriptDir), ...(exclude ? { exclude } : {}), ...(aliases ? { aliases } : {}) };
 }
 
 /**
@@ -104,9 +132,18 @@ export function setPreference(r: Roster, name: string, level: string | undefined
 /** Atomic write: a reader never sees half a roster. Only Fleet's own commands call this (ISC-2). */
 export function saveRoster(r: Roster, path = rosterFile()): void {
   const names = new Set<string>();
-  for (const m of r.machines) { validMachine(m as unknown as Record<string, unknown>); invariant(!names.has(m.name), `machine ${m.name} twice`); names.add(m.name); }
+  configKeys(r, rosterKeys, "fleet.json");
+  const runSize = r.runSize === undefined ? undefined : checkedSize(r.runSize);
+  for (const m of r.machines) { validMachine(m as unknown as Record<string, unknown>, runSize); invariant(!names.has(m.name), `machine ${m.name} twice`); names.add(m.name); }
   invariant(r.machines.filter((m) => m.self).length <= 1, "more than one self machine; only the coordinator is self (ISC-52)");
-  writeAtomic(path, JSON.stringify({ machines: r.machines, ...checkedLimits(r), exclude: exclusions(r.exclude), ...(r.aliases ? { aliases: r.aliases } : {}) }, null, 2) + "\n");
+  const previous = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
+  const extra = (raw: object, keys: string[]) => Object.fromEntries(Object.entries(raw).filter(([k]) => !keys.includes(k)));
+  const byName = new Map<string, Machine>((previous.machines ?? []).map((m: Machine) => [m.name, m]));
+  const machines = r.machines.map(m => ({ ...extra(byName.get(m.name) ?? {}, machineKeys), ...m }));
+  writeAtomic(path, JSON.stringify({
+    ...extra(previous, rosterKeys), ...r, machines, runSize, ...checkedLimits(r), ...catchUpSetting(r.autoCatchUp),
+    ...transcriptSetting(r.transcriptDir), exclude: exclusions(r.exclude),
+  }, null, 2) + "\n");
 }
 
 export function loadState(path = stateFile()): FleetState | null {

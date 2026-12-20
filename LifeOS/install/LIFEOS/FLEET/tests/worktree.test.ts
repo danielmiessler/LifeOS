@@ -1,3 +1,4 @@
+import "./offline";
 import { useBoxState } from "./box-state";
 import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
@@ -7,7 +8,7 @@ import { gitSource as gitSourceFor, patchCommand, registeredRepos } from "../lib
 import { machineManifest } from "../lib/prerequisites";
 const URL = "https://google.com/fleet-test/repo";
 const gitSource = (cwd: string) => gitSourceFor(cwd, [URL]);
-import { cleanup, collect, stage } from "../lib/worker";
+const { cleanup, collect, stage } = await import("../lib/worker");
 import { agentChecks } from "../jobs/check-scope";
 import type { CheckResult } from "../jobs/claude-play";
 import type { Transport } from "../lib/types";
@@ -109,7 +110,7 @@ describe("git mode", () => {
     for (const path of ["node/22.14.0/bin/node", "node/22.14.0/bin/npm", "npm/10.9.2/bin/npm"]) {
       const file = join(boxHome, "fleet-cache", path);
       mkdirSync(dirname(file), { recursive: true });
-      symlinkSync("/bin/true", file);
+      writeFileSync(file, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
     }
     const src = gitSource(r);
     if (!src.ok) throw new Error(src.why);
@@ -168,6 +169,24 @@ describe("git mode", () => {
     expect(got.agentTimedOut).toBe(true);
     expect(got.changed).toEqual([]);
     expect(readFileSync(join(r, "pkg", "a.ts"), "utf8")).toBe("export const a = 1;\n");
+    await cleanup({ host, id, transport });
+  });
+
+  test("a stopped agent's edits are saved beside the result, still never applied", async () => {
+    const r = repo();
+    const src = gitSource(join(r, "pkg"));
+    if (!src.ok) throw new Error(src.why);
+    const id = `wt-to-save-${Date.now()}`;
+    const staged = await stage({ host, id, cwd: join(r, "pkg"), prompt: "fix it", transport, git: src.src });
+    const runDir = join(boxHome, "fleet", "worker", id);
+    writeFileSync(join(runDir, "work", "pkg", "a.ts"), "export const a = 99;\n");
+    writeFileSync(join(runDir, "agent-timeout"), "1");
+    const keep = temp("fleet-partial-");
+    const got = await collect({ staged, cwd: join(r, "pkg"), build: true, partialDir: keep, sessionsHome: temp("fleet-ses-"), transport });
+    expect(got.agentTimedOut).toBe(true);
+    expect(got.changed).toEqual([]);
+    expect(readFileSync(join(r, "pkg", "a.ts"), "utf8")).toBe("export const a = 1;\n");
+    expect(readFileSync(join(keep, "timeout.patch"), "utf8")).toContain("+export const a = 99;");
     await cleanup({ host, id, transport });
   });
 

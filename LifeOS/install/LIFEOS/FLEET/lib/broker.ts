@@ -71,7 +71,7 @@ const routes = {
     key: "ANTHROPIC_API_KEY_LIFEOS",
     header: "x-api-key",
   },
-} satisfies Record<ProviderId, { origin: string; path: RegExp; key: string; header: string }>;
+} satisfies Record<ProviderId, { origin: string; path: RegExp; key: string | undefined; header: string }>;
 
 const dropHeaders = [
   "authorization", "x-api-key", "x-goog-api-key", "cf-aig-authorization", "x-fleet-grant",

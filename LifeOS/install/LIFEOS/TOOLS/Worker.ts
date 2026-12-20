@@ -45,6 +45,13 @@
  * Exit 0 done, 3 still running (call it again), 1 error or codex timeout, 2 bad arguments. It reads files
  * and process ids only: it never starts, signals or deletes anything.
  *
+ * Status reads the run lock, record and result, probing the original box for detached runs.
+ *   bun ~/.claude/LIFEOS/TOOLS/Worker.ts status <run-slug>
+ * prints one JSON line {state: "running"|"finished"|"dead"|"none", pid, host, startedAt, lastEventAt, verdict?}. A caller
+ * checks it before launching on a slug it may have used. A second launch for the same live worker and slug
+ * exits 3 before reading stdin or writing files. A shell redirect
+ * (`> result.txt`) is opened by the shell before Worker.ts runs, so the refused launch has already truncated that file.
+ *
  * Hand-back check (public issue #2747, @IvanLeontev-stack): the caller pipes a wrapper's hand-back to
  *   bun ~/.claude/LIFEOS/TOOLS/Worker.ts check-handback <worker> --slug <run-slug>
  * which compares its last JSON line with the run's result file and prints {ok, reason}. Exit 0 match, 1 not, 2 bad arguments.
@@ -53,9 +60,10 @@
 import main, { runFiles, slugDirFor } from "./CodexProgress";
 import geminiMain from "./GeminiProgress";
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import { attribution } from "../../hooks/lib/run-attribution";
 import { endMind, laneMind, recordMind, runState } from "../ROUTER/Minds";
+import { WORKERS, EFFORTS, type Effort, type Runner } from "./lib/WorkerLanes"; export { WORKERS, EFFORTS, type Effort, type Runner };
 
 /**
  * Luna and Terra were retired 2026-10-07 (HAI-4): the low and medium rungs are the in-session Haiku agent at its routed effort,
@@ -75,26 +83,8 @@ function workerFor(key: unknown, prefix = ""): (typeof WORKERS)[string] {
   throw new Error(`${prefix}first argument must be one of: ${Object.keys(WORKERS).join(", ")}`);
 }
 
-/**
- * Worker name → CROSS_VENDOR lane, the harness that runs it, its default effort and timeout. Astra is build mode here.
- * The Google lanes run the Gemini CLI through GeminiProgress.ts,
- * which writes the same result files, so wait and check-handback read them unchanged. Every lane defaults to high.
- * Neon at high can spend its whole output budget
- * thinking on a long problem, and the run then says so (PREFERENCES § Routing).
- */
-export type Runner = "codex" | "gemini" | "claude";
-export const WORKERS: Record<string, { name: string; lane: string; runner: Runner; effort: Effort; timeoutMs: number }> = {
-  sol: { name: "Sol", lane: "sol", runner: "codex", effort: "high", timeoutMs: 1_800_000 },
-  astra: { name: "Astra", lane: "astra", runner: "codex", effort: "high", timeoutMs: 1_800_000 },
-  neon: { name: "Neon", lane: "neon", runner: "gemini", effort: "high", timeoutMs: 1_800_000 },
-  carbon: { name: "Carbon", lane: "carbon", runner: "gemini", effort: "high", timeoutMs: 1_800_000 },
-  // Fleet ISA F16 (ISC-128): Claude Code on a fleet machine, under that machine's own token, inside the OS sandbox. --host only.
-  opus: { name: "Opus", lane: "opus", runner: "claude", effort: "high", timeoutMs: 1_800_000 },
-  sonnet: { name: "Sonnet", lane: "sonnet", runner: "claude", effort: "high", timeoutMs: 1_800_000 },
-};
-
 /** The brief a build or audit worker gets — the SHARED:WORKER-CONTRACT sections, as code. In ask mode the question goes alone. Pure. */
-export function buildBrief(task: string, worker = "sol", mode: Mode = "build"): string {
+export function buildBrief(task: string, worker = "sol", mode: Mode = "build", worktree = false): string {
   if (mode === "ask") return `${task.trim()}\n`;
   // Every audit, on any lab's lane, is a review: verdict first, claims tied to evidence, no builder lines (Agents ISA F15;
   // the codex lanes since 2026-12-09, Harness model usage ISA ISC-13, after Sol audits came back with a "files changed" report).
@@ -111,8 +101,9 @@ export function buildBrief(task: string, worker = "sol", mode: Mode = "build"): 
           "",
         ],
     "## Constraints",
-    "- TypeScript over anything else; bun/bunx, never npm/npx.",
+    worktree ? "- Use the repository's own package manager and scripts." : "- TypeScript over anything else; bun/bunx, never npm/npx.",
     "- Edit only inside the current directory. Do not stage, commit, push, deploy, or touch .env, secrets, or credentials.",
+    ...(worktree ?["- Fleet prepared the repository toolchain and installed dependencies. Use the existing dependencies and repository check commands. Do not reinstall packages or modify dependency trees. Use the temporary directory for writable tool caches. Report any missing prerequisite."] : []),
     "- No placeholder content, no TODO/FIXME left behind, no dead code.",
     "- No hardcoded home paths; use relative paths or environment variables.",
     "- Bulk data (logs, exports, corpora, large query results) is filtered and reduced in code; only the reduced result enters the model context.",
@@ -201,10 +192,6 @@ export function googleBuildBrief(task: string): string {
   ].join("\n");
 }
 
-/** The reasoning efforts a worker accepts: never max; low only on a Gemini lane, where it is Neon's quick-read level (PREFERENCES § Routing). */
-export const EFFORTS = ["low", "medium", "high", "xhigh"] as const;
-export type Effort = (typeof EFFORTS)[number];
-
 const PARENT_RUN_ID = /^run_[0-9a-f-]{36}$/;
 
 /**
@@ -228,14 +215,14 @@ export function applyParentRun(explicit?: string | null, env: NodeJS.ProcessEnv 
 }
 
 export type Mode = "build" | "audit" | "ask";
-export type WorkerArgs = { worker: (typeof WORKERS)[string]; slug: string; timeoutMs: number; effort: Effort; parentRun: string | null; cwd: string | null; mode: Mode; host: string | null; worktree?: boolean; oomRetry?: boolean; verifyVite?: string; verifyReverse?: string; broker?: string; net: "off" | "local"; style?: string; schema?: string };
+export type WorkerArgs = { worker: (typeof WORKERS)[string]; slug: string; timeoutMs: number; effort: Effort; parentRun: string | null; cwd: string | null; mode: Mode; host: string | null; worktree?: boolean; oomRetry?: boolean; verifyVite?: string; verifyReverse?: string; checkBase?: string; broker?: string; net: "off" | "local"; style?: string; schema?: string };
 
 /** Parse `<worker> --slug S [--cwd DIR] [--effort E] [--timeout-ms N] [--parent-run RUN_ID]`. Throws on anything else. Pure. */
 export function parseWorkerArgs(argv: string[]): WorkerArgs {
   const [key, ...rest] = argv;
   const worker = workerFor(key);
   let slug = "", timeoutMs = worker.timeoutMs, effort: Effort = worker.effort, parentRun: string | null = null, cwd: string | null = null, mode: Mode = "build", host: string | null = null, net: "off" | "local" = "off", style: string | undefined, schema: string | undefined;
-  let worktree = false, oomRetry = false, broker: string | undefined, verifyVite: string | undefined, verifyReverse: string | undefined;
+  let worktree = false, oomRetry = false, broker: string | undefined, verifyVite: string | undefined, verifyReverse: string | undefined, checkBase: string | undefined;
   for (let i = 0; i < rest.length; i += 2) {
     if (rest[i] === "--oom-retry") { oomRetry = true; i -= 1; continue; }
     if (rest[i] === "--worktree") { worktree = true; i -= 1; continue; } // takes no value
@@ -249,6 +236,7 @@ export function parseWorkerArgs(argv: string[]): WorkerArgs {
     else if (flag === "--mode") { if (value !== "build" && value !== "audit" && value !== "ask") throw new Error("--mode must be build, audit or ask"); mode = value; }
     else if (flag === "--verify-reverse") verifyReverse = value;
     else if (flag === "--verify-vite") verifyVite = value;
+    else if (flag === "--check-base") checkBase = value;
     else if (flag === "--net") { if (value !== "off" && value !== "local") throw new Error("--net must be off or local"); net = value; }
     else if (flag === "--broker") { if (!/^[a-z-]+(,[a-z-]+)*$/.test(value)) throw new Error("--broker takes a comma list of provider ids"); broker = value; }
     else if (flag === "--style") style = value; // an answer style for an ask (Ask.ts ASK_STYLE), kept apart from the question
@@ -275,9 +263,10 @@ export function parseWorkerArgs(argv: string[]): WorkerArgs {
   if (oomRetry && (!worktree || mode !== "build")) throw new Error("--oom-retry needs a worktree build");
   if (worktree && host === null) throw new Error("--worktree needs --host: it runs in a fleet machine's own checkout");
   if (verifyReverse !== undefined && (!/^[a-f0-9]{40}$/.test(verifyReverse) || !verifyVite)) throw new Error("--verify-reverse needs a merge SHA and a verification run");
+  if (checkBase !== undefined && (!/^[a-f0-9]{40}$/.test(checkBase) || !worktree || mode !== "build")) throw new Error("--check-base needs a commit SHA and a worktree build");
   if (verifyVite !== undefined && (!worktree || mode !== "ask" || worker.runner !== "claude")) throw new Error("--verify-vite needs a Claude --worktree --mode ask run");
   if (broker !== undefined && (host === null || worker.runner !== "claude")) throw new Error("--broker goes only with --host on a Claude lane (opus, sonnet)");
-  return { worker, slug, timeoutMs, effort, parentRun, cwd, mode, host, net, ...(worktree ? { worktree } : {}), ...(oomRetry && { oomRetry }), ...(verifyReverse && { verifyReverse }), ...(verifyVite !== undefined ? { verifyVite } : {}), ...(broker !== undefined ? { broker } : {}), ...(style !== undefined ? { style } : {}), ...(schema !== undefined ? { schema } : {}) };
+  return { worker, slug, timeoutMs, effort, parentRun, cwd, mode, host, net, ...(worktree ? { worktree } : {}), ...(oomRetry && { oomRetry }), ...(verifyReverse && { verifyReverse }), ...(checkBase && { checkBase }), ...(verifyVite !== undefined ? { verifyVite } : {}), ...(broker !== undefined ? { broker } : {}), ...(style !== undefined ? { style } : {}), ...(schema !== undefined ? { schema } : {}) };
 }
 
 /**
@@ -306,13 +295,14 @@ export function helperArgs(parsed: WorkerArgs, task: string): string[] {
     ...(parsed.oomRetry ? ["--oom-retry"] : []),
     ...(parsed.worktree ? ["--worktree"] : []),
     ...(parsed.verifyReverse ? ["--verify-reverse", parsed.verifyReverse] : []),
+    ...(parsed.checkBase ? ["--check-base", parsed.checkBase] : []),
     ...(parsed.verifyVite !== undefined ? ["--verify-vite", parsed.verifyVite] : []),
     ...(parsed.broker !== undefined ? ["--broker", parsed.broker] : []),
     ...(parsed.net === "local" ? ["--net", "local"] : []),
     ...(worker.runner === "gemini" && mode === "ask" ? ["--framing", "none"] : []), // GeminiProgress otherwise adds a worker line after the prompt
     ...(parsed.style !== undefined ? ["--style", parsed.style] : []),
     ...(parsed.schema !== undefined ? ["--output-schema", parsed.schema] : []),
-    "--timeout-ms", String(timeoutMs), "--prompt", buildBrief(task, worker.lane, mode), // the runner adds the agent card (StartupContext withAgentCard)
+    "--timeout-ms", String(timeoutMs), "--prompt", buildBrief(task, worker.lane, mode, parsed.worktree === true), // the runner adds the agent card (StartupContext withAgentCard)
   ];
 }
 
@@ -322,6 +312,7 @@ export const WAIT_MAX_SECONDS = 590;
 // strand the wait; the agents loop on `running`, so a shorter wait only adds turns (public issue #2824, @Luo0oo).
 export const WAIT_DEFAULT_SECONDS = 150;
 const SLUG_RE = /^[A-Za-z0-9._-]+$/; // the charset CodexProgress.ts enforces, since the slug is a directory name
+const validSlug = (slug: string) => SLUG_RE.test(slug) && slug !== "." && slug !== "..";
 
 export type WaitArgs = { worker: (typeof WORKERS)[string]; slug: string; maxSeconds: number };
 
@@ -338,7 +329,7 @@ export function parseWaitArgs(argv: string[]): WaitArgs {
     else throw new Error(`wait: unknown flag ${flag}`);
   }
   if (!slug) throw new Error("wait: --slug is required");
-  if (!SLUG_RE.test(slug) || slug === "." || slug === "..") throw new Error("wait: --slug must contain only letters, numbers, dot, underscore, or hyphen");
+  if (!validSlug(slug)) throw new Error("wait: --slug must contain only letters, numbers, dot, underscore, or hyphen");
   if (!Number.isInteger(maxSeconds) || maxSeconds < 1 || maxSeconds > WAIT_MAX_SECONDS) throw new Error(`wait: --max-seconds must be an integer from 1 to ${WAIT_MAX_SECONDS}`);
   return { worker, slug, maxSeconds };
 }
@@ -492,7 +483,68 @@ export function checkHandback(handback: string, look: RunLook): { ok: boolean; r
   return { ok: true, reason: "the hand-back ends with the helper's own line" };
 }
 
-if (import.meta.main && process.argv[2] === "check-handback") {
+export type SlugState = "running" | "finished" | "dead" | "none";
+/** `needs`: the command that collects a run that finished on its box but was never handed back. */
+export type SlugStatus = { state: SlugState; pid: number | null; host: string | null; startedAt: string | null; lastEventAt: string | null; verdict?: string; needs?: string };
+
+/** One agent's run under `slugDir`, from its run lock, run record and result file. Reads only. */
+export async function agentStatus(slugDir: string, agent: string): Promise<SlugStatus> {
+  const { agentRun, runLockHolder } = await import("../FLEET/lib/run-record");
+  const holder = runLockHolder(slugDir, agent), record = agentRun(slugDir, agent), events = runFiles(slugDir, agent).eventsFile;
+  const status = {
+    pid: holder?.pid ?? null, host: record?.host ?? null, startedAt: record ? new Date(record.startMs).toISOString() : null,
+    lastEventAt: existsSync(events) ? statSync(events).mtime.toISOString() : null,
+  };
+  if (holder) return { state: "running", ...status };
+  if (record?.published) return { state: "finished", ...status, verdict: record.published.verdict };
+  const look = inspectRun(slugDir, agent, () => false);
+  if (look.kind === "result") return { state: "finished", ...status, verdict: String(look.result.verdict) };
+  if (!record) return { state: "dead", ...status };
+  const { onBox } = await import("../FLEET/lib/live-worker");
+  const state = await onBox(record);
+  if (state === "finished") return { state, ...status, needs: `fleet reattach ${record.runId}` };
+  if (state === "running") return { state, ...status };
+  const { STAGING_LIMIT_MS } = await import("../FLEET/lib/worker");
+  const active = Math.max(record.startMs, status.lastEventAt ? Date.parse(status.lastEventAt) : 0);
+  return { state: state === "staging" && Date.now() - active <= STAGING_LIMIT_MS ? "running" : "dead", ...status };
+}
+
+/** The id of this agent's run on the slug when status calls it dead, which the launch sets aside instead of refusing. */
+export async function deadRun(slugDir: string, agent: string): Promise<string | undefined> {
+  const { agentRun } = await import("../FLEET/lib/run-record");
+  const record = agentRun(slugDir, agent);
+  if (record && (await agentStatus(slugDir, agent)).state === "dead") return record.runId;
+}
+
+/** `status <slug>`: the run going on the slug, else its most recently active one. Reads only. */
+export async function slugStatus(slugDir: string): Promise<SlugStatus> {
+  const { lockedAgents } = await import("../FLEET/lib/run-record");
+  const runs = await Promise.all(lockedAgents(slugDir).map((agent) => agentStatus(slugDir, agent)));
+  return runs.find((s) => s.state === "running")
+    ?? runs.sort((a, b) => (b.lastEventAt ?? "").localeCompare(a.lastEventAt ?? ""))[0]
+    ?? { state: "none", pid: null, host: null, startedAt: null, lastEventAt: null };
+}
+
+/** Refuse before reading the brief or touching output shared by local and remote launches. */
+export async function launchRefusal(slugDir: string, worker: string, slug: string): Promise<string | null> {
+  const s = await agentStatus(slugDir, worker);
+  if (s.state !== "running") return null;
+  return `Worker.ts: ${worker} on ${slug} is already running (pid ${s.pid ?? "unknown"}, host ${s.host ?? "unknown"}, started ${s.startedAt ?? "unknown"}); nothing was started or written. Check \`Worker.ts status ${slug}\` before launching again.`;
+}
+
+if (import.meta.main && process.argv[2] === "status") {
+  const slug = process.argv[3] ?? "";
+  if (process.argv.length !== 4 || !validSlug(slug)) {
+    console.error("Worker.ts: usage: status <run-slug> (letters, numbers, dot, underscore, hyphen)");
+    process.exit(2);
+  }
+  try {
+    console.log(JSON.stringify(await slugStatus(slugDirFor(slug))));
+  } catch (e) {
+    console.error(`Worker.ts: ${e instanceof Error ? e.message : String(e)}`);
+    process.exit(1);
+  }
+} else if (import.meta.main && process.argv[2] === "check-handback") {
   // `check-handback <worker> --slug S` with the hand-back on stdin. Exit 0 it matches, 1 it does not, 2 bad arguments.
   let out: { ok: boolean; reason: string };
   try {
@@ -520,6 +572,13 @@ if (import.meta.main && process.argv[2] === "check-handback") {
 } else if (import.meta.main) {
   try {
     const asked = parseWorkerArgs(process.argv.slice(2));
+    const { slug } = asked;
+    // Before anything else: a second launch would clear the live run's result files and could start a duplicate.
+    const refusal = validSlug(slug) ? await launchRefusal(slugDirFor(slug), asked.worker.name, slug) : null;
+    if (refusal) {
+      console.error(refusal);
+      process.exit(3);
+    }
     const busyLine = busyAutoHost(asked, {
       privateWhy: (cwd) => (require("../FLEET/lib/worker") as typeof import("../FLEET/lib/worker")).privateTreeRefusal(cwd),
       pick: () => (require("../FLEET/lib/worker") as typeof import("../FLEET/lib/worker")).pickWorkerHost("auto", { runner: "codex" }),
@@ -540,7 +599,8 @@ if (import.meta.main && process.argv[2] === "check-handback") {
     // Also on exit: a runner that stops itself calls process.exit, which skips everything after the await.
     const finish = (): void => { if (noted) return; noted = true; try { endMind(session!, mind!, ended, undefined, process.pid); } catch { /* the chip is display only */ } };
     if (!noted) { try { recordMind(session!, mind!, "running", undefined, process.pid); } catch { /* the chip is display only */ } process.on("exit", finish); }
-    const code = await (parsed.worker.runner === "gemini" ? geminiMain : main)(helperArgs(parsed, task));
+    const dead = parsed.worker.runner !== "gemini" && validSlug(slug) ? await deadRun(slugDirFor(slug), parsed.worker.name) : undefined;
+    const code = await (parsed.worker.runner === "gemini" ? geminiMain(helperArgs(parsed, task)) : main(helperArgs(parsed, task), undefined, dead));
     if (!noted) try {
       // Only this run's own result counts: a regular file written since the run began, never a pipe and never an older run's file on a reused slug.
       const st = lstatSync(runFiles(slugDirFor(parsed.slug), parsed.worker.name).resultFile);

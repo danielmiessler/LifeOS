@@ -6,6 +6,7 @@ import { existsSync, readFileSync } from "node:fs";
 import type { Runner } from "./act";
 import type { Unit } from "./ledger";
 import type { RepoOrchestration } from "./orchestrate-config";
+import { draftedDoneCheck } from "./pr-evidence";
 import { verifyBrief } from "./verify";
 
 export type Brief = { text: string; agentRules: string[]; userRules?: string };
@@ -30,30 +31,41 @@ export function agentRuleFiles(tree: string[], files: string[]): string[] {
 const who = (author: Thread["author"]) => `@${author?.login ?? "ghost"}`;
 
 export async function buildBrief(unit: Unit, repos: RepoOrchestration[], runner: Runner): Promise<Brief> {
-  const [slug, number] = unit.key.split("#") as [string, string];
+  const slug = unit.key.split("#")[0]!;
   const repo = repos.find(r => r.repo.toLowerCase() === slug.toLowerCase());
   if (!repo) throw new Error(`${slug} is not in the orchestrate config`);
   if (unit.triage.verdict === "verify") return { text: verifyBrief(unit), agentRules: [] };
-  const files = unit.triage.evidence?.files ?? [];
-  const thread: Thread = JSON.parse(await runner("gh", ["issue", "view", number, "--repo", slug, "--json", "title,body,url,author,createdAt,comments"]));
+  const members = unit.members ?? [unit];
+  const files = members.flatMap(m => m.triage.evidence?.files ?? []);
+  const threads = await Promise.all(members.map(async member => {
+    const number = member.key.split("#")[1]!;
+    const thread: Thread = JSON.parse(await runner("gh", ["issue", "view", number, "--repo", slug, "--json", "title,body,url,author,createdAt,comments"]));
+    return { member, thread };
+  }));
   const sha = (await runner("git", ["-C", repo.clone, "rev-parse", "origin/main"])).trim();
   const tree = (await runner("git", ["-C", repo.clone, "ls-tree", "-r", "--name-only", "origin/main"])).split("\n").filter(Boolean);
   const agentRules = agentRuleFiles(tree, files);
   const ruleTexts = await Promise.all(agentRules.map(path => runner("git", ["-C", repo.clone, "show", `origin/main:${path}`])));
   const userRules = repo.rulesFile && existsSync(repo.rulesFile) ? readFileSync(repo.rulesFile, "utf8") : undefined;
 
-  const sections = [
-    `# Fleet unit ${unit.key}: ${thread.title}`,
-    thread.url,
-    "## Task",
-    `Resolve the issue below in ${slug}, starting from origin/main ${sha}.`,
-    `Files expected: ${files.length ? files.join(", ") : "not named by triage"}`,
-    `Done check: ${unit.triage.evidence?.doneCheck ?? "not named by triage"}`,
-    "## Issue thread",
-    `### ${who(thread.author)} opened ${thread.createdAt ?? ""}`.trimEnd(),
-    thread.body || "(no description)",
-    ...(thread.comments ?? []).flatMap(c => [`### ${who(c.author)} commented ${c.createdAt ?? ""}`.trimEnd(), c.body ?? ""]),
-  ];
+  const sections = unit.members ? [
+    `# Fleet unit ${members.map(m => m.key).join(", ")}`,
+    `Resolve all ${members.length} issues together in ${slug}, starting from origin/main ${sha}. Meet every done check.`,
+  ] : [];
+  for (const { member, thread } of threads) {
+    const evidence = member.triage.evidence;
+    sections.push(
+      unit.members ? `## ${member.key} — ${thread.title}` : `# Fleet unit ${member.key}: ${thread.title}`,
+      thread.url,
+      ...(unit.members ? [] : ["## Task", `Resolve the issue below in ${slug}, starting from origin/main ${sha}.`]),
+      `Files expected: ${evidence?.files.join(", ") || "not named by triage"}`,
+      draftedDoneCheck(member) ?? `Done check: ${evidence?.doneCheck ?? "not named by triage"}`,
+      "## Issue thread",
+      `### ${who(thread.author)} opened ${thread.createdAt ?? ""}`.trimEnd(),
+      thread.body || "(no description)",
+      ...(thread.comments ?? []).flatMap(c => [`### ${who(c.author)} commented ${c.createdAt ?? ""}`.trimEnd(), c.body ?? ""]),
+    );
+  }
   if (agentRules.length) {
     sections.push(`## Repo agent rules (origin/main ${sha.slice(0, 12)})`);
     agentRules.forEach((path, i) => sections.push(`### ${path}`, ruleTexts[i]!.trimEnd()));

@@ -25,7 +25,7 @@ writeFileSync(process.env.FLEET_REPOS, JSON.stringify({ repos: ["sample"], check
     { name: "docs", url: "https://docs.invalid/mcp" },
   ] } }),
   checks: { sample: [{ kind: "test", script: "test", timeoutMs: 120_000 }] } }));
-if (mode === "mcp") {
+if (mode === "mcp" || mode === "checks") {
   const repo = await import("../lib/repo");
   mock.module("../lib/repo", () => ({ ...repo, gitSource: () => ({ ok: true, src: {
     root: dir, sub: ".", key: Bun.SHA256.hash("sample", "hex").slice(0, 16), url: "sample", base: "b".repeat(40),
@@ -105,7 +105,7 @@ mock.module("../lib/worker", () => ({
 
 const { default: main } = await import("../../TOOLS/CodexProgress");
 const code = await main(["--slug=example", "--runner=claude", "--host=box", "--cwd", dir,
-  ...(mode === "mcp" ? ["--worktree", "--sandbox=read-only"] : ["--broker=gemini"]),
+  ...(mode === "mcp" ? ["--worktree", "--sandbox=read-only"] : mode === "checks" ? ["--worktree", "--broker=gemini"] : ["--broker=gemini"]),
   "--prompt=brief", ...(mode === "parse" ? ["--unknown"] : []), "--park-id=run"]);
 console.log(JSON.stringify({ code, acknowledged, revokedBeforeCleanup, saved, account, alias, checkBudgetMs, limits,
   pending: parkedRuns().map(p => [p.id, !!p.claim, readFileSync(p.promptFile!, "utf8")]) }));

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { execFile, execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import type { Operation, Runner } from "../lib/act";
@@ -13,7 +13,7 @@ if (!existsSync(join(import.meta.dir, "../../TOOLS/Paths.ts"))) {
 }
 const { act, policyCli } = await import("../lib/act");
 const { decide } = await import("../lib/policy");
-const { recordEvidence } = await import("../lib/pr-evidence");
+const { recordEvidence, withRunEvidence } = await import("../lib/pr-evidence");
 const { Ledger } = await import("../lib/ledger");
 const { fingerprint } = await import("../lib/refusal");
 type QualityResult = import("../lib/quality").QualityResult;
@@ -89,7 +89,7 @@ function fixture() {
   const calls: string[][] = [];
   const writes: string[][] = [];
   const state = {
-    local: head, remoteTip: head, prHead: head, threadUrl: prUrl, baseTip: BASE,
+    local: head, remoteTip: head, pushed: "", lsRemote: [] as (string | null)[], prHead: head, threadUrl: prUrl, baseTip: BASE,
     mergeResult: "true", fail: false, queue: "", queueEntry: "QUEUED", firstComment: "PRRC_1\tchatgpt-codex-connector", open: [] as { number: number; url: string; headRefName: string; headRefOid: string; files: { path: string }[] }[],
   };
   const runner: Runner = async (file, args, cwd) => {
@@ -98,12 +98,18 @@ function fixture() {
       expect(cwd).toBe(".");
       if (args[0] === "remote") return url + "\n";
       if (args.join(" ") === "rev-parse HEAD") return state.local + "\n";
-      if (args[0] === "ls-remote") {
+      if (args[0] === "ls-remote" && args[1] === "--get-url") {
         expect(args).toEqual(["ls-remote", "--get-url", url]);
         return url + "\n";
       }
+      if (args[0] === "ls-remote") {
+        expect(args).toEqual(["ls-remote", "--", url, expect.stringMatching(/^refs\/heads\//)]);
+        const remote = state.lsRemote.length ? state.lsRemote.shift() : state.pushed;
+        return remote ? `${remote}\t${args.at(-1)}\n` : "";
+      }
       if (args[0] === "config") return "";
       expect(args.slice(0, 4)).toEqual(["-c", "push.recurseSubmodules=no", "push", "--no-recurse-submodules"]);
+      if (!state.fail) state.pushed = args.at(-1)!.split(":")[0]!;
     } else if (args[0] === "api") {
       expect(args.slice(0, 3)).toEqual(["api", "--hostname", "github.com"]);
       if (args.at(-1) === ".head.sha") return state.prHead;
@@ -328,6 +334,31 @@ test("open-pr binds both branches, content and HEAD and pushes before creation",
   configure(open, "auto");
   state.prHead = changed;
   await expect(act(open, runner)).rejects.toThrow("created with a different head");
+});
+
+test("the approved PR body references every issue in the reserved batch", async () => {
+  configure(open, "ask");
+  const ledger = new Ledger(process.env.FLEET_LEDGER!);
+  const batchKeys = [8, 3, 15].map(n => `${repo}#${n}`);
+  const files = ["src/parser.ts"];
+  const evidence = { files, mainRead: { command: "git grep", output: "parser" },
+    prSearch: { command: "gh pr list", output: "none" }, doneCheck: "Handle EOF" };
+  for (const key of batchKeys) await ledger.triage(key, "take", {
+    evidence: key === batchKeys[1] ? { ...evidence, doneCheck: "Report truncated headers", doneCheckSource: "drafted" } : evidence,
+    batchable: true,
+  });
+  const unit = batchKeys[0]!;
+  await ledger.dispatch(unit, { runId: "parse", host: "box", leaseMs: 60_000, files, batchKeys });
+  await withRunEvidence(ledger, join(dir, "parse"), async () => cleared(head));
+  const { runner, writes } = fixture();
+  const op = { ...open, unit, body: "Refs #8\n\nBuilt by Fleet run parse" };
+  approve(await pending(op, runner));
+  expect(await act(op, runner)).toMatchObject({ allow: true, output: prUrl });
+  const description = attribute("Refs #8, #3, #15\n\nBuilt by Fleet run parse");
+  expect(writes.at(-1)!.at(-1)).toEqual(`${description}\n\n${repo}#3 — Done check (drafted by Fleet): Report truncated headers\n\n${PR_BODY}`);
+  await ledger.ask(batchKeys[1]!, "format", "Keep the previous format?");
+  expect(await act({ ...push, unit }, runner)).toMatchObject({ allow: false, reason: "parked", key: batchKeys[1] });
+  expect(writes).toHaveLength(2);
 });
 
 test("open-pr is refused before any command when push is off, even with open-pr on auto", async () => {
@@ -637,6 +668,7 @@ function gitFixture() {
       expect(args.at(-2)).toBe(url);
       args = [...args.slice(0, -2), bare, args.at(-1)!];
     }
+    if (args[0] === "ls-remote" && args[1] === "--") args = [...args.slice(0, 2), bare, ...args.slice(3)];
     return (await exec("git", args, { cwd: worktree, env })).stdout;
   };
   return { worktree, bare, git, oid, calls, runner };
@@ -675,7 +707,8 @@ test("Git resolves and pushes the identical policy URL without an origin, using 
   const { worktree, bare, git, oid, calls, runner } = gitFixture();
   expect((await act({ ...push, worktree }, runner)).allow).toBe(true);
   expect(calls).toContainEqual(["ls-remote", "--get-url", url]);
-  expect(calls.at(-1)?.slice(-2)).toEqual([url, `${oid}:refs/heads/${branch}`]);
+  expect(calls.at(-2)?.slice(-2)).toEqual([url, `${oid}:refs/heads/${branch}`]);
+  expect(calls.at(-1)).toEqual(["ls-remote", "--", url, `refs/heads/${branch}`]);
   expect(calls.some(args => args.includes("origin"))).toBe(false);
   expect(git(bare, ["rev-parse", `refs/heads/${branch}`]).trim()).toBe(oid);
 });
@@ -702,6 +735,42 @@ test("open-pr rechecks open PRs before it pushes; one touching the same files st
   state.open = [pr(40, "fleet/lexer-bbbbbbbbbbbb", "src/parser.ts"), pr(41, "docs", "README.md")];
   expect(await act({ ...open, base: "fleet/lexer-bbbbbbbbbbbb" }, async (file, args, cwd) =>
     args[3] === `repos/${repo}/git/ref/heads/fleet/lexer-bbbbbbbbbbbb` ? BASE : runner(file, args, cwd))).toMatchObject({ allow: true, output: prUrl });
+});
+
+test("open-pr rechecks each open PR's current head by content: a clean merge on the same file passes, a line conflict stops it", async () => {
+  configure(open, "auto");
+  const clone = join(dir, "clone");
+  const env = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: clone, env, encoding: "utf8", stdio: "pipe" }).trim();
+  mkdirSync(join(clone, "src"), { recursive: true });
+  git("init", "-q");
+  const lines = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`);
+  writeFileSync(join(clone, "src/parser.ts"), lines.join("\n") + "\n");
+  git("add", ".");
+  git("commit", "-qm", "base");
+  const base = git("rev-parse", "HEAD");
+  const edit = (line: number, value: string) => {
+    git("checkout", "-q", "--detach", base);
+    writeFileSync(join(clone, "src/parser.ts"), lines.map((l, i) => i === line - 1 ? value : l).join("\n") + "\n");
+    git("commit", "-qam", value);
+    return git("rev-parse", "HEAD");
+  };
+  const candidate = edit(18, "candidate"), clean = edit(3, "pr forty"), clash = edit(18, "pr forty-one");
+  cleared(candidate);
+  const { runner, state } = fixture();
+  state.local = state.remoteTip = state.prHead = candidate;
+  // The fixture serves the push and GitHub. Reads of the open PRs' heads run in the real clone.
+  const reads: Runner = async (file, args, cwd) => {
+    if (file !== "git" || !["rev-parse", "merge-tree"].includes(args[0]!) || args.join(" ") === "rev-parse HEAD") return runner(file, args, cwd);
+    try { return execFileSync("git", args, { cwd: clone, env, encoding: "utf8", stdio: "pipe" }); }
+    catch (error) { throw Object.assign(new Error("git failed"), { code: (error as { status: number }).status }); }
+  };
+  const pr = (number: number, headRefOid: string) => ({ number, url: `https://github.com/${repo}/pull/${number}`, headRefName: `feature/${number}`, headRefOid, files: [{ path: "src/parser.ts" }] });
+  const candidateOpen = { ...open, branch: `fleet/parser-${candidate.slice(0, 12)}` };
+  state.open = [pr(41, clash)];
+  expect(await act(candidateOpen, reads)).toMatchObject({ allow: false, reason: "overlap", why: expect.stringContaining(`${repo}/pull/41 (src/parser.ts)`) });
+  state.open = [pr(40, clean)];
+  expect(await act(candidateOpen, reads)).toMatchObject({ allow: true, output: prUrl });
 });
 
 test("a parked unit's work does not move, and the principal's no at the TTY parks the unit and refuses the action for everyone", async () => {
@@ -794,4 +863,58 @@ test("the policy CLI takes --react up|down on answer-review only", async () => {
     expect(await policyCli(["answer-review", prUrl, threadId, body, "--react"])).toBe(2);
   } finally { console.error = error; }
   expect(errors).toEqual(["--react goes only with answer-review", "--react takes up or down", "--react takes up or down"]);
+});
+
+test("act never edits a PR's title or body: every edit is refused before anything runs, and a correction is posted as a comment", async () => {
+  configure(comment, "auto");
+  const { runner, calls, writes } = fixture();
+  for (const action of ["edit-pr", "update-pr", "edit", "edit-title", "edit-body", "retitle", "pr-edit"]) {
+    await expect(act({ action, prUrl, title: "Better title", body: "Better body" } as unknown as Operation, runner))
+      .rejects.toThrow(`Unknown action ${action}: Fleet never edits a PR's title or body; post a correction as a comment`);
+  }
+  expect(calls).toEqual([]);
+  expect(await policyCli(["edit-pr", prUrl, "Better title", "Better body"])).toBe(2);
+  // None of the actions act performs is an edit, and the only PATCH it sends closes an issue.
+  expect((await import("../lib/policy")).actions).toEqual(["push", "open-pr", "answer-review", "request-review", "merge", "rerun", "comment", "open-issue", "close"]);
+  const source = readFileSync(join(import.meta.dir, "../lib/act.ts"), "utf8");
+  expect(source).not.toContain('"edit"');
+  expect(source.split("\n").filter(line => line.includes('"PATCH"'))).toEqual([expect.stringContaining("repos/${repo}/issues/${number}`, \"-X\", \"PATCH\", \"-f\", \"state=closed\"")]);
+
+  const correction = { action: "comment", issueUrl: prUrl, body: "Correction: the fix also covers an empty cart." } as const;
+  expect(await act(correction, runner)).toMatchObject({ allow: true });
+  expect(writes).toEqual([["gh", "api", "--hostname", "github.com", `repos/${repo}/issues/31/comments`, "-f", `body=${attribute(correction.body)}`, "--jq", ".html_url"]]);
+});
+
+test("no file in lib edits a PR's title or body around act's refusal, so none can while its CI or merge queue entry is in flight", () => {
+  const lib = join(import.meta.dir, "../lib");
+  const hits: string[] = [];
+  for (const file of readdirSync(lib, { recursive: true }) as string[]) {
+    if (!statSync(join(lib, file)).isFile()) continue;
+    const lines = readFileSync(join(lib, file), "utf8").split("\n");
+    lines.forEach((line, i) => {
+      // A PR's number also addresses it as an issue, so issue edits and an issues PATCH carrying a title or body count too.
+      const call = `${line}\n${lines[i + 1] ?? ""}`;
+      if (/\b(?:pr|issue)["'`]?(?:\s*,\s*|\s+)["'`]?edit\b/.test(line) || /\bupdatePullRequest\b/.test(line) ||
+          /\bPATCH\b/.test(line) && /pulls\/|\b(?:title|body)=/.test(call)) hits.push(`${file}:${i + 1}: ${line.trim()}`);
+    });
+  }
+  expect(hits).toEqual([]);
+});
+
+test("every push is read back with git ls-remote: a branch GitHub shows at another commit stops push and open-pr before anything acts on it", async () => {
+  for (const op of [push, open] as const) {
+    configure(op, "auto");
+    const { runner, calls, writes, state } = fixture();
+    const pushedBranch = op.branch;
+    state.lsRemote = [changed];
+    expect(await act(op, runner)).toEqual({ allow: false, reason: "unverified", branch: pushedBranch, head, remote: changed,
+      why: `${pushedBranch} on GitHub is at ${changed.slice(0, 12)} after pushing ${head.slice(0, 12)}` });
+    expect(calls.at(-1)).toEqual(["git", "ls-remote", "--", url, `refs/heads/${pushedBranch}`]);
+    expect(writes.filter(w => w[0] === "gh")).toEqual([]);
+    state.lsRemote = [null];
+    expect(await act(op, runner)).toMatchObject({ allow: false, reason: "unverified", remote: null, why: expect.stringContaining("is at no commit") });
+    expect(writes.some(w => w.includes("create"))).toBe(false);
+    expect(await act(op, runner)).toMatchObject({ allow: true });
+    if (op.action === "open-pr") expect(writes.filter(w => w.includes("create"))).toHaveLength(1);
+  }
 });

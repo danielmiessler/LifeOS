@@ -31,11 +31,11 @@ export interface PieceResult { id: string; name: string; tier: Tier; outcome: Pi
   notes?: string[] }
 export interface InstallOutcome {
   name: string;
-  mode: "enroll" | "patch";
+  mode: "enroll" | "patch" | "placement";
   reachable: boolean;
   error?: string;
   version: string;
-  /** Every applicable auto piece reads current after the run (only named prereq steps may remain). */
+  /** Every auto piece is current. Placement also requires unblocked prerequisites. */
   complete: boolean;
   pieces: PieceResult[];
   record?: InstallRecord;
@@ -43,7 +43,8 @@ export interface InstallOutcome {
 
 type Fetch = typeof fetch;
 interface Opts {
-  mode: "enroll" | "patch";
+  mode: InstallOutcome["mode"];
+  macHeld?: Facts["macHeld"];
   transport?: Transport;
   /** Tests give their own pieces and version; everything else uses the manifest. */
   pieces?: readonly Piece[];
@@ -70,7 +71,7 @@ export function coordinatorUlvim(home = homedir()): string | null {
 
 /** The machine's facts with the readings of these pieces' sh checks (the probe carries the manifest's own already). */
 async function readMachine(m: Machine, o: Opts, pieces: readonly Piece[]): Promise<{ facts: Facts | null; error?: string }> {
-  const st = await checkMachine(m, { transport: o.transport, deep: false, fetcher: o.fetcher, host: o.host, pieces });
+  const st = await checkMachine(m, { transport: o.transport, deep: false, fetcher: o.fetcher, host: o.host, macHeld: o.macHeld, pieces });
   if (!st.reachable || !st.facts) return { facts: null, error: st.error ?? "unreachable" };
   if (!st.facts.install) return { facts: null, error: "the manifest checks did not run" };
   return { facts: st.facts };
@@ -266,12 +267,13 @@ export async function installMachine(m: Machine, o: Opts): Promise<InstallOutcom
     const detail = !done && t?.outcome === "installed" ? `installed, yet the check reads ${s.have ?? "nothing"}` : done ? undefined : t?.detail;
     return { id: s.id, name: s.name, tier: s.tier, outcome, status: s.status, have: s.have, want: s.want, ...(detail ? { detail } : {}), ...(t?.notes ? { notes: t.notes } : {}) };
   });
-  const complete = !status.behind;
+  // A blocked prerequisite must not advance the record and bypass the next placement attempt.
+  const complete = !status.behind && (o.mode !== "placement" || !status.blocked);
   // The record notes a full bring-up only: every applicable auto piece current. It never decides what the machine has.
   const record: InstallRecord | undefined = complete ? { version, at: (o.now?.() ?? new Date()).toISOString() } : undefined;
   const wrote = record ? await writeRecord(m, o, record) : true;
   // The state the check keeps reads this run's result, so fleet list and the status line see it at once.
-  if (loadRoster(o.roster).machines.some((x) => x.name === m.name)) await checkAll({ deep: false, only: m.name, transport: o.transport, roster: o.roster, state: o.state, fetcher: o.fetcher, host: o.host, sink: o.sink });
+  if (loadRoster(o.roster).machines.some((x) => x.name === m.name)) await checkAll({ deep: false, only: m.name, transport: o.transport, roster: o.roster, state: o.state, fetcher: o.fetcher, host: o.host, sink: o.sink, macHeld: o.macHeld });
   return { ...base, reachable: true, complete, pieces: results, ...(record && wrote ? { record } : {}), ...(wrote ? {} : { error: "the install record could not be written" }) };
 }
 

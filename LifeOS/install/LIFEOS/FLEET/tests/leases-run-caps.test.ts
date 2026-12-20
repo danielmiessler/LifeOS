@@ -32,16 +32,16 @@ test("check capacity uses each unit's fractional CPU and memory limits, with one
   expect(() => checkCapacity({ cpuQuota: "400%", memoryMax: "max" })).toThrow();
 });
 
-test("a package reserves its exact RAM, while admission leaves run caps unchanged", () => {
-  const opts = setup(1, 65);
+test("a package reserves its exact RAM, while admission leaves run caps unchanged", async () => {
+  const opts = setup(1, 60);
   const machine = opts.state.machines[0]!;
   const original = runCaps(undefined, machine);
-  const first = reserveHost("auto", { ...opts, packageCaps, item: "compile", pid: process.pid });
+  const first = await reserveHost("auto", { ...opts, packageCaps, item: "compile", pid: process.pid });
   expect(first.lease).toMatchObject({ cores: 6.25, ramGb: 3.5 });
   for (const want of [row.name, "auto"]) {
-    expect(reserveHost(want, { ...opts, item: want })).toMatchObject({ ok: false, reason: expect.stringContaining("65% measured + 3.5 GiB reserved") });
+    expect(await reserveHost(want, { ...opts, item: want })).toMatchObject({ ok: false, reason: expect.stringContaining("60% measured + 7.5 GiB reserved") });
   }
-  expect(chargeLoad(row.name, { ...opts, item: "batch" })).toMatchObject({ ok: false, reason: expect.stringContaining("memory 75.94% over 75%") });
+  expect(chargeLoad(row.name, { ...opts, item: "batch" })).toMatchObject({ ok: false, reason: expect.stringContaining("memory 83.44% over 75%") });
   expect(readLeases(opts.path)).toEqual([first.lease!]);
   expect(runCaps(undefined, machine)).toEqual(original);
   expect(runCaps(packageCaps, machine)).toEqual(packageCaps);
@@ -55,82 +55,82 @@ test("the exclusive retry uses the host memory ceiling while keeping the run CPU
   const machine = setup(1, 20).state.machines[0]!;
   expect(runCaps(undefined, machine, true)).toEqual({ memoryMax: String(Math.floor(32 * 0.9 * 1024 ** 3)), cpuQuota: "400%" });
   const host = { memoryMax: "18G", cpuQuota: "280%" };
-  expect(runCaps(host, machine, true)).toEqual(host);
+  expect(runCaps(host, machine, true)).toEqual({ memoryMax: String(Math.floor(32 * 0.9 * 1024 ** 3)), cpuQuota: host.cpuQuota });
   expect(runCaps(host, machine)).toEqual(host);
 });
 
-test("an OOM retry takes an idle host exclusively until release, even after a fresh reading", () => {
+test("an OOM retry takes an idle host exclusively until release, even after a fresh reading", async () => {
   const opts = setup(1, 20);
   const retry = { ...opts, item: "retry", exclusive: true, pid: process.pid };
   const busy = chargeLoad(row.name, { ...opts, item: "other" });
   if (!busy.ok) throw new Error(busy.reason);
-  expect(reserveHost("auto", retry).ok).toBe(false);
+  expect((await reserveHost("auto", retry)).ok).toBe(false);
   busy.release();
-  expect(reserveHost("auto", retry).ok).toBe(true);
+  expect((await reserveHost("auto", retry)).ok).toBe(true);
   opts.state.machines[0]!.at = new Date(nowMs + 300_000).toISOString();
   const later = { ...opts, item: "later", nowMs: nowMs + 300_000 };
-  expect(reserveHost(row.name, later).ok).toBe(false);
+  expect((await reserveHost(row.name, later)).ok).toBe(false);
   expect(chargeLoad(row.name, later).ok).toBe(false);
-  expect(reserveHost(row.name, { ...later, alive: () => false }).ok).toBe(true);
+  expect((await reserveHost(row.name, { ...later, alive: () => false })).ok).toBe(true);
 });
 
-test("each lease adds one load unit regardless of CPU quota across a quick recheck", () => {
-  const opts = setup(13, 10);
+test("each lease adds one load unit regardless of CPU quota across a quick recheck", async () => {
+  const opts = setup(12, 10);
   const large = chargeLoad(row.name, { ...opts, item: "large", size: { cores: 6.25, ramGb: 3.5 } });
   expect(large.ok).toBe(true);
-  expect(reserveHost("auto", { ...opts, item: "worker" }).ok).toBe(true);
+  expect((await reserveHost("auto", { ...opts, item: "worker" })).ok).toBe(true);
   expect(chargeLoad(row.name, { ...opts, item: "extra" })).toMatchObject({
-    ok: false, reason: expect.stringContaining("load 15 over 14 (16 cores − 2) (13 measured + 2 reserved)"),
+    ok: false, reason: expect.stringContaining("load 15 over 14 (16 cores − 2) (12 measured + 3 reserved)"),
   });
   expect(readLeases(opts.path)).toHaveLength(2);
   opts.state.machines[0]!.at = new Date(nowMs + 1).toISOString();
-  expect(reserveHost(row.name, { ...opts, item: "extra", nowMs: nowMs + 2 }).ok).toBe(false);
+  expect((await reserveHost(row.name, { ...opts, item: "extra", nowMs: nowMs + 2 })).ok).toBe(false);
   expect(readLeases(opts.path)).toHaveLength(2);
 });
 
-test("a minute-old burst of twelve starts still fills a 16-core host at load5 4.2", () => {
+test("a minute-old burst of twelve starts still fills a 16-core host at load5 4.2", async () => {
   const opts = setup(2, 10);
   const machine = opts.state.machines[0]!;
   machine.facts!.ramGb = 256; // Isolate the load ceiling from RAM.
   for (let i = 0; i < 12; i++) {
     const request = { ...opts, pid: process.pid, item: `start-${i}` };
-    expect((i % 2 ? chargeLoad(row.name, request) : reserveHost("auto", request)).ok).toBe(true);
+    expect((i % 2 ? chargeLoad(row.name, request) : await reserveHost("auto", request)).ok).toBe(true);
   }
   machine.at = new Date(nowMs + 60_000).toISOString();
   machine.facts!.load!.load5 = 4.2;
   const next = { ...opts, nowMs: nowMs + 60_000, item: "next" };
   const refused = { ok: false, reason: expect.stringContaining("4.2 measured + 12 reserved") };
-  expect(reserveHost(row.name, next)).toMatchObject(refused);
-  expect(reserveHost("auto", next)).toMatchObject(refused);
+  expect(await reserveHost(row.name, next)).toMatchObject(refused);
+  expect(await reserveHost("auto", next)).toMatchObject(refused);
   expect(chargeLoad(row.name, next)).toMatchObject(refused);
   expect(readLeases(opts.path)).toHaveLength(12);
 });
 
-test("explicit packages still need enough physical cores for their quota", () => {
+test("explicit packages still need enough physical cores for their quota", async () => {
   const opts = setup(5, 10);
-  expect(reserveHost(row.name, { ...opts, packageCaps, item: "first" }).ok).toBe(true);
-  expect(reserveHost(row.name, { ...opts, packageCaps, item: "second" })).toMatchObject({
+  expect((await reserveHost(row.name, { ...opts, packageCaps, item: "first" })).ok).toBe(true);
+  expect(await reserveHost(row.name, { ...opts, packageCaps, item: "second" })).toMatchObject({
     ok: false, reason: expect.stringContaining("no room for a package"),
   });
-  expect(reserveHost(row.name, { ...opts, item: "ordinary" }).ok).toBe(true);
+  expect((await reserveHost(row.name, { ...opts, item: "ordinary" })).ok).toBe(true);
 });
 
-test("a reservation on a different host consumes none of this host's headroom", () => {
-  const opts = setup(14, 75);
+test("a reservation on a different host consumes none of this host's headroom", async () => {
+  const opts = setup(13, 62.5);
   opts.state.machines.push({ ...opts.state.machines[0]!, name: "cedar" });
   expect(chargeLoad("cedar", { ...opts, item: "other" }).ok).toBe(true);
-  expect(reserveHost(row.name, { ...opts, item: "first" }).ok).toBe(true);
-  expect(reserveHost(row.name, { ...opts, item: "second" }).ok).toBe(false);
+  expect((await reserveHost(row.name, { ...opts, item: "first" })).ok).toBe(true);
+  expect((await reserveHost(row.name, { ...opts, item: "second" })).ok).toBe(false);
 });
 
 test("twelve independent batch and worker starts share one reading under the lease lock", async () => {
-  const opts = setup(13, 10);
+  const opts = setup(12, 10);
   const starts = Array.from({ length: 12 }, (_, i) => {
     // Use the parent as holder so early finishers' leases stay live for all contenders.
     const options = { ...opts, item: `run-${i}`, pid: process.pid };
     const api = i % 2 ? "reserveHost" : "chargeLoad";
     const script = `import { ${api} } from "./lib/leases";
-      const r = ${api}("pine", ${JSON.stringify(options)});
+      const r = await ${api}("pine", ${JSON.stringify(options)});
       console.log(r.ok ? "admitted" : r.reason.includes("load 15 over 14") ? "denied" : r.reason);`;
     return Bun.spawn([process.execPath, "--no-env-file", "--preload", "./tests/offline.ts", "-e", script], {
       cwd: join(import.meta.dir, ".."), env: { ...process.env, FLEET_ROSTER: join(dir, "fleet.json") },
@@ -145,7 +145,7 @@ test("twelve independent batch and worker starts share one reading under the lea
   expect(readLeases(opts.path)).toHaveLength(2);
 });
 
-test("local heartbeat and handoff survive command and batch writes to the same ledger", () => {
+test("local heartbeat and handoff survive command and batch writes to the same ledger", async () => {
   const opts = setup(0, 10);
   const { path } = opts;
   const local = tryAcquireLocal("compile", process.pid, opts)!;
@@ -153,8 +153,8 @@ test("local heartbeat and handoff survive command and batch writes to the same l
   const machine = opts.state.machines[0]!;
   Object.assign(machine.facts!, { tools: { bun: "1" }, bwrapOk: true });
   const command = { ...opts, item: "command", runner: "command" as const };
-  expect(reserveHost("auto", { ...command, os: "macos" }).ok).toBe(false);
-  const run = reserveHost("auto", { ...command, os: "linux" });
+  expect((await reserveHost("auto", { ...command, os: "macos" })).ok).toBe(false);
+  const run = await reserveHost("auto", { ...command, os: "linux" });
   expect(run.lease?.runner).toBe("command");
   const charge = chargeLoad(row.name, { ...opts, item: "batch" });
   if (!charge.ok) throw new Error(charge.reason);

@@ -1,6 +1,7 @@
 export const FINISHED_BYTES = 20 * 1024 ** 3;
 export const TOOLCHAIN_BYTES = 8 * 1024 ** 3;
 export const DEPS_CACHE_BYTES = 40 * 1024 ** 3;
+export const TOOL_CACHE_BYTES = 20 * 1024 ** 3;
 export const LEASE_MINUTES = 24 * 60;
 /** Written by the coordinator after durable publication and any required login return. */
 export const HANDED_BACK = "handed-back";
@@ -9,9 +10,10 @@ export const HANDED_BACK = "handed-back";
 // results budget; only one the coordinator has collected may be evicted. An interrupted or uncollected unit can still
 // have the only copy of a build. Every budget is trimmed even when an earlier one stays over; the return names each
 // budget that protected entries alone keep over its ceiling, and staging refuses a new run on it.
-export function retainBoxFiles(remove: (path: string) => void, versions: number, results: number, leaseMinutes: number): string | null {
+export async function retainBoxFiles(remove: (path: string) => void, versions: number, results: number, leaseMinutes: number,
+  toolLimit: number, lock: typeof import("./toolchain").withLock, clean = false): Promise<string | null> {
   const fs = require("node:fs") as typeof import("node:fs");
-  const { join } = require("node:path") as typeof import("node:path");
+  const { basename, dirname, join } = require("node:path") as typeof import("node:path");
   const home = process.env.HOME!, cache = join(home, "fleet-cache"), worker = join(home, "fleet/worker");
   const now = Date.now(), day = 86_400_000;
   const stat = (p: string) => fs.lstatSync(p, { throwIfNoEntry: false });
@@ -31,36 +33,64 @@ export function retainBoxFiles(remove: (path: string) => void, versions: number,
     const names = stat(join(d, "run-caps.ts")) ? ["unit.result", "exit"] : ["unit.result", "exit", "ended"];
     return names.map(name => stat(join(d, name))).find(s => s?.isFile())?.mtimeMs;
   }
-  function finished(d: string) {
-    const marker = ended(d);
-    if (marker === undefined || !stat(join(d, "handed-back"))?.isFile() || now - (stat(join(d, "lease"))?.mtimeMs ?? 0) < leaseMinutes * 60_000) return;
+  function leasedOrLive(d: string) {
+    if (now - (stat(join(d, "lease"))?.mtimeMs ?? 0) < leaseMinutes * 60_000) return true;
     const pid = join(d, "play.pid");
     if (stat(pid)?.isFile()) {
       const n = Number(fs.readFileSync(pid, "utf8"));
       if (Number.isSafeInteger(n) && n > 0) {
-        try { process.kill(n, 0); return; }
-        catch (e) { if ((e as NodeJS.ErrnoException).code !== "ESRCH") return; }
+        try { process.kill(n, 0); return true; }
+        catch (e) { if ((e as NodeJS.ErrnoException).code !== "ESRCH") return true; }
       }
     }
+    return false;
+  }
+  function finished(d: string) {
+    const marker = ended(d);
+    if (marker === undefined || !stat(join(d, "handed-back"))?.isFile() || leasedOrLive(d)) return;
     return marker;
   }
-  type Entry = { path: string; time: number; size: number };
+  type Entry = { path: string; time: number; size: number; cacheMeta?: string };
   const size = (n: number) => n >= 1024 ** 3 ? (n / 1024 ** 3).toFixed(1) + " GiB" : n >= 1024 ** 2 ? (n / 1024 ** 2).toFixed(1) + " MiB" : Math.ceil(n / 1024) + " KiB";
-  function trim(what: string, entries: Entry[], days: number, limit: number, eligible: (entry: Entry) => boolean) {
+  async function trim(what: string, entries: Entry[], days: number, limit: number, eligible: (entry: Entry) => boolean) {
     let total = entries.reduce((n, e) => n + e.size, 0);
     for (const e of entries.sort((a, b) => a.time - b.time)) {
       if (total <= limit && now - e.time < days * day) break;
       if (!eligible(e)) continue;
-      remove(e.path);
-      total -= e.size;
+      const evict = () => {
+        remove(e.path);
+        if (e.cacheMeta) fs.rmSync(e.cacheMeta + ".base", { force: true });
+        total -= e.size;
+      };
+      if (e.cacheMeta) await lock(e.cacheMeta + ".lock", false, evict);
+      else evict();
     }
     return total > limit ? `${what} hold ${size(total)}, over the ${size(limit)} ceiling` : null;
   }
+  function isPrime(path: string) {
+    if (!/^prime-[a-f0-9-]{36}$/.test(basename(path))) return false;
+    if (stat(join(path, "prime"))?.isFile()) return true;
+    // Detached primes staged before the marker was added identify themselves in the spec.
+    const spec = join(path, "spec.json");
+    if (!stat(spec)?.isFile()) return false;
+    try { return JSON.parse(fs.readFileSync(spec, "utf8")).prime === true; }
+    catch { return false; }
+  }
   const records = dirs(worker).flatMap(path => {
     const time = ended(path);
+    // A prime has no patch to hand back. Leave its output in place for a delayed follower until explicit clean.
+    if (isPrime(path)) {
+      if (time === undefined) {
+        if (!leasedOrLive(path)) remove(path);
+      } else if (clean) remove(path);
+      else {
+        for (const name of ["work", "home", "tmp", "toolchain-path.sh", "toolchain-pins"]) remove(join(path, name));
+      }
+      return [];
+    }
     return time === undefined ? [] : [{ path, time, size: bytes(path) }];
   });
-  const over = [trim("finished runs not yet handed back (or still leased or live)", records, 7, results, e => finished(e.path) === e.time)];
+  const over = [await trim("finished runs not yet handed back (or still leased or live)", records, 7, results, e => finished(e.path) === e.time)];
 
   function pinned(path: string) {
     const bin = join(path, "bin");
@@ -84,7 +114,15 @@ export function retainBoxFiles(remove: (path: string) => void, versions: number,
   const tools = versionsAndInstalls
     .filter(p => /\/\d+\.\d+\.\d+$/.test(p))
     .map(path => ({ path, time: stat(path)!.mtimeMs, size: bytes(path) }));
-  over.push(trim("Node and npm versions pinned by unfinished runs", tools, 30, versions, e => !pinned(e.path) && stat(e.path)?.mtimeMs === e.time));
+  over.push(await trim("Node and npm versions pinned by unfinished runs", tools, 30, versions, e => !pinned(e.path) && stat(e.path)?.mtimeMs === e.time));
+  // Serialize collectors. Only the per-cache lock conflicts with a running check.
+  await lock(join(cache, "tools.lock"), false, async () => {
+    const entries = dirs(cache).filter(p => /\/[a-f0-9]{16}$/.test(p)).flatMap(dirs)
+      .filter(p => /\/[A-Za-z0-9][\w.-]{0,63}$/.test(p))
+      .map(path => ({ path, time: stat(path)!.mtimeMs, size: bytes(path), cacheMeta: join(dirname(path), "." + basename(path)) }));
+    // A cache a live check holds can't be evicted; fleet check reports the overage, so it must not refuse staging.
+    await trim("tool caches", entries, Infinity, toolLimit, () => true);
+  });
   const left = over.filter(Boolean);
   return left.length ? "Fleet disk ceiling exceeded by protected entries: " + left.join("; ") : null;
 }

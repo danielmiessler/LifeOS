@@ -1,16 +1,22 @@
+import { workflowReader } from "../lib/ci-drift";
+import taskRunner from "../jobs/task-runner.json";
 import "./offline";
 import { expect, test } from "bun:test";
 import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { BROWSERS, checkLimits, repoChecks, registeredRepos, repoPrerequisites } from "../lib/repo";
+import { checkMachine } from "../lib/probe";
+import { machineLine } from "../lib/line";
 import { workflowDrift } from "../lib/prerequisites";
 
 import { loadRoster, saveRoster } from "../lib/roster";
 import { agentChecks } from "../jobs/check-scope";
-import { capRunner, checkSteps, hostBudget, needsFullBudget, packageChecks, withWorkers, workflowChecks } from "../jobs/check-recipe";
+import { capRunner, checkSteps, hostBudget, needsFullBudget, withWorkers, scriptName } from "../jobs/check-recipe";
 import { postRunChecks, runChecks, type CheckResult } from "../jobs/claude-play";
 import { tryKernelLock } from "../../TOOLS/lib/KernelLockHandle";
-import { checksStatus, fleetChecks } from "../../TOOLS/lib/WorkerRun";
+import { checksStatus, fleetChecks } from "./worker-run";
+
+const workflowChecks = workflowReader(taskRunner, scriptName, posix);
 
 const origin = "https://forge.invalid/orchard/atlas";
 const other = origin + "-other";
@@ -91,8 +97,8 @@ test("CI drift compares literal run steps, apt flags and continuations, default 
     .toEqual(["playwright install-deps chromium"]);
 });
 
-function pinnedRepo(home: string) {
-  const key = "0123456789abcdef", bare = join(home, "fleet-repos", key + ".git");
+function pinnedRepo(home: string, key = "0123456789abcdef") {
+  const bare = join(home, "fleet-repos", key + ".git");
   const run = join(home, "run"), work = join(run, "work");
   const git = (args: string[], input = "") => {
     const r = Bun.spawnSync(["git", "--git-dir=" + bare, ...args], { stdin: Buffer.from(input) });
@@ -107,10 +113,10 @@ function pinnedRepo(home: string) {
       ? "100644 blob " + git(["hash-object", "-w", "--stdin"], value) : "040000 tree " + value.tree) + "\t" + name + "\n").join("")),
   });
   mkdirSync(work, { recursive: true });
-  return { key, run, work, tree };
+  return { key, run, work, tree, git };
 }
 
-test("the immutable base picks packages, CI shards, hooks and commands even after manifest and workflow edits", async () => {
+test("the immutable base picks packages, scripts, hooks and commands even after manifest and workflow edits", async () => {
   const home = mkdtempSync(join(import.meta.dir, ".pin-"));
   try {
     const { key, run, work, tree } = pinnedRepo(home);
@@ -151,11 +157,11 @@ jobs:
         return results[0]!;
       } });
     const automatic = await execute([]);
-    expect(launches).toEqual(["modules/a vitest --maxWorkers=1 run all", "modules/a echo setup,vitest --maxWorkers=1 run left", "modules/a vitest --maxWorkers=1 run right",
+    expect(launches).toEqual(["modules/a vitest --maxWorkers=1 run all", "modules/a tsc",
       "modules/a eslint .", "modules/b vitest --maxWorkers=1 run all", "modules/b tsc", "modules/b eslint ."]);
     const event = (checks: unknown[]) => JSON.stringify({ type: "fleet.checks", checks });
     const reported = fleetChecks([event(automatic)])!;
-    expect(reported).toHaveLength(7);
+    expect(reported).toHaveLength(6);
     expect(checksStatus(reported)).toBe("partial");
     expect(checksStatus(fleetChecks([event(automatic.slice(0, 4))])!)).toBe("partial");
     expect(checksStatus(fleetChecks([event([{ ...automatic[2], outcome: "fail" }, ...automatic.slice(3)])])!)).toBe("fail");
@@ -174,9 +180,9 @@ jobs:
     writeFileSync(registry, JSON.stringify({ checks: { [origin]: [{ package: "modules/b", script: "custom", kind: "test" }] } }));
     const mixed = repoChecks(origin, registry);
     const targeted = await execute(mixed);
-    expect(launches).toEqual(["modules/a vitest --maxWorkers=1 run all", "modules/a echo setup,vitest --maxWorkers=1 run left", "modules/a vitest --maxWorkers=1 run right",
+    expect(launches).toEqual(["modules/a vitest --maxWorkers=1 run all", "modules/a tsc",
       "modules/a eslint .", "modules/b jest --maxWorkers=1"]);
-    expect(checksStatus(fleetChecks([event(targeted)], undefined, mixed, true)!)).toBe("pass");
+    expect(checksStatus(fleetChecks([event(targeted)], undefined, mixed, true)!)).toBe("partial");
     writeFileSync(registry, JSON.stringify({ checks: { [origin]: [{ package: "../elsewhere", script: "custom", kind: "test" }] } }));
     expect(() => repoChecks(origin, registry)).toThrow("relative package");
   } finally { rmSync(home, { recursive: true, force: true }); }
@@ -187,7 +193,7 @@ jobs:
   workspace:
     steps:
       - run: |
-          npx turbo run typecheck test lint \\
+          npx ${taskRunner.command} run typecheck test lint \\
             $AFFECTED_FLAG \\
             --filter='!//' --filter='!@acme/data'
   verify:
@@ -207,7 +213,7 @@ jobs:
           python -m pytest suite/tests/ -q
 `;
 
-test("a pinned dedicated job replaces the wrapper and hooks, with setup and test failures distinguished", async () => {
+test("a dedicated job leaves package hooks and the package test command intact", async () => {
   const home = mkdtempSync(join(import.meta.dir, ".pin-"));
   try {
     const { key, run, work, tree } = pinnedRepo(home);
@@ -219,29 +225,21 @@ test("a pinned dedicated job replaces the wrapper and hooks, with setup and test
     writeFileSync(join(work, "package.json"), manifest);
     writeFileSync(join(work, "apps/data/package.json"), pkg);
     writeFileSync(join(work, "apps/data/change.py"), "value = 2");
-    const install = "python -m pip install -r requirements.txt pytest", test = "python -m pytest suite/tests/ -q";
     const launches: string[] = [];
-    const execute = (setup: number, suite: number) => agentChecks({ run, realHome: home, git: { key, base }, checks: [],
+    const results = await agentChecks({ run, realHome: home, git: { key, base }, checks: [],
       runIn: async (dir, c) => (await runChecks({ run, work, realHome: home, os: "linux", audit: false },
-        ["bwrap", "--chdir", work], dir, [c], {}, (argv, options) => {
-          expect(argv.slice(0, 4)).toEqual(["bwrap", "--unshare-net", "--chdir", join(work, "apps/data")]);
-          expect(options.cwd).toBe(join(work, "apps/data"));
-          launches.push(argv.at(-1)!);
-          return { status: argv.at(-1) === install ? setup : suite, started: true, timedOut: false, out: "" };
+        ["bwrap", "--chdir", work], dir, [c], {}, argv => {
+          launches.push(...argv.slice(argv.indexOf("sh") + 2));
+          return { status: 9, started: true, timedOut: false, out: "" };
         }))[0]! });
-    expect(await execute(0, 0)).toMatchObject([{ dir: "apps/data", outcome: "pass" }]);
-    expect(launches.splice(0)).toEqual([install, test]);
-    expect(await execute(1, 0)).toMatchObject([{ outcome: "partial", exit: null }]);
-    expect(launches.splice(0)).toEqual([install]);
-    const checks = await execute(127, 0);
-    const recorded = fleetChecks([JSON.stringify({ type: "fleet.checks", checks })], undefined, [], true)!;
-    expect(checksStatus(recorded)).toBe("partial");
-    expect(recorded[0]!.command).toContain("check unavailable: python not found");
-    expect(await execute(0, 1)).toMatchObject([{ outcome: "fail", exit: 1 }]);
+    expect(launches).toEqual(["exit 9", "py -m pytest suite/tests/ -v"]);
+    expect(results).toMatchObject([{ dir: "apps/data", script: "test", outcome: "fail", exit: 9 }]);
+    expect(workflowChecks([dedicatedWorkflow]).forPackage("apps/data", "@acme/data").checks)
+      .toMatchObject([{ script: "python -m pytest suite/tests/ -q" }]);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-test("configured checks outside a dedicated job are partial only for that package", async () => {
+test("a dedicated job cannot hide missing configured scripts", async () => {
   const home = mkdtempSync(join(import.meta.dir, ".pin-"));
   try {
     const { key, run, work, tree } = pinnedRepo(home);
@@ -267,44 +265,24 @@ test("configured checks outside a dedicated job are partial only for that packag
       checksStatus(fleetChecks([JSON.stringify({ type: "fleet.checks", checks })], undefined, configured, targeted)!);
     for (const targeted of [false, true]) {
       const results = await execute(targeted ? configured.map(c => ({ ...c, package: "apps/data" })) : configured);
-      expect(status(results, targeted)).toBe("partial");
+      expect(status(results, targeted)).toBe("unknown");
       expect(results[0]!.tail).toContain("check unavailable:");
       expect(results.slice(1)).toMatchObject(["typecheck", "lint"].map(kind => ({
-        kind, outcome: "partial", partial: true, exit: null, ms: 0, tail: "not run by this package's CI",
+        kind, outcome: "missing", exit: null, ms: 0,
       })));
     }
     // CI explicitly calls build, so its missing script is still a coverage error.
     expect(await execute([{ kind: "build", script: "build", timeoutMs: 5000 }])).toMatchObject([{ outcome: "missing" }]);
     writeFileSync(join(work, "apps/web/change.ts"), "export const value = 2");
     const mixed = await execute(configured);
-    expect(mixed[1]!.packages).toMatchObject([{ dir: "apps/data", outcome: "partial" }, { dir: "apps/web", outcome: "missing" }]);
+    expect(mixed[1]!.packages).toMatchObject([{ dir: "apps/data", outcome: "missing" }, { dir: "apps/web", outcome: "missing" }]);
     expect(status(mixed)).toBe("unknown");
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-test("match both the excluded workspace and job directory, and never guess at unsupported setup", async () => {
-  const scripts = { test: "echo ordinary" };
-  const derive = (source: string, dir = "apps/data", name = "@acme/data") =>
-    packageChecks(workflowChecks([source]), dir, name, scripts).checks;
-  const ordinary = [{ kind: "test", script: "test", timeoutMs: 1_800_000 }];
-  expect(derive(dedicatedWorkflow, "apps/other")).toEqual(ordinary);
-  expect(derive(dedicatedWorkflow, "apps/data", "@acme/other")).toEqual(ordinary);
-  expect(derive(dedicatedWorkflow.replace("turbo run typecheck test", "turbo run typecheck"))).toEqual(ordinary);
-  expect(derive(dedicatedWorkflow.replace("python -m pytest suite/tests/ -q", "echo tests"))).toEqual(ordinary);
-  for (const source of [dedicatedWorkflow.replace("actions/setup-python", "vendor/setup-runtime"),
-    dedicatedWorkflow.replace("python -m pytest", "python -m pytest && echo unsafe"),
-    dedicatedWorkflow.replace("requirements.txt", "${{ inputs.file }}")]) {
-    const checks = derive(source);
-    const work = import.meta.dir;
-    const results = await runChecks({ run: work, work, realHome: work, os: "linux", audit: false },
-      ["bwrap", "--chdir", work], ".", checks.map(c => ({ ...c, scripts })), {}, () => { throw Error("unexpected launch"); });
-    expect(results).toMatchObject([{ outcome: "partial", partial: true, exit: null }]);
-  }
-});
-
-test("other stacks can run their own CI commands without package scripts or a manifest", async () => {
+test("a dedicated job cannot create a package or run without a manifest", async () => {
   const source = JSON.stringify({ on: "push", jobs: {
-    all: { steps: [{ run: 'turbo run test --filter="!lib"' }] },
+    all: { steps: [{ run: `${taskRunner.command} run test --filter="!lib"` }] },
     verify: { defaults: { run: { "working-directory": "modules/lib" } }, steps: [
       { uses: "actions/setup-go@v5" }, { run: "go mod download" }, { run: "go test ./..." },
     ] },
@@ -325,35 +303,33 @@ test("other stacks can run their own CI commands without package scripts or a ma
           launches.push(argv.at(-1)!);
           return { status: 0, started: true, timedOut: false, out: "" };
         }))[0]! });
-    expect(await execute([])).toMatchObject([{ dir: "modules/lib", outcome: "pass" }]);
-    expect(launches.splice(0)).toEqual(["go mod download", "go test ./..."]);
+    expect(await execute([])).toMatchObject([{ dir: ".", outcome: "partial" }]);
     const configured = (["test", "build"] as const).map(kind => ({ kind, script: kind, timeoutMs: 5000 }));
     const checks = await execute(configured);
-    expect(checks).toMatchObject([{ kind: "test", outcome: "pass" },
-      { kind: "build", outcome: "partial", tail: "not run by this package's CI" }]);
-    expect(launches).toEqual(["go mod download", "go test ./..."]);
-    expect(checksStatus(fleetChecks([JSON.stringify({ type: "fleet.checks", checks })], undefined, configured)!)).toBe("partial");
+    expect(checks.map(c => c.outcome)).toEqual(["missing", "missing"]);
+    expect(launches).toEqual([]);
+    expect(workflowChecks([source]).forPackage("modules/lib", "lib").checks).toMatchObject([{ script: "go test ./..." }]);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
 test("only literal setup steps can accompany lint without making it partial", () => {
-  const recipe = (step: object) => packageChecks(workflowChecks([JSON.stringify({
+  const recipe = (step: object) => workflowChecks([JSON.stringify({
     on: "push", jobs: { verify: { steps: [{ run: "bun run lint" }, step] } },
-  })]), ".", "app", { lint: "eslint" });
+  })]).forPackage(".", "app");
   for (const uses of ["actions/checkout@v4", "actions/setup-node@v4", "actions/cache@v4", "oven-sh/setup-bun@v2"])
     expect(recipe({ uses }).partial).toBe(false);
   for (const run of ["npm ci", "bun install --frozen-lockfile"])
     expect(recipe({ run }).partial).toBe(false);
   for (const uses of ["cypress-io/github-action@v6", "./.github/actions/test", "unknown/setup-test@v1"])
     expect(recipe({ uses })).toMatchObject({ partial: true, checks: [{ script: "lint" }] });
-  for (const run of ["pnpm run build", "./scripts/run-tests.sh", "npm t", "make check", "pytest", "npm ci && npm t", "bun run build\nmake check"])
+  for (const run of ["./scripts/run-tests.sh", "npm t", "npm ci && npm t"])
     expect(recipe({ run })).toMatchObject({ partial: true, checks: [{ script: "lint" }] });
 });
 
-test("explicit test and shards both run, shards alone never add test", () => {
-  const recipe = (...commands: string[]) => packageChecks(workflowChecks([JSON.stringify({
+test("drift keeps explicit test and shards, shards alone never add test", () => {
+  const recipe = (...commands: string[]) => workflowChecks([JSON.stringify({
     on: "pull_request", jobs: { unit: { steps: commands.map(run => ({ run })) } },
-  })]), ".", "app", { test: "jest", "test:e2e": "playwright test" });
+  })]).forPackage(".", "app");
   expect(recipe("npm test", "npm run test:e2e", "npm test")).toMatchObject({
     partial: false, checks: [{ script: "test" }, { script: "test:e2e" }],
   });
@@ -378,7 +354,7 @@ test("new workspaces cannot inherit a full root pass, and scriptless packages re
         return { kind: c.kind, script: c.script, outcome: "pass", exit: 0, ms: 1, tail: "" };
       } });
     writeFileSync(join(work, "pnpm-lock.yaml"), "lockfileVersion: '9.0'");
-    expect(await execute()).toMatchObject([{ dir: ".", outcome: "pass", partial: false }]);
+    expect(await execute()).toMatchObject([{ dir: ".", outcome: "pass", partial: true }]);
     const rootCheck = () => agentChecks({ run, realHome: home, git: { key, base },
       checks: [{ kind: "lint", script: "lint", scope: "root", timeoutMs: 100 }],
       runIn: async (dir, c) => ({ kind: c.kind, script: c.script, outcome: "pass", exit: 0, ms: 1, tail: dir }) });
@@ -390,34 +366,28 @@ test("new workspaces cannot inherit a full root pass, and scriptless packages re
     expect(await execute()).toMatchObject([{ dir: ".", script: "lint", outcome: "pass", partial: true }]);
     writeFileSync(join(work, "modules/lib/change.ts"), "export const value = 1;");
     const checks = await execute();
-    expect(checks).toMatchObject([{ dir: "modules/lib", outcome: "partial", partial: true },
-      { dir: ".", script: "lint", outcome: "pass", partial: true }]);
+    expect(checks).toMatchObject([{ dir: "modules/lib", outcome: "partial", partial: true }]);
     const result = fleetChecks([JSON.stringify({ type: "fleet.checks", run: "mine", checks })], "mine", [], true)!;
     expect(result[0]).toMatchObject({ partial: true, source: "fleet", exit: null });
     expect(checksStatus(result)).toBe("partial");
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-test("exhausted automatic execution budget preserves completed shards and never queues a zero timeout", async () => {
+test("the automatic budget is shared across packages and never queues a zero timeout", async () => {
   const home = mkdtempSync(join(import.meta.dir, ".pin-"));
   try {
     const { key, run, work, tree } = pinnedRepo(home);
-    const names = ["test:a", "test:b", "test:c", "test:d", "test:e"];
-    const scripts = Object.fromEntries(names.map(name => [name, "jest"]));
-    const workflow = JSON.stringify({ on: "push", jobs: { verify: { steps: names.map(name => ({ run: "bun run " + name })) } } });
-    const base = tree({ "package.json": JSON.stringify({ scripts }),
-      ".github": tree({ workflows: tree({ "verify.yml": workflow }) }) }).tree;
-    writeFileSync(join(work, "package.json"), "{}");
+    const pkg = tree({ "package.json": JSON.stringify({ scripts: { test: "jest", lint: "eslint ." } }) });
+    const manifest = JSON.stringify({ workspaces: ["modules/*"] });
+    const base = tree({ "package.json": manifest, modules: tree({ a: pkg, b: pkg }) }).tree;
+    writeFileSync(join(work, "package.json"), manifest);
+    for (const dir of ["a", "b"]) await Bun.write(join(work, "modules", dir, "package.json"), "{}");
     const results = await agentChecks({ run, realHome: home, git: { key, base }, checks: [], limits: { budget: 1 }, runIn: async (_dir, c) => {
       expect(c.timeoutMs).toBe(1_800_000);
       return { kind: c.kind, script: c.script, outcome: "pass", exit: 0, ms: c.timeoutMs, tail: "" };
     } });
-    expect(results.map(c => c.outcome)).toEqual(["pass", "pass", "pass", "timeout", "timeout"]);
+    expect(results.map(c => c.outcome)).toEqual(["pass", "pass", "pass", "timeout"]);
     expect(results.at(-1)?.tail).toContain("time ran out");
-    // Three waves fit in three windows even when all five shards use their entire timeout.
-    const parallel = await agentChecks({ run, realHome: home, git: { key, base }, checks: [], limits: { budget: 2 },
-      runIn: async (_dir, c) => ({ kind: c.kind, script: c.script, outcome: "pass", exit: 0, ms: c.timeoutMs, tail: "" }) });
-    expect(parallel.map(c => c.outcome)).toEqual(["pass", "pass", "pass", "pass", "pass"]);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
@@ -430,14 +400,14 @@ test("nested scripts and hooks reserve the whole budget, direct runners can shar
   expect(needsFullBudget(["tsc --noEmit", "eslint .", 'eslint "src/**/*.ts"', "bunx tsc -p ."])).toBe(false);
   expect(needsFullBudget(["eslint . --concurrency auto"])).toBe(true);
   expect(needsFullBudget(["cross-env CI=true jest", "vitest run", "bun test"])).toBe(false);
-  expect(capRunner("turbo run test --concurrency 12", 2)).toBe("turbo run --concurrency=2 test");
+  expect(capRunner(`${taskRunner.command} run test --concurrency 12`, 2)).toBe(`${taskRunner.command} run --concurrency=2 test`);
 });
 
 test("queue time leaves the execution timeout intact and an interrupted queue retains prior checks", async () => {
   const home = mkdtempSync(join(import.meta.dir, ".pin-"));
   try {
     const { key, run, work, tree } = pinnedRepo(home);
-    const base = tree({ "package.json": JSON.stringify({ scripts: { test: "turbo run test", lint: "eslint ." } }) }).tree;
+    const base = tree({ "package.json": JSON.stringify({ scripts: { test: `${taskRunner.command} run test`, lint: "eslint ." } }) }).tree;
     writeFileSync(join(work, "package.json"), "{}");
     copyFileSync(join(import.meta.dir, "../../TOOLS/lib/KernelLockHandle.ts"), join(run, "KernelLockHandle.ts"));
     const second = () => tryKernelLock(join(home, "fleet/check-slots/1"));
@@ -459,7 +429,7 @@ test("queue time leaves the execution timeout intact and an interrupted queue re
           return { status: 0, timedOut: false, started: true, out: "" };
         });
     } finally { clearTimeout(timer); slot.release(); }
-    expect(launches).toEqual([["turbo run --concurrency=2 test", 25, true, "busy"]]);
+    expect(launches).toEqual([[`${taskRunner.command} run --concurrency=2 test`, 25, true, "busy"]]);
     expect(events.at(-1)).toMatchObject({ type: "fleet.checks", checks: [
       { outcome: "pass", script: "test" }, { outcome: "error", tail: expect.stringContaining("Run ended") },
     ] });
@@ -467,23 +437,22 @@ test("queue time leaves the execution timeout intact and an interrupted queue re
 });
 
 test("literal workspace selectors only, unresolved CI cannot certify an umbrella pass", () => {
-  const scripts = { test: "vitest", "test:unit": "vitest run unit", lint: "eslint" };
   const workflow = (command: string) => workflowChecks([JSON.stringify({ on: "push", jobs: { verify: { steps: [{ run: command }] } } })]);
   for (const command of ["pnpm --filter @acme/api run test:unit", "npm run test:unit --workspace=packages/api",
     "cd packages/api && bun run test:unit", "yarn workspace @acme/api test:unit"]) {
     const ci = workflow(command);
-    expect(packageChecks(ci, "packages/api", "@acme/api", scripts)).toMatchObject({ partial: false, checks: [{ script: "test:unit" }] });
-    expect(packageChecks(ci, "packages/lib", "@acme/lib", scripts).partial).toBe(true);
+    expect(ci.forPackage("packages/api", "@acme/api")).toMatchObject({ partial: false, checks: [{ script: "test:unit" }] });
+    expect(ci.forPackage("packages/lib", "@acme/lib").checks).toEqual([]);
   }
   for (const command of ["bun run test:${{ matrix.slice }}", "echo bun run test:unit", "bun run test:unit && false",
     "bun run test:unit -- --watch", "bun run $(echo test:unit)", "bun run test:unit; exit 0"]) {
     const ci = workflow(command);
     expect(ci.commands).toEqual([]);
-    expect(packageChecks(ci, ".", "app", scripts).partial).toBe(true);
+    expect(ci.forPackage(".", "app").partial).toBe(true);
   }
   expect(workflowChecks(["on: push\njobs: {test: {steps: [{run: 'bun run lint'}, {run: '${{ matrix.command }}'}]}}"]).partial).toBe(true);
   expect(workflowChecks(["jobs: ["]).partial).toBe(true);
-  expect(packageChecks(workflowChecks([]), ".", "app", {}).partial).toBe(true);
+  expect(workflowChecks([]).active).toBe(false);
   expect(capRunner("vitest run --maxWorkers=16", 2)).toBe("vitest --maxWorkers=2 run");
   expect(capRunner("playwright test --workers 8", 1)).toBe("playwright test --workers=1");
   expect(capRunner("node --test", 3)).toBe("node --test --test-concurrency=3");
@@ -516,24 +485,21 @@ test("validated host and repo caps, shared slots, release after failure", async 
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
-test("a required build runs and a failed compile reaches the coordinator", () => {
+test("drift recognizes build and test commands independently", () => {
   for (const run of ["npm run build", "bun run build", "pnpm build", "yarn build"]) {
     const ci = workflowChecks([JSON.stringify({ on: "push", jobs: { ci: { steps: [
       { run: "npm ci" }, { run }, { run: "npm test" },
     ] } } })]);
-    const { checks, partial } = packageChecks(ci, ".", "lib", { build: "tsc -p .", test: "vitest run" });
+    const { checks, partial } = ci.forPackage(".", "lib");
     expect(partial).toBe(false);
     expect(checks.map(c => c.kind)).toEqual(["build", "test"]);
-    expect(packageChecks(ci, ".", "lib", { test: "vitest run" }).partial).toBe(true);
-    const event = { type: "fleet.checks", checks: checks.map(c => ({ ...c, outcome: c.kind === "build" ? "fail" : "pass" })) };
-    expect(checksStatus(fleetChecks([JSON.stringify(event)])!)).toBe("fail");
   }
 });
 
 test("harmless workflow, job and step env keeps complete coverage", () => {
   const env = { FORCE_COLOR: 1, NODE_OPTIONS: "--max-old-space-size=4096", CI: true, TURBO_TEAM: "ci", TURBO_TELEMETRY_DISABLED: 1, NO_COLOR: "1" };
   const source = JSON.stringify({ on: "push", env, jobs: { ci: { env, steps: [{ env, run: "npm test" }] } } });
-  expect(packageChecks(workflowChecks([source]), ".", "app", { test: "jest" })).toMatchObject({
+  expect(workflowChecks([source]).forPackage(".", "app")).toMatchObject({
     partial: false, checks: [{ script: "test" }],
   });
 });
@@ -547,25 +513,24 @@ test("workflow, job and step settings only taint selected checks", () => {
         lint: { steps: [{ run: "cd lib && npm run lint" }] },
       } });
       const ci = workflowChecks([source]);
-      expect(packageChecks(ci, ".", "app", { test: "jest" })).toMatchObject({ partial: true, checks: [{ script: "test" }] });
-      expect(packageChecks(ci, "lib", "lib", { lint: "eslint ." }).partial).toBe(level === "workflow");
+      expect(ci.forPackage(".", "app")).toMatchObject({ partial: true, checks: [{ script: "test" }] });
+      expect(ci.forPackage("lib", "lib").partial).toBe(level === "workflow");
     }
   }
 });
 
 test("delivery names never hide checks behind a passing lint job", () => {
   const lint = JSON.stringify({ on: "push", jobs: { lint: { steps: [{ run: "npm run lint" }] } } });
-  const scripts = { lint: "eslint .", test: "jest", typecheck: "tsc", build: "tsc -b" };
   for (const [path, name, job] of [["deploy.yml", "CI", "unit"], ["ci.yml", "Test and Release", "unit"],
     ["ci.yml", "CI", "test-and-publish"]] as const) {
     const steps = [{ run: "npm test" }, { run: "npm run typecheck" }, { run: "npm run build" }];
     const source = JSON.stringify({ name, on: ["push", "pull_request"], jobs: { [job]: { steps } } });
-    const result = packageChecks(workflowChecks([lint, { path, source }]), ".", "app", scripts);
+    const result = workflowChecks([lint, { path, source }]).forPackage(".", "app");
     expect(result.checks.map(c => c.script)).toEqual(["lint", "test", "typecheck", "build"]);
     expect(result.partial).toBe(false);
   }
   const mixed = JSON.stringify({ on: "pull_request", jobs: { deploy: { steps: [{ run: "npm test\nmake ship" }] } } });
-  expect(packageChecks(workflowChecks([lint, mixed]), ".", "app", scripts)).toMatchObject({
+  expect(workflowChecks([lint, mixed]).forPackage(".", "app")).toMatchObject({
     checks: [{ script: "lint" }, { script: "test" }], partial: true,
   });
 });
@@ -598,7 +563,7 @@ test("event and default branch filters exclude tag-only pushes and reporting but
 
 test("statically disabled and allowed-to-fail steps are not required", () => {
   const disabled = workflowChecks(["on: push\njobs: {unit: {steps: [{run: 'npm test', if: false}]}}"]);
-  expect(packageChecks(disabled, ".", "lib", { test: "jest" })).toEqual({ checks: [], partial: true });
+  expect(disabled.forPackage(".", "lib").checks).toEqual([]);
   const ci = workflowChecks([JSON.stringify({ on: "pull_request", jobs: {
     ci: { steps: [{ run: "npm test" }, { run: "npm run lint", if: false },
       { run: "unsupported", if: "${{ false }}" }, { run: "npm run build", "continue-on-error": true }] },
@@ -700,7 +665,8 @@ test("the box splits the budget between simultaneous shards and uses one slot fo
       let active = 0, peak = 0;
       const launches: [string, number][] = [], events: string[] = [];
       await postRunChecks({ run, work, realHome: home, os: "linux", audit: false }, ["bwrap", "--chdir", work],
-        { git: { key, base, defaultBranch: "trunk" }, limits: { budget, workers, repoBudget }, checks: [],
+        { git: { key, base, defaultBranch: "trunk" }, limits: { budget, workers, repoBudget },
+          checks: Object.keys(scripts).map(script => ({ kind: script === "lint" || script === "build" ? script : "test", script, timeoutMs: 5000 })),
           ...(cpuQuota && { unit: true, caps: { cpuQuota, memoryMax: "16G" } }) },
         () => false, e => events.push(JSON.stringify(e)), async cmd => {
           let held = 0;
@@ -736,4 +702,155 @@ test("the box splits the budget between simultaneous shards and uses one slot fo
       ["vitest --maxWorkers=1 run b", 2], ["playwright test --workers=2 c", 2],
     ] });
   } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+async function syncedWarnings(workflow?: string, checks: object[] = [
+  { kind: "test", script: "test:unit", package: "apps/shop" },
+  { kind: "lint", script: "lint", package: "apps/shop" },
+], apps: Record<string, { name: string; scripts: Record<string, string> }> = {
+  shop: { name: "@fruit/shop", scripts: {
+    test: "bun run test:unit && bun run test:api", "test:unit": "jest unit", "test:api": "jest api", lint: "eslint .",
+  } },
+}) {
+  const home = mkdtempSync(join(import.meta.dir, ".drift-"));
+  const previous = process.env.FLEET_REPOS;
+  try {
+    const file = process.env.FLEET_REPOS = join(home, "repos.json");
+    writeFileSync(file, JSON.stringify({ repos: [origin], checks: { [origin]: checks } }));
+    const { key } = repoPrerequisites(file)[0]!;
+    const { tree, git } = pinnedRepo(home, key);
+    const base = tree({
+      "package.json": JSON.stringify({ workspaces: ["apps/*"], scripts: { verify: "bun run scripts/verify.ts" } }),
+      apps: tree(Object.fromEntries(Object.entries(apps).map(([dir, pkg]) => [dir, tree({ "package.json": JSON.stringify(pkg) })]))),
+      ...(workflow && { ".github": tree({ workflows: tree({ "ci.yml": workflow }) }) }),
+    }).tree;
+    const identity = "Fixture <fixture@example.invalid> 1000000000 +0000";
+    const pin = git(["hash-object", "-t", "commit", "-w", "--stdin"], `tree ${base}\nauthor ${identity}\ncommitter ${identity}\n\nfixture\n`);
+    git(["update-ref", "refs/fleet/synced", pin]);
+    const machine = { name: "box", ssh: "box", os: "linux", owned: true, enrolled: new Date().toISOString() } as const;
+    const state = await checkMachine(machine, { deep: false, host: () => null, transport: (_, command) =>
+      command.includes("bun --no-env-file -e") ? { argv: ["/bin/sh", "-c", command], env: { HOME: home, PATH: process.env.PATH! } }
+        : { argv: ["/usr/bin/printf", "os=Linux\npiece.sqlite3=3.45.1\n"] } });
+    expect(state.reachable).toBe(true);
+    const warnings = state.workflowDrift ?? [];
+    for (const warning of warnings) expect(machineLine(state)).toContain("CI drift: " + warning);
+    return { label: key + "@" + pin.slice(0, 10), warnings };
+  } finally {
+    if (previous === undefined) delete process.env.FLEET_REPOS;
+    else process.env.FLEET_REPOS = previous;
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+test("fleet check lists an uncovered CI matrix task at the synced commit", async () => {
+  const { warnings, label } = await syncedWarnings(`on: pull_request
+jobs:
+  suite:
+    strategy:
+      matrix: {suite: [test:unit, test:api]}
+    steps:
+      - run: node scripts/run-tasks.mjs \${{ matrix.suite }} --filter=@fruit/shop
+      - run: bun --cwd apps/shop run lint
+`);
+  expect(warnings).toEqual([label + " apps/shop CI runs test:api, uncovered by Fleet"]);
+});
+
+test("fleet check lists a configured check absent from CI", async () => {
+  const { warnings, label } = await syncedWarnings("on: push\njobs: {verify: {steps: [{run: 'pnpm --filter @fruit/shop run test:unit'}]}}");
+  expect(warnings).toEqual([label + " apps/shop Fleet runs lint, absent from CI"]);
+});
+
+test("fleet check skips task drift for a synced repo without CI", async () => {
+  expect((await syncedWarnings()).warnings).toEqual([]);
+});
+
+test("a root runner with only exclusions credits tasks in the remaining workspaces", async () => {
+  const scripts = { test: "jest", typecheck: "tsc --noEmit", lint: "eslint ." };
+  const workflow = `on: pull_request
+jobs:
+  verify:
+    steps:
+      - run: npx ${taskRunner.command} run typecheck test lint bundle --filter='!//' --filter='!@fruit/api' --filter='!./apps/docs'
+      - run: bun --cwd apps/api run test
+      - run: bun --cwd apps/docs run bundle
+`;
+  const bundle = { kind: "build", script: "bundle", package: "apps/docs", timeoutMs: 60_000 } as const;
+  const { warnings } = await syncedWarnings(workflow, [
+    ...Object.keys(scripts).map(script => ({ kind: script, script, package: "apps/shop" })),
+    { kind: "test", script: "test", package: "apps/api" },
+    bundle,
+  ], {
+    shop: { name: "@fruit/shop", scripts },
+    api: { name: "@fruit/api", scripts },
+    docs: { name: "@fruit/docs", scripts: { ...scripts, bundle: "bun build index.ts" } },
+  });
+  expect(warnings).toEqual([]);
+  const ci = workflowReader(taskRunner, scriptName, posix, [bundle])([workflow]);
+  expect(ci.partial).toBe(false);
+  expect(ci.forPackage(".", "root").checks).toEqual([]);
+  expect(ci.forPackage("apps/shop", "@fruit/shop", scripts).checks.map(c => c.script)).toEqual(["typecheck", "test", "lint"]);
+  expect(ci.forPackage("apps/api", "@fruit/api").checks.map(c => c.script)).toEqual(["test"]);
+  expect(ci.forPackage("apps/docs", "@fruit/docs").checks.map(c => c.script)).toEqual(["bundle"]);
+});
+
+test("a partially read workflow warns once and still reports known uncovered CI tasks", async () => {
+  const workflow = `on: push
+jobs:
+  verify:
+    steps:
+      - run: ./scripts/verify.sh
+      - run: bun --cwd apps/shop run test:api
+`;
+  const { warnings, label } = await syncedWarnings(workflow);
+  expect(warnings).toEqual([label + " workflow partially read", label + " apps/shop CI runs test:api, uncovered by Fleet"]);
+  const covered = await syncedWarnings(workflow, [{ kind: "test", script: "test:api", package: "apps/shop" }]);
+  expect(covered.warnings).toEqual([covered.label + " workflow partially read"]);
+});
+
+test("fleet check follows env-prefixed script calls in Fleet and CI", async () => {
+  const { warnings } = await syncedWarnings(`on: push
+jobs:
+  verify:
+    steps:
+      - run: bun --cwd apps/api run test:server
+      - run: bun --cwd apps/api run test:server:d1
+`, [{ kind: "test", script: "test:server", package: "apps/api" },
+    { kind: "test", script: "test:server:d2", package: "apps/api" }], {
+    api: { name: "@fruit/api", scripts: {
+      "test:server": "SOME_FLAG=1 npm run test:server:d1 && MODE='test local' DEBUG=1 npm run test:server:d2",
+      "test:server:d1": "jest d1", "test:server:d2": "jest d2",
+    } },
+  });
+  expect(warnings).toEqual([]);
+});
+
+test("fleet check compares gated roots and direct commands without listing the replaced package check", async () => {
+  const { label, warnings } = await syncedWarnings(`on: push
+jobs:
+  verify:
+    steps:
+      - run: bun run verify
+      - working-directory: apps/shop
+        run: |
+          jest unit
+          python -m pytest suite/tests/ -q
+`, [
+    { kind: "lint", script: "verify", scope: "root", when: ["apps/shop"], caches: [{ name: "build", env: ["BUILD_STORE"] }] },
+    { kind: "lint", script: "lint" },
+    { kind: "test", script: "test:unit" },
+  ]);
+  expect(warnings).toEqual([label + " apps/shop CI runs python -m pytest suite/tests/ -q, uncovered by Fleet"]);
+});
+
+test("fleet check credits scripts already run by the configured package command", async () => {
+  const { warnings, label } = await syncedWarnings(`on: pull_request
+jobs:
+  shop:
+    defaults: {run: {working-directory: apps/shop}}
+    steps:
+      - run: bun run test
+      - run: bun run test:api
+      - run: bun run lint
+`, [{ kind: "test", script: "test" }]);
+  expect(warnings).toEqual([label + " apps/shop CI runs lint, uncovered by Fleet"]);
 });

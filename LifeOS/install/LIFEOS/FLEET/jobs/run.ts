@@ -147,7 +147,7 @@ export function cleanCommand(results = FINISHED_BYTES): string {
     `  fi`,
     `  rm -rf "$d" || rc=5`,
     `done; fi`,
-    `if command -v bun >/dev/null || [ -d "$HOME/fleet-cache" ]; then ${gcCommand(DEPS_CACHE_BYTES, undefined, results)} || rc=6; fi`,
+    `if command -v bun >/dev/null || [ -d "$HOME/fleet-cache" ]; then ${gcCommand(DEPS_CACHE_BYTES, undefined, results, undefined, true)} || rc=6; fi`,
     `[ -d "$HOME/fleet-repos" ] && find "$HOME/fleet-repos" -mindepth 1 -maxdepth 1 -type d -name "*.git" -exec git -C {} worktree prune \\;`,
     `rmdir "$W" "$F" 2>/dev/null; exit $rc`,
   ].join("\n");

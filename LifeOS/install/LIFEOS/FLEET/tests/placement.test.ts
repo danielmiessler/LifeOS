@@ -1,16 +1,19 @@
+import "./offline";
 import { afterEach, describe, expect, test } from "bun:test";
 import { loadRoster, saveRoster } from "../lib/roster";
 import { loadRefusal } from "../lib/placement";
 import * as probe from "../lib/probe";
-import { jobHeads, troubleReader } from "../jobs/heads";
-import { run } from "../jobs/run";
 import { tryKernelLock } from "../../TOOLS/lib/KernelLockHandle";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { chargeLoad, readLeases, releaseLease, reserveHost, withLeaseLock } from "../lib/leases";
 import type { RunCaps } from "../lib/run-caps";
-import { pickWorkerHost, roomFor, workerRefusal, type PlacedRun } from "../lib/worker";
+import type { PlacedRun } from "../lib/worker";
 import type { FleetState, HeadStatus, Machine, MachineState } from "../lib/types";
+
+const { jobHeads, troubleReader } = await import("../jobs/heads");
+const { run } = await import("../jobs/run");
+const { chargeLoad, readLeases, releaseLease, reserveHost, withLeaseLock } = await import("../lib/leases");
+const { pickWorkerHost, roomFor, workerRefusal } = await import("../lib/worker");
 
 const NOW = Date.parse("2026-12-14T03:00:00Z");
 const at = new Date(NOW - 60_000).toISOString();
@@ -59,6 +62,27 @@ describe("workerRefusal", () => {
     expect(workerRefusal(row("a"), box("a"), new Date(NOW - 86_400_000).toISOString(), NOW)).toContain("stale");
     expect(workerRefusal(row("a"), box("a"), at, NOW)).toBeNull();
   });
+
+  test("Codex worktree builds require the Fleet check sandbox even when Codex confines", () => {
+    const machine = box("a");
+    machine.facts!.bwrapOk = false;
+    expect(workerRefusal(row("a"), machine, at, NOW, "codex", [], {}, false, undefined, true)).toContain("bubblewrap");
+    expect(workerRefusal(row("a"), machine, at, NOW, "codex", [], {}, false, undefined, false)).toBeNull();
+    const roster = [row("a")];
+    expect(pickWorkerHost("a", { roster, state: state(machine), nowMs: NOW, runner: "codex", worktree: true }))
+      .toMatchObject({ ok: false, reason: expect.stringContaining("bubblewrap") });
+    expect(pickWorkerHost("a", { roster, state: state(machine), nowMs: NOW, runner: "codex" })).toMatchObject({ ok: true });
+    machine.facts!.bwrapOk = true;
+    expect(workerRefusal(row("a"), machine, at, NOW, "codex", [], {}, false, undefined, true)).toBeNull();
+    expect(pickWorkerHost("a", { roster, state: state(machine), nowMs: NOW, runner: "codex", worktree: true })).toMatchObject({ ok: true });
+    const mac = box("a");
+    mac.facts!.os = "macos";
+    mac.facts!.bwrapOk = false;
+    expect(workerRefusal(row("a"), mac, at, NOW, "codex", [], {}, false, undefined, true)).toBeNull();
+    const claude = box("a", { claude: false });
+    claude.facts!.bwrapOk = true;
+    expect(workerRefusal(row("a"), claude, at, NOW, "claude", [], {}, false, undefined, true)).toContain("no Claude Code");
+  });
 });
 
 describe("pickWorkerHost", () => {
@@ -98,51 +122,51 @@ describe("package reservations", () => {
   }
   afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true }); });
   const opts = { runner: "claude" as const, linuxOnly: true, roster: [row("a")], nowMs: NOW,
-    state: state(box("a", { cores: 4, load5: 0, ram: 16, memUsed: 4 })) };
+    state: state(box("a", { cores: 4, load5: 0, ram: 16, memUsed: 0.5, memPct: 3.125 })) };
   const large = { memoryMax: "10G", cpuQuota: "250.25%" };
   const small = { memoryMax: "1536M", cpuQuota: "75%" };
 
-  test("a package lease charges fractional cores and GiB, leaving room only for a small run", () => {
+  test("a package lease charges fractional cores and GiB, leaving room only for a small run", async () => {
     const path = leaseFile();
     const reserve = (item: string, packageCaps?: RunCaps) => reserveHost("auto", { ...opts, path, item, packageCaps });
-    expect(reserve("large", large).lease).toMatchObject({ cores: 2.5025, ramGb: 10 });
-    expect(reserve("ordinary").ok).toBe(false);
-    expect(reserve("small", small).lease).toMatchObject({ cores: 0.75, ramGb: 1.5 });
-    expect(reserve("another", small).ok).toBe(false);
+    expect((await reserve("large", large)).lease).toMatchObject({ cores: 2.5025, ramGb: 10 });
+    expect((await reserve("ordinary")).ok).toBe(false);
+    expect((await reserve("small", small)).lease).toMatchObject({ cores: 0.75, ramGb: 1.5 });
+    expect((await reserve("another", small)).ok).toBe(false);
     expect(readLeases(path)).toHaveLength(2);
   });
 
-  test("a package that exceeds usable RAM is refused by name and on auto, with no lease", () => {
+  test("a package that exceeds usable RAM is refused by name and on auto, with no lease", async () => {
     const path = leaseFile(), packageCaps = { ...large, memoryMax: "15G" };
     const idle = state(box("a", { ram: 16, memUsed: 0 }));
     for (const want of ["a", "auto"]) {
-      const r = reserveHost(want, { ...opts, state: idle, path, item: "big", packageCaps });
+      const r = await reserveHost(want, { ...opts, state: idle, path, item: "big", packageCaps });
       expect(r).toMatchObject({ ok: false, reason: expect.stringMatching(/15.*usable.*(RAM|memory)|load ceiling/i) });
     }
     expect(readLeases(path)).toEqual([]);
   });
 
-  test("named package and ordinary requests both need room and use their respective sizes", () => {
+  test("named package and ordinary requests both need room and use their respective sizes", async () => {
     const path = leaseFile(), roster = [row("a", { runCaps: large })];
     const reserve = (item: string, packageCaps?: RunCaps) => reserveHost("a", { ...opts, roster, path, item, packageCaps });
-    expect(reserve("first", large).ok).toBe(true);
-    expect(reserve("second", large).ok).toBe(false);
-    expect(reserve("machine")).toMatchObject({ ok: false, reason: expect.stringContaining("no room") });
-    expect(reserveHost("a", { ...opts, roster, path: leaseFile(), item: "machine" }).lease).toMatchObject({ cores: 2, ramGb: 4 });
+    expect((await reserve("first", large)).ok).toBe(true);
+    expect((await reserve("second", large)).ok).toBe(false);
+    expect(await reserve("machine")).toMatchObject({ ok: false, reason: expect.stringContaining("no room") });
+    expect((await reserveHost("a", { ...opts, roster, path: leaseFile(), item: "machine" })).lease).toMatchObject({ cores: 2, ramGb: 4 });
   });
 
-  test("auto skips boxes short on package CPU or RAM, including boxes with unknown capacity", () => {
+  test("auto skips boxes short on package CPU or RAM, including boxes with unknown capacity", async () => {
     const unknown = box("a");
     unknown.facts!.cores = unknown.facts!.ramGb = null;
     const machines = [unknown, box("b", { ram: 12, memUsed: 4 }), box("c", { cores: 2 }), box("d", { cores: 4, ram: 20 })];
-    const r = reserveHost("auto", { ...opts, roster: machines.map(m => row(m.name)), state: state(...machines),
+    const r = await reserveHost("auto", { ...opts, roster: machines.map(m => row(m.name)), state: state(...machines),
       path: leaseFile(), item: "job", packageCaps: large });
     expect(r.lease?.host).toBe("d");
-    expect(reserveHost("auto", { ...opts, state: state(unknown), path: leaseFile(), item: "ordinary" }).ok).toBe(false);
+    expect((await reserveHost("auto", { ...opts, state: state(unknown), path: leaseFile(), item: "ordinary" })).ok).toBe(false);
   });
 });
 
-test("check facts rank only the requested clone among boxes with room, including under the lease lock", () => {
+test("check facts rank only the requested clone among boxes with room, including under the lease lock", async () => {
   const dir = mkdtempSync(join(import.meta.dir, ".clones-"));
   try {
     const repoKey = "0123456789abcdef", other = "f".repeat(16);
@@ -167,12 +191,12 @@ test("check facts rank only the requested clone among boxes with room, including
     });
     const opts = { roster: machines.map(m => row(m.name)), state: state(...machines), nowMs: NOW };
     expect(pickWorkerHost("auto", opts)).toMatchObject({ host: { name: "a" } });
-    expect(reserveHost("auto", { ...opts, repoKey, item: "build", path: join(dir, "leases") }).lease?.host).toBe("b");
+    expect((await reserveHost("auto", { ...opts, repoKey, item: "build", path: join(dir, "leases") })).lease?.host).toBe("b");
     expect(pickWorkerHost("auto", { ...opts, repoKey: other })).toMatchObject({ host: { name: "a" } });
   } finally { rmSync(dir, { recursive: true }); }
 });
 
-test("fleet.json exclusions survive edits and forbid named, automatic, leased and batch placement", () => {
+test("fleet.json exclusions survive edits and forbid named, automatic, leased and batch placement", async () => {
   const dir = mkdtempSync(join(import.meta.dir, ".excluded-"));
   const prev = process.env.FLEET_ROSTER, path = join(dir, "leases"), name = "box-a";
   try {
@@ -183,7 +207,7 @@ test("fleet.json exclusions survive edits and forbid named, automatic, leased an
     const opts = { state: state(box(name)), nowMs: NOW };
     for (const want of [name, "auto"]) {
       expect(pickWorkerHost(want, opts)).toMatchObject({ ok: false, reason: expect.stringMatching(/excluded/) });
-      expect(reserveHost(want, { ...opts, item: want, path }).ok).toBe(false);
+      expect((await reserveHost(want, { ...opts, item: want, path })).ok).toBe(false);
     }
     expect(readLeases(path)).toEqual([]);
     expect(jobHeads(loadRoster(), opts.state, NOW).cfg.heads).toEqual([]);
@@ -198,7 +222,7 @@ test("fleet.json exclusions survive edits and forbid named, automatic, leased an
 });
 
 test("admits the second job at 8.3 and ignores one-minute bursts", () => {
-  for (const [load1, load5] of [[8.3, 8.3], [15, 9], [15, 14]] as const) {
+  for (const [load1, load5] of [[8.3, 8.3], [15, 9], [15, 13]] as const) {
     const m = box("busy", { load1, load5, ram: 30, memUsed: 3, memPct: 10 });
     const placed = [{ host: m.name, at: new Date(NOW - 360_000).toISOString(), cores: 6, ramGb: 24 }];
     const opts = { roster: [row(m.name)], state: state(m), nowMs: NOW, placed };
@@ -208,10 +232,10 @@ test("admits the second job at 8.3 and ignores one-minute bursts", () => {
   }
 });
 
-test("the limits are inclusive and admission adds no incoming reservation", () => {
+test("at either inclusive limit there is no room for a new reservation", () => {
   const m = box("edge", { load5: 14, memPct: 75, ram: 32, memUsed: 24 });
   expect(loadRefusal(m, [], {}, NOW)).toBeNull();
-  expect(pickWorkerHost("edge", { roster: [row("edge")], state: state(m), nowMs: NOW }).ok).toBe(true);
+  expect(pickWorkerHost("edge", { roster: [row("edge")], state: state(m), nowMs: NOW }).ok).toBe(false);
   expect(loadRefusal(box("small", { cores: 8, load5: 6.01 }), [], {}, NOW)).toContain("load 6.01 over 6 (8 cores − 2)");
   expect(loadRefusal(box("edge", { memPct: 75.01 }), [], {}, NOW)).toContain("memory 75.01% over 75%");
 });
@@ -286,8 +310,8 @@ describe("every batch start charges itself against its machine's load ceiling", 
     dirs.push(dir);
     return join(dir, "leases.json");
   }
-  // One pending lease brings load to exactly 14. Two push it over.
-  const st = state(box("h", { load5: 13 }), box("desk", { load5: 13 }));
+  // Two starts bring load to exactly 14.
+  const st = state(box("h", { load5: 12 }), box("desk", { load5: 12 }));
 
   test("a named worker cannot bypass the free memory check", () => {
     const machine = box("h", { ram: 64, memUsed: 62 });
@@ -296,18 +320,18 @@ describe("every batch start charges itself against its machine's load ceiling", 
     }
   });
 
-  test("only a sample five minutes after start absorbs live worker and batch leases", () => {
+  test("only a sample five minutes after start absorbs live worker and batch leases", async () => {
     const path = leaseFile(), roster = [row("h")];
-    const first = reserveHost("h", { item: "staging", roster, state: st, nowMs: NOW, path, pid: process.pid });
+    const first = await reserveHost("h", { item: "staging", roster, state: st, nowMs: NOW, path, pid: process.pid });
     expect(first.ok).toBe(true);
     expect(chargeLoad("h", { item: "batch", state: st, nowMs: NOW, path }).ok).toBe(true);
     const nowMs = NOW + 300_000, at = new Date(nowMs).toISOString();
     const m = { ...st.machines[0]!, at: new Date(nowMs - 1).toISOString() };
     const opts = { path, nowMs, item: "next", roster, state: { at, machines: [m] } };
-    expect(reserveHost("auto", opts).ok).toBe(false);
+    expect((await reserveHost("auto", opts)).ok).toBe(false);
     expect(chargeLoad("h", opts).ok).toBe(false);
     m.at = at;
-    expect(reserveHost("auto", opts).ok).toBe(true);
+    expect((await reserveHost("auto", opts)).ok).toBe(true);
     expect(chargeLoad("h", opts).ok).toBe(true);
     expect(readLeases(path)).toHaveLength(4);
     releaseLease(first.lease!.id, path);
@@ -337,13 +361,13 @@ describe("every batch start charges itself against its machine's load ceiling", 
     expect(() => withLeaseLock(path, () => "entered")).toThrow("lock is unavailable");
   });
 
-  test("unreadable and malformed lease ledgers refuse admission without overwriting evidence", () => {
+  test("unreadable and malformed lease ledgers refuse admission without overwriting evidence", async () => {
     const path = leaseFile(), opts = { item: "new", state: st, nowMs: NOW, path };
     expect(readLeases(path)).toEqual([]);
     for (const data of ["{", "{}", '{"leases":[{}]}']) {
       writeFileSync(path, data);
       expect(() => chargeLoad("h", opts)).toThrow();
-      expect(() => reserveHost("h", { ...opts, roster: [row("h")] })).toThrow();
+      await expect(reserveHost("h", { ...opts, roster: [row("h")] })).rejects.toThrow();
       expect(readFileSync(path, "utf8")).toBe(data);
     }
     const dir = leaseFile();

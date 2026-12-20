@@ -1,7 +1,15 @@
-import { PLAYWRIGHT_CACHE } from "../jobs/playwright";
-import { MANIFEST, NEED_ROOT, type Piece } from "./manifest";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { writeFileNoFollow } from "../../TOOLS/lib/NoFollowWrite";
+import { BROWSER_DIR, CFT_LINUX, CFT_LINUX_ARM, CFT_VERSION, channelPath, CHANNELS, PLAYWRIGHT_CACHE, playwrightConfigAt, readPlaywrightConfig,
+  type Channel, type Missing, type PlaywrightConfig } from "../jobs/playwright";
+import { workspaceGlobs } from "../jobs/check-scope";
+import { packageChecks, scriptName, type CheckSpec } from "../jobs/check-recipe";
+import taskRunner from "../jobs/task-runner.json";
+import { taskDrift, workflowReader } from "./ci-drift";
+import { aptPiece, CI_PACKAGES, MANIFEST, NEED_ROOT, type Piece } from "./manifest";
 import { BROWSERS, repoPrerequisites, type Browser, type Prerequisites } from "./repo";
-import { runOn, transportFor } from "./roster";
+import { loadState, runOn, stateFile, transportFor } from "./roster";
 import { shQuote } from "./skiff";
 import { playwrightVersion, withLock } from "./toolchain";
 import type { Machine, Transport } from "./types";
@@ -54,12 +62,14 @@ export function workflowDrift(source: string, spec: Prerequisites, defaults: rea
   return [...missing];
 }
 
-type Repo = Prerequisites & { key: string };
-type Inspection = { version?: string; warnings: string[] };
+type Repo = Prerequisites & { key: string; checks?: CheckSpec[] };
+type Inspection = { version?: string; warnings: string[]; configs?: ({ path: string } & PlaywrightConfig)[] };
 
-/** Resolve the ref once per repo. Only the pin and uncovered requirements cross the transport. */
-function inspect(repos: Repo[], browsers: readonly Browser[], pin: typeof playwrightVersion, drift: typeof workflowDrift) {
-  return repos.map(({ key, ...spec }): Inspection => {
+/** Resolve the ref once per repo. Only the pin, the Playwright configs' declarations and uncovered requirements cross the transport. */
+function inspect(repos: Repo[], browsers: readonly Browser[], pin: typeof playwrightVersion, drift: typeof workflowDrift,
+  configAt: typeof playwrightConfigAt, parse: typeof readPlaywrightConfig,
+  compare?: typeof taskDrift, workflows?: (checks: CheckSpec[]) => ReturnType<typeof workflowReader>, globs?: typeof workspaceGlobs, defaults?: typeof packageChecks) {
+  return repos.map(({ key, checks, ...spec }): Inspection => {
     const bare = process.env.HOME + "/fleet-repos/" + key + ".git";
     const git = (...args: string[]) => {
       const r = Bun.spawnSync(["git", "--no-replace-objects", "-C", bare, ...args], { stderr: "ignore", timeout: 10_000 });
@@ -69,11 +79,19 @@ function inspect(repos: Repo[], browsers: readonly Browser[], pin: typeof playwr
       git("rev-parse", "--verify", "FETCH_HEAD^{commit}"))?.trim();
     const warnings: string[] = [];
     if (!base) return { warnings };
+    const tree = git("ls-tree", "-rz", "--name-only", base);
+    const configs = (tree?.split("\0") ?? [])
+      .filter(path => /(^|\/)playwright\.config\.[cm]?[jt]s$/.test(path) && !/(^|\/)node_modules\//.test(path))
+      .flatMap(path => {
+        const config = configAt(file => git("cat-file", "blob", base + ":" + file), path, parse);
+        return config ? [{ path, ...config }] : [];
+      });
     let version;
-    if (spec.playwright.browsers.length || spec.playwright.deps.length) {
+    if (spec.playwright.browsers.length || spec.playwright.deps.length || configs.length) {
       try { version = pin(git("cat-file", "blob", base + ":package-lock.json") ?? ""); }
       catch { /* A missing or malformed lock is reported by the piece itself. */ }
     }
+    const sources: string[] = [];
     const files = git("ls-tree", "-rz", "--name-only", base, "--", ".github/workflows");
     if (files === undefined) warnings.push(key + " could not list synced workflows");
     for (const path of files?.split("\0") ?? []) {
@@ -82,21 +100,24 @@ function inspect(repos: Repo[], browsers: readonly Browser[], pin: typeof playwr
       try {
         const source = git("cat-file", "blob", base + ":" + path);
         if (source === undefined) throw new Error("missing workflow");
+        if (checks) sources.push(source);
         for (const item of drift(source, spec, browsers)) warnings.push(label + " uncovered " + item);
       } catch { warnings.push(label + " could not read workflow"); }
     }
-    return { version, warnings };
+    if (checks && compare && workflows && globs && defaults) {
+      const label = key + "@" + base.slice(0, 10);
+      try {
+        const branch = git("symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")?.trim().replace(/^refs\/remotes\/origin\//, "");
+        const manifest = (dir: string) => {
+          const path = dir === "." ? "package.json" : dir + "/package.json";
+          return JSON.parse(git("cat-file", "blob", base + ":" + path) ?? "{}");
+        };
+        for (const item of compare(workflows(checks)(sources, branch), checks, tree?.split("\0") ?? [], manifest, globs, defaults))
+          warnings.push(label + " " + item.replace(/[\x00-\x1f\x7f]/g, "_"));
+      } catch { warnings.push(label + " could not compare synced checks"); }
+    }
+    return { version, warnings, ...(configs.length ? { configs } : {}) };
   });
-}
-
-function aptPiece(name: string, font: boolean): Piece {
-  const installed = `[ "$(dpkg-query -W -f='\${db:Status-Status}' ${name} 2>/dev/null)" = installed ]`;
-  return {
-    id: `repo.${font ? "font" : "apt"}.${name}`, name, purpose: font ? "repo font" : "repo system package",
-    os: ["linux"], tier: "prereq", policy: "rolling", pin: { present: true },
-    check: { sh: `${installed} && echo installed` }, step: `sudo apt-get install -y ${name}`,
-    install: { kind: "sh", sh: `${installed} || apt_get ${name}` },
-  };
 }
 
 function browserPiece(key: string, version: string | undefined, browser: Browser, deps: boolean): Piece {
@@ -144,7 +165,11 @@ export async function machineManifest(m: Machine, transport: Transport = transpo
   const warnings: string[] = [];
   const repos = m.self || m.os !== "linux" ? [] : repoPrerequisites(undefined, mode === "check" ? warnings : undefined);
   if (!repos.length) return { pieces: MANIFEST, warnings };
-  const script = `console.log(JSON.stringify((${inspect})(${JSON.stringify(repos)}, ${JSON.stringify(BROWSERS)}, (${playwrightVersion}), (${workflowDrift}))))`;
+  // The box already supplies these packages, even when a workflow asks for them explicitly.
+  const standard = new Set(CI_PACKAGES.map(p => p.name));
+  const covered = repos.map(repo => ({ ...repo, packages: [...repo.packages, ...standard] }));
+  const tasks = mode === "check" ? `, (${taskDrift}), checks => (${workflowReader})(${JSON.stringify(taskRunner)}, ${scriptName}, require("node:path").posix, checks), (${workspaceGlobs}), (${packageChecks})` : "";
+  const script = `console.log(JSON.stringify((${inspect})(${JSON.stringify(covered)}, ${JSON.stringify(BROWSERS)}, (${playwrightVersion}), (${workflowDrift}), (${playwrightConfigAt}), (${readPlaywrightConfig})${tasks})))`;
   let readings: Inspection[] = [];
   try {
     const r = await runOn(transport, m, `PATH="$HOME/.bun/bin:$HOME/.local/bin:$PATH" bun --no-env-file -e ${shQuote(script)}`, 30_000);
@@ -162,12 +187,79 @@ export async function machineManifest(m: Machine, transport: Transport = transpo
     // A box response must never interpolate arbitrary text into the install shell.
     const pin = reading?.version;
     const version = typeof pin === "string" && /^\d+\.\d+\.\d+$/.test(pin) ? pin : undefined;
-    for (const pkg of repo.packages) extra.set("apt." + pkg, aptPiece(pkg, false));
-    for (const font of repo.fonts) extra.set("apt." + font, aptPiece(font, true));
+    for (const pkg of repo.packages) if (!standard.has(pkg)) extra.set("apt." + pkg, aptPiece(pkg, "repo system package", "repo.apt." + pkg));
+    for (const font of repo.fonts) extra.set("apt." + font, aptPiece(font, "repo font", "repo.font." + font));
     for (const deps of [true, false]) for (const browser of deps ? repo.playwright.deps : repo.playwright.browsers) {
       const piece = browserPiece(repo.key, version, browser, deps);
       extra.set(piece.id, piece);
     }
+    for (const piece of configPieces(repo.key, version, reading?.configs, m.name)) if (!extra.has(piece.id)) extra.set(piece.id, piece);
   }
   return { pieces: extra.size ? [...MANIFEST, ...extra.values()] : MANIFEST, warnings };
+}
+
+const LOCAL_URL = /^(https?):\/\/(localhost|127\.0\.0\.1|\[::1\])(?::(\d{1,5}))?(?:[/?#]|$)/;
+
+/** What the repo's Playwright configs need on a box: Playwright's own browsers for the pinned version, Fleet's test browser
+ *  behind each named channel, and the app a local baseURL points at when no webServer starts it. */
+export function configPieces(key: string, version: string | undefined, configs: unknown, host: string): Piece[] {
+  const pieces: Piece[] = [];
+  for (const raw of Array.isArray(configs) ? configs : []) {
+    if (typeof raw?.path !== "string" || !Array.isArray(raw.channels) || !Array.isArray(raw.browsers)) continue;
+    const config = raw.path.replace(/[^\w./ -]/g, "_");
+    for (const browser of raw.browsers) if (BROWSERS.includes(browser)) pieces.push(browserPiece(key, version, browser, false));
+    for (const channel of raw.channels as Channel[]) {
+      if (!Object.hasOwn(CHANNELS, channel)) continue;
+      const pinned = BROWSER_DIR + "/" + CFT_VERSION + "/";
+      pieces.push({
+        id: `repo.${key}.channel.${channel}`, name: `browser channel '${channel}' at ${channelPath(channel, "linux")}`,
+        purpose: `${config} launches channel '${channel}'; the sandbox binds Fleet's test browser at that path`,
+        os: ["linux"], tier: "prereq", policy: "pinned", pin: { present: true },
+        check: { sh: `{ [ -x "${pinned}${CFT_LINUX}" ] || [ -x "${pinned}${CFT_LINUX_ARM}" ]; } && echo present` },
+        install: { kind: "manual", how: `fleet install ${host} brings Fleet's test browser (Chrome for Testing ${CFT_VERSION})` },
+      });
+    }
+    // Checks run without the host network: no box can serve a local baseURL that no webServer starts, so it never reads present.
+    const url = typeof raw.baseURL === "string" && !raw.webServer ? LOCAL_URL.exec(raw.baseURL) : null;
+    const port = url && (url[3] ?? (url[1] === "https" ? "443" : "80"));
+    if (url) pieces.push({
+      id: `repo.${key}.app.${port}`, name: `the app at ${url[2]}:${port}`, purpose: `baseURL in ${config}, which starts no webServer`,
+      os: ["linux"], tier: "prereq", policy: "rolling", pin: { present: true }, check: { sh: ":" },
+      install: { kind: "manual", how: `give ${config} a webServer that starts the app; checks run without the host network` },
+    });
+  }
+  return pieces;
+}
+
+/** A box that lacked what a repo's browser tests need, as one run found it. */
+export type Gap = Missing & { host: string };
+export const PREREQUISITE = "prerequisite missing on ";
+export const prerequisiteLine = (g: Gap) =>
+  `${PREREQUISITE}${g.host}: ${g.what} (${g.where}) — install: ${g.byFleet ? `fleet install ${g.host} (${g.how})` : g.how}`;
+
+export const gapsFile = (env: NodeJS.ProcessEnv = process.env) => join(dirname(stateFile(env)), "prerequisite-gaps.json");
+type GapRecord = { repo: string; at: string; gap: Gap };
+
+function readGaps(file: string): GapRecord[] {
+  if (!existsSync(file)) return [];
+  try {
+    const rows = JSON.parse(readFileSync(file, "utf8"));
+    return Array.isArray(rows) ? rows.filter(r => typeof r?.repo === "string" && typeof r.at === "string" && typeof r.gap?.host === "string") : [];
+  } catch { return []; }
+}
+
+export function recordGap(repo: string, gap: Gap, nowMs = Date.now(), file = gapsFile()) {
+  const rows = readGaps(file).filter(r => !(r.repo === repo && r.gap.host === gap.host));
+  writeFileNoFollow(file, JSON.stringify([...rows, { repo, at: new Date(nowMs).toISOString(), gap }]) + "\n", { mode: 0o600, durable: true });
+}
+
+/** The boxes a run found lacking a prerequisite of this repo, by name. A later `fleet check` of the box supersedes the record. */
+export function knownGaps(repo: string, state = loadState(), file = gapsFile()): Map<string, Gap> {
+  const checked = new Map((state?.machines ?? []).map(m => [m.name, Date.parse(m.at)]));
+  const gaps = new Map<string, Gap>();
+  for (const r of readGaps(file)) {
+    const at = checked.get(r.gap.host);
+    if (r.repo === repo && !(at !== undefined && at > Date.parse(r.at))) gaps.set(r.gap.host, r.gap);
+  }
+  return gaps;
 }

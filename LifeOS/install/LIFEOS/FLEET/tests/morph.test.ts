@@ -1,3 +1,4 @@
+import "./offline";
 import { afterAll, beforeAll, expect, mock, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,8 +10,10 @@ import { startBroker, type BrokerCall } from "../lib/broker";
 import type { Transport } from "../lib/types";
 
 const root = mkdtempSync(join(tmpdir(), "fleet-morph-"));
-const box = join(root, "box"), task = join(root, "task"), install = join(root, "config", "LIFEOS");
+const box = join(root, "box"), task = join(root, "task"), repoDir = join(root, "repo"), install = join(root, "config", "LIFEOS");
+const origin = "https://forge.invalid/team/project";
 const secret = "synthetic-" + crypto.randomUUID();
+const grantSecret = "sk-ant-" + "a".repeat(30);
 const reset = new Date(Math.floor(Date.now() / 1000) * 1000 + 7200_000).toISOString();
 const saved = { ...process.env };
 const rows: { stream: string; data: Record<string, unknown> }[] = [];
@@ -20,7 +23,7 @@ let handle: (req: Request) => Promise<Response>;
 let run: string;
 const output: string[] = [];
 const grants = new Set<string>();
-const transport: Transport = (_, command) => ({ argv: ["env", "-i", "HOME=" + box, "PATH=" + process.env.PATH, "/bin/sh", "-c", command] });
+const transport: Transport = (_, command) => ({ argv: ["env", "-i", "HOME=" + box, "PATH=" + process.env.PATH, "FLEET_TEST_ANY_OS=1", "/bin/sh", "-c", command] });
 
 mock.module("../../TOOLS/StartupContext", () => ({ withAgentCard: (prompt: string) => prompt }));
 mock.module("../../TOOLS/LoadSecrets", () => ({}));
@@ -31,16 +34,28 @@ const fleet = await import("../lib/worker");
 const unit = await import("../lib/unit");
 const { accountsCli, readMorphAccount } = await import("../lib/credentials");
 const { default: main } = await import("../../TOOLS/CodexProgress");
-const launch = (model: string) => main(["--model", model, "--slug", model, "--host", "auto", "--cwd", task,
-  "--codex-home", "isolated", "--sandbox", "workspace-write", "--prompt", "brief"]);
+const launchArgs = (model: string, options: { slug?: string; cwd?: string; worktree?: boolean; prompt?: string } = {}) =>
+  ["--model", model, "--slug", options.slug ?? model, "--host", "auto", "--cwd", options.cwd ?? task, ...(options.worktree ? ["--worktree"] : []),
+    "--codex-home", "isolated", "--sandbox", "workspace-write", "--prompt", options.prompt ?? "brief"];
+const launch = (model: string, options: Parameters<typeof launchArgs>[1] = {}) => main(launchArgs(model, options));
 
 beforeAll(() => {
-  for (const d of [box, task, install]) mkdirSync(d, { recursive: true });
+  for (const d of [box, task, repoDir, install]) mkdirSync(d, { recursive: true });
+  const git = (...args: string[]) => {
+    const r = Bun.spawnSync(["git", "-C", repoDir, "-c", "user.name=t", "-c", "user.email=t@google.com", ...args], { stdout: "pipe", stderr: "pipe" });
+    if (r.exitCode !== 0) throw new Error(r.stderr.toString());
+  };
+  git("init", "-q");
+  writeFileSync(join(repoDir, "README.md"), "worktree\n");
+  git("add", "README.md");
+  git("commit", "-qm", "init");
+  git("remote", "add", "origin", origin + ".git");
   Object.assign(process.env, {
     HOME: root, LIFEOS_DIR: install, CLAUDE_CONFIG_DIR: join(root, "config"), FLEET_CODEX_ACCOUNTS: join(root, "empty"),
     FLEET_ROSTER: join(root, "fleet.json"), FLEET_STATE: join(root, "state.json"), FLEET_ACCOUNTS: join(root, "accounts.json"),
-    FLEET_PARKED: join(root, "parked.jsonl"), MORPH_API_KEY: secret,
+    FLEET_PARKED: join(root, "parked.jsonl"), FLEET_REPOS: join(root, "repos.json"), MORPH_API_KEY: secret, XDG_CACHE_HOME: join(root, "cache"),
   });
+  writeFileSync(process.env.FLEET_REPOS!, JSON.stringify({ repos: [origin] }));
   mkdirSync(join(box, "fleet/worker"), { recursive: true });
   mkdirSync(join(box, ".bun/bin"), { recursive: true });
   writeFileSync(join(box, ".bun/bin/bun"), `#!/bin/sh\nexec "${process.execPath}" --no-env-file "$@"\n`, { mode: 0o755 });
@@ -48,7 +63,7 @@ beforeAll(() => {
   const at = new Date().toISOString();
   writeFileSync(process.env.FLEET_ROSTER!, JSON.stringify({ machines: [{ name: "box", ssh: "box", os: "linux", owned: true, enrolled: at }] }));
   writeFileSync(process.env.FLEET_STATE!, JSON.stringify({ at, machines: [{ name: "box", at, reachable: true, capabilities: { jobs: true, slots: 2 },
-    facts: { os: "linux", cores: 8, ramGb: 16, load: idleLoad, tools: { codex: "1" }, logins: { codex: false }, codexSandbox: { confines: true } } }] }));
+    facts: { os: "linux", cores: 8, ramGb: 16, load: idleLoad, tools: { codex: "1" }, logins: { codex: false }, codexSandbox: { confines: true }, bwrapOk: true } }] }));
   writeFileSync(join(box, "codex"), `#!/bin/sh
 set -eu
 test -z "\${MORPH_API_KEY-}"
@@ -142,6 +157,62 @@ for (const model of ["morph-app-a", "morph-app-b"]) {
     }
   }, 15000);
 }
+
+test("a Morph worktree exec uses the relay with no key or grant in argv, briefs, logs or Replay", async () => {
+  spent = 4;
+  const beforeCalls = calls.length, beforeGrants = new Set(grants), beforeOutput = output.length;
+  const beforeRows = rows.length;
+  const argv = launchArgs("morph-app-a", { slug: "morph-wt", cwd: repoDir, worktree: true });
+  expect(await main(argv)).toBe(0);
+  expect(calls.slice(beforeCalls)).toEqual([{ url: "https://api.morphllm.com/v1/responses", model: "morph-app-a", authorized: true, grant: false }]);
+  const runDir = join(box, "fleet/worker", readdirSync(join(box, "fleet/worker")).find(n => n.startsWith("morph-wt-"))!);
+  const spec = JSON.parse(readFileSync(join(runDir, "spec.json"), "utf8"));
+  expect(spec.git).toBeDefined();
+  expect(Object.keys(spec.broker)).toEqual(["port"]);
+  expect(spec.credential).toBeUndefined();
+  expect(spec.account).toBeUndefined();
+  expect(existsSync(join(runDir, "codexhome/auth.json"))).toBe(false);
+  expect(readFileSync(join(runDir, "final.txt"), "utf8")).toContain("[REDACTED]");
+  const newGrants = [...grants].filter(g => !beforeGrants.has(g));
+  expect(newGrants).toHaveLength(1);
+  const brokerGrant = newGrants[0]!;
+  const execLines = readFileSync(join(runDir, "exec"), "utf8").split("\n");
+  const relayGrant = execLines[0]!;
+  const events = readFileSync(join(runDir, "events.jsonl"), "utf8");
+  const prompt = readFileSync(join(runDir, "prompt.txt"), "utf8");
+  const transcript = [argv.join("\n"), prompt, events, readFileSync(join(runDir, "final.txt"), "utf8"), JSON.stringify([rows.slice(beforeRows), output.slice(beforeOutput)])].join("\n");
+  expect(transcript).not.toContain(secret);
+  expect(transcript).not.toContain(relayGrant);
+  expect(transcript).not.toContain(brokerGrant);
+  expect(execLines.slice(1).join("\n")).not.toContain(secret);
+  expect(execLines.slice(1).join("\n")).not.toContain(relayGrant);
+  for (const path of readdirSync(root, { recursive: true }) as string[]) {
+    const f = join(root, path);
+    if (statSync(f).isFile() && !f.endsWith("/broker/grant") && !f.endsWith("/exec")) expect(readFileSync(f).includes(secret), path).toBe(false);
+    if (statSync(f).isFile() && !f.endsWith("/broker/grant") && !f.endsWith("/post")) expect(readFileSync(f).includes(brokerGrant), path).toBe(false);
+  }
+  expect(JSON.stringify([rows.slice(beforeRows), output.slice(beforeOutput)])).not.toContain(secret);
+}, 20000);
+
+test("a secret-bearing worktree brief is rejected before quota parking", async () => {
+  const beforeParks = parkedRuns();
+  const parkedDir = join(root, "parked");
+  const beforeFiles = existsSync(parkedDir) ? readdirSync(parkedDir) : [];
+  const beforeOutput = output.length;
+  spent = 10;
+  try {
+    for (const prompt of [secret, grantSecret]) {
+      const code = await launch("morph-app-a", { slug: "secret-wt", cwd: repoDir, worktree: true, prompt: `do not leak ${prompt}` });
+      expect(code).not.toBe(0);
+      expect(output.at(-1)).toContain("credential-shaped brief refused");
+    }
+  } finally { spent = 4; }
+  expect(parkedRuns()).toEqual(beforeParks);
+  expect(existsSync(parkedDir) ? readdirSync(parkedDir) : []).toEqual(beforeFiles);
+  const recent = output.slice(beforeOutput).join("\n");
+  expect(recent).not.toContain(secret);
+  expect(recent).not.toContain(grantSecret);
+});
 
 test("a Morph grant admits only Responses and keeps echoes and fetch errors out of replies and call rows", async () => {
   const logged: BrokerCall[] = [];

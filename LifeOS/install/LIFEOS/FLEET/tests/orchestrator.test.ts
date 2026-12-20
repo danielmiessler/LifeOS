@@ -5,21 +5,27 @@ import net from "node:net";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Runner } from "../lib/act";
-import { buildBrief } from "../lib/brief";
-import { digest, digestDue, writeDigest } from "../lib/digest";
-import { Ledger, type Route } from "../lib/ledger";
+import type { Ledger as LedgerType, Route } from "../lib/ledger";
 import { parseOrchestrate, type RepoOrchestration } from "../lib/orchestrate-config";
-import {
-  dispatchReady, nextDispatches, orchestrateCli, PLACE_WITHIN_MS, poll, type Place, type Router, takeOrder,
-} from "../lib/orchestrator";
-import { areaOf, confirmed, defaultJudge, type Judge, keyStrings, locate, modelDraft, overriding } from "../lib/triage";
+import type { Place, Router } from "../lib/orchestrator";
+import { areaOf, confirmed, defaultJudge, deployableAreas, gather, type Issue, type Judge, keyStrings, locate, modelDraft, notVisibleFallback, overriding, TRIAGE_CODE, uiPath } from "../lib/triage";
 import { modelConfirm } from "../lib/judge-model";
-import { evidenceFor, recordEvidence, withRunEvidence } from "../lib/pr-evidence";
-import { type Git, readSlots } from "../lib/gates";
-import { checkedProof, proofClass, workersFor } from "../lib/close-proof";
+import type { Git } from "../lib/gates";
+import { checkedProof, type ClosePlan, classify, confirmsDeploy, policyId, type ProofConfig, proofClass, workersFor, writeViolation } from "../lib/close-proof";
 import { beforeCommand, planTests, verifyCommand } from "../lib/verify";
 
-const SLUG = "acme/shop";
+// Install the offline mocks before loading modules that depend on the surrounding hooks.
+const { buildBrief } = await import("../lib/brief");
+const { openPrsVia } = await import("../lib/dispatch-gates");
+const { digest, digestDue, writeDigest } = await import("../lib/digest");
+const { Ledger } = await import("../lib/ledger");
+const { backoffRunner, RateLimited } = await import("../lib/github-errors");
+const { dispatchReady, nextDispatches, orchestrateCli, PLACE_WITHIN_MS, poll, retriageBlocked, takeOrder } = await import("../lib/orchestrator");
+const { evidenceFor, recordEvidence, withRunEvidence } = await import("../lib/pr-evidence");
+const { readSlots } = await import("../lib/gates");
+const { laneRouter } = await import("../lib/live");
+
+const SLUG = "owner/name";
 const SHA = "c".repeat(40);
 const DAY = Date.UTC(2026, 11, 15);
 
@@ -32,7 +38,8 @@ class FakeGitHub {
   issues: FakeIssue[] = [];
   closed = new Map<number, { state: string; stateReason?: string; closedAt?: string }>();
   merged: FakePr[] = [];
-  prs = new Map<string, { state: string; headRefOid?: string; mergedAt?: string; closedAt?: string; files?: { path: string }[] }>();
+  prs = new Map<string, { state: string; headRefOid?: string; mergedAt?: string; mergeCommit?: { oid: string }; closedAt?: string; files?: { path: string }[];
+    number?: number; url?: string; title?: string; body?: string; headRefName?: string; labels?: { name: string }[]; isCrossRepository?: boolean; changedFiles?: number }>();
   changedPaths: [string, string | null][] = [];
   threads = new Map<number, Thread>();
   open: { number: number; url: string; headRefName: string; headRefOid: string; files: { path: string }[];
@@ -40,6 +47,8 @@ class FakeGitHub {
   tree: Record<string, string> = {};
   remoteSha = SHA;
   localSha = SHA;
+  /** Main restores the merged PR's paths to the commit before it. */
+  reverted = false;
   fetches = 0;
   calls: string[] = [];
 
@@ -65,6 +74,10 @@ class FakeGitHub {
         const number = Number(args[2]);
         if (args.at(-1)?.startsWith("state,number,") && this.closed.has(number)) return json(this.closed.get(number));
         if (args.at(-1) === "state,stateReason,closedAt") return json(this.closed.get(number) ?? { state: "OPEN" });
+        if (args.at(-1) === "state,labels") {
+          const open = this.issues.find(i => i.number === number);
+          return json(this.closed.get(number) ?? { state: "OPEN", labels: (open?.labels ?? []).map(name => ({ name })) });
+        }
         return json(this.threads.get(number));
       }
     }
@@ -73,6 +86,10 @@ class FakeGitHub {
       if (verb === "fetch" && rest.join(" ") === "--quiet origin main") { this.fetches++; return ""; }
       if (verb === "rev-parse" && rest[0] === "origin/main") return this.localSha + "\n";
       if (verb === "merge-base") return "";
+      if (verb === "--literal-pathspecs" && rest[0] === "diff" && rest[1] === "--quiet") {
+        if (this.reverted) return "";
+        throw Object.assign(new Error("git diff: paths differ"), { code: 1 });
+      }
       if (verb === "ls-tree") {
         const separator = rest.includes("-z") ? "\0" : "\n";
         return Object.keys(this.tree).join(separator) + separator;
@@ -80,8 +97,13 @@ class FakeGitHub {
       if (verb === "show") return this.tree[rest[0]!.split(":")[1]!]!;
       if (verb === "grep") {
         const keys = rest.flatMap((arg, i) => (rest[i - 1] === "-e" ? [arg] : []));
+        const fold = rest.includes("-i");
+        // POSIX classes become their JS equivalents, so an -E pattern matches what git would.
+        const res = rest.includes("-E") ? keys.map(k => new RegExp(k.replaceAll("[:space:]", "\\s").replaceAll("[:alnum:]", "A-Za-z0-9"), fold ? "i" : "")) : [];
+        const hit = (line: string) => res.length ? res.some(re => re.test(line))
+          : keys.some(k => (fold ? line.toLowerCase().includes(k.toLowerCase()) : line.includes(k)));
         const lines = Object.entries(this.tree).flatMap(([path, text]) =>
-          text.split("\n").flatMap((line, n) => (keys.some(k => line.includes(k)) ? [`origin/main:${path}:${n + 1}:${line}`] : [])));
+          text.split("\n").flatMap((line, n) => (hit(line) ? [`origin/main:${path}:${n + 1}:${line}`] : [])));
         if (!lines.length) throw Object.assign(new Error("git grep: no match"), { code: 1 });
         return lines.join("\n") + "\n";
       }
@@ -92,7 +114,7 @@ class FakeGitHub {
 
 let dir: string;
 let now: number;
-let ledger: Ledger;
+let ledger: LedgerType;
 let gh: FakeGitHub;
 let repo: RepoOrchestration;
 const saved = { ...process.env };
@@ -103,7 +125,7 @@ const shopProof = checkedProof({
   rules: [{ class: "remote", issue: "login|permissions|missing from demo|PDF", paths: ["**/print*.ts"] },
     { class: "logic", allPaths: true, paths: ["**/*.ts", "**/*.js", "README.md"] }],
   deploy: { production: "default-branch", check: "Release {worker}", timeoutMs: 1234, files: ["release.jsonc", "release.toml"],
-    matrix: "docs/releases.md", requiredPaths: ["apps/**"] }, hostedLane: "desk",
+    matrix: "docs/releases.md", requiredPaths: ["apps/**"], hosts: ["shop.google.com"] }, lanes: { "hosted-walk": "principal-machine" },
 });
 
 beforeEach(() => {
@@ -142,6 +164,87 @@ const issue = (number: number, title: string, body: string, extra: Partial<FakeI
 const key = (n: number) => `${SLUG}#${n}`;
 const rows = () => readFileSync(join(dir, "ledger.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
 
+test("second look is opt-in per repo and requires box worktree lanes", () => {
+  const settings = (secondLook: unknown) => parseOrchestrate({
+    pollIntervalSec: 120, digestAt: "18:00", repos: [
+      { repo: SLUG, clone: gh.clone, secondLook }, { repo: "acme/other", clone: gh.clone },
+    ],
+  }, dir).repos;
+  const config = { lanes: ["sonnet", "opus"] };
+  expect(settings(config).map(r => r.secondLook)).toEqual([config, undefined]);
+  for (const bad of [null, true, {}, { lanes: [] }, { lanes: "opus" }, { lanes: ["../lane"] }, { lanes: ["local"] }])
+    expect(() => settings(bad)).toThrow(/secondLook/);
+});
+
+test("secondLook accepts astra and sol while excluding Morph lanes", () => {
+  const settings = (secondLook: unknown) => parseOrchestrate({
+    pollIntervalSec: 120, digestAt: "18:00", repos: [{ repo: SLUG, clone: gh.clone, secondLook }],
+  }, dir).repos[0]!.secondLook;
+  const config = { lanes: ["opus", "sonnet", "astra", "sol"] };
+  expect(settings(config)).toEqual(config);
+  for (const lanes of [["deepseek"], ["kimi"], ["terra"], ["luna"], ["opus", "deepseek"], ["kimi", "sol"]])
+    expect(() => settings({ lanes })).toThrow(/secondLook/);
+});
+
+test("buildLanes is ordered, scoped to one repo and defaults to opus then sonnet", async () => {
+  const settings = (buildLanes: unknown) => parseOrchestrate({
+    pollIntervalSec: 120, digestAt: "18:00", repos: [
+      { repo: SLUG, clone: gh.clone, buildLanes }, { repo: "acme/other", clone: gh.clone },
+    ],
+  }, dir).repos;
+  const config = ["sol", "opus", "sonnet"];
+  const [shop, other] = settings(config);
+  expect([shop!.buildLanes, other!.buildLanes]).toEqual([config, undefined]);
+  expect(settings(undefined)[0]!.buildLanes).toBeUndefined();
+  const unit = {} as Parameters<ReturnType<typeof laneRouter>>[0];
+  const router = laneRouter(shop!.buildLanes);
+  expect([(await router(unit, []))?.lane, (await router(unit, ["sol"]))?.lane]).toEqual(["sol", "opus"]);
+  const fallback = laneRouter(other!.buildLanes);
+  expect([(await fallback(unit, []))?.lane, (await fallback(unit, ["opus"]))?.lane]).toEqual(["opus", "sonnet"]);
+});
+
+test("buildLanes rejects empty, duplicate, unknown and non-Fleet lanes", () => {
+  const settings = (buildLanes: unknown) => parseOrchestrate({
+    pollIntervalSec: 120, digestAt: "18:00", repos: [{ repo: SLUG, clone: gh.clone, buildLanes }],
+  }, dir).repos;
+  for (const bad of [[], ["opus", "opus"], ["unknown"], ["neon"], ["carbon"], ["argon"], ["gemini"], ["Opus"], [" opus"], "opus", null, [1]])
+    expect(() => settings(bad)).toThrow(/buildLanes/);
+});
+
+test("second look queues one owner per merge commit and rejects duplicate or stale reservations", async () => {
+  repo.secondLook = { lanes: ["opus", "astra"] };
+  const first = `https://github.com/${SLUG}/pull/41`;
+  for (const n of [1, 2]) {
+    const prUrl = `https://github.com/${SLUG}/pull/${40 + n}`;
+    await ledger.triage(key(n), "take");
+    await ledger.dispatch(key(n), { runId: `build-${n}`, host: "box", files: [`file${n}`], leaseMs: 1000,
+      route: { lane: "opus", tier: "high", why: "build" } });
+    await ledger.finish(key(n), `build-${n}`, { type: "pr-open", prUrl });
+    gh.prs.set(prUrl, { state: "MERGED", mergeCommit: { oid: SHA } });
+    gh.closed.set(n, { state: "CLOSED" });
+  }
+  await poll(repo, ledger, { runner: gh.runner });
+  expect((await ledger.list()).map(u => u.secondLookJob?.sha)).toEqual([SHA, undefined]);
+  const run = { runId: "review", lane: "astra", sha: SHA };
+  await expect(ledger.startLook(key(1), first, { ...run, lane: "opus" })).rejects.toThrow("reservation");
+  await expect(ledger.startLook(key(1), first, { ...run, lane: "deepseek" })).rejects.toThrow("reservation");
+  await ledger.startLook(key(1), first, run);
+  await expect(ledger.startLook(key(1), first, { ...run, runId: "duplicate" })).rejects.toThrow("reservation");
+  await expect(ledger.finishLook(key(1), "stale", { verdict: "APPROVE" })).rejects.toThrow("run changed");
+  await ledger.finishLook(key(1), run.runId, { verdict: "APPROVE" });
+  await expect(ledger.startLook(key(1), first, run)).rejects.toThrow("reservation");
+});
+
+test("second-look independence is per lane, and a PR with no recorded builder is reviewable", async () => {
+  const { independentReviewer } = await import("../lib/ledger");
+  expect(independentReviewer(new Set(), "opus")).toBe(true);
+  expect(independentReviewer(new Set(["opus"]), "sonnet")).toBe(true);
+  expect(independentReviewer(new Set(["opus"]), "opus")).toBe(false);
+  expect(independentReviewer(new Set(["sol"]), "astra")).toBe(true);
+  expect(independentReviewer(new Set(["astra"]), "astra")).toBe(false);
+  expect(independentReviewer(new Set([undefined]), "opus")).toBe(false);
+});
+
 test("merge gates are optional, validated and scoped to one repo", () => {
   const settings = (mergeGate: unknown) => parseOrchestrate({
     pollIntervalSec: 120, digestAt: "18:00", repos: [
@@ -149,21 +252,36 @@ test("merge gates are optional, validated and scoped to one repo", () => {
     ],
   }, dir).repos;
   const gate = { reviewers: ["Team"], exactHead: true, verdicts: [{ pattern: "^audit: pass", name: "Audit" }], blockingSeverity: ["P[01]", "HIGH"],
-    maxRounds: 2, queueDepth: 8, deltaReview: { lane: "sonnet", name: "Release audit" },
+    maxRounds: 2, queueDepth: 8, queueReruns: 0, queueEntriesPerDay: 4, verifyChangedTests: false, stalledPasses: 4, stickyBots: ["scanner[bot]"], ignoreBots: ["semgrep-app[bot]"],
+    deltaReview: { lane: "sonnet", name: "Release audit" },
     requestReview: { comment: "@codex review", reviewers: ["copilot-pull-request-reviewer[bot]"] } };
   const [shop, other] = settings(gate);
   expect(shop!.mergeGate).toEqual(gate);
+  const delta = (fallbacks: unknown) => settings({ deltaReview: { ...gate.deltaReview, fallbacks } })[0]!.mergeGate!.deltaReview;
+  const routes = [{ lane: "second_lane" }, { model: "high" }];
+  expect(delta(routes)).toEqual({ ...gate.deltaReview, fallbacks: routes });
+  expect(delta([])).toEqual({ ...gate.deltaReview, fallbacks: [] });
+  for (const invalid of [null, "lane", {}, 1]) expect(() => delta(invalid)).toThrow(/deltaReview\.fallbacks must be a list/);
+  for (const invalid of [null, [], "second", {}, { lane: "Bad lane" }, { lane: "" }, { lane: "second", model: "third" },
+    { lane: "second", typo: true }, { model: 1 }, { model: " " }, { model: "abc\ndef" }, { model: "dynamic/route-a" }])
+    expect(() => delta([routes[0], invalid])).toThrow(/deltaReview\.fallbacks\[1\]/);
+  expect(() => delta([...routes, { lane: "third" }])).toThrow(/three attempts/);
   expect(other!.mergeGate).toBeUndefined();
   expect(settings({})[0]!.mergeGate).toEqual({});
+  expect(settings({ stickyBots: [] })[0]!.mergeGate).toEqual({ stickyBots: [] });
   expect(settings({ maxRounds: 0 })[0]!.mergeGate).toEqual({ maxRounds: 0 });
-  for (const requestReview of [{ comment: "@bot check" }, { reviewers: ["Team"] }])
+  for (const requestReview of [{ comment: "@bot check" }, { reviewers: ["Team"] }, { comment: "@bot check", waitMinutes: 0 }, { reviewers: ["Team"], waitMinutes: 45 }])
     expect(settings({ requestReview })[0]!.mergeGate).toEqual({ requestReview });
   expect(settings({ reviewers: [], exactHead: false, blockingSeverity: [] })[0]!.mergeGate)
     .toEqual({ reviewers: [], exactHead: false, blockingSeverity: [] });
   for (const bad of [null, [], false, { reviewers: "Team" }, { reviewers: [""] }, { exactHead: 1 },
+    { verifyChangedTests: "false" }, { stalledPasses: 0 }, { stalledPasses: 1.5 }, { stalledPasses: "3" },
+    { stickyBots: "scanner" }, { stickyBots: ["two words"] }, { ignoreBots: "scanner" }, { ignoreBots: ["two words"] },
     { maxRounds: -1 }, { maxRounds: 1.5 }, { maxRounds: "2" }, { queueDepth: 0 }, { queueDepth: 1.5 }, { queueDepth: "8" },
+    { queueReruns: -1 }, { queueReruns: 1.5 }, { queueReruns: "1" }, { queueEntriesPerDay: 0 }, { queueEntriesPerDay: 2.5 }, { queueEntriesPerDay: "6" },
     ...[null, [], {}, { comment: 1 }, { comment: " " }, { reviewers: "Team" }, { reviewers: [] },
-      { reviewers: [""] }, { reviewers: ["two names"] }].map(requestReview => ({ requestReview })),
+      { reviewers: [""] }, { reviewers: ["two names"] }, { waitMinutes: 30 }, { comment: "@bot check", waitMinutes: -1 },
+      { comment: "@bot check", waitMinutes: 1.5 }, { comment: "@bot check", waitMinutes: "30" }].map(requestReview => ({ requestReview })),
     ...[null, [], {}, { name: "Check", lane: "../lane" }, { lane: "opus", name: " " }, { lane: "opus", name: "a\nb" }].map(deltaReview => ({ deltaReview })),
     { blockingSeverity: "P1" }, { blockingSeverity: [null] }, { blockingSeverity: ["("] }, { verdicts: {} },
     ...[null, "pass", {}, { name: " ", pattern: "pass" }, { name: "Audit", pattern: "" },
@@ -208,6 +326,134 @@ test("match prefix and optional login, dedupe by PR, and reconcile without a bac
   expect((await ledger.get(key(81)))?.state).toBe("merged");
   expect((await ledger.get(key(82)))?.state).toBe("closed");
   expect(gh.calls.some(c => c.startsWith("gh issue view"))).toBe(false);
+});
+
+const prUrl = (n: number) => `https://github.com/${SLUG}/pull/${n}`;
+const openPr = (number: number, body: string, paths = ["apps/web/cart.ts"], extra: { labels?: { name: string }[]; isCrossRepository?: boolean } = {}) => {
+  const pr = { state: "OPEN", number, url: prUrl(number), body, headRefName: `feature/${number}`, headRefOid: SHA, isCrossRepository: false,
+    labels: [], files: paths.map(path => ({ path })), changedFiles: paths.length, ...extra };
+  gh.prs.set(pr.url, pr);
+  return pr;
+};
+async function adopt(...args: string[]) {
+  writeFileSync(join(dir, "fleet-repos.json"), JSON.stringify({ repos: [], orchestrate: { pollIntervalSec: 120, digestAt: "18:00", repos: [repo] } }));
+  process.env.FLEET_REPOS = join(dir, "fleet-repos.json");
+  process.env.FLEET_LEDGER = join(dir, "ledger.jsonl");
+  const out: string[] = [];
+  const log = spyOn(console, "log").mockImplementation((line: string) => { out.push(line); });
+  const err = spyOn(console, "error").mockImplementation((line: string) => { out.push(line); });
+  try {
+    return { code: await orchestrateCli(["adopt", ...args], gh.runner), out: out.join("\n") };
+  } finally {
+    log.mockRestore();
+    err.mockRestore();
+  }
+}
+
+test("adopt keys a PR by --issue, else the first issue its body links, else the PR, with the PR's files", async () => {
+  gh.issues = [issue(5, "Cart", done), issue(6, "Orders", done)];
+  openPr(40, "Fixes #5, and refs #6.", ["apps/web/cart.ts", "apps/web/cart.test.ts"]);
+  openPr(41, "Refs #5", ["apps/api/orders.ts"]);
+  openPr(42, "Tidy the README", ["README.md"]);
+  expect(await adopt(key(40))).toEqual({ code: 0, out: `${key(5)} adopted ${prUrl(40)}; the next pass tends it` });
+  expect((await adopt(prUrl(41), "--issue", key(6))).code).toBe(0);
+  expect((await adopt(prUrl(42))).code).toBe(0);
+  expect(await ledger.get(key(5))).toMatchObject({ state: "pr-open", triage: { verdict: "take" },
+    dependencyPr: { prUrl: prUrl(40), head: SHA, branch: "feature/40", files: ["apps/web/cart.ts", "apps/web/cart.test.ts"], principal: true } });
+  expect((await ledger.get(key(6)))?.dependencyPr).toMatchObject({ prUrl: prUrl(41), files: ["apps/api/orders.ts"] });
+  expect((await ledger.get(key(42)))?.dependencyPr).toMatchObject({ prUrl: prUrl(42), files: ["README.md"] });
+  expect((await ledger.list()).map(u => u.key)).toEqual([key(5), key(6), key(42)]);
+  expect((await adopt(key(40), "--issue", "other/shop#5")).code).toBe(2);
+  expect(gh.calls.some(c => c.startsWith("gh pr list"))).toBe(false);
+});
+
+test("adopt takes over an issue whose work has not started, and refuses one already building", async () => {
+  gh.issues = [issue(5, "Cart", done), issue(6, "Orders", done)];
+  openPr(40, "Fixes #5");
+  openPr(41, "Fixes #6");
+  await ledger.triage(key(5), "blocked", { reason: "too broad", attempt: { command: "gh issue view 5", output: "three apps" } });
+  await ledger.triage(key(6), "take");
+  await ledger.dispatch(key(6), { runId: "build", host: "box", leaseMs: 1000 });
+  expect((await adopt(key(40))).code).toBe(0);
+  expect(await ledger.get(key(5))).toMatchObject({ state: "pr-open", triage: { verdict: "take", reason: `Adopted ${prUrl(40)} on the principal's word` } });
+  expect(await adopt(key(41))).toEqual({ code: 1, out: `${key(6)} cannot be adopted while dispatched` });
+  expect((await ledger.get(key(6)))?.state).toBe("dispatched");
+});
+
+test("adopting a PR already tracked changes nothing and says so", async () => {
+  gh.issues = [issue(5, "Cart", done)];
+  openPr(40, "Fixes #5");
+  openPr(43, "Fixes #5");
+  await ledger.triage(key(7), "take");
+  await ledger.dispatch(key(7), { runId: "build", host: "box", leaseMs: 1000 });
+  await ledger.finish(key(7), "build", { type: "pr-open", prUrl: prUrl(43) });
+  expect((await adopt(key(40))).code).toBe(0);
+  const before = rows().length;
+  gh.calls = [];
+  for (const [ref, unit] of [[prUrl(40), key(5)], [key(43), key(7)]] as const)
+    expect(await adopt(ref)).toEqual({ code: 0, out: expect.stringContaining(`already tracked as ${unit}`) });
+  expect(rows()).toHaveLength(before);
+  expect(gh.calls).toEqual([]);
+});
+
+test("adopt holds off-limits paths and hold labels with the reason, and refuses forks and closed PRs", async () => {
+  repo.offLimits = ["src/auth"];
+  gh.issues = [issue(5, "Cart", done, { labels: ["on-hold"] })];
+  openPr(50, "Session fix", ["src/auth/session.ts", "README.md"]);
+  openPr(51, "Bump", ["package.json"], { labels: [{ name: "ON-HOLD" }] });
+  openPr(52, "From a fork", ["README.md"], { isCrossRepository: true });
+  openPr(53, "Fixes #5", ["README.md"]);
+  gh.prs.set(prUrl(54), { ...openPr(54, "Done"), state: "MERGED" });
+  expect(await adopt(key(50))).toEqual({ code: 0, out: `${key(50)} held: ${prUrl(50)} off-limits paths: src/auth/session.ts` });
+  expect(await ledger.get(key(50))).toMatchObject({ state: "held", note: { reason: `${prUrl(50)} off-limits paths: src/auth/session.ts`, prUrl: prUrl(50) } });
+  expect((await adopt(key(51))).code).toBe(0);
+  expect(await ledger.get(key(51))).toMatchObject({ state: "held", note: { reason: `${prUrl(51)} hold label ON-HOLD` } });
+  expect((await adopt(key(53))).code).toBe(0);
+  expect(await ledger.get(key(5))).toMatchObject({ state: "held", note: { reason: `${prUrl(53)} hold label on-hold` } });
+  expect(await adopt(key(52))).toEqual({ code: 1, out: expect.stringContaining("fork") });
+  expect(await adopt(key(54))).toEqual({ code: 1, out: `${prUrl(54)} is merged, not open` });
+  gh.closed.set(6, { state: "CLOSED" });
+  openPr(55, "Fixes #6");
+  expect(await adopt(key(55))).toEqual({ code: 1, out: `${key(6)} is not an open issue` });
+  expect((await ledger.list()).map(u => u.key)).toEqual([key(50), key(51), key(5)]);
+});
+
+test("an adopted PR stays tended through head moves and holds, and its merge verifies the linked issue", async () => {
+  gh.issues = [issue(5, "Coupon ignored", done)];
+  const pr = openPr(40, "Refs #5. See apps/web/coupon.spec.ts");
+  expect((await adopt(key(40))).code).toBe(0);
+  const run = () => poll(repo, ledger, { runner: gh.runner });
+  expect(await run()).toMatchObject({ triaged: [], reconciled: [], held: [], errors: [] });
+  expect((await ledger.get(key(5)))?.state).toBe("pr-open");
+  pr.headRefOid = "d".repeat(40);
+  await run();
+  expect((await ledger.get(key(5)))?.dependencyPr).toMatchObject({ head: pr.headRefOid, principal: true });
+  repo.offLimits = ["apps/web"];
+  expect((await run()).reconciled).toEqual([{ key: key(5), to: "held", reason: `${prUrl(40)} off-limits paths: apps/web/cart.ts` }]);
+  repo.offLimits = [];
+  expect((await run()).reconciled).toEqual([{ key: key(5), to: "pr-open", reason: "Adopted PR hold lifted" }]);
+  gh.merged = [{ number: 40, url: prUrl(40), title: "Keep the coupon", body: pr.body }];
+  gh.prs.set(prUrl(40), { state: "MERGED", files: [{ path: "apps/web/cart.ts" }] });
+  await run();
+  const unit = (await ledger.get(key(5)))!;
+  expect(unit.triage).toMatchObject({ verdict: "verify", verifyPr: prUrl(40) });
+  expect(unit.dependencyPr).toBeUndefined();
+});
+
+test("an adopted PR is not dropped when dependency discovery is off, nor taken over by it", async () => {
+  openPr(60, "Bump the SDK", ["package.json"]);
+  expect((await adopt(key(60))).code).toBe(0);
+  const run = () => poll(repo, ledger, { runner: gh.runner });
+  await run();
+  expect((await ledger.get(key(60)))?.state).toBe("pr-open");
+  repo.dependencyPrs = { branchPrefixes: ["feature/"] };
+  gh.open = [{ number: 60, url: prUrl(60), headRefName: "feature/60", headRefOid: SHA, files: [{ path: "package.json" }] }];
+  await run();
+  expect((await ledger.get(key(60)))?.dependencyPr?.principal).toBe(true);
+  gh.prs.set(prUrl(60), { state: "CLOSED" });
+  gh.open = [];
+  await run();
+  expect((await ledger.get(key(60)))?.state).toBe("closed");
 });
 
 test("older updates are discovered beyond the first list limit", async () => {
@@ -364,12 +610,183 @@ test("take carries the merged-PR search, the origin/main read, files and a done 
   expect(unit.triage.rank).toBe(0);
 });
 
+test("a feedback issue no key string locates is taken on the judge model's word, from files in the area its title names", async () => {
+  repo.feedback = { label: "feedback", titlePrefix: "^\\[([^\\]]+)\\]" };
+  gh.tree["apps/web/coupon-label.ts"] = "export const couponLabel = (amount) => formatMoney(amount);";
+  gh.tree["apps/api/coupon.ts"] = "export const coupon = (amount) => amount;";
+  gh.issues = [
+    issue(1, "[Web] Coupon label shows the amount as money", "The coupon reads as a price.\n\nExpected: the coupon label reads as a percent.", { labels: ["feedback"] }),
+    issue(2, "[Web] Coupon label overlaps the total", "It overlaps.\n\nExpected: no overlap.", { labels: ["feedback"] }),
+  ];
+  gh.merged = [{ number: 9, url: `https://github.com/${SLUG}/pull/9`, title: "Space the coupon label", body: "Fixes #2" }];
+  const prompts: string[] = [];
+  const judge = confirmed(defaultJudge, modelConfirm(async (system, prompt) => {
+    prompts.push(`${system}\n${prompt}`);
+    return JSON.stringify({ take: true, reason: "one label format fix", files: ["apps/web/coupon-label.ts"] });
+  }), "high");
+  await poll(repo, ledger, { runner: gh.runner, judge, judgeModel: "high" });
+  const unit = (await ledger.get(key(1)))!;
+  expect(unit.triage).toMatchObject({ verdict: "take", evidence: { files: ["apps/web/coupon-label.ts"], doneCheck: "the coupon label reads as a percent." } });
+  expect(unit.triage.reason).toContain("judge: one label format fix");
+  expect(unit.triage.evidence!.mainRead.output).toContain("feedback area apps/web:");
+  expect(prompts).toHaveLength(1);
+  expect(prompts[0]).toContain("App area: apps/web");
+  const candidates = /best match first: (.*)/.exec(prompts[0]!)![1]!.split(", ");
+  expect(candidates[0]).toBe("apps/web/coupon-label.ts");
+  expect(candidates.every(file => file.startsWith("apps/web/"))).toBe(true);
+  expect((await ledger.get(key(2)))!.triage.reason).toContain(`merged https://github.com/${SLUG}/pull/9 refs this issue`);
+});
+
+test("a backticked label found only in a test leads the judge to the component rendering it in lowercase", async () => {
+  repo.feedback = { label: "feedback" };
+  const component = "apps/web/pages/Editor.tsx";
+  gh.tree["apps/web/pages/Editor.test.tsx"] = 'expect(label).toHaveTextContent("Gross Margin");';
+  gh.tree[component] = "<span>gross margin</span>";
+  gh.issues = [issue(1, "The `Gross Margin` label is too low", "Expected: Align the label with the total.", { labels: ["feedback", "web"] })];
+  let prompt = "";
+  const judge = confirmed(defaultJudge, modelConfirm(async (_, text) => {
+    prompt = text;
+    return JSON.stringify({ take: true, reason: "The editor renders the label", files: [component] });
+  }), "judge-x");
+  await poll(repo, ledger, { runner: gh.runner, judge, judgeModel: "judge-x" });
+  const candidates = /best match first: (.*)/.exec(prompt)![1]!.split(", ");
+  expect(candidates[0]).toBe(component);
+  expect(candidates.at(-1)).toBe("apps/web/pages/Editor.test.tsx");
+  expect((await ledger.get(key(1)))!.triage).toMatchObject({ verdict: "take", evidence: { files: [component] } });
+});
+
+test("without a judge model, or without the feedback label, an unlocated issue stays blocked as before", async () => {
+  repo.feedback = { label: "feedback", titlePrefix: "^\\[([^\\]]+)\\]" };
+  gh.issues = [issue(1, "[Web] Coupon label shows the amount as money", `The coupon reads as a price.\n\n${done}`, { labels: ["feedback"] }),
+    issue(2, "[Web] Coupon label shows the amount as money", `The coupon reads as a price.\n\n${done}`)];
+  await poll(repo, ledger, { runner: gh.runner });
+  expect((await ledger.get(key(1)))!.triage).toMatchObject({ verdict: "blocked", reason: "the issue names no code string to locate" });
+  expect((await ledger.get(key(2)))!.triage).toMatchObject({ verdict: "blocked", reason: "the issue names no code string to locate" });
+  expect(() => parseOrchestrate({ pollIntervalSec: 120, digestAt: "18:00", repos: [{ repo: SLUG, clone: gh.clone, feedback: { titlePrefix: "^\\[" } }] }, dir)).toThrow(/feedback/);
+  expect(() => parseOrchestrate({ pollIntervalSec: 120, digestAt: "18:00", repos: [{ repo: SLUG, clone: gh.clone, feedback: { label: "feedback", titlePrefix: "([" } }] }, dir)).toThrow(/titlePrefix/);
+  expect(parseOrchestrate({ pollIntervalSec: 120, digestAt: "18:00", repos: [{ repo: SLUG, clone: gh.clone, feedback: { label: " feedback " } }] }, dir).repos[0]!.feedback)
+    .toEqual({ label: "feedback" });
+});
+
+test("feedback areas default to apps/* and packages/*, and a repo can name its own workspace directories", async () => {
+  gh.tree["services/billing/invoice-total.ts"] = "export const invoiceTotal = (lines) => lines.reduce((sum, line) => sum + line.amount, 0);";
+  gh.tree["web/invoice-view.tsx"] = "export const InvoiceView = () => <span>Invoice total</span>;";
+  const asked: Issue = { repo: SLUG, number: 1, title: "[Billing] Invoice total skips the discount", body: "The invoice total ignores the discount.",
+    labels: ["feedback"], createdAt: "2026-12-01T00:00:00Z", url: `https://github.com/${SLUG}/issues/1` };
+  repo.feedback = { label: "feedback", titlePrefix: "^\\[([^\\]]+)\\]" };
+  expect((await gather(asked, repo, gh.runner)).feedback).toMatchObject({ files: [] });
+  expect((await gather(asked, repo, gh.runner)).feedback!.area).toBeUndefined();
+  const areas = { ...repo, areas: ["services/*", "web"] };
+  const billing = (await gather(asked, areas, gh.runner)).feedback!;
+  expect(billing.area).toBe("services/billing");
+  expect(billing.files).toEqual(["services/billing/invoice-total.ts"]);
+  expect((await gather({ ...asked, title: "[Web] Invoice total skips the discount" }, areas, gh.runner)).feedback!.area).toBe("web");
+});
+
+/** A feedback widget's report: what the tester wrote, then the metadata the widget appends after a horizontal rule. */
+const widgetReport = (said: string, n: number) => [said, "", "---", "",
+  "**Reported by** tester@google.com  ", "**App** `app-a` at `0a1b2c3d4e5f`  ", "**Page** https://app-a.google.com/  ", "**Viewport** 1912×914  ",
+  `**Session** \`s-${n}\`  `, `**Report** \`r-${n}\`  `, "", "**Artifacts** (login required)",
+  `- [snapshot.svg](https://feedback.google.com/artifact/r-${n}/snapshot.svg)`, `- [console.json](https://feedback.google.com/artifact/r-${n}/console.json)`, "",
+  "<details><summary>Console (0)</summary>", "", "```json", "[]", "```", "", "</details>", "",
+  "<details><summary>Network (1)</summary>", "", "```json", JSON.stringify([{ method: "PUT", path: "/api/orders/1001", status: 200 }]), "```", "", "</details>"].join("\n");
+const widgetIssue = (number: number, said: string): Issue => ({ repo: SLUG, number, title: `[feedback] app-a: ${said.length > 80 ? `${said.slice(0, 80)}…` : said}`,
+  body: widgetReport(said, number), labels: ["feedback"], createdAt: "2026-12-01T00:00:00Z", url: `https://github.com/${SLUG}/issues/${number}` });
+
+/** An app laid out like the one the widget reports came from: its UI, server reports, lib helpers, e2e specs, scripts and a label schema. */
+function widgetApp() {
+  repo.feedback = { label: "feedback", titlePrefix: "^\\[feedback\\]\\s*([\\w-]+):\\s*" };
+  // Code that mentions the words testers and the widget use without rendering what the tester saw.
+  const chatter = "// reported by the console: session, viewport, network and snapshot; forced and required; others take a different location; " +
+    "the order report for billing, packing and dispatch; header label; click back to the order; multiple orders commonly; great";
+  Object.assign(gh.tree, {
+    "apps/app-a/src/components/orders/OrderHeader.tsx": 'export const OrderHeader = ({ order }) => <header className="order-header">\n  <span className="np-label">Net Profit</span>\n</header>;',
+    "apps/app-a/src/components/orders/OrderTabs.tsx": 'export const tabs = ["Quote", "All", "Prep", "Assembly", "Packing/Dispatch", "Billing"];',
+    "apps/app-a/src/components/orders/SkuInput.tsx": '<label htmlFor="sku">SKU</label>\n<input id="sku" onChange={e => onChange(e.target.value.replace(/\\D/g, ""))} />',
+    "apps/app-a/src/components/layout/TopBar.tsx": '<button aria-label="Support chat" className="fab" />\n<button aria-label="Side navigation" />',
+    "apps/app-a/src/pages/reports/Aging.tsx": "<h1>Overdue Report</h1>\n{rows.map(row => <Link to={`/orders/${row.id}`}>{row.ref}</Link>)}",
+    "apps/app-a/src/pages/orders/BillingTab.tsx": "<OrderHeader order={order} />\n<h2>Billing</h2>",
+    "apps/app-a/src/styles/order-header.css": ".np-label { float: right; }",
+    "apps/app-a/server/reports/usage-events.ts": `${chatter}\nexport const usageEvents = [];`,
+    "apps/app-a/server/reports/order-report.ts": `${chatter}\nexport const orderReport = () => [];`,
+    "apps/app-a/server/reports/billing-location.ts": `${chatter}\nexport const billingByLocation = () => [];`,
+    "apps/app-a/server/reports/packing-dispatch.ts": `${chatter}\nexport const packing = () => [];`,
+    "apps/app-a/server/reports/overdue.ts": "// orders past due for the overdue report\nexport const overdue = 'select id from orders';",
+    "apps/app-a/server/orders/sku.ts": "export const normalizeSku = (sku: string) => sku.replace(/-/g, '');",
+    "apps/app-a/src/lib/validate.ts": `${chatter}\nexport const validate = () => true;`,
+    "apps/app-a/src/lib/session-expiry.ts": `${chatter}\nexport const sessionExpiry = 0;`,
+    "apps/app-a/src/lib/report-links.ts": `${chatter}\nexport const reportLinks = [];`,
+    "apps/app-a/src/schema/label-schema.ts": `${chatter}\nexport const labels = {};`,
+    "apps/app-a/scripts/backfill-report-numbers.ts": `${chatter}\nbackfill();`,
+    "apps/app-a/scripts/relabel-headers.ts": `${chatter}\nrelabel();`,
+    "apps/app-a/e2e/order-header.spec.ts": `${chatter}\ntest("Net Profit sits in the header", () => {});`,
+    "apps/app-a/e2e/overdue-report.spec.ts": `${chatter}\ntest("Overdue Report links open the order", () => {});`,
+    "apps/app-a/e2e/support-chat.spec.ts": `${chatter}\ntest("Support chat stays put", () => {});`,
+    "apps/app-a/e2e/session.spec.ts": `${chatter}\ntest("session", () => {});`,
+    "apps/app-a/docs/labels.md": "The Net Profit label and the Overdue Report heading.",
+    "apps/app-b/src/components/Header.tsx": "<span>Net Profit</span><button aria-label=\"Support chat\" />",
+  });
+}
+
+test("the widget reports' candidates hold the file a person would edit, led by UI files that hold the text the tester saw", async () => {
+  widgetApp();
+  const cases = [
+    { said: "SKU's were forced to be 1230045 and 1230046 which should be 12-30045 or 12-30046",
+      file: "apps/app-a/src/components/orders/SkuInput.tsx", text: ["SKU"], data: true },
+    { said: "Net Profit label in the header is in a different location on the billing tab than the packing/dispatch tab (and all the others)",
+      file: "apps/app-a/src/components/orders/OrderHeader.tsx", text: ["Net Profit", "billing", "packing/dispatch"] },
+    { said: "The Support chat icon in the top right moves on every tab (quote, all, prep, assembly, packing, billing).  it should be consistent and fixed to the top right by the side navigation button.",
+      file: "apps/app-a/src/components/layout/TopBar.tsx", text: ["Support chat", "side navigation"] },
+    { said: "When I click an order from the overdue report, it takes me to the order - which is great!  But I commonly need to go into multiple orders and I need a way to get back to the overdue report.  The same would hold true for any report that gives me a link to an order, invoice, purchase order, etc - I need to be able to get back to the report.  If you can't navigate me back, how about opening it in a new tab.",
+      file: "apps/app-a/src/pages/reports/Aging.tsx", text: ["overdue"] },
+  ];
+  for (const [i, c] of cases.entries()) {
+    const gathered = await gather(widgetIssue(i + 1, c.said), repo, gh.runner);
+    const { area, files, text, ui } = gathered.feedback!;
+    expect(gathered.mainRead.files).toEqual([]);
+    expect(area).toBe("apps/app-a");
+    expect(files).toContain(c.file);
+    expect(text).toEqual(c.text);
+    expect(ui).toBeUndefined();
+    expect(files.every(file => file.startsWith("apps/app-a/") && !file.endsWith(".md"))).toBe(true);
+    // Unless the issue is about data, no test or server file ranks above the UI file.
+    if (!c.data) expect(files.slice(0, files.indexOf(c.file) + 1).every(uiPath)).toBe(true);
+    expect(gathered.mainRead.output).toContain(`feedback area apps/app-a: `);
+    expect(gathered.mainRead.output).toContain("grep -n -I -i -E --max-count 20 -e ");
+  }
+});
+
+test("without the tester's text on main, the judge may name any UI file the area holds, and nothing outside it", async () => {
+  widgetApp();
+  gh.tree["apps/app-a/src/components/layout/StickyBar.tsx"] = "export const StickyBar = () => <div className=\"sticky\" />;";
+  const said = "Everything jumps around while scrolling down.\n\nExpected: nothing moves while scrolling.";
+  gh.issues = [{ ...widgetIssue(1, said), labels: ["feedback"] }, { ...widgetIssue(2, said), labels: ["feedback"] }];
+  const prompts: string[] = [];
+  const named: Record<number, string[]> = {
+    1: ["apps/app-a/src/components/layout/StickyBar.tsx", "apps/app-b/src/components/Header.tsx", "apps/app-a/src/components/layout/Ghost.tsx"],
+    2: ["apps/app-b/src/components/Header.tsx", "apps/app-a/src/components/layout/Ghost.tsx", "apps/app-a/docs/labels.md"],
+  };
+  const judge = confirmed(defaultJudge, modelConfirm(async (_, prompt) => {
+    prompts.push(prompt);
+    return JSON.stringify({ take: true, reason: "the sticky bar shifts", files: named[Number(/#(\d+):/.exec(prompt)![1])] });
+  }), "high");
+  await poll(repo, ledger, { runner: gh.runner, judge, judgeModel: "high" });
+  const listed = /Other UI files in that area on origin\/main: (.*)/.exec(prompts[0]!)![1]!.split(", ");
+  const candidates = /best match first: (.*)/.exec(prompts[0]!)![1]!.split(", ");
+  expect(listed).toContain("apps/app-a/src/components/layout/StickyBar.tsx");
+  expect(candidates).not.toContain("apps/app-a/src/components/layout/StickyBar.tsx");
+  expect(listed.every(file => file.startsWith("apps/app-a/") && uiPath(file))).toBe(true);
+  expect((await ledger.get(key(1)))!.triage).toMatchObject({ verdict: "take", evidence: { files: ["apps/app-a/src/components/layout/StickyBar.tsx"] } });
+  expect((await ledger.get(key(2)))!.triage).toMatchObject({ verdict: "blocked", reason: expect.stringContaining("without naming 1 to 8 of the candidate files") });
+  expect((await ledger.get(key(1)))!.triage.evidence!.mainRead.output).toContain("other UI path(s) listed");
+});
+
 test("dry poll drafts from the thread, confirms, and dispatches a previously blocked issue once", async () => {
   process.env.FLEET_REPOS = join(dir, "fleet-repos.json");
   process.env.FLEET_LEDGER = join(dir, "ledger.jsonl");
   writeFileSync(process.env.FLEET_REPOS, JSON.stringify({ orchestrate: { pollIntervalSec: 120, digestAt: "18:00", judgeModel: "medium", repos: [repo] } }));
   gh.issues = [issue(1, "Fix coupon handling in `cartTotal`", "The cart drops coupons.")];
-  gh.threads.set(1, { ...gh.issues[0]!, url: "https://github.com/acme/shop/issues/1", author: { login: "ana" },
+  gh.threads.set(1, { ...gh.issues[0]!, url: "https://github.com/owner/name/issues/1", author: { login: "ana" },
     createdAt: "2026-12-01", comments: [{ author: { login: "ben" }, createdAt: "2026-12-02", body: "Only with two coupons." }] });
   await ledger.triage(key(1), "blocked", { reason: "the issue states no done condition",
     attempt: { command: "gh issue view 1", output: "no Done when, Acceptance or Expected section" } });
@@ -400,7 +817,7 @@ test("dry poll drafts from the thread, confirms, and dispatches a previously blo
 
 test("concurrent PR evidence labels only the run with a drafted check", async () => {
   gh.issues = [issue(1, "Test discounts in `cartTotal`", ""), issue(2, "Fix `orderTotal` rounding", "Expected: Round once.")];
-  gh.threads.set(1, { ...gh.issues[0]!, url: "https://github.com/acme/shop/issues/1", author: { login: "ana" },
+  gh.threads.set(1, { ...gh.issues[0]!, url: "https://github.com/owner/name/issues/1", author: { login: "ana" },
     createdAt: "2026-12-01", comments: [] });
   const check = "Add a cartTotal test asserting that a ten percent coupon reduces 100 to 90.";
   const draft = modelDraft(async () => JSON.stringify({ doneCheck: check }), gh.runner);
@@ -468,7 +885,7 @@ test("only explicit fix links in a merged PR title or body trigger verification"
 test("bare mentions and links to other issues leave the build eligible", async () => {
   gh.issues = [issue(1, "Coupon ignored in `cartTotal`", done)];
   gh.merged = [{ number: 9, url: `https://github.com/${SLUG}/pull/9`, title: "See #1, part of #1", body:
-    "Also #1. Refs #10. Prefixes #1. Fixes other/shop#1. See acme/shop#1 and https://github.com/acme/shop/issues/1. tests/other.spec.ts" }];
+    "Also #1. Refs #10. Prefixes #1. Fixes other/shop#1. See owner/name#1 and https://github.com/owner/name/issues/1. tests/other.spec.ts" }];
   await poll(repo, ledger, { runner: gh.runner });
   expect((await ledger.get(key(1)))!.triage.verdict).toBe("take");
 });
@@ -713,7 +1130,7 @@ test("a queued suffix must still be unique when main advances", async () => {
   gh.tree["apps/api/server/cart.test.ts"] = "import { test } from 'vitest';";
   const result = await nextDispatches(ledger, 1, now, { repos: [repo], runner: gh.runner, openPrs: async () => [] });
   expect(result.units).toEqual([]);
-  expect(await ledger.get(key(1))).toMatchObject({ state: "blocked", triage: { reason: expect.stringContaining("server/cart.test.ts") } });
+  expect(await ledger.get(key(1))).toMatchObject({ state: "blocked", triage: { verifyPr: prUrl(9), reason: expect.stringContaining("server/cart.test.ts") } });
 });
 
 test("an explicit verification queued before package planning must resolve again before dispatch", async () => {
@@ -838,6 +1255,39 @@ test("poll replaces a pre-policy deploy with a fresh plan even outside the issue
   expect(fresh.triage.evidence?.verifyPlan?.close).toMatchObject({ need: "fail-before", policyId: expect.any(String) });
 });
 
+test("a legacy walk escalated for the owner stays escalated and is not triaged again by migration", async () => {
+  const files = [oldTest], fix = SHA;
+  const events = [
+    { type: "triage", verdict: "verify", verifyPr: oldPr, reason: "merged reference", evidence: {
+      prSearch: { command: "gh pr list", output: oldPr }, mainRead: { command: "git rev-parse origin/main", output: SHA },
+      files, doneCheck: "Verify orders", verifySource: "explicit-pr", verifyPlan: {
+        sha: SHA, targets: { [oldTest]: { dir: ".", runner: "bun" } },
+        close: { proofClass: "remote", need: "hosted-walk", hostedLane: "mac", fix, paths: files, workers: [], locations: {} },
+      },
+    } },
+    { type: "deploy", id: "legacy", sha: SHA, deploy: { fix, checks: ["Publish"] } },
+    { type: "walk-violation", id: "legacy", slotId: "chrome-1" },
+  ];
+  for (const event of events) appendFileSync(join(dir, "ledger.jsonl"), JSON.stringify({ ...event, key: key(1), at: now }) + "\n");
+  expect(ledger.peek()[0]).toMatchObject({ state: "escalated", note: { needsOwner: true } });
+  const runner: Runner = async (file, args, cwd) => {
+    if (args[0] === "issue" && args[1] === "view") return JSON.stringify({
+      ...issue(1, "Orders", done), state: "OPEN", labels: [], createdAt: "2026-12-01T00:00:00Z",
+      url: `https://github.com/${SLUG}/issues/1`,
+    });
+    return gh.runner(file, args, cwd);
+  };
+  gh.issues = [issue(1, "Orders", done)];
+  gh.merged = [{ number: 113, url: oldPr, title: "Refs #1", body: oldTest }];
+  gh.prs.set(oldPr, { state: "MERGED", files: [oldTest, "apps/api/orders.ts"].map(path => ({ path })) });
+  const result = await poll(repo, ledger, { runner });
+  expect(result.errors).toEqual([]);
+  expect(result.triaged).toEqual([]);
+  expect(gh.calls.some(call => call.startsWith("gh pr list") && call.includes("merged"))).toBe(false);
+  expect(ledger.peek()[0]).toMatchObject({ state: "escalated", deploy: { id: "legacy" },
+    note: { reason: expect.stringContaining("Owner review required"), needsOwner: true } });
+});
+
 test("verify blocks an unchanged legacy test plan when its PR touched an off-limits file", async () => {
   await oldVerify(1);
   const path = "packages/auth-core/session.ts";
@@ -855,7 +1305,7 @@ test("stale queued and blocked verify rows migrate once, respecting terminal row
   for (const n of [11, 3, 4]) await oldVerify(n);
   await oldVerify(2, []);
   await ledger.reconcile(key(3), "closed", { reason: "closed upstream" });
-  const opts = { runner: gh.runner, judge: confirmed(defaultJudge, async ({ issue }) => ({ take: issue.number !== 2, reason: "reviewed" }), "judge"), judgeModel: "judge" };
+  const opts = { runner: gh.runner, judge: confirmed(defaultJudge, async ({ issue }) => ({ take: issue.number !== 2, reason: "reviewed" }), "medium"), judgeModel: "medium" };
   const first = await poll(repo, ledger, opts);
   expect(first.errors).toEqual([]);
   expect(first.triaged.map(r => [r.key, r.verdict])).toEqual([[key(11), "take"], [key(2), "blocked"], [key(4), "take"]]);
@@ -963,12 +1413,209 @@ test("migrate old merged-ref blocks, prefer a PR's named tests, never build with
   expect((await poll(repo, ledger, { runner: gh.runner })).triaged).toEqual([]);
 });
 
-test("a temporary search miss cannot turn a known merged reference into a fresh build", async () => {
+test("a test-only block sees a later fix and keeps both links in the verification evidence", async () => {
   gh.issues = [issue(1, "Coupon ignored in `cartTotal`", done)];
-  await ledger.triage(key(1), "blocked", { reason: `merged https://github.com/${SLUG}/pull/9 refs this issue: check whether it fixed it before building`,
+  gh.merged = [{ number: 9, url: prUrl(9), title: "Add failing test, refs #1", body: "" }];
+  gh.prs.set(prUrl(9), { state: "MERGED", files: [{ path: "apps/web/cart.test.ts" }] });
+  await poll(repo, ledger, { runner: gh.runner });
+  expect((await ledger.get(key(1)))!.triage).toMatchObject({
+    verdict: "blocked", verifyPr: prUrl(9), reason: expect.stringContaining("test hygiene"),
+  });
+  gh.merged.unshift({ number: 12, url: prUrl(12), title: "Fixes #1", body: "Run cart.test.ts" });
+  gh.prs.set(prUrl(12), { state: "MERGED", files: [{ path: "apps/web/cart.ts" }] });
+  now += 3 * DAY_MS;
+  const report = await retriageBlocked(repo, ledger, { runner: gh.runner, now, olderThanMs: 3 * DAY_MS, max: 5 });
+  expect(report.rows.map(r => r.to)).toEqual(["verify"]);
+  const { triage } = (await ledger.get(key(1)))!;
+  expect(triage.verifyPr).toBe(prUrl(12));
+  expect(triage.evidence!.prSearch.output).toContain(prUrl(9));
+  expect(triage.evidence!.prSearch.output).toContain(prUrl(12));
+});
+
+test("an area mismatch gives another link a turn even when search still ranks the blocked PR first", async () => {
+  gh.issues = [issue(1, "Coupon ignored", "See apps/web/cart.ts")];
+  gh.merged = [{ number: 9, url: prUrl(9), title: "Refs #1", body: "Run orders.test.ts" }];
+  gh.prs.set(prUrl(9), { state: "MERGED", files: [{ path: "apps/api/orders.ts" }] });
+  await poll(repo, ledger, { runner: gh.runner });
+  expect((await ledger.get(key(1)))!.triage).toMatchObject({ verdict: "blocked", verifyPr: prUrl(9), reason: expect.stringContaining("does not overlap") });
+  gh.merged.push({ number: 12, url: prUrl(12), title: "Fixes #1", body: "Run cart.test.ts" });
+  gh.prs.set(prUrl(12), { state: "MERGED", files: [{ path: "apps/web/cart.ts" }] });
+  gh.calls = [];
+  await retriageBlocked(repo, ledger, { runner: gh.runner, now, olderThanMs: 0, max: 1 });
+  expect((await ledger.get(key(1)))!.triage).toMatchObject({ verdict: "verify", verifyPr: prUrl(12) });
+  expect(gh.calls.some(call => call.startsWith(`gh pr view ${prUrl(9)} `))).toBe(false);
+});
+
+test("skipped re-triages take no slot and back off, so other stale blocks are still judged", async () => {
+  for (const n of [1, 2, 3, 4, 5]) {
+    gh.issues.push(issue(n, `Legacy ${n}`, done));
+    const reason = `merged ${prUrl(100 + n)} refs this issue: check whether it fixed it before building`;
+    appendFileSync(join(dir, "ledger.jsonl"), JSON.stringify({ type: "triage", key: key(n), at: now - DAY_MS, verdict: "blocked", reason,
+      attempt: { command: "gh pr list", output: `refs #${100 + n}` } }) + "\n");
+    gh.prs.set(prUrl(100 + n), { state: "MERGED", title: `See #${n}`, body: "Refs #10" });
+  }
+  gh.issues.push(issue(6, "Coupon ignored in `cartTotal`", done));
+  gh.merged = [{ number: 9, url: prUrl(9), title: "Add failing test, refs #6", body: "" }];
+  gh.prs.set(prUrl(9), { state: "MERGED", files: [{ path: "apps/web/cart.test.ts" }] });
+  await poll(repo, ledger, { runner: gh.runner });
+  expect((await ledger.get(key(6)))!.triage).toMatchObject({ verdict: "blocked", verifyPr: prUrl(9) });
+  gh.merged.unshift({ number: 12, url: prUrl(12), title: "Fixes #6", body: "Run cart.test.ts" });
+  gh.prs.set(prUrl(12), { state: "MERGED", files: [{ path: "apps/web/cart.ts" }] });
+  now += 3 * DAY_MS;
+  const options = { runner: gh.runner, olderThanMs: 3 * DAY_MS, max: 5 };
+  const report = await retriageBlocked(repo, ledger, { ...options, now });
+  expect(report.rows.map(r => [r.key, r.to])).toEqual([...[1, 2, 3, 4, 5].map(n => [key(n), "blocked"]), [key(6), "verify"]]);
+  expect((await ledger.get(key(6)))!.triage.verifyPr).toBe(prUrl(12));
+  for (const n of [1, 2, 3, 4, 5]) expect((await ledger.get(key(n)))!.retriageFailure).toMatchObject({ at: now, count: 1 });
+  now += 5 * 60_000;
+  expect(await retriageBlocked(repo, ledger, { ...options, now })).toEqual({ rows: [], errors: [] });
+});
+
+test("a new off-limits ruling is applied to the PR it names, ahead of other links", async () => {
+  repo.offLimits = ["apps/auth"];
+  gh.tree["apps/auth/x.ts"] = "export const x = 1;";
+  gh.issues = [issue(1, "Coupon ignored in `cartTotal`", done)];
+  gh.merged = [{ number: 9, url: prUrl(9), title: "Fixes #1", body: "Run cart.test.ts" }];
+  gh.prs.set(prUrl(9), { state: "MERGED", files: [{ path: "apps/web/cart.ts" }, { path: "apps/auth/x.ts" }] });
+  await poll(repo, ledger, { runner: gh.runner });
+  const blocked = (await ledger.get(key(1)))!;
+  expect(blocked).toMatchObject({ state: "blocked", triage: { verdict: "blocked", verifyPr: prUrl(9) } });
+  const asked = blocked.parked!.find(p => p.release)!;
+  expect(asked.release!.files).toEqual(["apps/auth/x.ts"]);
+  gh.merged.push({ number: 12, url: prUrl(12), title: "Add failing test, refs #1", body: "" });
+  gh.prs.set(prUrl(12), { state: "MERGED", files: [{ path: "apps/web/cart.test.ts" }] });
+  const { releaseFor } = await import("../lib/ruling");
+  const words = `allow off-limits apps/auth/x.ts for ${key(1)}`;
+  now += 60_000;
+  const ruling = releaseFor(asked.ref, key(1), words, [{ kind: "transcript", role: "user", text: words }]);
+  if (!ruling.ok) throw new Error(ruling.reason);
+  await ledger.resume(key(1), ruling.ruling);
+  expect((await poll(repo, ledger, { runner: gh.runner })).triaged.map(r => r.verdict)).toEqual(["verify"]);
+  expect((await ledger.get(key(1)))!.triage).toMatchObject({ verdict: "verify", verifyPr: prUrl(9) });
+});
+
+test("a new off-limits ruling on a take with no merged PR triages the issue again and takes it", async () => {
+  repo.offLimits = ["apps/web/cart.ts"];
+  gh.issues = [issue(42, "Coupon ignored in `cartTotal`", done)];
+  await poll(repo, ledger, { runner: gh.runner });
+  const blocked = (await ledger.get(key(42)))!;
+  expect(blocked).toMatchObject({ state: "blocked", triage: { verdict: "blocked" } });
+  const asked = blocked.parked!.find(p => p.release)!;
+  expect(asked.release).toEqual({ change: expect.stringMatching(/^take:[0-9a-f]{16}$/), files: ["apps/web/cart.ts"] });
+  const { releaseFor } = await import("../lib/ruling");
+  const words = `allow off-limits apps/web/cart.ts for ${key(42)}`;
+  now += 60_000;
+  const ruling = releaseFor(asked.ref, key(42), words, [{ kind: "transcript", role: "user", text: words }]);
+  if (!ruling.ok) throw new Error(ruling.reason);
+  await ledger.resume(key(42), ruling.ruling);
+  const report = await poll(repo, ledger, { runner: gh.runner });
+  expect(report.errors).toEqual([]);
+  expect(report.triaged.map(r => [r.key, r.verdict])).toEqual([[key(42), "take"]]);
+  expect(await ledger.get(key(42))).toMatchObject({ state: "triaged", triage: { verdict: "take", change: asked.release!.change } });
+  expect(gh.calls.filter(c => c.startsWith("gh pr view"))).toEqual([]);
+});
+
+test("with three links, each blocked PR rotates to the back until every link is judged", async () => {
+  gh.issues = [issue(1, "Coupon ignored in `cartTotal`", done)];
+  gh.merged = [{ number: 9, url: prUrl(9), title: "Add failing test, refs #1", body: "" },
+    { number: 10, url: prUrl(10), title: "Add another failing test, refs #1", body: "" },
+    { number: 12, url: prUrl(12), title: "Fixes #1", body: "Run cart.test.ts" }];
+  for (const n of [9, 10]) gh.prs.set(prUrl(n), { state: "MERGED", files: [{ path: "apps/web/cart.test.ts" }] });
+  gh.prs.set(prUrl(12), { state: "MERGED", files: [{ path: "apps/web/cart.ts" }] });
+  await poll(repo, ledger, { runner: gh.runner });
+  const verdict = async () => (await ledger.get(key(1)))!.triage;
+  expect(await verdict()).toMatchObject({ verdict: "blocked", verifyPr: prUrl(9) });
+  const options = { runner: gh.runner, olderThanMs: 0, max: 1 };
+  await retriageBlocked(repo, ledger, { ...options, now: now += 60_000 });
+  expect(await verdict()).toMatchObject({ verdict: "blocked", verifyPr: prUrl(10) });
+  await retriageBlocked(repo, ledger, { ...options, now: now += 60_000 });
+  expect(await verdict()).toMatchObject({ verdict: "verify", verifyPr: prUrl(12) });
+});
+
+test("poll refreshes an existing verification against its recorded PR when another fix ranks first", async () => {
+  await oldVerify(1);
+  gh.issues = [issue(1, "Orders", "See apps/api/orders.ts")];
+  gh.merged = [{ number: 6200, url: prUrl(6200), title: "Fixes #1", body: "Run orders.test.ts" },
+    { number: 6180, url: oldPr, title: "Refs #1", body: "Run orders.test.ts" }];
+  gh.prs.set(oldPr, { state: "MERGED", files: [{ path: "apps/api/orders.ts" }] });
+  expect((await poll(repo, ledger, { runner: gh.runner })).triaged.map(r => r.verdict)).toEqual(["verify"]);
+  expect((await ledger.get(key(1)))!.triage.verifyPr).toBe(oldPr);
+});
+
+test("poll recovers a split block's missing PR without hiding a later fix", async () => {
+  gh.issues = [issue(1, "Coupon ignored in `cartTotal`", done)];
+  await ledger.triage(key(1), "blocked", { verifyPr: prUrl(9), reason: "Split verification across multiple packages: apps/web, apps/api",
+    attempt: { command: "git rev-parse origin/main", output: SHA } });
+  gh.prs.set(prUrl(9), { state: "MERGED", title: "Add failing test, refs #1", body: "", mergeCommit: { oid: SHA } });
+  gh.merged = [{ number: 12, url: prUrl(12), title: "Fixes #1", body: "Run cart.test.ts" }];
+  gh.prs.set(prUrl(12), { state: "MERGED", files: [{ path: "apps/web/cart.ts" }] });
+  expect((await poll(repo, ledger, { runner: gh.runner })).triaged.map(r => r.verdict)).toEqual(["verify"]);
+  const { triage } = (await ledger.get(key(1)))!;
+  expect(triage.verifyPr).toBe(prUrl(12));
+  expect(triage.evidence!.prSearch.output).toContain(prUrl(9));
+});
+
+test("a failed direct PR read leaves other fixes available unless GitHub rate limits the pass", async () => {
+  gh.issues = [issue(1, "Coupon ignored in `cartTotal`", done)];
+  await ledger.triage(key(1), "blocked", { verifyPr: prUrl(9), reason: "Test hygiene only",
     attempt: { command: "gh pr list", output: "refs #9" } });
+  gh.merged = [{ number: 12, url: prUrl(12), title: "Fixes #1", body: "Run cart.test.ts" }];
+  gh.prs.set(prUrl(12), { state: "MERGED", files: [{ path: "apps/web/cart.ts" }] });
+  const attempt = (error: Error) => retriageBlocked(repo, ledger, {
+    now, olderThanMs: 0, max: 1, runner: async (file, args, cwd) => {
+      if (args[0] === "pr" && args[1] === "view" && args[2] === prUrl(9)) throw error;
+      return gh.runner(file, args, cwd);
+    },
+  });
+  const limited = new RateLimited(now + 60_000);
+  await expect(attempt(limited)).rejects.toBe(limited);
+  expect(rows()).toHaveLength(1);
+  expect((await attempt(new Error("PR unavailable"))).rows.map(r => r.to)).toEqual(["verify"]);
+  expect((await ledger.get(key(1)))!.triage.verifyPr).toBe(prUrl(12));
+});
+
+test("a temporary search miss keeps a known merged reference through poll, re-triage and dispatch", async () => {
+  gh.issues = [issue(1, "Coupon ignored in `cartTotal`", done)];
+  const reason = `merged ${prUrl(9)} refs this issue: check whether it fixed it before building`;
+  appendFileSync(join(dir, "ledger.jsonl"), JSON.stringify({ type: "triage", key: key(1), at: now, verdict: "blocked", reason,
+    attempt: { command: "gh pr list", output: "refs #9" } }) + "\n");
   await poll(repo, ledger, { runner: gh.runner });
   expect((await ledger.get(key(1)))!.state).toBe("blocked");
+  const options = { runner: gh.runner, now, olderThanMs: 3 * DAY_MS, max: 5 };
+  const skipped = { rows: [{ key: key(1), from: "blocked", to: "blocked", reason: expect.stringMatching(/skipped.*pull\/9/i) }], errors: [] };
+  expect(await retriageBlocked(repo, ledger, { ...options, dryRun: true })).toEqual(skipped);
+  expect(rows()).toHaveLength(1);
+  expect(await retriageBlocked(repo, ledger, options)).toEqual(skipped);
+  expect((await ledger.get(key(1)))!.retriageFailure).toMatchObject({ at: now, count: 1 });
+  expect(await retriageBlocked(repo, ledger, options)).toEqual({ rows: [], errors: [] });
+  expect((await dispatchReady(ledger, 1, now, dispatchDeps().deps)).placed).toEqual([]);
+  expect((await ledger.get(key(1)))!.triage.reason).toBe(reason);
+  expect(takeOrder(await ledger.list())).toEqual([]);
+
+  gh.prs.set(prUrl(9), { state: "MERGED", title: "See #1", body: "Refs #10" });
+  now += 15 * 60_000;
+  expect(await retriageBlocked(repo, ledger, { ...options, now })).toEqual(skipped);
+  expect((await ledger.get(key(1)))!.retriageFailure).toMatchObject({ at: now, count: 2 });
+  gh.prs.set(prUrl(9), { state: "MERGED", title: "Coupon", body: "Refs #1. Check cart.test.ts", mergeCommit: { oid: SHA },
+    files: [{ path: "apps/web/cart.ts" }] });
+  now += 30 * 60_000;
+  expect((await retriageBlocked(repo, ledger, { ...options, now })).rows.map(r => r.to)).toEqual(["verify"]);
+  expect((await ledger.get(key(1)))!.triage).toMatchObject({ verifyPr: prUrl(9),
+    evidence: { files: ["apps/web/cart.test.ts"], verifyPlan: { close: { fix: SHA } } } });
+});
+
+test("dispatch keeps the merged PR when an off-limits path blocks verification", async () => {
+  gh.issues = [issue(1, "Coupon ignored in `cartTotal`", done)];
+  gh.merged = [{ number: 9, url: prUrl(9), title: "Refs #1", body: "Check cart.test.ts" }];
+  await poll(repo, ledger, { runner: gh.runner });
+  expect((await ledger.get(key(1)))!.state).toBe("triaged");
+  repo.offLimits = ["apps/web/cart.test.ts"];
+  expect((await nextDispatches(ledger, 1, now, dispatchDeps().deps)).units).toEqual([]);
+  expect((await ledger.get(key(1)))!.triage).toMatchObject({ verdict: "blocked", verifyPr: prUrl(9) });
+  gh.merged = [];
+  now += 4 * DAY_MS;
+  const report = await retriageBlocked(repo, ledger, { runner: gh.runner, now, olderThanMs: 3 * DAY_MS, max: 5 });
+  expect(report.rows).toEqual([{ key: key(1), from: "blocked", to: "blocked", reason: expect.stringMatching(/skipped.*pull\/9/i) }]);
   expect(takeOrder(await ledger.list())).toEqual([]);
 });
 
@@ -1001,7 +1648,7 @@ test("a qualified closing link on a still-open issue needs proof too", async () 
     issue(2, "`applyCoupon` wrong in web and api", done),
     issue(3, "Remove `legacyFormat`", done),
   ];
-  gh.merged = [{ number: 41, url: `https://github.com/${SLUG}/pull/41`, title: "Coupon fix", body: "This closes acme/shop#1." }];
+  gh.merged = [{ number: 41, url: `https://github.com/${SLUG}/pull/41`, title: "Coupon fix", body: "This closes owner/name#1." }];
   await poll(repo, ledger, { runner: gh.runner });
   expect((await ledger.get(key(1)))!).toMatchObject({
     state: "blocked", triage: { verdict: "verify", verifyPr: `https://github.com/${SLUG}/pull/41` },
@@ -1014,7 +1661,7 @@ test("a qualified closing link on a still-open issue needs proof too", async () 
 
 test("a take without files, a done check or over a merged fix never reaches the ledger as a take", async () => {
   gh.issues = [issue(1, "`cartTotal`", "no section"), issue(2, "`cartTotal` again", done)];
-  gh.merged = [{ number: 41, url: `https://github.com/${SLUG}/pull/41`, title: "fix", body: "Fixes acme/shop#2" }];
+  gh.merged = [{ number: 41, url: `https://github.com/${SLUG}/pull/41`, title: "fix", body: "Fixes owner/name#2" }];
   const careless: Judge = ({ issue: { number } }) => number === 1
     ? { verdict: "take", reason: "looks easy" }
     : { verdict: "take", reason: "looks easy", files: ["apps/web/cart.ts"], doneCheck: "it works" };
@@ -1042,6 +1689,202 @@ test("the agent session can override the judge, and its reason is recorded", asy
     verdict: "take", reason: "I read it: it is the cart", override: { reason: "I read it: it is the cart", judged: "blocked" },
     evidence: { files: ["apps/web/cart.ts"], doneCheck: "page loads under 1s" },
   });
+});
+
+const DAY_MS = 86_400_000;
+
+test("retriage is configurable per repo and validates its settings", () => {
+  const settings = (retriage: unknown) => parseOrchestrate({ pollIntervalSec: 120, digestAt: "18:00", repos: [{ repo: SLUG, clone: gh.clone, retriage }] }, dir).repos[0]!.retriage;
+  expect(settings({})).toEqual({ perPass: 5, olderThanMs: 3 * DAY_MS });
+  expect(settings({ perPass: 0, olderThan: "12h" })).toEqual({ perPass: 0, olderThanMs: 12 * 3_600_000 });
+  expect(parseOrchestrate({ pollIntervalSec: 120, digestAt: "18:00", repos: [{ repo: SLUG, clone: gh.clone }] }, dir).repos[0]!.retriage).toBeUndefined();
+  for (const bad of [null, [], { perPass: -1 }, { perPass: 1.5 }, { perPass: "5" }, { olderThan: 3 }, { olderThan: "3 days" }, { olderThan: "0d" }])
+    expect(() => settings(bad)).toThrow(/retriage/);
+});
+
+test("retriage judges stale blocked units again, oldest first, and leaves the principal's units alone", async () => {
+  const stuck = "none of the issue's key strings is on origin/main: it may be fixed already or need a person";
+  gh.issues = [1, 2, 4, 5, 7].map(n => issue(n, `Crash in \`shipQuote\` (${n})`, done));
+  await poll(repo, ledger, { runner: gh.runner });
+  gh.issues.push(issue(6, "Crash in `shipQuote` (6)", done));
+  await ledger.triage(key(6), "blocked", { reason: "the owner decides this", attempt: { command: "read", output: "by hand" }, override: { reason: "the owner decides this", judged: "blocked" } });
+  await ledger.ask(key(5), "q-5", "Which carrier wins?");
+  await ledger.escalate(key(7), "the owner must choose a carrier");
+  now = DAY + DAY_MS;
+  gh.issues.push(issue(3, "Crash in `freightQuote`", done));
+  await poll(repo, ledger, { runner: gh.runner });
+  expect((await ledger.list()).filter(u => u.state === "blocked").map(u => u.key)).toEqual([1, 2, 4, 5, 6, 3].map(key));
+
+  // Main moves; nothing about the issues changes, so a poll alone never looks at them again.
+  gh.tree["apps/web/ship.ts"] = "export const shipQuote = () => 0;";
+  gh.issues.find(i => i.number === 4)!.labels = ["on-hold"];
+  now = DAY + 3 * DAY_MS + 3_600_000;
+  const options = { runner: gh.runner, olderThanMs: 3 * DAY_MS, now };
+  const first = await retriageBlocked(repo, ledger, { ...options, max: 1 });
+  expect(first).toEqual({ rows: [{ key: key(1), from: "blocked", to: "take", reason: "1 file(s) on origin/main match the issue" }], errors: [] });
+  const rest = await retriageBlocked(repo, ledger, { ...options, max: 20 });
+  expect(rest.rows.map(r => [r.key, r.to])).toEqual([[key(2), "take"]]);
+  expect((await ledger.get(key(2)))!.state).toBe("triaged");
+  for (const n of [4, 5, 6]) expect((await ledger.get(key(n)))!.triage.at).toBe(DAY);
+  expect((await ledger.get(key(7)))!.state).toBe("escalated");
+  expect(rows().filter(r => r.type === "triage" && r.key === key(1)).map(r => r.verdict)).toEqual(["blocked", "take"]);
+
+  // A unit blocked again starts a fresh wait.
+  now = DAY + 5 * DAY_MS;
+  const again = await retriageBlocked(repo, ledger, { ...options, now, max: 20 });
+  expect(again.rows).toEqual([{ key: key(3), from: "blocked", to: "blocked", reason: stuck }]);
+  expect((await ledger.get(key(3)))!.triage.at).toBe(now);
+  expect((await retriageBlocked(repo, ledger, { ...options, now, max: 20 })).rows).toEqual([]);
+  expect(rows().filter(r => r.type === "triage" && r.key === key(3))).toHaveLength(2);
+});
+
+test("retriage looks at once at units blocked under other triage code, oldest first, within the cap and the same exclusions", async () => {
+  const stuck = "none of the issue's key strings is on origin/main: it may be fixed already or need a person";
+  gh.issues = [1, 2, 3, 4, 6, 7].map(n => issue(n, `Crash in \`shipQuote\` (${n})`, done));
+  await poll(repo, ledger, { runner: gh.runner });
+  await ledger.triage(key(6), "blocked", { reason: "the owner decides this", attempt: { command: "read", output: "by hand" }, override: { reason: "the owner decides this", judged: "blocked" } });
+  await ledger.escalate(key(7), "the owner must choose a carrier");
+  gh.issues.find(i => i.number === 4)!.labels = ["on-hold"];
+  // A verdict recorded before verdicts carried a stamp.
+  appendFileSync(join(dir, "ledger.jsonl"), JSON.stringify({ type: "triage", key: key(5), at: DAY, verdict: "blocked", reason: stuck, attempt: { command: "git grep", output: "" } }) + "\n");
+  gh.issues.push(issue(5, "Crash in `shipQuote` (5)", done));
+  expect(rows().filter(r => r.type === "triage" && r.key !== key(5)).every(r => r.code === TRIAGE_CODE)).toBe(true);
+
+  now = DAY + 3_600_000;
+  const options = { runner: gh.runner, olderThanMs: 3 * DAY_MS, now, max: 20 };
+  const unchanged = await retriageBlocked(repo, ledger, options);
+  expect(unchanged).toEqual({ rows: [{ key: key(5), from: "blocked", to: "blocked", reason: stuck }], errors: [] });
+  expect((await ledger.get(key(5)))!.triage).toMatchObject({ at: now, code: TRIAGE_CODE });
+  expect((await retriageBlocked(repo, ledger, options)).rows).toEqual([]);
+
+  const changed = { ...options, code: "0123456789ab" };
+  expect((await retriageBlocked(repo, ledger, { ...changed, max: 2 })).rows.map(r => r.key)).toEqual([key(1), key(2)]);
+  expect((await retriageBlocked(repo, ledger, changed)).rows.map(r => r.key)).toEqual([3, 1, 2, 5].map(key));
+  for (const n of [4, 6]) expect((await ledger.get(key(n)))!.triage.at).toBe(DAY);
+  expect((await ledger.get(key(7)))!.state).toBe("escalated");
+});
+
+async function blockedCartIssues(count: number) {
+  for (let n = 1; n <= count; n++) {
+    gh.issues.push(issue(n, "Coupon ignored in `cartTotal`", done));
+    await ledger.triage(key(n), "blocked", { reason: "No matching files", attempt: { command: "git grep", output: "" } });
+    now++;
+  }
+}
+
+test("a secondary rate limit on the first merged search leaves all five issues immediately eligible", async () => {
+  await blockedCartIssues(5);
+  const github = backoffRunner(async (file, args, cwd) => {
+    if (args[0] === "pr" && args[1] === "list") throw new Error("HTTP 403: You have exceeded a secondary rate limit");
+    return gh.runner(file, args, cwd);
+  }, () => now);
+  const options = { now, olderThanMs: 0, max: 5 };
+  await expect(retriageBlocked(repo, ledger, { ...options, runner: github.runner })).rejects.toBeInstanceOf(RateLimited);
+  expect(rows().map(r => r.type)).toEqual(Array(5).fill("triage"));
+  expect((await retriageBlocked(repo, ledger, { ...options, runner: gh.runner })).rows.map(r => r.key)).toEqual([1, 2, 3, 4, 5].map(key));
+});
+
+test("five oversized PR failures back off across reloads and rotate behind newer blocked issues", async () => {
+  await blockedCartIssues(7);
+  repo.offLimits = ["auth"];
+  gh.merged = [{ number: 9, url: prUrl(9), title: "Refs #1, #2, #3, #4, #5", body: "" }];
+  gh.prs.set(prUrl(9), { state: "MERGED", changedFiles: 3100, files: Array.from({ length: 100 }, (_, i) => ({ path: `src/${i}.ts` })) });
+  const reason = "Cannot check off-limits paths without the linked PR's files";
+  const errors = [1, 2, 3, 4, 5].map(n => ({ key: key(n), reason }));
+  const options = { runner: gh.runner, olderThanMs: 3 * DAY_MS, max: 5, code: "0123456789ab" };
+  const before = (await ledger.get(key(1)))!.triage;
+  expect(await retriageBlocked(repo, ledger, { ...options, now, dryRun: true })).toEqual({ rows: [], errors });
+  expect(rows()).toHaveLength(7);
+  expect(await retriageBlocked(repo, ledger, { ...options, now })).toEqual({ rows: [], errors });
+  const reopened = new Ledger(join(dir, "ledger.jsonl"), { now: () => now });
+  expect(await reopened.get(key(1))).toMatchObject({ triage: before, retriageFailure: { at: now, error: reason } });
+  now += 60_000;
+  const next = await retriageBlocked(repo, reopened, { ...options, now, max: 1 });
+  expect(next.rows.map(r => r.key)).toEqual([key(6)]);
+  expect(await retriageBlocked(repo, reopened, { ...options, now, dryRun: true }))
+    .toMatchObject({ errors: [], rows: [{ key: key(7) }] });
+  now += 14 * 60_000;
+  expect((await retriageBlocked(repo, reopened, { ...options, now, max: 1 })).rows.map(r => r.key)).toEqual([key(7)]);
+  expect((await retriageBlocked(repo, reopened, { ...options, now })).errors).toEqual(errors);
+  for (const minutes of [30, 60, 120, 240, 480, 960, 1440, 1440]) {
+    now += minutes * 60_000 - 1;
+    expect(await retriageBlocked(repo, reopened, { ...options, now })).toEqual({ rows: [], errors: [] });
+    now++;
+    expect((await retriageBlocked(repo, reopened, { ...options, now })).errors).toEqual(errors);
+  }
+  gh.prs.set(prUrl(9), { state: "MERGED", files: [{ path: "apps/web/cart.ts" }, { path: "apps/web/cart.test.ts" }] });
+  now += DAY_MS;
+  expect((await retriageBlocked(repo, reopened, { ...options, now })).rows.map(r => r.to)).toEqual(Array(5).fill("verify"));
+  expect((await reopened.get(key(1)))!.retriageFailure).toBeUndefined();
+});
+
+test("a manual block on the next candidate wins while re-triage judges the first", async () => {
+  await blockedCartIssues(3);
+  const override = { reason: "Wait for pricing approval", judged: "blocked" as const };
+  const judge: Judge = async input => {
+    if (input.issue.number === 1) await ledger.triage(key(2), "blocked", {
+      reason: override.reason, override, attempt: { command: "read", output: "by hand" },
+    });
+    return defaultJudge(input);
+  };
+  const report = await retriageBlocked(repo, ledger, { runner: gh.runner, judge, now, olderThanMs: 0, max: 2 });
+  expect(report.rows.map(r => r.key)).toEqual([key(1), key(3)]);
+  expect(report.errors).toEqual([]);
+  expect((await ledger.get(key(2)))!.triage.override).toEqual(override);
+});
+
+test("a hold or a replacement verdict at the same timestamp wins during judgment", async () => {
+  await blockedCartIssues(2);
+  const other = new Ledger(join(dir, "ledger.jsonl"), { now: () => DAY + 1 });
+  const judge: Judge = async input => {
+    if (input.issue.number === 1) await other.ask(key(1), "pricing", "Should coupons stack?");
+    else await other.triage(key(2), "blocked", { reason: "Different evidence", attempt: { command: "read", output: "new" } });
+    return defaultJudge(input);
+  };
+  expect(await retriageBlocked(repo, ledger, { runner: gh.runner, judge, now, olderThanMs: 0, max: 5 })).toEqual({ rows: [], errors: [] });
+  expect(await ledger.get(key(1))).toMatchObject({ state: "blocked", parked: [{ ref: "pricing" }] });
+  expect((await ledger.get(key(2)))!.triage.reason).toBe("Different evidence");
+});
+
+test("a late judgment failure cannot put a new manual verdict into backoff", async () => {
+  await blockedCartIssues(1);
+  const judge: Judge = async () => {
+    await ledger.triage(key(1), "blocked", { reason: "Await approval", override: { reason: "Await approval", judged: "blocked" },
+      attempt: { command: "read", output: "by hand" } });
+    throw new Error("Judgment timed out");
+  };
+  const report = await retriageBlocked(repo, ledger, { runner: gh.runner, judge, now, olderThanMs: 0, max: 5 });
+  expect(report.errors).toEqual([{ key: key(1), reason: "Judgment timed out" }]);
+  expect(rows().map(r => r.type)).toEqual(["triage", "triage"]);
+  expect((await ledger.get(key(1)))!.triage.override?.reason).toBe("Await approval");
+});
+
+test("fleet orchestrate retriage prints old and new verdicts, and a dry run records nothing", async () => {
+  process.env.FLEET_REPOS = join(dir, "fleet-repos.json");
+  process.env.FLEET_LEDGER = join(dir, "ledger.jsonl");
+  writeFileSync(process.env.FLEET_REPOS, JSON.stringify({ orchestrate: { pollIntervalSec: 120, digestAt: "18:00", repos: [repo] } }));
+  gh.issues = [issue(1, "Crash in `shipQuote`", done), issue(2, "Crash in `shipQuote` too", done)];
+  await poll(repo, new Ledger(process.env.FLEET_LEDGER, { now: () => Date.now() - 4 * DAY_MS }), { runner: gh.runner });
+  gh.tree["apps/web/ship.ts"] = "export const shipQuote = () => 0;";
+  const out: string[] = [], err: string[] = [];
+  const log = spyOn(console, "log").mockImplementation((line: string) => { out.push(line); });
+  const error = spyOn(console, "error").mockImplementation((line: string) => { err.push(line); });
+  try {
+    expect(await orchestrateCli(["retriage", "--repo", SLUG, "--max", "1", "--dry-run"], gh.runner)).toBe(0);
+    expect(out).toEqual([`${SLUG}: 1 re-triaged (dry run, nothing recorded)`, `  ${key(1)} blocked -> take: 1 file(s) on origin/main match the issue`]);
+    expect(rows().filter(r => r.type === "triage")).toHaveLength(2);
+    expect(await orchestrateCli(["retriage", "--repo", SLUG, "--older-than", "3d"], gh.runner)).toBe(0);
+    expect(out.slice(2)).toEqual([`${SLUG}: 2 re-triaged`, ...[1, 2].map(n => `  ${key(n)} blocked -> take: 1 file(s) on origin/main match the issue`)]);
+    expect(rows().filter(r => r.type === "triage").map(r => r.verdict)).toEqual(["blocked", "blocked", "take", "take"]);
+    expect(await orchestrateCli(["retriage", "--repo", SLUG, "--older-than", "5d"], gh.runner)).toBe(0);
+    expect(out.at(-1)).toBe(`${SLUG}: 0 re-triaged`);
+    for (const args of [[], ["--repo"], ["--repo", SLUG, "--max", "0"], ["--repo", SLUG, "--older-than", "3 days"], ["--repo", SLUG, "--dry"]])
+      expect(await orchestrateCli(["retriage", ...args], gh.runner)).toBe(2);
+    expect(err.every(line => line.includes("retriage --repo owner/name [--older-than 3d] [--max N] [--dry-run]"))).toBe(true);
+  } finally {
+    log.mockRestore();
+    error.mockRestore();
+  }
 });
 
 test("the brief carries the full thread, the repo's agent rules at origin/main and the per-repo rules file", async () => {
@@ -1098,6 +1941,25 @@ test("take units run by app priority then age; a lower one starts only when ever
   expect((await nextDispatches(ledger, 3, now)).units.map(u => u.key)).toEqual([key(5), key(1)]);
 });
 
+test("bumps naming different importers reserve the same app manifest and lockfile", async () => {
+  const vite = "apps/web/vite.config.ts", lint = "apps/web/eslint.config.ts";
+  const manifest = "apps/web/package.json", lock = "apps/web/bun.lock";
+  gh.tree = {
+    [vite]: 'import react from "@vitejs/plugin-react";',
+    [lint]: 'import js from "@eslint/js";',
+    [manifest]: '{"devDependencies":{"@vitejs/plugin-react":"4.3.0","@eslint/js":"9.0.0"}}',
+    [lock]: '{"packages":{"@vitejs/plugin-react":["@vitejs/plugin-react@4.3.0"],"@eslint/js":["@eslint/js@9.0.0"]}}',
+  };
+  gh.issues = [
+    issue(1, `Bump \`@vitejs/plugin-react\` to 5 and update ${vite}`, "Done when the web app builds."),
+    issue(2, `Bump \`@eslint/js\` to 10 and update ${lint}`, "Done when lint passes."),
+  ];
+  await poll(repo, ledger, { runner: gh.runner });
+  const takes = takeOrder(await ledger.list());
+  expect(takes.map(unit => unit.triage.evidence!.files.toSorted())).toEqual([[lock, manifest, vite], [lock, lint, manifest]]);
+  expect((await nextDispatches(ledger, 2, now)).units.map(unit => unit.key)).toEqual([key(1)]);
+});
+
 test("the poll ranks take units by the configured app prefixes", async () => {
   gh.issues = [
     issue(1, "`orderTotal` off by one", done, { createdAt: "2026-01-01T00:00:00Z" }),
@@ -1121,8 +1983,177 @@ function dispatchDeps(overrides: Partial<{ route: Router; place: Place }> = {}) 
     await reserve({ runId: `run-${++run}`, host: "box", leaseMs: 60_000 });
     placed.push({ key: unit.key, at: now, lane: r.lane, brief: brief.text, ...(stackOn && { stackOn }) });
   };
-  return { placed, deps: { route, place, repos: [repo], runner: gh.runner, ...overrides } };
+  return { placed, deps: { route, place, repos: [repo], runner: gh.runner, openPrs: openPrsVia(gh.runner), ...overrides } };
 }
+
+test("live labels and path globs rank queued takes, with age breaking ties and conflicts freeing slots", async () => {
+  gh.tree = { "lib/parse/input.ts": "parseInput", "lib/format.ts": "formatValue", "lib/output.ts": "printResult", "cli.ts": "runCommand" };
+  gh.issues = ["runCommand", "formatValue", "parseInput", "printResult"].map((name, i) =>
+    issue(i + 1, `Fix \`${name}\``, done, { createdAt: `2026-01-0${i + 1}T00:00:00Z` }));
+  repo.priority = [];
+  await poll(repo, ledger, { runner: gh.runner });
+  const queue = async (slots: number) => (await nextDispatches(ledger, slots, now, dispatchDeps().deps)).units.map(u => u.key);
+  expect(await queue(4)).toEqual([1, 2, 3, 4].map(key));
+  repo.priority = ["label:urgent", "lib/**/*.ts"];
+  gh.issues[3]!.labels = ["Urgent"];
+  await poll(repo, ledger, { runner: gh.runner });
+  expect(await queue(3)).toEqual([4, 2, 3].map(key));
+  await take(5, ["lib/output.ts"], "2025-01-01");
+  await ledger.dispatch(key(5), { runId: "busy", host: "box", files: ["lib/output.ts"], leaseMs: 1000 });
+  expect(await queue(2)).toEqual([key(2), key(3)]);
+  expect(await queue(3)).toEqual([2, 3, 1].map(key));
+});
+
+async function smallIssues() {
+  gh.tree["src/cart.ts"] = "roundPrice countItems";
+  gh.tree["src/tax.ts"] = "roundPrice";
+  gh.issues = [issue(1, "Fix \`roundPrice\`", "## Done when\nRound the tax once."),
+    issue(2, "Fix \`countItems\`", "## Done when\nCount free items.", { labels: ["urgent"] })];
+  for (const i of gh.issues) gh.threads.set(i.number, { ...i, author: { login: "tester" }, createdAt: "2026-01-02",
+    url: `https://github.com/${SLUG}/issues/${i.number}`, comments: [{ body: `Reproduction for ${i.number}` }] });
+  repo.priority = ["label:urgent"];
+  await poll(repo, ledger, { runner: gh.runner });
+}
+
+test("batching is opt-in per repo and rejects invalid settings", async () => {
+  const config = (batching: unknown, priority = ["src/**", "label:release"]) => parseOrchestrate({
+    pollIntervalSec: 120, digestAt: "08:30", repos: [{ ...repo, priority, batching }, { repo: "other/tools", clone: gh.clone }],
+  }, dir).repos;
+  expect(config(true).map(r => !!r.batching)).toEqual([true, false]);
+  expect(() => config("false")).toThrow("batching");
+  expect(() => config(true, ["label: "])).toThrow("priority");
+  expect(() => config(true, ["../lib/**"])).toThrow("priority");
+  await smallIssues();
+  const { deps } = dispatchDeps();
+  for (const batching of [undefined, false]) {
+    repo.batching = batching;
+    const plan = await nextDispatches(ledger, 2, now, deps);
+    expect(plan.units.map(u => u.key)).toEqual([key(2)]);
+    expect(plan.units[0]!.members).toBeUndefined();
+    expect(plan.waiting).toBe(1);
+  }
+});
+
+test("one placement covers both threads, checks and reservations, then a failed build releases both", async () => {
+  repo.batching = true;
+  await smallIssues();
+  const { placed, deps } = dispatchDeps();
+  const result = await dispatchReady(ledger, 2, now, deps);
+  expect(result.waiting).toBe(0);
+  expect(placed.map(p => p.key)).toEqual([key(2)]);
+  for (const text of ["Reproduction for 1", "Reproduction for 2", "Done check: Round the tax once.", "Done check: Count free items."])
+    expect(placed[0]!.brief).toContain(text);
+  expect(rows().filter(r => r.type === "dispatch")).toMatchObject([{ key: key(2), files: ["src/cart.ts", "src/tax.ts"], batchKeys: [key(2), key(1)] }]);
+  const loaded = new Ledger(join(dir, "ledger.jsonl"), { now: () => now });
+  expect(await loaded.get(key(1))).toMatchObject({ state: "batched", attempts: [], batch: { leader: key(2), runId: "run-1" } });
+  expect((await buildBrief((await loaded.get(key(2)))!, [repo], gh.runner)).text).toEqual(placed[0]!.brief);
+  expect((await loaded.conflicts(key(9), ["src/tax.ts"])).map(u => u.key)).toEqual([key(2)]);
+  expect((await loaded.due(now + 90_000)).map(u => u.key)).toEqual([key(2)]);
+  expect((await nextDispatches(loaded, 2, now, deps)).units).toEqual([]);
+  await loaded.finish(key(2), "run-1", { type: "failed", reason: "worker stopped" });
+  expect(takeOrder(await loaded.list()).map(u => [u.key, u.batch])).toEqual([[key(2), undefined], [key(1), undefined]]);
+  expect((await loaded.get(key(2)))!.triage.evidence!.files).toEqual(["src/cart.ts"]);
+});
+
+test("a blocked member cannot stall the leader or bypass its own hold", async () => {
+  repo.batching = true;
+  await smallIssues();
+  await take(3, ["src/tax.ts"], "2025-01-01");
+  await ledger.dispatch(key(3), { runId: "busy", files: ["src/tax.ts"], host: "box", leaseMs: 1000 });
+  const { deps } = dispatchDeps();
+  const plan = () => nextDispatches(ledger, 2, now, deps);
+  expect((await plan()).units.map(u => u.triage.evidence!.files)).toEqual([["src/cart.ts"]]);
+  await ledger.finish(key(3), "busy", "merged");
+  expect((await plan()).units[0]!.members?.map(u => u.key)).toEqual([key(2), key(1)]);
+  await ledger.ask(key(1), "tax", "Which tax rate?");
+  expect((await plan()).units[0]!.members).toBeUndefined();
+  await expect(ledger.dispatch(key(2), { runId: "stale", files: ["src/cart.ts", "src/tax.ts"], host: "box", leaseMs: 1000,
+    batchKeys: [key(2), key(1)] })).rejects.toThrow("cannot join");
+  expect((await ledger.get(key(2)))!.state).toBe("triaged");
+});
+
+test("a unit carrying an off-limits release is never batched, as leader or member", async () => {
+  repo.batching = true;
+  await smallIssues();
+  const { deps } = dispatchDeps();
+  const plan = () => nextDispatches(ledger, 2, now, deps);
+  expect((await plan()).units[0]!.members?.map(u => u.key)).toEqual([key(2), key(1)]);
+  const { releaseFor } = await import("../lib/ruling");
+  for (const k of [key(1), key(2)]) {
+    const words = `allow off-limits src/tax.ts for ${k}`;
+    await ledger.ask(k, `release-${k}`, "Release src/tax.ts?", undefined, { change: (await ledger.get(k))!.triage.change!, files: ["src/tax.ts"] });
+    const ruling = releaseFor(`release-${k}`, k, words, [{ kind: "transcript", role: "user", text: words }]);
+    if (!ruling.ok) throw new Error(ruling.reason);
+    await ledger.resume(k, ruling.ruling);
+    // The two share src/cart.ts, so unbatched only the leader starts.
+    const { units, waiting } = await plan();
+    expect(units.map(u => [u.key, u.members])).toEqual([[key(2), undefined]]);
+    expect(waiting).toBe(1);
+  }
+});
+
+test("a hold on a member cancels publication and prevents immediate redispatch", async () => {
+  repo.batching = true;
+  await smallIssues();
+  const { deps } = dispatchDeps();
+  await dispatchReady(ledger, 1, now, deps);
+  gh.issues[0]!.labels = ["on-hold"];
+  const pending = new Map();
+  await poll(repo, ledger, { runner: gh.runner, pending });
+  expect(pending.get("run-1")).toEqual({ to: "held", reason: `${key(1)}: hold label on-hold` });
+  await ledger.reconcile(key(2), "held", { reason: pending.get("run-1").reason }, "run-1");
+  expect(takeOrder(await ledger.list())).toEqual([]);
+  await poll(repo, ledger, { runner: gh.runner });
+  expect(takeOrder(await ledger.list()).map(u => u.key)).toEqual([key(2)]);
+});
+
+test("large, unmarked, unrelated and other-repo takes stay separate", async () => {
+  repo.batching = true;
+  await smallIssues();
+  for (const name of ["one", "two"]) gh.tree[`src/${name}.ts`] = "countItems";
+  gh.issues.push(issue(3, "Fix \`countItems\` again", done));
+  await poll(repo, ledger, { runner: gh.runner });
+  expect((await ledger.get(key(3)))!.triage.batchable).toBeFalsy();
+  await take(4, ["src/cart.ts"], "2026-02-01");
+  const evidence = (await ledger.get(key(2)))!.triage.evidence!;
+  await ledger.triage("other/tools#1", "take", { evidence, batchable: true });
+  await ledger.triage(key(5), "take", { evidence: { ...evidence, files: ["src/stock.ts"] }, batchable: true });
+  const plan = await nextDispatches(ledger, 2, now, dispatchDeps().deps);
+  expect(plan.units.map(u => u.key)).toEqual([key(2), key(5)]);
+  expect(plan.units[0]!.members?.map(u => u.key)).toEqual([key(2), key(1)]);
+});
+
+for (const state of ["MERGED", "CLOSED"]) test(`a ${state} PR reconciles each issue after restart even with batching switched off`, async () => {
+  repo.batching = true;
+  repo.secondLook = { lanes: ["sonnet"] };
+  await smallIssues();
+  await dispatchReady(ledger, 1, now, dispatchDeps().deps);
+  const url = `https://github.com/${SLUG}/pull/42`;
+  await ledger.finish(key(2), "run-1", { type: "pr-open", prUrl: url });
+  const loaded = new Ledger(join(dir, "ledger.jsonl"), { now: () => now });
+  repo.batching = false;
+  expect((await poll(repo, loaded, { runner: gh.runner })).reconciled).toEqual([]);
+  expect((await loaded.list()).map(u => u.batch?.prUrl)).toEqual([url, url]);
+  gh.prs.set(url, { state, files: [{ path: "src/cart.ts" }] });
+  if (state === "MERGED") {
+    gh.issues = gh.issues.slice(0, 1);
+    gh.closed.set(2, { state: "CLOSED" });
+    gh.tree["src/cart.test.ts"] = "import { test } from 'bun:test';";
+    gh.merged = [{ url, number: 42, title: "Cart fixes", body: "Refs #2, #1\n\nRun src/cart.test.ts" }];
+  }
+  const released: string[] = [];
+  const report = await poll(repo, loaded, { runner: gh.runner, onPrEnded: async u => { released.push(u.key); } });
+  expect(report.reconciled).toHaveLength(2);
+  expect(released).toEqual([key(2)]);
+  expect((await loaded.list()).filter(u => u.secondLookJob).map(u => u.key)).toEqual(state === "MERGED" ? [key(2)] : []);
+  if (state === "MERGED") {
+    expect(await loaded.get(key(2))).toMatchObject({ state: "merged", note: { prUrl: url } });
+    expect(await loaded.get(key(1))).toMatchObject({ triage: { verdict: "verify", verifyPr: url }, batch: { leader: key(2) } });
+  } else {
+    for (const unit of await loaded.list()) expect(unit).toMatchObject({ state: "blocked", note: { prUrl: url, attempt: { command: expect.stringContaining("gh pr view") } } });
+  }
+  expect((await poll(repo, loaded, { runner: gh.runner })).reconciled).toEqual([]);
+});
 
 test("every dispatch records the router's lane, tier and why; two transport failures move to the next lane", async () => {
   gh.threads.set(1, { title: "t", body: "b", url: "u", author: { login: "a" }, createdAt: "", comments: [] });
@@ -1150,9 +2181,14 @@ test("every dispatch records the router's lane, tier and why; two transport fail
   const last = await dispatchReady(ledger, 1, now, deps);
   expect(last.placed).toEqual([]);
   expect(last.escalated.map(u => [u.state, u.note?.reason])).toEqual([["escalated", "no builder lane left after transport failures on codex, claude"]]);
+
+  await ledger.retry(key(1), "Builder connectivity restored");
+  const retried = await dispatchReady(ledger, 1, now, deps);
+  expect(retried.placed[0]?.attempts.at(-1)?.route?.lane).toBe("codex");
 });
 
 test("the reconcile line names the new ledger state when a merged PR becomes verification", async () => {
+  repo.secondLook = { lanes: ["sonnet"] };
   const url = `https://github.com/${SLUG}/pull/42`;
   process.env.FLEET_REPOS = join(dir, "fleet-repos.json");
   process.env.FLEET_LEDGER = join(dir, "ledger.jsonl");
@@ -1169,6 +2205,7 @@ test("the reconcile line names the new ledger state when a merged PR becomes ver
   finally { log.mockRestore(); }
   const unit = (await ledger.get(key(1)))!;
   expect(unit.triage.verdict).toBe("verify");
+  expect(unit.secondLookJob).toEqual({ prUrl: url, failures: 0 });
   expect(lines.find(line => line.includes("reconcile "))).toContain(`${unit.key} -> ${unit.state}:`);
 });
 
@@ -1194,6 +2231,7 @@ test("each poll moves units to match GitHub: closed issue, merged or closed PR, 
   expect(report.reconciled.map(r => [r.key, r.to])).toEqual([[key(1), "closed"], [key(2), "merged"], [key(3), "blocked"], [key(4), "held"]]);
   expect((await ledger.get(key(1)))!.note!.reason).toBe("issue closed (not_planned) 2026-12-15T02:00:00Z");
   expect((await ledger.get(key(2)))!).toMatchObject({ state: "merged", note: { prUrl: `https://github.com/${SLUG}/pull/22` } });
+  expect((await ledger.get(key(2)))!.secondLookJob).toBeUndefined();
   expect((await ledger.get(key(3)))!).toMatchObject({
     state: "blocked", note: { reason: "PR closed without merge by someone else", attempt: { command: expect.stringContaining("gh pr view") } },
   });
@@ -1299,8 +2337,33 @@ test("the orchestrator only polls: no server socket, and its standing brief call
     for (const spy of [serve, listen, netServer, httpServer]) spy.mockRestore();
   }
   const brief = readFileSync(join(import.meta.dir, "..", "ORCHESTRATOR.md"), "utf8");
-  for (const command of ["fleet orchestrate poll --dry", "fleet orchestrate run --repo", "fleet orchestrate questions", "fleet orchestrate answer", "fleet policy answer-review", "fleet orchestrate digest", "fleet orchestrate triage"]) expect(brief).toContain(command);
+  for (const command of ["fleet orchestrate poll --dry", "fleet orchestrate run --repo", "fleet orchestrate questions", "fleet orchestrate answer", "fleet policy answer-review", "fleet orchestrate digest", "fleet orchestrate triage", "fleet orchestrate retry owner/name#N --reason"]) expect(brief).toContain(command);
   expect(brief).toMatch(/no webhook/i);
+});
+
+test("retry CLI requires a key and reason, records a single retry and never looks up an issue", async () => {
+  process.env.FLEET_REPOS = join(dir, "fleet-repos.json");
+  process.env.FLEET_LEDGER = join(dir, "ledger.jsonl");
+  await ledger.triage(key(1), "take");
+  await ledger.escalate(key(1), "no builder lane left");
+  const retry = (...args: string[]) => orchestrateCli(["retry", ...args], gh.runner);
+  const log = spyOn(console, "log").mockImplementation(() => {});
+  const err = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    expect(await retry(key(1))).toBe(2);
+    expect(err).toHaveBeenCalledWith(expect.stringContaining("retry <owner/name#N> --reason <why>"));
+    expect(await retry("bad-key", "--reason", "fixed")).toBe(2);
+    expect(await retry(key(1), "--reason", "  ")).toBe(2);
+    expect(await retry(key(2), "--reason", "fixed")).toBe(1);
+    expect(await retry(key(1), "--reason", "Lane restored")).toBe(0);
+    expect(await retry(key(1), "--reason", "again")).toBe(1);
+  } finally {
+    log.mockRestore();
+    err.mockRestore();
+  }
+  expect(gh.calls).toEqual([]);
+  expect(rows().filter(r => r.type === "retry")).toMatchObject([{ key: key(1), reason: "Lane restored" }]);
+  expect((await ledger.get(key(1)))?.state).toBe("triaged");
 });
 
 test("dry poll from the CLI reads GitHub, writes only the ledger and refuses to run live", async () => {
@@ -1354,6 +2417,39 @@ test("slot names are validated per repo before dispatch", () => {
 
 const thread: Thread = { title: "t", body: "b", url: "u", author: { login: "a" }, createdAt: "", comments: [] };
 const threads = (...ns: number[]) => { for (const n of ns) gh.threads.set(n, thread); };
+
+test("waive accepts only fail-before and the principal's verbatim issue comment for an existing unit", async () => {
+  process.env.FLEET_REPOS = join(dir, "fleet-repos.json");
+  process.env.FLEET_LEDGER = join(dir, "ledger.jsonl");
+  process.env.FLEET_PRINCIPAL = join(dir, "principal.json");
+  process.env.CLAUDE_CONFIG_DIR = dir;
+  writeFileSync(process.env.FLEET_REPOS, JSON.stringify({ orchestrate: { pollIntervalSec: 120, digestAt: "18:00", repos: [repo] } }));
+  writeFileSync(process.env.FLEET_PRINCIPAL, JSON.stringify({ githubLogin: "Owner" }));
+  await ledger.triage(key(1), "take");
+  const quote = "ok if it's just that one pr sure";
+  const comment = (login: string, body: string) => ({ author: { login }, body, createdAt: "" });
+  const comments = [comment("someone", quote), comment("Owner", "> " + quote)];
+  gh.threads.set(1, { ...thread, comments });
+  const waive = (...args: string[]) => orchestrateCli(["waive", ...args], gh.runner);
+  const err = spyOn(console, "error").mockImplementation(() => {});
+  const log = spyOn(console, "log").mockImplementation(() => {});
+  try {
+    expect(await waive(key(1), "review", quote)).toBe(2);
+    expect(await waive(key(1), "fail-before", " ")).toBe(2);
+    expect(await waive("bad-key", "fail-before", quote)).toBe(2);
+    expect(await waive(key(2), "fail-before", quote)).toBe(1);
+    expect(await waive(key(1), "fail-before", quote)).toBe(1);
+    comments.push(comment("owner", quote));
+    expect(await waive(key(1), "fail-before", "ok for one pr")).toBe(1);
+    expect(rows()).toHaveLength(1);
+    expect(await waive(key(1), "fail-before", quote)).toBe(0);
+    expect((await ledger.get(key(1)))?.failBeforeWaiver).toMatchObject({ quote, source: "issue-comment" });
+    expect(rows()).toHaveLength(2);
+  } finally {
+    err.mockRestore();
+    log.mockRestore();
+  }
+});
 
 test("a unit parked or refused for the principal is never dispatched, and the next one is", async () => {
   await take(1, ["apps/web/cart.ts"], "2026-01-01T00:00:00Z", 0);
@@ -1592,6 +2688,98 @@ test("configured browser paths and issue vocabulary supplement common UI evidenc
   expect(() => checkedProof({ ...shopProof, rules: [{ class: "unknown", paths: ["**"] }] })).toThrow();
 });
 
+test("a change no rule or UI evidence claims takes the repo's default class, not a walk", () => {
+  const cfg = checkedProof({ ...shopProof, rules: [{ class: "remote", issue: "login" }] });
+  expect(proofClass(["worker/queue-consumer.go"], "a failed cleanup skips the notification", cfg)).toBe("logic");
+  expect(proofClass(["worker/queue-consumer.go"], "a failed cleanup skips the notification",
+    checkedProof({ ...cfg, defaultClass: "remote" }))).toBe("remote");
+  expect(proofClass(["worker/queue-consumer.go"], "login breaks", cfg)).toBe("remote");
+});
+
+test("a class records why it was chosen, and only a UI guess with a committed test may fall back from a walk", () => {
+  const cfg = checkedProof({
+    classes: { remote: "hosted-walk", logic: "fail-before" }, uiPaths: ["**/print*.ts"],
+    rules: [{ class: "remote", paths: ["**/storage/**"] }, { class: "remote", issue: "permissions" }, { class: "remote", signals: "pdf" }],
+  });
+  expect(classify(["api/storage/put.ts"], "Upload fails", cfg)).toEqual({ name: "remote", from: "rule" });
+  expect(classify(["api/user.ts"], "Check permissions", cfg)).toEqual({ name: "remote", from: "rule" });
+  expect(classify(["api/pdfExport.ts"], "Export fails", cfg)).toEqual({ name: "remote", from: "rule" });
+  expect(classify(["api/cart.ts"], "The Save button does nothing", cfg)).toEqual({ name: "remote", from: "ui" });
+  expect(classify(["src/printLabel.ts"], "Wrong total", cfg)).toEqual({ name: "remote", from: "ui" });
+  expect(classify(["api/cart.ts"], "Wrong total", cfg, ["remote"])).toEqual({ name: "remote", from: "label" });
+  expect(classify(["api/cart.ts"], "Wrong total", cfg, [], "remote")).toEqual({ name: "remote", from: "owner" });
+  expect(classify(["api/cart.ts"], "Wrong total", cfg)).toEqual({ name: "remote", from: "default" });
+  expect(classify(["api/cart.test.ts"], "Wrong total", cfg)).toEqual({ name: "logic", from: "tests" });
+  expect(classify(["api/cart.ts"], "Wrong total", shopProof)).toEqual({ name: "logic", from: "rule" });
+
+  const tested = ["api/cart.ts", "api/cart.test.ts"];
+  expect(notVisibleFallback("ui", tested, cfg)).toBe("logic");
+  expect(notVisibleFallback("ui", tested, shopProof)).toBe("logic");
+  for (const from of ["rule", "label", "owner", "default", undefined] as const) expect(notVisibleFallback(from, tested, cfg), from).toBeUndefined();
+  expect(notVisibleFallback("ui", ["api/cart.ts", "api/fixtures/cart.json"], cfg)).toBeUndefined();
+  expect(notVisibleFallback("ui", tested, checkedProof({ classes: { remote: "hosted-walk" }, rules: [] }))).toBeUndefined();
+  for (const from of ["rule", "label", "owner", "default", "ui", undefined] as const) expect(notVisibleFallback(from, ["api/cart.ts"], cfg, true), from).toBe("logic");
+  expect(notVisibleFallback("rule", tested, checkedProof({ classes: { remote: "hosted-walk" }, rules: [] }), true)).toBeUndefined();
+});
+
+test("a change outside every app with a deploy config deploys nothing, and a deployed app with no target walks and is reported once per area", async () => {
+  // Apps deploy from their own configs. The matrix is missing at the merge and every app is a required path.
+  delete gh.tree["release.jsonc"];
+  gh.tree["apps/web/edge/release.toml"] = 'name = "web-staging"';
+  const changes: Record<number, string[]> = {
+    1: [".github/workflows/review.yml", "scripts/check-limits.mjs", "scripts/check-limits.test.ts"],
+    2: ["apps/cli/main.ts", "apps/cli/main.test.ts"],
+    3: ["apps/web/cart.ts", "apps/web/cart.test.ts"],
+    4: ["apps/web/checkout.ts", "apps/web/cart.test.ts"],
+  };
+  for (const [n, paths] of Object.entries(changes)) {
+    const url = `https://github.com/${SLUG}/pull/7${n}`;
+    for (const path of paths) gh.tree[path] ??= path.includes(".test.") ? "import { test } from 'bun:test';" : "export {};";
+    gh.prs.set(url, { state: "MERGED", files: paths.map(path => ({ path })) });
+    gh.merged.push({ number: 70 + Number(n), url, title: `Fix ${n}`, body: `Refs #${n}` });
+  }
+  gh.issues = [issue(1, "Review config skips the limits check", done), issue(2, "apps/cli reports the wrong total", done),
+    issue(3, "apps/web cart total is wrong", done), issue(4, "apps/web checkout total is wrong", done)];
+  expect((await poll(repo, ledger, { runner: gh.runner })).errors).toEqual([]);
+  const close = async (n: number) => (await ledger.get(key(n)))!.triage.evidence!.verifyPlan!.close!;
+  for (const n of [1, 2]) {
+    expect(await ledger.get(key(n))).toMatchObject({ state: "triaged", triage: { verdict: "verify" } });
+    expect(await close(n)).toMatchObject({ need: "fail-before", noDeploy: true, workers: [] });
+    for (const field of ["untargeted", "hold", "unhostedAreas"] as const) expect((await close(n))[field]).toBeUndefined();
+  }
+  for (const n of [3, 4]) expect(await close(n)).toMatchObject({ untargeted: true, unhostedAreas: ["apps/web"], workers: [] });
+  const areas = digest(await ledger.list(), now).split("## Deployable areas with no production host\n")[1]!.split("\n\n")[0];
+  expect(areas).toBe(`- deployable area apps/web has no production host configured (${key(3)}, ${key(4)})`);
+});
+
+test("a repo's configured areas decide its deployable workspaces, and the default stays apps and packages", async () => {
+  const cartConfig = "services/cart/edge/release.toml";
+  const changed = ["services/cart/total.ts", "services/cart/total.test.ts"];
+  const tree = new Set([cartConfig, ...changed, "apps/web/release.toml", "apps/web/cart.ts"]);
+  expect(deployableAreas(changed, tree, ["release.toml"])).toEqual(new Map());
+  expect(deployableAreas(["apps/web/cart.ts"], tree, ["release.toml"])).toEqual(new Map([["apps/web", ["apps/web/cart.ts"]]]));
+  expect(deployableAreas(changed, tree, ["release.toml"], ["services/*"])).toEqual(new Map([["services/cart", changed]]));
+  expect(areaOf("services/cart/total.ts", ["services/*"])).toBe("services/cart");
+  expect(areaOf("services/cart/total.ts")).toBe("(root)");
+  expect(areaOf("services/cart", ["services/*"])).toBe("(root)");
+
+  const settings = (areas: unknown) => parseOrchestrate({ pollIntervalSec: 120, digestAt: "18:00", repos: [{ repo: SLUG, clone: gh.clone, areas }] }, dir).repos[0]!.areas;
+  expect(settings(["services/*", "web/"])).toEqual(["services/*", "web"]);
+  for (const bad of [[], "services/*", ["/services/*"], ["services/../*"], ["services//*"]]) expect(() => settings(bad)).toThrow(/areas/);
+
+  delete gh.tree["release.jsonc"];
+  gh.tree[cartConfig] = 'name = "cart-staging"';
+  const url = `https://github.com/${SLUG}/pull/71`;
+  for (const path of changed) gh.tree[path] = path.includes(".test.") ? "import { test } from 'bun:test';" : "export {};";
+  gh.prs.set(url, { state: "MERGED", files: changed.map(path => ({ path })) });
+  gh.merged.push({ number: 71, url, title: "Fix cart total", body: "Refs #1" });
+  gh.issues = [issue(1, "services/cart total is wrong", done)];
+  expect((await poll({ ...repo, areas: ["services/*"] }, ledger, { runner: gh.runner })).errors).toEqual([]);
+  const close = (await ledger.get(key(1)))!.triage.evidence!.verifyPlan!.close!;
+  expect(close).toMatchObject({ need: "fail-before", untargeted: true, unhostedAreas: ["services/cart"], workers: [] });
+  expect(close.noDeploy).toBeUndefined();
+});
+
 test("an open issue after Fleet's own merge enters verification instead of disappearing", async () => {
   const url = `https://github.com/${SLUG}/pull/90`;
   gh.issues = [issue(1, "Cart total in `cartTotal`", done)];
@@ -1608,11 +2796,14 @@ test("every app needs a configured worker and the configured local stack wraps b
   const configs: Record<string, string> = {
     "apps/a/release.jsonc": '{// worker\n"name":"production","env":{"staging":{"name":"a-stage"}}}',
     "apps/b/release.toml": 'name = "b-stage"',
+    "docs/releases.md": "| Worker | Watch paths |\n|---|---|\n| front | apps/front/** |",
   };
   const tree = new Set(Object.keys(configs));
   const read = async (path: string) => configs[path]!;
   expect(await workersFor(["apps/a/x.ts", "apps/b/sub/y.ts"], tree, read, shopProof.deploy!)).toEqual(["a-stage", "b-stage"]);
-  expect(await workersFor(["apps/a/x.ts", "apps/c/y.ts"], tree, read, shopProof.deploy!)).toEqual([]);
+  expect(await workersFor(["apps/a/x.ts", "apps/c/y.ts"], tree, read, shopProof.deploy!)).toBeNull();
+  // A path outside every deployed app and every required path has nothing to deploy, which is not a failure to resolve.
+  expect(await workersFor(["scripts/build.ts", "packages/util/x.ts"], tree, read, shopProof.deploy!)).toEqual([]);
   const file = "apps/demo/e2e/cart.spec.ts";
   const plan = await planTests(SHA, [file], new Set([file, "apps/demo/scripts/start.sh"]),
     async () => 'import { test } from "@playwright/test";', { paths: ["apps/demo/**"], command: ["apps/demo/scripts/start.sh", "--"] });
@@ -1625,7 +2816,24 @@ test("the deploy matrix maps all watched apps and never supplies a name for an u
   const tree = new Set(["docs/releases.md"]);
   const read = async () => "| Worker | Watch paths |\n|---|---|\n| `front-staging` | `apps/web/**` |\n| api | apps/api |";
   expect(await workersFor(["apps/web/main.ts", "apps/api/index.ts"], tree, read, shopProof.deploy!)).toEqual(["api", "front-staging"]);
-  expect(await workersFor(["apps/web/main.ts", "apps/website/main.ts"], tree, read, shopProof.deploy!)).toEqual([]);
+  expect(await workersFor(["apps/web/main.ts", "apps/website/main.ts"], tree, read, shopProof.deploy!)).toBeNull();
+  expect(await workersFor(["tools/lint.ts"], tree, read, shopProof.deploy!)).toEqual([]);
+});
+
+test("the deploy matrix matches top-level apps and root-file triggers, and an unreadable matrix holds instead of meaning no deploy", async () => {
+  const tree = new Set(["docs/releases.md"]);
+  const deploy = { ...shopProof.deploy!, requiredPaths: undefined };
+  const matrix = (text: string) => async () => text;
+  const table = "Targets:\n\n| Worker | Watch |\n| :-- | :-- |\n| web | `web/**` |\n| shop | `package.json`, apps/shop |\n\n| Owner | Notes |\n|---|---|\n| ops | weekly |";
+  expect(await workersFor(["web/index.ts"], tree, matrix(table), deploy)).toEqual(["web"]);
+  expect(await workersFor(["package.json"], tree, matrix(table), deploy)).toEqual(["shop"]);
+  expect(await workersFor(["apps/shop/x.ts", "website/x.ts"], tree, matrix(table), deploy)).toEqual(["shop"]);
+  expect(await workersFor(["docs/readme.md"], tree, matrix(table), deploy)).toEqual([]);
+  for (const unreadable of ["| Worker | Notes |\n|---|---|\n| web | the web app |", "| Worker | Watch |\n|---|---|\n| web | |",
+    "| Worker | Watch |\n|---|---|\n| web app | web/** |", "| Worker | Watch |\n|---|---|\n| web | ../web/** |", "no table here"])
+    expect(await workersFor(["web/index.ts"], tree, matrix(unreadable), deploy), unreadable).toBeNull();
+  // A configured matrix missing at the merge cannot say what deploys either.
+  expect(await workersFor(["web/index.ts"], new Set(), matrix(table), deploy)).toBeNull();
 });
 
 test("the documented migration honors mandatory hosted signals even for backend changes", () => {
@@ -1642,6 +2850,64 @@ test("the documented migration honors mandatory hosted signals even for backend 
     { rules: [{ class: "logic", issue: "[" }] }, { localApp: { paths: ["**"], command: ["../other", ";"] } }]) {
     expect(() => checkedProof({ ...cfg, ...bad })).toThrow();
   }
+});
+
+test("each repo reads its own proof lanes, walk command and sign-in", () => {
+  const entry = (name: string, proof: object) => ({ repo: `acme/${name}`, clone: `$HOME/${name}`, proof: { ...shopProof, ...proof } });
+  const repos = parseOrchestrate({ pollIntervalSec: 300, digestAt: "18:00", repos: [
+    entry("shop", {}),
+    entry("desk", { lanes: { "fail-before": "boxa", "local-app": "auto", "hosted-walk": "principal-machine" }, unavailable: "park",
+      hostedWalk: { command: ["/opt/walk/run", "--profile", "test"], tool: "pagecheck", signIn: "principal-session", timeoutMs: 600000, minIdleSec: 900 } }),
+  ] }, dir).repos;
+  expect(repos[0]!.proof).toMatchObject({ lanes: { "hosted-walk": "principal-machine" } });
+  expect(repos[0]!.proof!.hostedWalk).toBeUndefined();
+  expect(repos[1]!.proof).toMatchObject({
+    lanes: { "fail-before": "boxa", "local-app": "auto", "hosted-walk": "principal-machine" }, unavailable: "park",
+    hostedWalk: { command: ["/opt/walk/run", "--profile", "test"], tool: "pagecheck", signIn: "principal-session", timeoutMs: 600000, minIdleSec: 900 },
+  });
+});
+
+test("a principal session needs the principal machine, and walk settings fail closed", () => {
+  for (const lanes of [undefined, { "hosted-walk": "boxa" }, { "fail-before": "boxa" }])
+    expect(() => checkedProof({ ...shopProof, lanes, hostedWalk: { signIn: "principal-session" } })).toThrow("principal-machine");
+  for (const lanes of [{ "fail-before": "principal-machine" }, { "local-app": "Box A" }, { "hosted-walk": "auto" }, { "hosted-walk": "boxa" }, { deploy: "auto" }])
+    expect(() => checkedProof({ ...shopProof, lanes })).toThrow("lanes");
+  for (const hostedWalk of [{ command: ["walk"] }, { command: [] }, { command: "/opt/walk" }, { tool: "" }, { signIn: "cookie" },
+    { timeoutMs: 0 }, { timeoutMs: 31 * 60_000 }, { minIdleSec: -1 }, { browser: "x" }])
+    expect(() => checkedProof({ ...shopProof, hostedWalk })).toThrow("hostedWalk");
+  expect(() => checkedProof({ ...shopProof, unavailable: "retry" })).toThrow("unavailable");
+});
+
+test("hostedLane is refused and names its replacement", () => {
+  const { lanes: _lanes, ...rest } = shopProof;
+  expect(() => checkedProof({ ...rest, hostedLane: "mac" })).toThrow('lanes["hosted-walk"]');
+});
+
+test("a hosted-walk lane with a deploy check but no production hosts is refused at load, naming deploy.hosts", () => {
+  const { hosts: _hosts, ...deploy } = shopProof.deploy!;
+  const message = 'proof.deploy.hosts is required with lanes["hosted-walk"]';
+  expect(() => checkedProof({ ...shopProof, deploy })).toThrow(message);
+  expect(() => parseOrchestrate({ pollIntervalSec: 300, digestAt: "18:00",
+    repos: [{ repo: SLUG, clone: "$HOME/shop", proof: { ...shopProof, deploy } }] }, dir)).toThrow(message);
+  const { lanes: _lanes, ...laneless } = shopProof;
+  expect(checkedProof({ ...laneless, deploy }).deploy).toEqual(deploy);
+  const { deploy: _deploy, ...undeployed } = shopProof;
+  expect(checkedProof(undeployed).lanes).toEqual({ "hosted-walk": "principal-machine" });
+});
+
+test("a host that is both deployed and a walk staging host is valid and a deploy walk there confirms; a separate staging host never does", () => {
+  const fix = "a".repeat(40);
+  const plan = (cfg: ProofConfig): ClosePlan => ({ proofVersion: 3, proofClass: "remote", need: "hosted-walk", policyId: policyId(cfg),
+    deploy: cfg.deploy, walkWrites: cfg.walkWrites, fix, paths: ["apps/web/print.ts"], workers: ["shop"], locations: {} });
+  const walked = (host: string, served = host) => ({ url: `https://${host}/orders`, status: 200, rendered: "Order printed", cfRay: "1-EWR",
+    nonGetWrites: 0, passed: true, deployed: { host: served, commit: fix } });
+  const single = checkedProof({ ...shopProof, walkWrites: { stagingHosts: ["shop.google.com"], forbidden: ["/billing"] } });
+  expect(confirmsDeploy(plan(single), walked("shop.google.com"))).toBe(true);
+  expect(confirmsDeploy(plan(single), { ...walked("shop.google.com"), deployed: { host: "shop.google.com", commit: "b".repeat(40) } })).toBe(false);
+  const separate = checkedProof({ ...shopProof, walkWrites: { stagingHosts: ["shop-staging.google.com"], forbidden: [] } });
+  expect(confirmsDeploy(plan(separate), walked("shop.google.com"))).toBe(true);
+  expect(confirmsDeploy(plan(separate), walked("shop-staging.google.com"))).toBe(false);
+  expect(confirmsDeploy(plan(separate), walked("shop-staging.google.com", "shop.google.com"))).toBe(false);
 });
 
 test("a browser issue defaults to a walk even with a legacy layout exception", () => {
@@ -1730,7 +2996,7 @@ test("malformed write and browser policies fail closed", () => {
 });
 
 test("a keyword miss, partial glob, loose rule or class label cannot waive a walk", () => {
-  const cfg = checkedProof({ ...shopProof, rules: [
+  const cfg = checkedProof({ ...shopProof, defaultClass: "remote", rules: [
     { class: "logic", paths: ["lib/**"], allPaths: true, issue: "calculation" },
     { class: "logic", signals: "calculation" }, { class: "remote", signals: "deploy config" },
   ] });
@@ -1748,3 +3014,12 @@ for (const phrase of ["Totals column renders blank", "Counter displays zero", "L
     expect(proofClass(["src/lib/rate.ts"], phrase, shopProof, ["logic"])).toBe("remote");
   });
 }
+
+test("a walk write with a query string on an allowed host and path is allowed; forbidden paths and fragments are not", () => {
+  const policy = { stagingHosts: ["shop-staging.google.com"], forbidden: ["/sync"] };
+  const walk = (url: string) => ({ url: "https://shop-staging.google.com/", status: 200, rendered: "ok", cfRay: "r", nonGetWrites: 1, writeUrls: [url], passed: true });
+  expect(writeViolation(walk("https://shop-staging.google.com/api/orders/1/refresh?event=tab-switch") as never, policy)).toBe(false);
+  expect(writeViolation(walk("https://shop-staging.google.com/sync/run?x=1") as never, policy)).toBe(true);
+  expect(writeViolation(walk("https://shop-staging.google.com/api/orders#x") as never, policy)).toBe(true);
+  expect(writeViolation(walk("https://other.google.com/api/orders?event=1") as never, policy)).toBe(true);
+});

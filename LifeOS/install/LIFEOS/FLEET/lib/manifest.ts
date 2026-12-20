@@ -75,9 +75,10 @@ export const ONE_ACTUATOR_INSTALL = [
 ].join("\n");
 
 /** Major.Minor.Feature.Patch (ISC-229): a new or dropped piece is a Feature step, a pin or step change a Patch step. */
-export const FLEET_INSTALL_VERSION = "1.0.6.1";
+export const FLEET_INSTALL_VERSION = "1.0.7.0";
 /** sha256 of the pieces at each version (manifestFingerprint). Add the new version's line when you bump. */
 export const FINGERPRINTS: Record<string, string> = {
+  "1.0.7.0": "87de4cbe33c0f7d45286668ac0ceade0b3da257c8c7e3940ee045221563aeb66",
   "1.0.6.1": "63c2e36ec29b76a9087894257f03ded44a2b792033db0a4c28aedca4a42b3b03",
   "1.0.6.0": "0dfacb09807b15f80cd498c7434a8ada12d1d7117ccecf7c01cfeba47de8f471",
   "1.0.5.0": "e20d028909c506cf98885925663b7b2b51eb202139b513f20c558dcd378a37d1",
@@ -372,6 +373,20 @@ const LINUX_SHELL = `getent passwd "$(id -un)" | cut -d: -f7`;
 /** The tool's version, ~/.local/bin first (the kit puts it first on PATH), then the rest of PATH. */
 const toolVersion = (bin: string, versionSh: string) => `b="$HOME/.local/bin/${bin}"; [ -x "$b" ] || b=$(command -v ${bin}); [ -n "$b" ] && "$b" --version 2>/dev/null | ${versionSh}`;
 
+export function aptPiece(name: string, purpose: string, id = name): Piece {
+  const installed = `[ "$(dpkg-query -W -f='\${db:Status-Status}' ${name} 2>/dev/null)" = installed ]`;
+  return {
+    id, name, purpose, os: ["linux"], tier: "prereq", policy: "rolling", pin: { present: true },
+    check: { sh: `${installed} && echo installed` }, step: `sudo apt-get install -y ${name}`,
+    install: { kind: "sh", sh: `${installed} || apt_get ${name}` },
+  };
+}
+
+export const CI_PACKAGES = [
+  aptPiece("python3", "runs Python CI jobs"),
+  aptPiece("python3-venv", "creates isolated CI environments with pip"),
+];
+
 const both: Os[] = ["macos", "linux"];
 const PIECES: Piece[] = [
   // ── the OS layer: root or a person ─────────────────────────────────────────────────────────────────────────────────
@@ -449,6 +464,7 @@ const PIECES: Piece[] = [
     check: { sh: `sqlite3 --version 2>/dev/null | awk '{print $1; exit}'` },
     install: { kind: "sh", sh: `apt_get sqlite3` },
   },
+  ...CI_PACKAGES,
   // ── user space, kept by Fleet ──────────────────────────────────────────────────────────────────────────────────────
   {
     id: "bun", name: "bun", os: both, tier: "auto", policy: "pinned", pin: { exact: BUN_VERSION },

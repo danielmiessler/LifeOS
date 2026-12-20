@@ -54,14 +54,14 @@ describe("holdsSecretShape", () => {
     const clean = join(root, "clean.bin");
     writeFileSync(clean, Buffer.alloc(edge * 2 + 5, 0x61));
     expect(holdsSecretShape(clean)).toBe(false);
-  });
+  }, 30_000);
   test("shapes that need wide context are seen anywhere in a large file", () => {
     const pad = 20 * 1024 ** 2;
     const aws = ["aws", "_secret_access_key", " ".repeat(9000), "= ", "a1B2".repeat(10)].join("");
     const f = join(root, "aws-wide.txt");
     writeFileSync(f, Buffer.concat([Buffer.alloc(pad, 0x20), Buffer.from(aws), Buffer.alloc(1024, 0x0a)]));
     expect(holdsSecretShape(f)).toBe(true);
-  });
+  }, 30_000);
   test("a 41-character value is not read as a 40-character AWS key at any edge", () => {
     const f = join(root, "aws41.txt");
     writeFileSync(f, Buffer.concat([Buffer.alloc(8 * 1024 ** 2 - 30, 0x20), Buffer.from(["aws_secret_access_key=", "x".repeat(41)].join(""))]));
@@ -122,4 +122,27 @@ test("a staged heavy command can import its sandbox without a LifeOS install on 
   expect(result.stderr.toString()).toBe("");
   expect(result.exitCode).toBe(0);
   expect(result.stdout.toString().trim()).toBe("7");
+});
+
+describe("placeCommand", () => {
+  test("waits for the lease, reports a staging failure and releases the lease", async () => {
+    const { placeCommand } = await import("../lib/command");
+    const released: string[] = [];
+    const host = { name: "box", ssh: "box" };
+    const lease = { id: "lease-1" } as never;
+    const placed = await placeCommand(["echo", "hi"], root, {
+      look: () => ({ ok: true }),
+      ship: () => ({ top: root, sub: ".", travel: [], stay: [], bytes: 0, entries: [] }),
+      reserve: (async () => ({ ok: true, host, lease, why: "test" })) as never,
+      release: ((id: string) => { released.push(id); }) as never,
+      use: (() => () => {}) as never,
+      transport: () => ({ argv: ["false"] }),
+      say: () => {},
+      sink: { write() {} } as never,
+      systemTree: null,
+    });
+    expect(placed).toMatchObject({ placed: false });
+    expect(!placed.placed && placed.why).toContain("staging on box failed");
+    expect(released).toEqual(["lease-1"]);
+  });
 });

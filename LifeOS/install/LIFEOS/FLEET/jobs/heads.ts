@@ -3,7 +3,8 @@
  * they serve jobs. Only the load can be refreshed independently of that check.
  */
 import { serving, STATE_STALE_S } from "../lib/check";
-import { loadRoster } from "../lib/roster";
+import { loadRoster, loadState } from "../lib/roster";
+import { catchUp, catchUpTarget } from "../lib/catch-up";
 import { limitsFor, loadRefusal, refreshLoad } from "../lib/placement";
 import { AWAY_S } from "../lib/probe";
 import type { FleetState, HeadsConfig, HeadStatus, Machine, MachineState, Roster, Transport } from "../lib/types";
@@ -27,6 +28,17 @@ export function jobHeads(roster: Roster, state: FleetState | null, nowMs = Date.
     return { name: h.name, reachable: true, osVersion: f.osVersion, tools: { bun: f.tools.bun, claude: f.tools.claude, codex: f.tools.codex, rg: f.tools.rg }, logins: f.logins, sandbox: f.sandbox.confines, leftoverBytes: f.leftoverBytes };
   });
   return { cfg: { heads }, statuses };
+}
+
+export async function readyJobHeads(roster: Roster, state: FleetState, transport?: Transport) {
+  const initial = jobHeads(roster, state, Date.now(), transport);
+  const eligible = new Set(initial.cfg.heads.map(h => h.name));
+  const pending = state.machines.filter(m => eligible.has(m.name)).map(m => catchUpTarget(roster, m)).filter(m => m !== undefined);
+  if (!pending.length) return initial;
+  await Promise.all(pending.map(async row => {
+    if (await catchUp(row, transport)) eligible.delete(row.name);
+  }));
+  return jobHeads({ ...roster, machines: roster.machines.filter(m => eligible.has(m.name)) }, loadState(), Date.now(), transport);
 }
 
 /**

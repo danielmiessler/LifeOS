@@ -263,7 +263,7 @@ export async function placeCommand(argv: string[], cwd: string, d: PlaceDeps = {
   const id = `heavy-${Date.now().toString(36)}-${process.pid}`;
   const label = commandLabel(argv);
   // shortcut: the lease and use row age out after six hours with no renewal, so a command running longer drops off the FLEET chip; renew both from the run loop when a six-hour command appears.
-  const r = (d.reserve ?? reserveHost)("auto", { item: id, runner: "command", pid: process.pid, size: COMMAND_SIZE, ...(list.system ? { os: "macos" as const } : {}) });
+  const r = await (d.reserve ?? reserveHost)("auto", { item: id, runner: "command", pid: process.pid, size: COMMAND_SIZE, ...(list.system ? { os: "macos" as const } : {}) });
   if (!r.ok || !("lease" in r) || !r.lease) return { placed: false, why: r.ok ? "no lease was taken" : r.reason };
   const host = r.host, t = d.transport ?? sshTransport;
   const endUse = (d.use ?? beginUse)({ root: lifeosDir(), host: host.name, kind: "job", label });

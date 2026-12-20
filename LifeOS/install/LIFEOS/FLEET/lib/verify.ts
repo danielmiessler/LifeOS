@@ -1,7 +1,7 @@
 /** Only test paths travel from issue/PR prose into the read-only worker's instructions. */
 import { existsSync, readFileSync } from "node:fs";
 import { posix } from "node:path";
-import { PROOF_VERSION, matchesDeploy, testAsset, validWalk, localCommandFor, type ProofConfig, type ClosePlan } from "./close-proof";
+import { PRINCIPAL_MACHINE, PROOF_VERSION, acceptedDeploy, confirmsDeploy, matchesDeploy, pinLabel, testAsset, validWalk, walkDeploy, localCommandFor, type ProofConfig, type ClosePlan } from "./close-proof";
 import { assertionError, compactCommand, digestSummary } from "./verify-digest";
 import type { Evidence, Unit } from "./ledger";
 import { packageRunner, type TestRunner } from "./test-runner";
@@ -209,9 +209,12 @@ export type Verification = { sha: string; status: "pass" | "fail"; checks: Check
 
 export function readyToClose(unit: Unit): boolean {
   const plan = unit.triage.evidence?.verifyPlan;
+  const byWalk = !!plan?.close && walkDeploy(plan.close, unit.deploy);
   if (unit.triage.evidence?.verifySource !== "explicit-pr" || unit.state !== "verified" || !plan?.close?.policyId || plan.close.proofVersion !== PROOF_VERSION ||
-      plan.close.hold || unit.partialChecks || !matchesDeploy(plan.close, unit.deploy)) return false;
-  if (plan.close.need === "hosted-walk") return !!plan.close.hostedLane && !!unit.walk && validWalk(unit.walk.record, plan.close.walkWrites);
+      plan.close.hold || plan.close.hostedLane !== undefined || unit.partialChecks || !(byWalk || matchesDeploy(plan.close, unit.deploy) || acceptedDeploy(plan.close, unit.deploy))) return false;
+  const walked = !!unit.walk && validWalk(unit.walk.record, plan.close.walkWrites);
+  if (byWalk && !(walked && confirmsDeploy(plan.close, unit.walk!.record))) return false;
+  if (plan.close.need === "hosted-walk") return !!plan.close.proofHost && walked;
   const proof = unit.attempts.at(-1)?.verification;
   const locations = plan.close.locations;
   return unit.triage.evidence.files.every(file => (locations[file]?.line ?? 0) > 0 && Array.isArray(locations[file]?.mocks)) &&
@@ -224,14 +227,22 @@ export function verificationReport(unit: Unit): string {
   if (!readyToClose(unit)) throw new Error("Missing deployment or class-specific proof");
   const plan = unit.triage.evidence!.verifyPlan!, close = plan.close!;
   const deploy = unit.deploy!;
+  const hosted = close.need === "hosted-walk";
   const builds = deploy.checks.map((name, i) => `${name} at ${deploy.builds![i]}`).join(", ");
+  const deployed = deploy.byWalk
+    ? `No deployment check confirmed ${pinLabel(close)}. The ${deploy.byWalk} walk ${unit.walk!.slotId} on ${PRINCIPAL_MACHINE} confirmed the deployed app serves it with HTTP ${unit.walk!.record.status}.`
+    : deploy.accepted ? `No deployment check or walk confirmed ${pinLabel(close)}. The principal accepted that it deployed on merge; Fleet did not confirm it.`
+    : builds ? `Merge ${close.fix} deployed (${builds} succeeded).` : `Merge ${close.fix} changes no deployed app, so there was no deployment to confirm.`;
   const header = [
     `Close ${unit.key} as fixed by ${unit.triage.verifyPr}?`,
-    `Merge ${close.fix} deployed (${builds} succeeded). ${unit.walk ? "Triaged at" : "Pinned origin/main"} ${plan.sha}.`,
+    `${deployed} ${hosted ? "Triaged at" : "Pinned origin/main"} ${plan.sha}.`,
+    ...close.notVisible ? [`A read-only walk could not show this fix (${close.notVisible}), so the committed test that fails before it is the proof.`] : [],
+    // The principal's words stay in the local ledger; a public comment states the ruling only.
+    ...close.acceptedBy ? ["The principal accepted that test as the proof."] : [],
   ];
-  if (unit.walk) {
+  if (hosted) {
     const { status, nonGetWrites } = unit.walk.record;
-    return [...header, `${nonGetWrites ? "Write-enabled" : "Read-only"} ${close.hostedLane} Interceptor walk ${unit.walk.slotId} passed with HTTP ${status}.`,
+    return [...header, `${nonGetWrites ? "Write-enabled" : "Read-only"} ${close.tool} walk ${unit.walk.slotId} on ${close.proofHost} passed with HTTP ${status}.`,
       `Non-GET write check found ${nonGetWrites} ${nonGetWrites === 1 ? "write" : "writes"}. Observations are in the local walk record.`].join("\n");
   }
   const attempt = unit.attempts.at(-1)!;

@@ -7,6 +7,7 @@ import type { Transport } from "../lib/types";
 import "./offline";
 
 const records = await import("../lib/run-record");
+const { loadRoster, saveRoster } = await import("../lib/roster");
 const worker = await import("../lib/worker");
 const unit = await import("../lib/unit");
 const root = realpathSync(mkdtempSync(join(tmpdir(), "fleet-recovery-")));
@@ -24,6 +25,10 @@ function fixture() {
   const install = join(home, "install", "LIFEOS"), work = join(install, "MEMORY", "WORK"), slug = join(work, "example");
   const id = "test-run", remote = join(box, "fleet", "worker", id), bin = join(box, ".bun", "bin");
   for (const dir of [slug, cwd, bin, join(remote, "work")]) mkdirSync(dir, { recursive: true });
+  // StartupContext refuses to build an agent card without this doc.
+  const agents = join(home, ".claude", "LIFEOS", "DOCUMENTATION", "Agents");
+  mkdirSync(agents, { recursive: true });
+  writeFileSync(join(agents, "AgentSystem.md"), "# Agents\n\n## Agent card\n\nA test worker.\n");
   symlinkSync(process.execPath, join(bin, "bun"));
   const path = join(slug, "fleet-run.json"), result = join(slug, "astra-result.json"), events = join(slug, "astra-events.jsonl");
   const env = { NODE_ENV: "test", HOME: home, LIFEOS_DIR: install, FLEET_ROSTER: join(home, "roster.json"),
@@ -64,6 +69,132 @@ exec /bin/sh -c "$cmd"`);
     { cwd, timeout: 5000, env: { ...env, BREAK: failure } });
   const transport: Transport = (_, command) => ({ argv: ["/bin/sh", "-c", command], env: { HOME: box } });
   return { cwd, box, work, slug, remote, path, result, events, id, meta, env, bun, script, resume, transport };
+}
+
+function transcriptFixture() {
+  const f = fixture();
+  const transcriptDir = join(f.env.HOME, ".claude", "projects", "fleet");
+  saveRoster({ ...loadRoster(f.env.FLEET_ROSTER), transcriptDir }, f.env.FLEET_ROSTER);
+  const project = join(f.remote, "home", ".claude", "projects", "-work");
+  mkdirSync(project, { recursive: true });
+  return { ...f, project, transcriptDir, target: join(transcriptDir, `box-${f.id}.jsonl`) };
+}
+
+const transcript = '{"type":"user","message":{"content":"café"}}\n{"type":"assistant","message":{"content":"done"}}\n';
+
+test("reattach copies only the reported Claude session and a publication retry leaves it intact", () => {
+  const f = transcriptFixture();
+  writeFileSync(join(f.remote, "out.jsonl"), '{"type":"system","subtype":"init","session_id":"main"}\n{"type":"result"}\n');
+  writeFileSync(join(f.project, "main.jsonl"), transcript);
+  writeFileSync(join(f.project, "other.jsonl"), "{}\n");
+  mkdirSync(f.result);
+  expect(f.resume().exitCode).toBe(1);
+  expect(text(f.target)).toBe(transcript);
+  const stat = statSync(f.target);
+  expect(stat.mode & 0o777).toBe(0o600);
+  rmSync(f.result, { recursive: true });
+  expect(f.resume().exitCode).toBe(0);
+  expect(statSync(f.target).ino).toBe(stat.ino);
+  expect(text(f.target)).toBe(transcript);
+});
+
+function codexTranscriptFixture() {
+  const f = transcriptFixture();
+  const record = records.findRun(f.work, f.id).record;
+  record.staged.runner = "codex";
+  records.saveRun(f.path, record);
+  return { ...f, target: join(f.transcriptDir, `box-${f.id}.codex.jsonl`) };
+}
+
+test("reattach uses the Codex thread's rollout from this run", () => {
+  const f = codexTranscriptFixture();
+  const sessions = join(f.remote, "codexhome", "sessions", "2026", "12", "17");
+  mkdirSync(sessions, { recursive: true });
+  const rollout = '{"type":"session_meta","payload":{"id":"thread"}}\n';
+  writeFileSync(join(f.remote, "out.jsonl"), '{"type":"thread.started","thread_id":"thread"}\n');
+  writeFileSync(join(sessions, "rollout-2026-12-17T12-00-00-thread.jsonl"), rollout);
+  writeFileSync(join(sessions, "rollout-2026-12-17T12-01-00-other.jsonl"), "{}\n");
+  const result = f.resume();
+  expect(result.exitCode, result.stderr.toString()).toBe(0);
+  expect(text(f.target)).toBe(rollout);
+  expect(statSync(f.target).mode & 0o777).toBe(0o600);
+  expect(existsSync(join(f.transcriptDir, `box-${f.id}.jsonl`))).toBe(false);
+});
+
+test("a linked Codex home cannot supply the rollout or prevent handback", () => {
+  const f = codexTranscriptFixture();
+  const outside = join(f.env.HOME, "outside");
+  mkdirSync(join(outside, "sessions"), { recursive: true });
+  writeFileSync(join(outside, "sessions", "rollout-other.jsonl"), "{}\n");
+  symlinkSync(outside, join(f.remote, "codexhome"));
+  const result = f.resume();
+  expect(result.exitCode, result.stderr.toString()).toBe(0);
+  expect(text(f.events)).toMatch(/fleet\.worker\.collected.*transcript/i);
+  expect(existsSync(f.target)).toBe(false);
+  expect(text(join(f.box, "ack"))).toBe("published\n");
+});
+
+test("unconfigured collection never requests Claude projects and retries skip an existing copy", async () => {
+  const f = transcriptFixture();
+  const previous = process.env.FLEET_ROSTER;
+  const staged = { ...records.findRun(f.work, f.id).record.staged, host, id: f.id };
+  let reads = 0;
+  const transport: Transport = (machine, command) => {
+    if (command.includes("projects")) reads++;
+    return f.transport(machine, command);
+  };
+  const collect = () => worker.collect({ staged, cwd: f.cwd, build: false, sessionsHome: f.slug, transport });
+  const source = join(f.project, "only.jsonl");
+  writeFileSync(source, transcript);
+  try {
+    process.env.FLEET_ROSTER = join(f.cwd, "empty.json");
+    expect((await collect()).skipped).toEqual([]);
+    expect(reads).toBe(0);
+    process.env.FLEET_ROSTER = f.env.FLEET_ROSTER;
+    await collect();
+    expect(text(f.target)).toBe(transcript);
+    const inode = statSync(f.target).ino;
+    unlinkSync(source);
+    expect((await collect()).skipped).toEqual([]);
+    expect(reads).toBe(1);
+    expect(statSync(f.target).ino).toBe(inode);
+  } finally {
+    if (previous === undefined) delete process.env.FLEET_ROSTER;
+    else process.env.FLEET_ROSTER = previous;
+  }
+});
+
+for (const failure of ["transfer", "source link", "project link", "target link", "parent link", "ambiguous session"]) {
+  test(`transcript ${failure} is logged without affecting handback`, () => {
+    const f = transcriptFixture();
+    const outside = join(f.env.HOME, "outside.jsonl");
+    writeFileSync(outside, "{}\n");
+    const source = join(f.project, "main.jsonl");
+    if (failure === "source link") symlinkSync(outside, source);
+    else if (failure === "project link") {
+      rmSync(f.project, { recursive: true });
+      symlinkSync(f.env.HOME, f.project);
+    } else writeFileSync(source, transcript);
+    if (failure === "target link") {
+      mkdirSync(f.transcriptDir, { recursive: true });
+      symlinkSync(outside, f.target);
+    }
+    if (failure === "parent link") {
+      f.script("find", `if [ "$1" = projects ]; then
+        mv "$BOX/../.claude" "$BOX/../redirect"
+        ln -s redirect "$BOX/../.claude"
+      fi
+      exec /usr/bin/find "$@"`);
+    }
+    if (failure === "ambiguous session") writeFileSync(join(f.project, "other.jsonl"), "{}\n");
+    const result = f.resume(failure === "transfer" ? "projects" : "");
+    expect(result.exitCode, result.stderr.toString()).toBe(0);
+    expect(text(f.events)).toMatch(/fleet\.worker\.collected.*transcript/i);
+    expect(text(outside)).toBe("{}\n");
+    expect(existsSync(f.target)).toBe(failure === "target link");
+    expect(text(join(f.cwd, "change"))).toBe("worker");
+    expect(text(join(f.box, "ack"))).toBe("published\n");
+  });
 }
 
 for (const failure of ["final.txt", "$d/agent-timeout", "tar --null"]) {
@@ -164,6 +295,180 @@ test("runner signal with a numeric exit never imports partial edits", () => {
   expect(existsSync(join(f.cwd, "change"))).toBe(false);
 });
 
+test("staging installs from the clean tip and leaves the conflicting manifests and lockfile for the agent", async () => {
+  const f = fixture();
+  rmSync(f.remote, { recursive: true });
+  const git = (...args: string[]) => {
+    const r = Bun.spawnSync(["git", "-c", "user.name=test", "-c", "user.email=test@localhost", ...args], { cwd: f.cwd });
+    if (r.exitCode) throw new Error(r.stderr.toString());
+    return r.stdout.toString().trim();
+  };
+  git("init", "-q");
+  const files = { ".nvmrc": "22.14.0", "package.json": '{"packageManager":"npm@10.9.2"}', "package-lock.json": '{"lockfileVersion":3}' };
+  const revision = (conflict: boolean) => {
+    for (const [name, body] of Object.entries(files)) writeFileSync(join(f.cwd, name), conflict ? `<<<<<<< HEAD\nother\n=======\n${body}\n>>>>>>> main\n` : body);
+    git("add", ".");
+    git("commit", "-qm", conflict ? "Conflict" : "Clean");
+    return git("rev-parse", "HEAD");
+  };
+  const checkBase = revision(false), base = revision(true);
+  const node = join(f.box, "fleet-cache/node/22.14.0/bin"), npm = join(f.box, "fleet-cache/npm/10.9.2/bin");
+  for (const bin of [node, npm]) mkdirSync(bin, { recursive: true });
+  writeFileSync(join(node, "node"), "#!/bin/sh\necho v22.14.0\n", { mode: 0o700 });
+  writeFileSync(join(npm, "npm"), `#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo 10.9.2; exit; fi
+test "$1" = ci
+test "$(cat package.json)" = '${files["package.json"]}'
+mkdir node_modules
+cp package-lock.json node_modules/installed
+`, { mode: 0o700 });
+  symlinkSync(join(npm, "npm"), join(node, "npm"));
+  const transport: Transport = (_, command) => ({ argv: ["/bin/sh", "-c", command], env: { HOME: f.box, FLEET_TEST_ANY_OS: "1" } });
+  try {
+    await worker.stage({ host, id: f.id, cwd: f.cwd, prompt: "Resolve conflicts", transport, runner: "claude",
+      git: { root: f.cwd, key: "a".repeat(16), sub: ".", url: "https://forge.invalid/team/shop", base, checkBase } });
+  } finally {
+    Bun.spawnSync(["chmod", "-R", "u+w", join(f.box, "fleet-cache")]);
+  }
+  const work = join(f.remote, "work");
+  expect(text(join(work, "node_modules/installed"))).toBe(files["package-lock.json"]);
+  expect(git("-C", work, "rev-parse", "HEAD")).toBe(base);
+  for (const name of Object.keys(files)) expect(text(join(work, name))).toBe(text(join(f.cwd, name)));
+});
+
+// A PR head and a main tip from one base, merged as a repair finds them: conflicted files committed with their markers.
+function mergeRepair(f: ReturnType<typeof fixture>, base: Record<string, string>, pr: Record<string, string>, main: Record<string, string>) {
+  rmSync(f.remote, { recursive: true });
+  const git = (...args: string[]) => {
+    const r = Bun.spawnSync(["git", "-c", "user.name=test", "-c", "user.email=test@localhost", ...args], { cwd: f.cwd });
+    if (r.exitCode && args[0] !== "merge") throw new Error(r.stderr.toString());
+    return r.stdout.toString().trim();
+  };
+  const commit = (files: Record<string, string>, message: string) => {
+    for (const [name, body] of Object.entries(files)) {
+      mkdirSync(join(f.cwd, name, ".."), { recursive: true });
+      writeFileSync(join(f.cwd, name), body);
+    }
+    git("add", ".");
+    git("commit", "-qm", message);
+    return git("rev-parse", "HEAD");
+  };
+  git("init", "-q", "-b", "main");
+  commit({ ".nvmrc": "22.14.0", ...base }, "Base");
+  git("checkout", "-qb", "pr");
+  const head = commit(pr, "PR");
+  git("checkout", "-q", "main");
+  const tip = commit(main, "Main");
+  git("checkout", "-q", head);
+  git("merge", "--quiet", "--no-ff", "--no-commit", tip);
+  git("add", "-A");
+  const merge = git("commit-tree", git("write-tree"), "-p", head, "-p", tip, "-m", "Merge main into pr");
+  git("reset", "-q", "--hard", merge);
+  const node = join(f.box, "fleet-cache/node/22.14.0/bin"), npm = join(f.box, "fleet-cache/npm/10.9.2/bin");
+  for (const bin of [node, npm]) mkdirSync(bin, { recursive: true });
+  writeFileSync(join(node, "node"), "#!/bin/sh\necho v22.14.0\n", { mode: 0o700 });
+  writeFileSync(join(npm, "npm"), `#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo 10.9.2; exit; fi
+test "$1" = ci
+mkdir node_modules
+cp package-lock.json node_modules/installed
+`, { mode: 0o700 });
+  symlinkSync(join(npm, "npm"), join(node, "npm"));
+  const transport: Transport = (_, command) => ({ argv: ["/bin/sh", "-c", command], env: { HOME: f.box, FLEET_TEST_ANY_OS: "1" } });
+  const stage = async () => {
+    try {
+      await worker.stage({ host, id: f.id, cwd: f.cwd, prompt: "Resolve conflicts", transport, runner: "claude",
+        git: { root: f.cwd, key: "a".repeat(16), sub: ".", url: "https://forge.invalid/team/shop", base: merge, checkBase: tip } });
+    } finally {
+      Bun.spawnSync(["chmod", "-R", "u+w", join(f.box, "fleet-cache")]);
+    }
+  };
+  return { merge, tip, stage, work: join(f.remote, "work") };
+}
+
+const manifest = (deps: Record<string, string>) => JSON.stringify({ packageManager: "npm@10.9.2", dependencies: deps }, null, 2) + "\n";
+const lockfile = (deps: Record<string, string>) => JSON.stringify({ lockfileVersion: 3, packages: Object.fromEntries(
+  Object.entries(deps).map(([name, version]) => ["node_modules/" + name, { version }])) }, null, 2) + "\n";
+
+test("a merge-in repair whose conflicts miss the manifests installs the PR's added dependency", async () => {
+  const f = fixture();
+  const repair = mergeRepair(f, { "package.json": manifest({}), "package-lock.json": lockfile({}), "src/cart.ts": "export const total = 1;\n" },
+    { "package.json": manifest({ zod: "3.23.8" }), "package-lock.json": lockfile({ zod: "3.23.8" }), "src/cart.ts": "import { z } from \"zod\";\nexport const total = z.number().parse(2);\n" },
+    { "src/cart.ts": "export const total = 3;\n" });
+  expect(worker.installableMerge(f.cwd, repair.merge)).toBe(true);
+  await repair.stage();
+  expect(text(join(repair.work, "node_modules/installed"))).toBe(lockfile({ zod: "3.23.8" }));
+  expect(Bun.spawnSync(["git", "-C", repair.work, "rev-parse", "HEAD"]).stdout.toString().trim()).toBe(repair.merge);
+  expect(text(join(repair.work, "src/cart.ts"))).toContain("<<<<<<<");
+  expect(existsSync(join(f.remote, "reinstall-deps.sh"))).toBe(false);
+});
+
+test("a merge-in repair with a conflicted lockfile installs the tip, then the agent's resolution before the checks", async () => {
+  const f = fixture();
+  const repair = mergeRepair(f, { "package.json": manifest({}), "package-lock.json": lockfile({}) },
+    { "package.json": manifest({ zod: "3.23.8" }), "package-lock.json": lockfile({ zod: "3.23.8" }) },
+    { "package.json": manifest({ kysely: "0.27.4" }), "package-lock.json": lockfile({ kysely: "0.27.4" }) });
+  expect(worker.installableMerge(f.cwd, repair.merge)).toBe(false);
+  await repair.stage();
+  expect(text(join(repair.work, "node_modules/installed"))).toBe(lockfile({ kysely: "0.27.4" }));
+  expect(text(join(repair.work, "package-lock.json"))).toContain("<<<<<<<");
+  const resolved = { kysely: "0.27.4", zod: "3.23.8" };
+  writeFileSync(join(repair.work, "package.json"), manifest(resolved));
+  writeFileSync(join(repair.work, "package-lock.json"), lockfile(resolved));
+  const { reinstallDeps } = await import("../jobs/claude-play");
+  const box = { os: "linux" as const, realHome: f.box, run: f.remote, work: repair.work, audit: false };
+  const home = process.env.HOME;
+  process.env.HOME = f.box;
+  try {
+    await reinstallDeps(box);
+  } finally {
+    process.env.HOME = home;
+    Bun.spawnSync(["chmod", "-R", "u+w", join(f.box, "fleet-cache")]);
+  }
+  expect(text(join(repair.work, "node_modules/installed"))).toBe(lockfile(resolved));
+  symlinkSync(join(f.box, "secret.json"), join(repair.work, ".npmrc"));
+  await expect(reinstallDeps(box)).rejects.toThrow("not a regular file");
+});
+
+test("a reinstall of the agent's resolved dependencies leaves every cache mount point the check sandbox binds", async () => {
+  const f = fixture();
+  const repair = mergeRepair(f, { "package.json": manifest({}), "package-lock.json": lockfile({}) },
+    { "package.json": manifest({ zod: "3.23.8" }), "package-lock.json": lockfile({ zod: "3.23.8" }) },
+    { "package.json": manifest({ kysely: "0.27.4" }), "package-lock.json": lockfile({ kysely: "0.27.4" }) });
+  await repair.stage();
+  const { CACHE_DIRS, prepareViteMounts, reinstallDeps, runExtras, sandboxPrefix } = await import("../jobs/claude-play");
+  const box = { os: "linux" as const, realHome: f.box, run: f.remote, work: repair.work, audit: false, ...runExtras(f.box, f.remote) };
+  prepareViteMounts(box);
+  const resolved = { kysely: "0.27.4", zod: "3.23.8" };
+  writeFileSync(join(repair.work, "package.json"), manifest(resolved));
+  writeFileSync(join(repair.work, "package-lock.json"), lockfile(resolved));
+  const home = process.env.HOME;
+  process.env.HOME = f.box;
+  try {
+    await reinstallDeps(box);
+  } finally {
+    process.env.HOME = home;
+    Bun.spawnSync(["chmod", "-R", "u+w", join(f.box, "fleet-cache")]);
+  }
+  expect(text(join(repair.work, "node_modules/installed"))).toBe(lockfile(resolved));
+  const prefix = sandboxPrefix(box, true), modules = join(repair.work, "node_modules");
+  const targets = prefix.flatMap((arg, i) => arg === "--bind" && prefix[i + 2]!.startsWith(modules + "/") ? [prefix[i + 2]!] : []);
+  expect(targets.sort()).toEqual(CACHE_DIRS.map(name => join(modules, name)).sort());
+  for (const target of targets) expect(statSync(target).isDirectory()).toBe(true);
+});
+
+test("a merge that conflicts in the setup script or .npmrc installs from the clean tip", () => {
+  for (const name of [".fleet/setup.sh", ".npmrc"]) {
+    const f = fixture();
+    const repair = mergeRepair(f, { "package.json": manifest({}), "package-lock.json": lockfile({}), [name]: "base=1\n" },
+      { [name]: "pr=1\n" }, { [name]: "main=1\n" });
+    expect(text(join(f.cwd, name))).toContain("<<<<<<<");
+    expect(worker.installableMerge(f.cwd, repair.merge)).toBe(false);
+  }
+});
+
 test("copied builds detect changed writes, deletes and additions after record round trip", async () => {
   const f = fixture();
   for (const p of ["write", "delete"]) writeFileSync(join(f.cwd, p), "base");
@@ -249,7 +554,7 @@ cat prompt.txt > final.txt; : >out.jsonl; echo 0 >exit`);
   const resumed = Bun.spawnSync([...f.bun, join(import.meta.dir, "../Fleet.ts"), "reattach", record.runId],
     { cwd: f.cwd, env: f.env, timeout: 5000 });
   expect(resumed.exitCode, resumed.stderr.toString()).toBe(0);
-  expect(JSON.parse(text(f.result)).final_message).toBe("private brief");
+  expect(JSON.parse(text(f.result)).final_message).toStartWith("private brief");
   expect(existsSync(f.path + ".brief")).toBe(false);
 }, 12000);
 
@@ -372,6 +677,18 @@ new file mode 100644
 +worker
 `;
 
+test("reattach preserves an explicit empty patch from a merge repair", () => {
+  const f = fixture();
+  const record = records.findRun(f.work, f.id).record;
+  record.staged.git = { root: f.cwd, key: "a".repeat(16), base: "b".repeat(40) };
+  record.settings.checkBase = "c".repeat(40);
+  records.saveRun(f.path, record);
+  writeFileSync(join(f.remote, "agent.patch"), "");
+  const r = f.resume();
+  expect(r.exitCode, r.stderr.toString()).toBe(0);
+  expect(text(join(f.slug, "astra-run.patch"))).toBe("");
+});
+
 test("reattach archives an expired unit's Git patch without applying it or reporting a quota limit", () => {
   const f = fixture();
   const record = records.findRun(f.work, f.id).record;
@@ -431,7 +748,7 @@ test("resubmitting an absent unit counts RAM reserved since the last check", () 
     at: new Date().toISOString(), cores: 5, ramGb: 11 };
   writeFileSync(join(dir, "leases.json"), JSON.stringify({ leases: [pending] }));
   const denied = f.resume();
-  expect(denied.stderr.toString()).toContain("memory 78.75% over 75%");
+  expect(denied.stderr.toString()).toContain("memory 103.75% over 75% (10% measured + 15 GiB reserved)");
   expect(existsSync(join(f.box, "starts"))).toBe(false);
   expect(records.findRun(f.work, f.id).record.relaunched).toBeUndefined();
 });

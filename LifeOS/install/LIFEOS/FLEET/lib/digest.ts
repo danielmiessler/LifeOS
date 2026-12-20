@@ -1,14 +1,16 @@
 /**
  * The run digest, written from the ledger alone: units merged in the last day, and every unit standing parked
- * (with its question), blocked (with what was tried) or escalated. Each line names the unit key and quotes only ledger
- * fields, so any line can be checked against the ledger.
+ * (with its question), blocked (with what was tried), held out of the merge queue (with its queue entries), waiting on a walk the walker could not do read-only, escalated, or
+ * stalled on one PR hold (with its reason and age), every second look that could not run, each deployable area no deployment target maps to (once, with
+ * its units) and every question Fleet closed itself in the last day. Each line names the unit key and quotes only ledger fields, so any line can be checked against the ledger.
  */
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Unit } from "./ledger";
+import { notVisibleWalk, stalledPr, type Unit } from "./ledger";
 import { lifeosDir } from "./roster";
 
-const DAY_MS = 24 * 60 * 60_000;
+const HOUR_MS = 60 * 60_000;
+const DAY_MS = 24 * HOUR_MS;
 const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
 const localDate = (at: Date) => `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, "0")}-${String(at.getDate()).padStart(2, "0")}`;
 
@@ -18,6 +20,12 @@ export const digestPath = (dir: string, now: Date) => join(dir, `digest-${localD
 export const mergedPr = (unit: Unit) => unit.note?.prUrl ?? unit.attempts.findLast(a => a.prUrl)?.prUrl;
 export const blockedAttempt = (unit: Unit) => unit.note?.attempt ?? unit.triage.attempt;
 export const blockedReason = (unit: Unit) => unit.note?.reason ?? unit.triage.reason ?? "";
+/** How long a hold has stood, in hours and minutes. */
+export const heldFor = (ms: number) => `${Math.floor(ms / HOUR_MS)}h ${String(Math.floor(ms % HOUR_MS / 60_000)).padStart(2, "0")}m`;
+
+/** Questions Fleet closed itself in the day before `now`, each with why. */
+const closedQuestions = (units: Unit[], now: number) => units.flatMap(u =>
+  (u.withdrawn ?? []).filter(w => w.at > now - DAY_MS).map(w => ({ key: u.key, ...w })));
 
 export function digest(units: Unit[], now: number): string {
   const since = now - DAY_MS;
@@ -35,13 +43,43 @@ export function digest(units: Unit[], now: number): string {
     const attempt = blockedAttempt(u);
     return `- ${u.key} ${oneLine(blockedReason(u))}${attempt ? ` (tried \`${oneLine(attempt.command)}\`)` : ""}`;
   });
+  const queueHeld = units.flatMap(u => {
+    const hold = u.state === "pr-open" ? u.prQueueHold : undefined;
+    return hold ? [`- ${u.key} ${hold.prUrl} held after ${hold.count} queue ${hold.count === 1 ? "entry" : "entries"}: ${oneLine(hold.reason)}`] : [];
+  });
+  const needsWalk = units.filter(u => notVisibleWalk(u) && !u.notVisible!.accepted)
+    .map(u => `- ${u.key} ${u.triage.verifyPr}: ${oneLine(u.notVisible!.reason)}`);
   const escalated = units.filter(u => u.state === "escalated").map(u => `- ${u.key} ${oneLine(u.note?.reason ?? "")}`);
+  for (const u of units) if (u.state === "pr-open" && u.prStall?.escalation)
+    escalated.push(`- ${u.key} ${oneLine(u.prStall.escalation)}`);
+  const stalled = units.filter(stalledPr).map(u => {
+    const stall = u.prStalled!;
+    return `- ${u.key} ${oneLine(stall.reason)} (held ${heldFor(now - stall.since)} at ${stall.head.slice(0, 12)})`;
+  });
+  const looks = units.filter(u => u.secondLook?.verdict === "unavailable" && u.secondLook.at > since)
+    .map(u => `- ${u.key} second look could not run${u.secondLookJob ? ` on ${u.secondLookJob.prUrl}` : ""}: ${oneLine(u.secondLook!.reason ?? "no reason recorded")}`);
+  const closed = closedQuestions(units, now).map(q => `- ${q.key} closed (${q.ref}): ${oneLine(q.why)}`);
+  const unhosted = new Map<string, { area: string; keys: string[] }>();
+  for (const u of units) {
+    if (["merged", "closed", "skipped"].includes(u.state)) continue;
+    for (const area of u.triage.evidence?.verifyPlan?.close?.unhostedAreas ?? []) {
+      const at = `${u.key.split("#")[0]!.toLowerCase()} ${area}`;
+      unhosted.set(at, { area, keys: [...unhosted.get(at)?.keys ?? [], u.key] });
+    }
+  }
+  const areas = [...unhosted.values()].map(a => `- deployable area ${a.area} has no production host configured (${a.keys.join(", ")})`);
   return [
     `# Fleet digest ${localDate(new Date(now))}`, "",
     ...section(`Merged since ${new Date(since).toISOString()}`, merged),
     ...section("Parked", parked),
     ...section("Blocked", blocked),
+    ...section("Held out of the merge queue", queueHeld),
+    ...section("Needs a walk with write access or seeded data", needsWalk),
     ...section("Escalated", escalated),
+    ...section("Stalled", stalled),
+    ...section("Second looks that could not run", looks),
+    ...section("Deployable areas with no production host", areas),
+    ...section("Questions closed by Fleet", closed),
   ].join("\n");
 }
 

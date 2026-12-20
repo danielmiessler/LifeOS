@@ -3,13 +3,16 @@ import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tryKernelLock } from "../../TOOLS/lib/KernelLockHandle";
+import type { ClosePlan } from "../lib/close-proof";
 import type { Ledger as LedgerType, Outcome, Unit } from "../lib/ledger";
 import { beforeCommand, proves, readyToClose, verifyCommand, type VerifyPlan } from "../lib/verify";
 
 // The standalone Fleet snapshot omits the install path helpers. Every test supplies a ledger path.
 const standalone = !existsSync(join(import.meta.dir, "../../TOOLS/Paths.ts"));
 if (standalone) mock.module("../lib/roster", () => ({ lifeosDir: () => { throw new Error("Expected explicit ledger path"); } }));
-const { Ledger } = await import("../lib/ledger");
+const { Ledger, failBeforeRef } = await import("../lib/ledger");
+const { answerFor } = await import("../lib/ruling");
+const { TRIAGE_CODE } = await import("../lib/triage");
 
 const key = "fleet/worker#1";
 const other = "fleet/worker#2";
@@ -33,6 +36,29 @@ beforeEach(() => {
 
 afterEach(() => {
   rmSync(dir, { recursive: true });
+});
+
+test("a fail-before waiver needs a verified ruling for that unit and survives replay and re-triage without resuming it", async () => {
+  await ledger.triage(key, "take");
+  await ledger.triage(other, "take");
+  await ledger.ask(key, "shipping", "Include shipping?");
+  const quote = "ok if it's just that one pr sure";
+  const ref = failBeforeRef(key);
+  const verified = answerFor(ref, quote, [{ kind: "transcript", role: "user", text: quote }]);
+  const isa = answerFor(ref, quote, [{ kind: "isa", text: quote }]);
+  if (!verified.ok || !isa.ok) throw Error("expected verified sources");
+  const before = readFileSync(path);
+  await expect(ledger.waiveFailBefore(key, { ...verified.ruling })).rejects.toThrow();
+  await expect(ledger.waiveFailBefore(other, verified.ruling)).rejects.toThrow();
+  await expect(ledger.waiveFailBefore(key, isa.ruling)).rejects.toThrow();
+  expect(readFileSync(path)).toEqual(before);
+  await ledger.waiveFailBefore(key, verified.ruling);
+  const at = now++;
+  await ledger.triage(key, "take");
+  const replay = new Ledger(path);
+  expect(await replay.get(key)).toMatchObject({ failBeforeWaiver: { quote, source: "transcript", at }, parked: [{ ref: "shipping" }] });
+  expect((await replay.get(other))?.failBeforeWaiver).toBeUndefined();
+  expect(reports).toEqual([]);
 });
 
 test("quality placement survives replay, holds the build's files and rejects stale collectors", async () => {
@@ -70,6 +96,133 @@ test("adoption reserves files without inventing a build, and only the current PR
   await expect(replay.dispatch(id, { ...repair, runId: "again" })).rejects.toThrow("already placed");
   expect((await ledger.get(id))?.attempts).toMatchObject([{ files: update.files, prUrl: pr.prUrl }]);
   expect(reports).toEqual([]);
+});
+
+test("the principal's adoption keys by an issue in the PR's repo, keeps the issue's history and survives replay", async () => {
+  const update = { prUrl: pr.prUrl, head: "a".repeat(40), branch: "feature/cart", files: ["src/a.ts"], principal: true as const };
+  await expect(ledger.adoptDependencyPr("other/repo#1", update)).rejects.toThrow("URL");
+  await expect(ledger.adoptDependencyPr(key, { ...update, principal: undefined })).rejects.toThrow("URL");
+  await ledger.triage(key, "blocked", { reason: "vague", attempt: { command: "gh issue view 1", output: "no done check" } });
+  await ledger.adoptDependencyPr(key, update, `${pr.prUrl} hold label on-hold`);
+  expect(await ledger.get(key)).toMatchObject({ state: "held", note: { reason: `${pr.prUrl} hold label on-hold`, prUrl: pr.prUrl } });
+  await ledger.adoptDependencyPr(key, update);
+  await expect(ledger.adoptDependencyPr(key, { ...update, prUrl: "https://github.com/fleet/worker/pull/8" })).rejects.toThrow("cannot be adopted");
+  await expect(ledger.adoptDependencyPr(key, { ...update, principal: undefined, prUrl: "https://github.com/fleet/worker/pull/1" })).rejects.toThrow("cannot be adopted");
+  const replay = new Ledger(path, { now: () => now });
+  expect(await replay.get(key)).toMatchObject({ state: "pr-open", dependencyPr: update, triage: { verdict: "take" } });
+  expect(keys(await replay.conflicts(other, update.files))).toEqual([key]);
+  await replay.reconcile(key, "held", { reason: "Merged PR awaiting verification", prUrl: pr.prUrl });
+  await replay.triage(key, "take");
+  expect((await replay.get(key))?.dependencyPr).toBeUndefined();
+  expect(reports).toEqual([]);
+});
+
+test("a build keeps each check's head rerun through replay, on a failure and on an opened PR", async () => {
+  const flaky = ["apps/shop/scripts/upgrade-local-copy.test.ts", "apps/shop/scripts/schema-drift-check.test.ts"];
+  const ran = { command: "fleet-check test @ apps/shop", files: flaky, outcome: "pass", failing: [], ms: 9000 };
+  const reason = "Fleet's checks did not pass (fail: fleet-check test @ apps/shop fail)";
+  await ledger.triage(key, "take");
+  await ledger.dispatch(key, run);
+  const before = readFileSync(path);
+  for (const headReruns of [[], [{ ...ran, files: [] }], [{ ...ran, ms: -1 }], [{ command: "fleet-check test", skipped: "" }], [{ ...ran, command: " " }]])
+    await expect(ledger.finish(key, run.runId, { type: "failed", reason, headReruns: headReruns as never })).rejects.toThrow(/head rerun|command/);
+  expect(readFileSync(path)).toEqual(before);
+  const broke = { ...ran, outcome: "fail", failing: flaky.slice(0, 1) };
+  await ledger.finish(key, run.runId, { type: "failed", reason, headReruns: [broke, { command: "fleet-check lint", skipped: "no time left for a head rerun" }] });
+  await ledger.triage(key, "take");
+  await ledger.dispatch(key, { ...run, runId: "run-2" });
+  await ledger.finish(key, "run-2", { ...pr, partialChecks: true, headReruns: [ran] });
+  const [failedRun, opened] = (await new Ledger(path).get(key))!.attempts;
+  expect(failedRun!.headReruns).toEqual([broke, { command: "fleet-check lint", skipped: "no time left for a head rerun" }]);
+  expect(opened).toMatchObject({ outcome: "pr-open", partialChecks: true, headReruns: [ran] });
+});
+
+test("a failed build keeps each failed check's output tail through replay, cut to its end", async () => {
+  await ledger.triage(key, "take");
+  await ledger.dispatch(key, run);
+  const reason = "Fleet's checks did not pass (fail: fleet-check test fail); failing test files: scripts/upgrade.test.ts";
+  const before = readFileSync(path);
+  await expect(ledger.finish(key, run.runId, { type: "failed", reason, failedChecks: [{ command: " ", output: "x" }] })).rejects.toThrow("command");
+  await expect(ledger.finish(key, run.runId, { type: "failed", reason, failedChecks: [] })).rejects.toThrow("failed checks");
+  expect(readFileSync(path)).toEqual(before);
+  const tail = "é" + "x".repeat(5000) + "\n Test Files  1 failed | 72 passed (73)";
+  await ledger.finish(key, run.runId, { type: "failed", reason, failedChecks: [{ command: "fleet-check test fail", output: tail }] });
+  const [kept] = (await new Ledger(path).get(key))!.attempts[0]!.failedChecks!;
+  expect(kept!.command).toBe("fleet-check test fail");
+  expect(Buffer.byteLength(kept!.output)).toBe(4096);
+  expect(kept!.output.endsWith("Test Files  1 failed | 72 passed (73)")).toBe(true);
+  expect((await ledger.get(key))!.attempts[0]!.reason).toBe(reason);
+});
+
+test("retry records the reason and starts a new dispatch budget without losing triage or attempts", async () => {
+  await ledger.triage(key, "take", { reason: "Fix checkout", rank: 2 });
+  await ledger.dispatch(key, run);
+  const failed = await ledger.finish(key, run.runId, { type: "failed", reason: "staging failed", escalate: true });
+  const reason = "Staging fixed on the builder";
+  const before = readFileSync(path);
+  await expect(ledger.retry(key, "  ")).rejects.toThrow("reason");
+  expect(readFileSync(path)).toEqual(before);
+  now++;
+  await ledger.retry(key, reason);
+  expect(JSON.parse(readFileSync(path, "utf8").trim().split("\n").at(-1)!)).toEqual({ type: "retry", key, at: now, reason });
+  const replay = new Ledger(path, { now: () => now });
+  const queued = await replay.get(key);
+  expect(queued).toMatchObject({ state: "triaged", changedAt: now, triage: failed.triage, attempts: failed.attempts, attemptsAtTriage: 1 });
+  expect(queued?.note).toBeUndefined();
+  await expect(replay.dispatch(key, run)).rejects.toThrow("Duplicate runId");
+  await replay.dispatch(key, { ...run, runId: "run-2" });
+  expect((await ledger.get(key))?.attempts).toHaveLength(2);
+});
+
+test("retry refuses unknown, queued, in-flight and terminal units without recording a change", async () => {
+  const refused = async (id: string) => {
+    const before = readFileSync(path);
+    await expect(ledger.retry(id, "Try again")).rejects.toThrow();
+    expect(readFileSync(path)).toEqual(before);
+  };
+  await ledger.triage(key, "take");
+  await refused(other);
+  await refused(key);
+  await ledger.dispatch(key, run);
+  await refused(key);
+  await ledger.finish(key, run.runId, pr);
+  await refused(key);
+  await ledger.reconcile(key, "merged", { reason: "merged upstream" });
+  await refused(key);
+  await ledger.triage(other, "take");
+  await ledger.reconcile(other, "closed", { reason: "closed upstream" });
+  await refused(other);
+});
+
+test("retry restores an adopted PR reservation immediately and retires the parked repair's run ID", async () => {
+  const id = "fleet/worker#7";
+  const update = { prUrl: pr.prUrl, head: "a".repeat(40), branch: "deps/tools", files: ["tools/package.json"] };
+  await ledger.adoptDependencyPr(id, update);
+  const repair = { ...run, prRepair: { ...update, checks: ["build"], threadIds: ["T"] } };
+  await ledger.dispatch(id, repair);
+  const parked = await ledger.finish(id, run.runId, { type: "parked", question: "Use the new API?" });
+  await ledger.retry(id, "The new API is available");
+  const replay = new Ledger(path, { now: () => now });
+  expect(await replay.due()).toMatchObject([{ key: id, state: "pr-open", need: "babysit", dependencyPr: update, attempts: parked.attempts }]);
+  expect(keys(await replay.conflicts(key, update.files))).toEqual([id]);
+  await expect(replay.heartbeat(id, run.runId)).rejects.toThrow("No current run");
+  await replay.dispatch(id, { ...repair, runId: "run-2" });
+  const failed = await replay.finish(id, "run-2", { type: "failed", reason: "staging failed", escalate: true });
+  await replay.retry(id, "Builder fixed");
+  const closed = await ledger.reconcile(id, "closed", { reason: "closed upstream" });
+  expect(closed.attempts).toEqual(failed.attempts);
+  expect(reports).toEqual([]);
+});
+
+test("retry leaves unrelated principal questions and refused actions in force", async () => {
+  await ledger.triage(key, "take");
+  await ledger.dispatch(key, run);
+  await ledger.finish(key, run.runId, { type: "parked", question: "Use the new API?" });
+  await ledger.ask(key, "shipping", "Include shipping?");
+  await ledger.refuse(key, { fingerprint: "push", action: "push", reason: "protected branch" });
+  await ledger.retry(key, "API now available");
+  expect((await ledger.get(key))?.parked?.map(p => p.ref)).toEqual(["shipping", "push"]);
+  await expect(ledger.dispatch(key, { ...run, runId: "run-2" })).rejects.toThrow("parked");
 });
 
 test("confirming an old link preserves a failed run across replay and rejects a different PR or test", async () => {
@@ -354,6 +507,20 @@ test("invalid JSON and malformed events in the middle are reported with line num
   expect(reports[1]).toContain(`${path}:3:`);
 });
 
+test("a ledger written before triage stamps replays unchanged, and each new verdict records the current stamp", async () => {
+  const attempt = { command: "git grep shipQuote origin/main", output: "" };
+  const old = [{ type: "triage", key, at: 10, verdict: "blocked", reason: "nothing located", attempt }, { type: "triage", key: other, at: 11, verdict: "take" }];
+  writeFileSync(path, old.map(event => JSON.stringify(event) + "\n").join(""));
+  const replayed = await ledger.get(key);
+  expect(replayed).toMatchObject({ state: "blocked", triage: { verdict: "blocked", at: 10, reason: "nothing located", attempt } });
+  expect(replayed!.triage.code).toBeUndefined();
+  expect((await ledger.get(other))!.state).toBe("triaged");
+  expect(reports).toEqual([]);
+  await ledger.triage(key, "blocked", { reason: "still nothing located", attempt });
+  expect(JSON.parse(readFileSync(path, "utf8").trimEnd().split("\n").at(-1)!).code).toBe(TRIAGE_CODE);
+  expect((await new Ledger(path).get(key))!.triage.code).toBe(TRIAGE_CODE);
+});
+
 test("a torn tail is preserved and separated from the next event", async () => {
   writeFileSync(path, '{"type":', { mode: 0o644 });
   await ledger.triage(key, "take");
@@ -480,14 +647,50 @@ test("review requests reserve each action atomically and share one round on the 
   expect(reports).toEqual([]);
 });
 
+test("a finding's pending answer stays unconfirmed until replaced, and only a filed answer can be superseded", async () => {
+  const id = "fleet/worker#7";
+  const head = "a".repeat(40);
+  await ledger.adoptDependencyPr(id, { prUrl: pr.prUrl, head, branch: "deps/tools", files: run.files });
+  const rebutted = { prUrl: pr.prUrl, id: "finding-1", head, disposition: "rebutted" } as const;
+  await ledger.answerFinding(id, { ...rebutted, pending: true });
+  await ledger.answerFinding(id, { ...rebutted, pending: true });
+  expect((await new Ledger(path).get(id))!.prFindings).toEqual([{ ...rebutted, pending: true }]);
+  const posted = { ...rebutted, ref: `${pr.prUrl}#issuecomment-1` };
+  await ledger.answerFinding(id, posted);
+  await expect(ledger.answerFinding(id, { ...rebutted, pending: true })).rejects.toThrow("already answered");
+  const filed = { prUrl: pr.prUrl, id: "finding-2", head, disposition: "filed", ref: "https://github.com/fleet/worker/issues/9" } as const;
+  await ledger.answerFinding(id, filed);
+  await expect(ledger.answerFinding(id, { ...filed, ref: "https://github.com/fleet/worker/issues/10" })).rejects.toThrow("already answered");
+  const reserved = { prUrl: pr.prUrl, id: "finding-2", head, disposition: "rebutted", pending: true } as const;
+  await ledger.answerFinding(id, reserved);
+  expect((await new Ledger(path).get(id))!.prFindings).toEqual([posted, filed, reserved]);
+  await ledger.answerFinding(id, { prUrl: pr.prUrl, id: "finding-2", head, disposition: "fixed" });
+  expect((await new Ledger(path).get(id))!.prFindings).toEqual([posted, { prUrl: pr.prUrl, id: "finding-2", head, disposition: "fixed" }]);
+  await expect(ledger.answerFinding(id, { ...rebutted, id: "finding-3", pending: "yes" as never })).rejects.toThrow("disposition");
+});
+
+test("retry allows a stopped delta review to run again on the same adopted head", async () => {
+  const key = "fleet/worker#7";
+  const prDelta = { prUrl: pr.prUrl, branch: "updates", head: "a".repeat(40), name: "Audit", reviewed: ["c".repeat(40)] };
+  await ledger.adoptDependencyPr(key, { ...prDelta, files: ["tools/package.json"] });
+  await ledger.dispatch(key, { ...run, prDelta });
+  await ledger.finish(key, run.runId, { type: "failed", reason: "staging failed", escalate: true });
+  await ledger.retry(key, "Staging fixed");
+  const next = await ledger.dispatch(key, { ...run, runId: "delta-2", prDelta });
+  expect(next.attempts.map(a => a.runId)).toEqual([run.runId, "delta-2"]);
+});
+
 test("a delta reservation survives replay and excludes another review of the same PR head", async () => {
   const prDelta = { prUrl: pr.prUrl, branch: "updates", head: "a".repeat(40), name: "Audit", reviewed: ["c".repeat(40)] };
   await ledger.triage(key, "take");
   await ledger.dispatch(key, run);
   await ledger.finish(key, run.runId, pr);
   await ledger.dispatch(key, { ...run, runId: "delta", prDelta });
+  expect((await ledger.get(key))!.prStall).toBeUndefined();
   await ledger.finish(key, "delta", pr);
+  await ledger.babysit(key, pr.prUrl, prDelta.head, 2, "delta review waits for a free build slot");
   const replay = new Ledger(path, { now: () => now });
+  expect((await replay.get(key))!.prStall).toEqual({ head: prDelta.head, passes: 1 });
   await expect(replay.dispatch(key, { ...run, runId: "duplicate", prDelta })).rejects.toThrow("already placed");
   await replay.dispatch(key, { ...run, runId: "next", prDelta: { ...prDelta, head: "b".repeat(40) } });
 });
@@ -513,10 +716,14 @@ test("a stopped repair releases both checks and threads on replay, a completed o
   await ledger.dispatch(key, run);
   await ledger.finish(key, run.runId, { ...pr, prHead: head });
   await ledger.dispatch(key, { ...run, runId: "stopped", prRepair });
+  expect((await ledger.get(key))!.prStall).toBeUndefined();
   await ledger.finish(key, "stopped", { ...pr, reason: "Fleet unit failed: oom-kill (ExecMainStatus=9)" });
   const replay = new Ledger(path, { now: () => now });
+  expect((await replay.get(key))!.prStall).toEqual({ head, passes: 1 });
   await replay.dispatch(key, { ...run, runId: "retry", prRepair });
+  expect((await replay.get(key))!.prStall).toEqual({ head, passes: 1 });
   await replay.finish(key, "retry", { ...pr, prHead: head });
+  expect((await replay.get(key))!.prStall).toEqual({ head, passes: 2 });
   await expect(ledger.dispatch(key, { ...run, runId: "duplicate", prRepair })).rejects.toThrow("already placed");
   expect(reports).toEqual([]);
 });
@@ -536,6 +743,7 @@ test("PR repair reservations are atomic and replay by thread and check on the sa
   expect(latest.files).toEqual(run.files);
   await expect(ledger.finish(key, latest.runId, { ...pr, prUrl: pr.prUrl + "1" })).rejects.toThrow("changed the PR");
   await ledger.finish(key, latest.runId, { ...pr, prHead: next });
+  expect((await ledger.get(key))!.prStall).toBeUndefined();
   const replay = new Ledger(path, { now: () => now });
   const before = readFileSync(path, "utf8");
   for (const target of [{ ...prRepair, threadIds: ["B"], checks: [] }, { ...prRepair, threadIds: [] },
@@ -650,6 +858,48 @@ test("pre-policy deploy, walk, test and approval rows replay intact but need re-
   expect(reports).toEqual([]);
 });
 
+test("a recorded plan with the retired hostedLane replays every event, then waits for fresh triage instead of closing", async () => {
+  const { uncheckedVerify } = await import("../lib/orchestrator");
+  const sha = "b".repeat(40), fix = "a".repeat(40);
+  const row = (event: object) => appendFileSync(path, JSON.stringify({ key, at: now++, ...event }) + "\n");
+  const close = { proofVersion: 3, proofClass: "hosted", need: "hosted-walk", policyId: "f".repeat(64), hostedLane: "mac",
+    deploy: { production: "default-branch", check: "Publish {worker}", timeoutMs: 1000 }, fix, paths: ["apps/web/print.ts"],
+    workers: ["shop"], locations: {} };
+  row({ type: "triage", verdict: "verify", reason: "merged reference", verifyPr: pr.prUrl,
+    evidence: { prSearch: { command: "gh pr list", output: pr.prUrl }, mainRead: { command: "git rev-parse origin/main", output: sha },
+      files: [], doneCheck: "Supervised read-only hosted walk on mac", verifySource: "explicit-pr", verifyPlan: { sha, targets: {}, close } } });
+  row({ type: "deploy", id: "walk-deploy", sha, deploy: { fix, checks: ["Publish shop"], builds: [fix] } });
+  const record = { url: "https://shop.google.com/print", status: 200, rendered: "preview", screenshot: "print.png", nonGetWrites: 0, passed: true };
+  row({ type: "walk", id: "walk-deploy", slotId: "chrome-1", record });
+  row({ type: "ask", policy: "close", ref: "approval", reason: "Close issue?" });
+  const unit = (await ledger.get(key))!;
+  expect(reports).toEqual([]);
+  expect(unit).toMatchObject({ state: "held", walk: { record }, deploy: { id: "walk-deploy" }, parked: [{ ref: "approval", policy: "close" }],
+    note: { reason: expect.stringContaining("needs re-verification") }, triage: { evidence: { verifyPlan: { close: { hostedLane: "mac" } } } } });
+  expect(uncheckedVerify(unit)).toBe(true);
+  expect(readyToClose(unit)).toBe(false);
+  await expect(ledger.ask(key, "approval-2", "Close?", "close")).rejects.toThrow("verified");
+  expect(reports).toEqual([]);
+});
+
+test("a walk question keeps its flag through replay and its answer, and one recorded without the flag is recognised by its wording", async () => {
+  const { walkQuestion } = await import("../lib/ledger");
+  await ledger.triage(key, "take");
+  await ledger.askWalk(key, "walk-new", walkQuestion(key, "pagecheck"));
+  appendFileSync(path, JSON.stringify({ key, at: now++, type: "ask", ref: "walk-old", reason: walkQuestion(key, "Old Tool") }) + "\n");
+  await ledger.ask(key, "other", "Include shipping?");
+  await ledger.ask(key, "lookalike", walkQuestion(other, "pagecheck"));
+  const replay = new Ledger(path);
+  expect((await replay.get(key))!.parked!.map(p => [p.ref, p.walk ?? false]))
+    .toEqual([["walk-new", true], ["walk-old", true], ["other", false], ["lookalike", false]]);
+  const quote = "signed in again";
+  const answer = answerFor("walk-old", quote, [{ kind: "transcript", role: "user", text: quote }]);
+  if (!answer.ok) throw Error("expected a verified source");
+  await replay.resume(key, answer.ruling);
+  expect((await replay.get(key))!.answers!["walk-old"]).toMatchObject({ quote, walk: true });
+  expect(reports).toEqual([]);
+});
+
 test("re-triage preserves partial coverage for every issue linked to the PR", async () => {
   await ledger.triage(key, "take");
   await ledger.dispatch(key, run);
@@ -691,4 +941,222 @@ test("replay rejects missing or substituted sabotage and an unbound deploy", asy
   writeFileSync(path, rows.replace("1 fail", "1 pass"));
   expect(ledger.peek()[0]!.state).toBe("dispatched");
   expect(reports).toHaveLength(2);
+});
+
+test("an escalation that leaves the walk, deployment or closure to the owner says so in a structured field; others do not", async () => {
+  const sha = "b".repeat(40), fix = "a".repeat(40);
+  const close: ClosePlan = { proofVersion: 3, proofClass: "hosted", need: "hosted-walk", proofHost: "principal-machine", policyId: "f".repeat(64),
+    deploy: { production: "default-branch", check: "Publish {worker}", timeoutMs: 1000 }, fix, paths: ["apps/web/print.ts"],
+    workers: ["shop"], locations: {} };
+  const verify = (issue: string, hold?: string) => ledger.triage(issue, "verify", { verifyPr: pr.prUrl, reason: "merged reference",
+    evidence: { prSearch: { command: "gh pr list", output: pr.prUrl }, mainRead: { command: "git rev-parse origin/main", output: sha },
+      files: [], doneCheck: "Supervised read-only hosted walk", verifySource: "explicit-pr",
+      verifyPlan: { sha, targets: {}, close: { ...close, ...(hold && { hold }) } } } });
+  const queued = async (issue: string) => {
+    await verify(issue);
+    return (await ledger.deployed(issue, sha, { fix, checks: ["Publish shop"], builds: [fix] })).deploy!.id;
+  };
+
+  const flagged = "fleet/worker#3";
+  await ledger.flagWalk(flagged, await queued(flagged), "chrome");
+  const walkOut = "fleet/worker#4";
+  await queued(walkOut);
+  await ledger.escalate(walkOut, "browser walk could not run: sign-in needed. Close manually.");
+  const answered = "fleet/worker#5";
+  const held = await verify(answered, "production deploy unconfirmed");
+  expect(held).toMatchObject({ state: "held", deployHolds: 1 });
+  await ledger.ask(answered, "deploy-q", `Fleet could not confirm production deployment for ${answered} via ${pr.prUrl}. Reply “retry”.`);
+  const reply = answerFor("deploy-q", "leave it", [{ kind: "transcript", role: "user", text: "leave it" }]);
+  if (!reply.ok) throw Error("expected a verified answer");
+  await ledger.resume(answered, reply.ruling);
+  const strikes = "fleet/worker#6";
+  await ledger.triage(strikes, "take");
+  await ledger.escalate(strikes, "2 builds failed; the last: tests failed");
+
+  const units = new Map(new Ledger(path).peek().map(u => [u.key, u]));
+  for (const owner of [flagged, walkOut, answered]) expect(units.get(owner)).toMatchObject({ state: "escalated", note: { needsOwner: true } });
+  expect(units.get(strikes)).toMatchObject({ state: "escalated", note: { reason: "2 builds failed; the last: tests failed" } });
+  expect(units.get(strikes)!.note!.needsOwner).toBeUndefined();
+  expect(reports).toEqual([]);
+
+  await ledger.retry(flagged, "Owner reviewed the walk restrictions");
+  expect((await ledger.get(flagged))!.note).toBeUndefined();
+});
+
+test("an owner-only escalation survives a hold label and fresh triage; only the owner's retry or a verified answer lifts it", async () => {
+  const sha = "b".repeat(40), fix = "a".repeat(40);
+  const close: ClosePlan = { proofVersion: 3, proofClass: "hosted", need: "hosted-walk", proofHost: "principal-machine", policyId: "f".repeat(64),
+    deploy: { production: "default-branch", check: "Publish {worker}", timeoutMs: 1000 }, fix, paths: ["apps/web/print.ts"],
+    workers: ["shop"], locations: {} };
+  const verify = (issue: string) => ledger.triage(issue, "verify", { verifyPr: pr.prUrl, reason: "merged reference",
+    evidence: { prSearch: { command: "gh pr list", output: pr.prUrl }, mainRead: { command: "git rev-parse origin/main", output: sha },
+      files: [], doneCheck: "Supervised read-only hosted walk", verifySource: "explicit-pr", verifyPlan: { sha, targets: {}, close } } });
+  const flagged = async (issue: string) => {
+    await verify(issue);
+    const { deploy } = await ledger.deployed(issue, sha, { fix, checks: ["Publish shop"], builds: [fix] });
+    await ledger.flagWalk(issue, deploy!.id, "chrome");
+  };
+  await flagged(key);
+  await ledger.reconcile(key, "held", { reason: "hold label on-hold" });
+  expect(await ledger.get(key)).toMatchObject({ state: "held", note: { reason: "hold label on-hold", needsOwner: true } });
+  await verify(key);
+  expect(await ledger.get(key)).toMatchObject({ state: "escalated", note: { needsOwner: true } });
+  await ledger.escalate(key, "no builder lane left");
+  expect(new Ledger(path).peek().find(u => u.key === key)).toMatchObject({ state: "escalated", note: { reason: "no builder lane left", needsOwner: true } });
+  await ledger.retry(key, "Owner reviewed the walk");
+  expect(await ledger.get(key)).toMatchObject({ state: "awaiting-deploy" });
+  expect((await ledger.get(key))!.note?.needsOwner).toBeUndefined();
+
+  await flagged(other);
+  await ledger.ask(other, "owner-q", "Was the write to the staging host expected?");
+  const reply = answerFor("owner-q", "Yes, it was the seeded test order.", [{ kind: "transcript", role: "user", text: "Yes, it was the seeded test order." }]);
+  if (!reply.ok) throw Error("expected a verified answer");
+  await ledger.resume(other, reply.ruling);
+  expect((await ledger.get(other))!.note?.needsOwner).toBeUndefined();
+  expect(reports).toEqual([]);
+});
+
+test("a deploy question parked under a plan with no deployment target replays as withdrawn once the plan has nothing to deploy, so the run after it replays", () => {
+  const trail = readFileSync(join(import.meta.dir, "fixtures", "parked-deploy-withdrawal.jsonl"), "utf8");
+  writeFileSync(path, trail, { mode: 0o600 });
+  const events = trail.trim().split("\n").map(line => JSON.parse(line));
+  const why = "The merged change touches no deployed app, so there is no deployment to confirm.";
+  const units = ledger.peek();
+  expect(reports).toEqual([]);
+  for (const issue of ["owner/name#103", "owner/name#105"]) {
+    const mine = events.filter(e => e.key === issue);
+    const asked = mine.find(e => e.type === "ask" && !e.policy);
+    const withdrawnBy = mine.findLast(e => e.type === "triage");
+    const placed = mine.findLast(e => e.type === "dispatch");
+    const unit = units.find(u => u.key === issue)!;
+    expect(withdrawnBy.evidence.verifyPlan.close.noDeploy).toBe(true);
+    expect(unit.parked).toBeUndefined();
+    expect(unit.withdrawn).toEqual([{ ref: asked.ref, question: asked.reason, why, at: withdrawnBy.at }]);
+    expect(unit).toMatchObject({ state: "verified" });
+    expect(unit.attempts.at(-1)).toMatchObject({ runId: placed.runId, verifySha: placed.verifySha, verification: { status: "pass" } });
+  }
+});
+
+test("a deploy question parked under a plan with no deployment target is withdrawn by the triage that finds nothing to deploy, before its run is placed", async () => {
+  const file = "src/cart.test.ts", sha = "b".repeat(40), fix = "a".repeat(40);
+  const verify = (close: Partial<ClosePlan>) => ledger.triage(key, "verify", { verifyPr: pr.prUrl, reason: "merged reference",
+    evidence: { prSearch: { command: "gh pr list", output: pr.prUrl }, mainRead: { command: "git rev-parse origin/main", output: sha },
+      files: [file], doneCheck: "cart total", verifySource: "explicit-pr", verifyPlan: { sha, targets: { [file]: { dir: ".", runner: "bun" } },
+        close: { proofVersion: 3, proofClass: "logic", need: "fail-before", policyId: "f".repeat(64), fix, paths: ["src/cart.ts", file],
+          workers: [], locations: { [file]: { line: 1, mocks: [] } }, ...close } } } });
+  await verify({ proofClass: "hosted", need: "hosted-walk", hold: "No deployment target for the linked PR" });
+  const question = `Fleet could not confirm production deployment for ${key} via ${pr.prUrl}. Reply “retry” for three more checks.`;
+  await ledger.ask(key, "deploy-q", question);
+  const at = ++now;
+  await verify({ noDeploy: true });
+  const why = "The merged change touches no deployed app, so there is no deployment to confirm.";
+  const withdrawn = new Ledger(path).peek()[0]!;
+  expect(withdrawn).toMatchObject({ state: "triaged", withdrawn: [{ ref: "deploy-q", question, why, at }] });
+  expect(withdrawn.parked).toBeUndefined();
+  await ledger.dispatch(key, { runId: "run-2", host: "auto", files: [file], leaseMs: 100, verifySha: sha });
+  expect(new Ledger(path, { onCorrupt: message => reports.push(message) }).peek()[0]).toMatchObject({ state: "dispatched", attempts: [{ runId: "run-2" }] });
+  expect(reports).toEqual([]);
+});
+
+test("an open deploy question is withdrawn ahead of a fresh triage, keeping the principal's answers, and nothing else can be", async () => {
+  const sha = "b".repeat(40), fix = "a".repeat(40);
+  const verify = () => ledger.triage(key, "verify", { verifyPr: pr.prUrl, reason: "merged reference",
+    evidence: { prSearch: { command: "gh pr list", output: pr.prUrl }, mainRead: { command: "git rev-parse origin/main", output: sha },
+      files: [], doneCheck: "Supervised read-only hosted walk", verifySource: "explicit-pr", verifyPlan: { sha, targets: {}, close: {
+        proofVersion: 3, proofClass: "hosted", need: "hosted-walk", proofHost: "principal-machine", policyId: "f".repeat(64), fix,
+        deploy: { production: "default-branch", check: "Publish {worker}", timeoutMs: 1000 }, paths: ["apps/web/print.ts"], workers: ["shop"],
+        locations: {}, hold: "production deploy unconfirmed" } } } });
+  const why = "A principal-machine walk confirms the deployment once the proof runs again at current main.";
+  await verify();
+  await expect(ledger.withdrawDeploy(key, why)).rejects.toThrow("No open deploy question to withdraw");
+  await ledger.ask(key, "label", "Should the label change?");
+  const reply = answerFor("label", "Keep it.", [{ kind: "transcript", role: "user", text: "Keep it." }]);
+  if (!reply.ok) throw Error("expected a verified answer");
+  await ledger.resume(key, reply.ruling);
+  const question = `Fleet could not confirm production deployment for ${key} via ${pr.prUrl}. Reply “retry”.`;
+  await ledger.ask(key, "deploy-q", question);
+  await expect(ledger.withdrawDeploy(key, "")).rejects.toThrow("reason");
+  const at = ++now;
+  await ledger.withdrawDeploy(key, why);
+  const unit = new Ledger(path).peek()[0]!;
+  expect(unit).toMatchObject({ state: "held", withdrawn: [{ ref: "deploy-q", question, why, at }], answers: { label: { quote: "Keep it." } } });
+  for (const field of ["parked", "deployPrompt", "deployHolds"] as const) expect(unit[field]).toBeUndefined();
+  await expect(ledger.withdrawDeploy(key, why)).rejects.toThrow("No open deploy question to withdraw");
+  expect(reports).toEqual([]);
+});
+
+/** Triage a hosted fix whose deployment target is set by `close`, beside an answered question and under an open deploy question. */
+async function untargetedUnit(close: Partial<ClosePlan>) {
+  const sha = "b".repeat(40), fix = "a".repeat(40);
+  const verify = (plan: Partial<ClosePlan>) => ledger.triage(key, "verify", { verifyPr: pr.prUrl, reason: "merged reference",
+    evidence: { prSearch: { command: "gh pr list", output: pr.prUrl }, mainRead: { command: "git rev-parse origin/main", output: sha },
+      files: [], doneCheck: "Read-only hosted browser walk on principal-machine", verifySource: "explicit-pr", verifyPlan: { sha, targets: {}, close: {
+        proofVersion: 3, proofClass: "hosted", need: "hosted-walk", proofHost: "principal-machine", tool: "browser", policyId: "f".repeat(64), fix,
+        deploy: { production: "default-branch", check: "Publish {worker}", timeoutMs: 1000, requiredPaths: ["apps/**"], hosts: ["shop.google.com"] },
+        paths: ["apps/web/print.ts"], workers: [], locations: {}, ...plan } } } });
+  await verify(close);
+  await ledger.ask(key, "label", "Should the label change?");
+  const reply = answerFor("label", "Keep it.", [{ kind: "transcript", role: "user", text: "Keep it." }]);
+  if (!reply.ok) throw Error("expected a verified answer");
+  await ledger.resume(key, reply.ruling);
+  const question = `Fleet could not confirm production deployment for ${key} via ${pr.prUrl}. Reply “retry”.`;
+  await ledger.ask(key, "deploy-q", question);
+  return { verify, question, fix };
+}
+
+test("a plan with no deployment target withdraws the open deploy question at triage and goes to a deployment walk without holding first", async () => {
+  const { verify, question, fix } = await untargetedUnit({ hold: "No deployment target for the linked PR" });
+  expect(ledger.peek()[0]).toMatchObject({ state: "held", deployPrompt: { ref: "deploy-q" }, parked: [{ ref: "deploy-q" }] });
+  expect(ledger.peek()[0]!.deployHolds).toBeUndefined();
+  await expect(ledger.deployWalk(key, "browser")).rejects.toThrow("No unconfirmed deployment to walk");
+  const at = ++now;
+  await verify({ untargeted: true });
+  const why = "No deployment target maps to the merged change. A principal-machine walk on a production host confirms the deployment instead.";
+  const unit = new Ledger(path).peek()[0]!;
+  expect(unit).toMatchObject({ state: "awaiting-deploy", withdrawn: [{ ref: "deploy-q", question, why, at }], answers: { label: { quote: "Keep it." } } });
+  for (const field of ["parked", "deployPrompt", "deployHolds", "note"] as const) expect(unit[field]).toBeUndefined();
+  ++now;
+  await ledger.deployWalk(key, "browser");
+  const replayed = new Ledger(path, { onCorrupt: message => reports.push(message) }).peek()[0]!;
+  expect(replayed).toMatchObject({ state: "walk-queued", deploy: { fix, checks: [], byWalk: "browser" }, withdrawn: [{ ref: "deploy-q", why, at }],
+    answers: { label: { quote: "Keep it." } } });
+  expect(reports).toEqual([]);
+});
+
+test("a plan with a deployment target still holds three times before its deployment goes to a walk", async () => {
+  await untargetedUnit({ workers: ["shop"] });
+  expect(ledger.peek()[0]).toMatchObject({ state: "awaiting-deploy", parked: [{ ref: "deploy-q" }] });
+  await expect(ledger.deployWalk(key, "browser")).rejects.toThrow("No unconfirmed deployment to walk");
+  expect(reports).toEqual([]);
+});
+
+test("a deploy question asked under a plan with no deployment target is withdrawn in any state without a hold count, and the replay accepts it", async () => {
+  const { question } = await untargetedUnit({ hold: "No deployment target for the linked PR" });
+  await ledger.reconcile(key, "blocked", { reason: "Bug still present", attempt: { command: "walk", output: "HTTP 500" } });
+  const why = "The plan this question was asked under had no deployment target. The fresh plan replaces it.";
+  const at = ++now;
+  await ledger.withdrawDeploy(key, why);
+  const unit = new Ledger(path, { onCorrupt: message => reports.push(message) }).peek()[0]!;
+  expect(unit).toMatchObject({ state: "blocked", withdrawn: [{ ref: "deploy-q", question, why, at }], answers: { label: { quote: "Keep it." } } });
+  for (const field of ["parked", "deployPrompt"] as const) expect(unit[field]).toBeUndefined();
+  await expect(ledger.withdrawDeploy(key, why)).rejects.toThrow("No open deploy question to withdraw");
+  expect(reports).toEqual([]);
+});
+
+test("a deploy question under a plan with a deployment target and no hold count cannot be withdrawn", async () => {
+  await untargetedUnit({ workers: ["shop"] });
+  await expect(ledger.withdrawDeploy(key, "The fresh plan replaces it.")).rejects.toThrow("No open deploy question to withdraw");
+  expect(ledger.peek()[0]).toMatchObject({ parked: [{ ref: "deploy-q" }] });
+});
+
+test("the writer refuses, under the lock, an event the replay would skip and leaves the ledger as it was", async () => {
+  await ledger.triage(key, "take");
+  const before = readFileSync(path);
+  const files = ["src/a.ts"];
+  files[2] = "src/b.ts";
+  await expect(ledger.ask(key, "release", "Release src/b.ts for this change?", undefined, { change: "cart total", files }))
+    .rejects.toThrow("Replay would reject this ask for fleet/worker#1: skipping corrupt ledger line (Error: Invalid release question)");
+  expect(readFileSync(path)).toEqual(before);
+  expect((await ledger.get(key))!.parked).toBeUndefined();
+  expect(reports).toEqual([]);
 });

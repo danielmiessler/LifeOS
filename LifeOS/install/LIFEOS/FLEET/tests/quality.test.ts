@@ -1,23 +1,34 @@
-import { attribute } from "../../TOOLS/AgentComment";
+import taskRunner from "../jobs/task-runner.json";
+import "./offline";
 import { afterAll, describe, expect, test } from "bun:test";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative } from "node:path";
-import { Ledger } from "../lib/ledger";
-import { launchWorker } from "../lib/live-worker";
-import { saveRoster } from "../lib/roster";
+import { saveRoster, saveState } from "../lib/roster";
 import type { AccountRow, AccountsState } from "../lib/accounts";
-import {
-  applyResponses, capacityLeft, changedCases, changedMarkers, failBeforeProof, markerCases, hasTimingTable, lineageOf, parsePatch, parseReview, prBody, qualityCli,
-  type QualityDeps, reportFileFor, reviewDepth, reviewDiff, reviewerFor, reviewOk, ripgrep, runQuality, simplifyPass, spawnExec,
-  testsUsingMarkers, timeoutRaises, writeQuality, realDeps, type Exec, launchQuality, lookQuality, runQualityJob, runQualityService,
-} from "../lib/quality";
-import { attribute } from "../../TOOLS/AgentComment";
-import { act, type Runner } from "../lib/act";
+import type { QualityDeps, Exec } from "../lib/quality";
+import type { Runner } from "../lib/act";
 import { repoQuality } from "../lib/repo";
 import { checkFiles, reportCommand, sample, type TestFile } from "../jobs/quality-checks";
-import { boxTests, type BoxTests } from "../lib/quality-box";
-import { qualityProblems } from "../lib/pr-evidence";
+import type { BoxTests } from "../lib/quality-box";
+
+// Install the offline mocks before loading modules that depend on the surrounding hooks.
+const { failBeforeRef, Ledger } = await import("../lib/ledger");
+const { answerFor } = await import("../lib/ruling");
+const { attribute } = await import("../../TOOLS/AgentComment");
+const { qualityProblems } = await import("../lib/pr-evidence");
+const { launchWorker } = await import("../lib/live-worker");
+const {
+  applyResponses, capacityLeft, changedCases, changedMarkers, failBeforeProof, markerCases, hasTimingTable, lineageOf, parsePatch, parseReview, prBody, qualityCli,
+  reportFileFor, reviewDepth, reviewDiff, reviewerFor, reviewOk, ripgrep, runQuality, simplifyPass, spawnExec,
+  testsUsingMarkers, timeoutRaises, writeQuality, realDeps, launchQuality, lookQuality, runQualityJob, runQualityService,
+} = await import("../lib/quality");
+const { act } = await import("../lib/act");
+const { prerequisiteLine, recordGap } = await import("../lib/prerequisites");
+const { repoKey } = await import("../lib/repo");
+const GAP = (host: string) => ({ host, what: "browser channel 'chrome' at /opt/google/chrome/chrome", byFleet: true,
+  where: "channel: 'chrome' in apps/app-b/web/playwright.config.ts", how: "Fleet's test browser, which the sandbox binds at /opt/google/chrome/chrome" });
+const { boxTests } = await import("../lib/quality-box");
 
 const roots: string[] = [];
 afterAll(() => { for (const r of roots) rmSync(r, { recursive: true, force: true }); });
@@ -184,7 +195,7 @@ describe("review from another lineage", () => {
     const file = join(dir, "fleet-repos.json");
     writeFileSync(file, JSON.stringify({ repos: ["https://github.com/org/app-b"], quality: { "https://github.com/org/app-b.git": { review: false } } }));
     expect(repoQuality("https://github.com/org/app-b", file)).toEqual({ review: false });
-    expect(repoQuality("https://github.com/m/other", file)).toEqual({ review: true });
+    expect(repoQuality("https://github.com/org/other", file)).toEqual({ review: true });
     writeFileSync(file, JSON.stringify({ quality: { "https://github.com/org/app-b": { review: "no" } } }));
     expect(() => repoQuality("https://github.com/org/app-b", file)).toThrow("must be true or false");
     writeFileSync(file, JSON.stringify({ quality: { "https://github.com/org/app-b": { reveiw: false } } }));
@@ -207,6 +218,72 @@ describe("simplify pass and fail-before proof", () => {
       "marker:src/a.ts:1", "debug:src/a.ts:2", "commented-code:src/a.ts:3", "focused-test:src/a.test.ts:1", "duplicate-block:src/dup.ts:1",
     ]);
     expect(simplifyPass(files(hunk("src/ok.ts", ["+export const x = 1;"])))).toEqual([]);
+  });
+
+  test("a diff that skips, defers or stops running tests is refused, naming the line", () => {
+    const f = files(
+      hunk("src/a.test.ts", ['+test.skip("x", () => {});', '+xit("y", () => {});', '+xdescribe("z", () => {});', '+test.todo("later");',
+        '+describe.skipIf(ci)("w", () => {});', '+it.only("v", () => {});', '+// it.skip("commented out")', '+test("runs", () => {});']),
+      hunk("package.json", ['+  "test": "jest --passWithNoTests",', '+  "test:ci": "vitest run || true",', '+  "build": "tsc || true",']),
+      hunk("vitest.config.ts", ["+  test: { passWithNoTests: true },"]),
+      hunk("tests/test_api.py", ['+@pytest.mark.skip(reason="flaky")']),
+      hunk("README.md", ["+Run `jest --passWithNoTests` while there are no tests."]),
+      hunk("src/list.ts", ["+const rest = items.skip(1);"]),
+    );
+    const weakened = simplifyPass(f).filter((x) => x.kind === "weakened-test" || x.kind === "focused-test").map((x) => `${x.kind}:${x.file}:${x.line}`);
+    expect(weakened).toEqual([
+      "weakened-test:src/a.test.ts:1", "weakened-test:src/a.test.ts:2", "weakened-test:src/a.test.ts:3", "weakened-test:src/a.test.ts:4",
+      "weakened-test:src/a.test.ts:5", "focused-test:src/a.test.ts:6", "weakened-test:package.json:1", "weakened-test:package.json:2",
+      "weakened-test:vitest.config.ts:1", "weakened-test:tests/test_api.py:1",
+    ]);
+    const problems = qualityProblems({
+      review: { status: "off", builder: "anthropic", changedLines: 1, findings: [], counts_as_post_pr_review: false, reason: "off" },
+      fail_before: [], timeouts: { raises: [], violations: [] }, markers: { changed: [], tests: [] }, simplify: simplifyPass(f),
+    });
+    expect(problems).toHaveLength(weakened.length);
+    expect(problems[0]).toBe('src/a.test.ts:1 lets the tests pass without running them: test.skip("x", () => {});');
+    expect(problems).toContain("package.json:1 lets the tests pass without running them: \"test\": \"jest --passWithNoTests\",");
+  });
+
+  test("only executable declarations and enabled runner options weaken tests, never comments, strings, fixtures or a disabled flag", () => {
+    const f = files(
+      hunk("src/args.test.ts", [
+        '+test("drops the flag", () => expect(args).not.toContain("--passWithNoTests"));',
+        "+const cases = ['test.skip(\"x\")', \"it.only('y')\"];",
+        '+run(); // test.only("later")',
+        "+/* it.skip(\"a\", () => {});",
+        "+   test.only(\"b\", () => {}); */",
+        "+const brief = `",
+        "+describe.skip(\"inside a template\", () => {});",
+        "+`;",
+        '+test("vitest --passWithNoTests || true", () => {});',
+      ]),
+      hunk("tests/fixtures/skipped.test.ts", ['+test.skip("fixture", () => {});']),
+      hunk("tests/fixtures/package.json", ['+  "test": "jest --passWithNoTests",']),
+      hunk("package.json", ['+  "test": "jest --passWithNoTests=false",', '+  "lint": "eslint . # vitest run || true",']),
+      hunk("tests/test_api.py", ['+    assert "pytest.skip(" in out  # @pytest.mark.skip', '+    doc = """', '+    @pytest.mark.skip', '+    """']),
+      hunk("scripts/ci.ts", ['+const command = ["vitest", "--passWithNoTests"];']),
+    );
+    expect(simplifyPass(f).filter((x) => x.kind === "weakened-test" || x.kind === "focused-test")).toEqual([]);
+  });
+
+  test("runner options the gate still refuses: an enabled flag, a quoted config key, a shell fallback, code after a string", () => {
+    const f = files(
+      hunk("ci/test.sh", ["+bun test --pass-with-no-tests", "+vitest run --passWithNoTests=true"]),
+      hunk("vite.config.ts", ['+  test: { "passWithNoTests": true },']),
+      hunk(".github/workflows/ci.yml", ["+      - run: pytest || exit 0"]),
+      hunk("src/b.test.ts", ['+const name = "x"; test.skip(name, () => {});', "+fit = 1; it.only(`case`, () => {});"]),
+    );
+    expect(simplifyPass(f).filter((x) => x.kind === "weakened-test" || x.kind === "focused-test").map((x) => `${x.kind}:${x.file}:${x.line}`)).toEqual([
+      "weakened-test:ci/test.sh:1", "weakened-test:ci/test.sh:2", "weakened-test:vite.config.ts:1", "weakened-test:.github/workflows/ci.yml:1",
+      "weakened-test:src/b.test.ts:1", "focused-test:src/b.test.ts:2",
+    ]);
+  });
+
+  test("the gate's own regression tests pass the gate as a new file", () => {
+    const text = readFileSync(import.meta.path, "utf8").split("\n");
+    const [self] = files(hunk("tests/quality.test.ts", text.map((l) => "+" + l), { isNew: true }));
+    expect(simplifyPass([self!]).filter((x) => x.kind === "weakened-test" || x.kind === "focused-test")).toEqual([]);
   });
 
   const BUG = { "package.json": "{}", "src/add.ts": "export const add = (a: number, b: number) => a - b;\n" };
@@ -572,72 +649,40 @@ describe("tests that use what the diff changes", () => {
     return found.tests.map((t) => t.file);
   }
 
-  test("root and companion e2e suites observe UI without importing it", async () => {
-    const work = temp("fleet-e2e-");
+  test("only the touched package and its importers are searched: another app's own suite, shared suites and notes stay out", async () => {
+    const work = temp("fleet-scope-");
+    const uses = 'test("routes", () => expect(user.role).toBe("reviewer"));';
     put(work, {
       "package.json": JSON.stringify({ workspaces: ["apps/*"] }),
-      "apps/web/Button.tsx": "export const Button = () => <button>Submit</button>",
-      "apps/web-e2e/tests/save.spec.ts": saveTest,
-      "apps/web-e2e/specs/save.cy.ts": saveTest,
-      "apps/admin/e2e/save.spec.ts": saveTest,
-      "apps/admin-e2e/tests/save.spec.ts": saveTest,
-      "apps/checkout-e2e/tests/save.spec.ts": saveTest,
-      "e2e/root.spec.ts": saveTest,
-      "tests/e2e/cart.spec.ts": saveTest,
-      "cypress/e2e/save.cy.ts": saveTest,
-      "playwright/save.spec.ts": saveTest,
-      "root.test.ts": saveTest,
+      "apps/app-a/package.json": JSON.stringify({ name: "app-a" }),
+      "apps/app-a/worker/access.ts": 'export const canReview = (user: User) => user.role === "reviewer";',
+      "apps/app-a/worker/access.test.ts": uses,
+      "apps/app-a/tests/README.md": 'Sign in with the "reviewer" role.',
+      "apps/portal/package.json": "{}",
+      "apps/portal/src/gate.ts": 'import { canReview } from "../../app-a/worker/access";',
+      "apps/portal/tests/gate.test.ts": uses,
+      "apps/app-b/package.json": "{}",
+      "apps/app-b/src/App.tsx": "export const App = () => <main />;",
+      "apps/app-b/playwright.config.ts": "export default {};",
+      "apps/app-b/e2e/review.spec.ts": uses,
+      "apps/app-a-e2e/tests/review.spec.ts": uses,
+      "e2e/review.spec.ts": uses,
+      "docs/tests/roles.md": 'The "reviewer" role approves messages.',
     });
-    expect(await selected(work, hunk("apps/web/Button.tsx", ["-<button>Save</button>"]))).toEqual([
-      "apps/checkout-e2e/tests/save.spec.ts", "apps/web-e2e/specs/save.cy.ts", "apps/web-e2e/tests/save.spec.ts", "cypress/e2e/save.cy.ts",
-      "e2e/root.spec.ts", "playwright/save.spec.ts", "tests/e2e/cart.spec.ts",
-    ]);
+    expect(await selected(work, hunk("apps/app-a/worker/access.ts", [
+      '-export const canReview = (user: User) => user.role === "reviewer";',
+      '+export const canReview = (user: User) => user.role === "approver";',
+    ]))).toEqual(["apps/app-a/worker/access.test.ts", "apps/portal/tests/gate.test.ts"]);
   });
 
-  test("shared e2e workspaces and root Playwright specs observe every app", async () => {
-    const work = temp("fleet-browser-");
-    const shared = [
-      "apps/e2e/save.spec.ts", "packages/e2e/save.spec.ts", "packages/e2e-tests/save.spec.ts",
-      "apps/playwright_ui/save.spec.ts", "packages/cypress.browser/save.cy.ts",
-      "e2e-tests/specs/save.spec.ts", "tests/save.spec.ts", "tests/forms/save.spec.ts",
-    ];
-    put(work, {
-      "package.json": JSON.stringify({ workspaces: ["apps/*", "packages/*"] }),
-      "apps/web/Button.tsx": "export const Button = () => <button/>",
-      "apps/admin/tests/save.spec.ts": saveTest,
-      "tests/save.test.ts": saveTest,
-      ...Object.fromEntries(shared.map((path) => [path, saveTest])),
-    });
-    expect(await selected(work, hunk("apps/web/Button.tsx", ["-<button>Save</button>"]))).toEqual(shared.sort());
-  });
-
-  test("browser configs identify custom suite workspaces without admitting siblings", async () => {
-    const work = temp("fleet-configs-");
-    put(work, {
-      "package.json": JSON.stringify({ workspaces: ["apps/*", "packages/*"] }),
-      "apps/web/Button.tsx": "export const Button = () => <button/>",
-      "packages/browser/playwright.config.mjs": "export default {};",
-      "packages/browser/save.spec.ts": saveTest,
-      "packages/checks/cypress.config.ts": "export default {};",
-      "packages/checks/save.cy.ts": saveTest,
-      "packages/other/save.spec.ts": saveTest,
-    });
-    expect(await selected(work, hunk("apps/web/Button.tsx", ["-<button>Save</button>"])))
-      .toEqual(["packages/browser/save.spec.ts", "packages/checks/save.cy.ts"]);
-  });
-
-  test("shared e2e directories outside workspace globs still reach the gate", async () => {
-    const work = temp("fleet-shared-");
-    put(work, {
-      "apps/web/package.json": "{}",
-      "apps/web/Button.tsx": "export const Button = () => <button/>",
-      "packages/e2e-tests/save.spec.ts": saveTest,
-      "e2e-tests/specs/save.ts": saveTest,
-      "packages/other/save.spec.ts": saveTest,
-    });
-    expect(await selected(work, hunk("apps/web/Button.tsx", ["-<button>Save</button>"])))
-      .toEqual(["e2e-tests/specs/save.ts", "packages/e2e-tests/save.spec.ts"]);
-    expect(changedMarkers(files(hunk("e2e-tests/specs/save.ts", ['-screen.getByText("Save changes")'])))).toEqual([]);
+  test("every changed source file is read: a role string renamed in server code reaches the tests that use it", () => {
+    const roles = (path: string, before: string, after: string) => changedMarkers(files(hunk(path, [`-${before}`, `+${after}`])))
+      .map((m) => `${m.kind}:${m.value}${m.quoted ? ":quoted" : ""}`);
+    expect(roles("server/access.ts", 'if (user.role === "reviewer") return;', 'if (user.role === "approver") return;')).toEqual(["role:reviewer:quoted", "role:approver:quoted"]);
+    expect(roles("server/access.ts", 'const ROLES = ["owner", "reviewer"];', 'const ROLES = ["owner", "approver"];')).toEqual(["role:reviewer:quoted", "role:approver:quoted"]);
+    expect(roles("api/auth.py", '    if role == "reviewer":', '    if role == "approver":')).toEqual(["role:reviewer:quoted", "role:approver:quoted"]);
+    expect(roles("server/log.ts", 'log("role changed", detail);', 'log("role changed", detail, now);')).toEqual([]);
+    expect(roles("README.md", 'The "reviewer" role.', 'The "approver" role.')).toEqual([]);
   });
 
   test("dist subpath exports resolve the actual nested source entry", async () => {
@@ -1110,7 +1155,7 @@ describe("quality gates before publication", () => {
       const runner: Runner = async (file, args) => {
         sent.push([file, ...args]);
         if (args.join(" ") === "rev-parse HEAD") return `${head}\n`;
-        if (args[0] === "ls-remote") return "https://github.com/fleet/tools.git\n";
+        if (args[0] === "ls-remote") return args[1] === "--get-url" ? "https://github.com/fleet/tools.git\n" : `${head}\t${args.at(-1)}\n`;
         if (args[0] === "config") return "";
         if (args[3] === "repos/fleet/tools/git/ref/heads/main") return git(checkout, "rev-parse", "main");
         if (file === "gh" && args[1] === "list") return "[]";
@@ -1255,17 +1300,46 @@ describe("quality gates before publication", () => {
         quality: { ok: true, pr_body: expect.stringContaining("Done check (drafted by Fleet): Adding 2 and 3 returns 5") } });
     });
 
-    test("a detached CI setup failure requests re-placement and records no evidence", async () => {
+    test("a detached run on a box lacking a browser prerequisite hands back that line, records no evidence and notes it", async () => {
       const b = built();
       const job = { runDir: b.dir, checkout: b.checkout, base: "main", lane: "sol", repoUrl: "https://github.com/fleet/tools.git",
-        runId: "quality-install", host: "box" };
+        runId: "quality-browser", host: "box3" };
       mkdirSync(join(b.dir, job.runId));
-      await runQualityJob(job, fakeDeps({ boxTests: async () => [{ setupFailure: "installer exited 2" }] }));
-      const why = "not run: CI setup failed: installer exited 2";
-      expect(lookQuality(b.dir, job.runId)).toEqual({ kind: "gone", why });
-      expect(quality(b.dir).retry).toBe(why);
+      await runQualityJob(job, fakeDeps({ boxTests: async () => ({ prerequisite: GAP("box3") }) }));
+      const line = prerequisiteLine(GAP("box3"));
+      expect(lookQuality(b.dir, job.runId)).toEqual({ kind: "result", verdict: { prerequisite: line, ok: false, problems: [line], findings: [] } });
+      expect(quality(b.dir).prerequisite).toBe(line);
+      expect(readFileSync(join(b.dir, "sol-quality.log"), "utf8")).toBe(line + "\n");
       const { evidenceFor } = await import("../lib/pr-evidence");
       expect(evidenceFor("fleet/tools", "main", b.head)).toBeNull();
+    });
+
+    test("quality placement avoids a box a run found lacking the repo's browser prerequisites until that box is checked again", async () => {
+      const b = built({ runPatch: () => "" });
+      const saved = { roster: process.env.FLEET_ROSTER, state: process.env.FLEET_STATE };
+      process.env.FLEET_ROSTER = join(b.dir, "roster.json");
+      process.env.FLEET_STATE = join(b.dir, "check.json");
+      try {
+        saveRoster({ machines: ["first", "second"].map(name => ({ name, ssh: name, os: "linux", owned: true, enrolled: new Date().toISOString() })) });
+        const key = repoKey(b.checkout);
+        const hosts: string[] = [];
+        const launch = () => launchQuality({ runDir: b.dir, checkout: b.checkout, base: "main", lane: "sol", repoUrl: "https://github.com/fleet/tools.git",
+          reserve: async run => { hosts.push(run.host); } }, async () => {});
+        recordGap(key, GAP("first"), Date.now() - 1000);
+        expect(await launch()).toEqual({ running: "second" });
+        recordGap(key, GAP("second"));
+        const line = prerequisiteLine(GAP("first"));
+        expect(await launch()).toEqual({ ok: false, prerequisite: line, problems: [line], findings: [] });
+        expect(hosts).toEqual(["second"]);
+        const checked = { name: "first", at: new Date().toISOString(), reachable: true, facts: null, capabilities: { jobs: false, why: { jobs: "not enrolled for jobs" } } };
+        saveState({ at: checked.at, machines: [checked] } as unknown as Parameters<typeof saveState>[0]);
+        expect(await launch()).toEqual({ running: "first" });
+      } finally {
+        for (const [name, value] of [["FLEET_ROSTER", saved.roster], ["FLEET_STATE", saved.state]] as const) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
+      }
     });
 
     test("deferred review requests another pass and records no PR evidence", async () => {
@@ -1376,7 +1450,7 @@ describe("box quality checks", () => {
     const run = () => runQualityService("quality-one", plan, { workers: 1, budget: 1 }, remote);
     expect(await run()).toEqual(JSON.parse(output));
     output = JSON.stringify([{ setupFailure: "missing installer" }]);
-    expect(await run()).toEqual(JSON.parse(output));
+    await expect(run()).rejects.toThrow("incomplete quality output");
     output = "null";
     expect(await run()).toBeNull();
     exit = "137";
@@ -1399,6 +1473,79 @@ describe("box quality checks", () => {
       + hunk("apps/web/view.test.ts", spec.split("\n").map(l => "+" + l), { isNew: true }));
     return { work, patch, host: "builder", builderModel: "claude", evidence: "", repo: "", repoUrl: "", slug: "q" };
   };
+
+  async function withWaiver(check: (input: ReturnType<typeof fixture> & { runId: string }, quote: string) => Promise<void>) {
+    const input = { ...fixture(), repo: "fleet/tools", runId: "build-one" };
+    const saved = process.env.FLEET_LEDGER;
+    try {
+      process.env.FLEET_LEDGER = join(input.work, "ledger.jsonl");
+      const ledger = new Ledger(process.env.FLEET_LEDGER);
+      const key = input.repo + "#1", quote = "ok if it's just that one pr sure";
+      for (const [unit, runId] of [[key, input.runId], [input.repo + "#2", "build-two"]] as const) {
+        await ledger.triage(unit, "take");
+        await ledger.dispatch(unit, { runId, files: [runId], host: "box", leaseMs: 60000 });
+      }
+      const answer = answerFor(failBeforeRef(key), quote, [{ kind: "transcript", role: "user", text: quote }]);
+      if (!answer.ok) throw Error(answer.reason);
+      await ledger.waiveFailBefore(key, answer.ruling);
+      await check(input, quote);
+    } finally {
+      if (saved === undefined) delete process.env.FLEET_LEDGER;
+      else process.env.FLEET_LEDGER = saved;
+    }
+  }
+
+  const removed = hunk("apps/web/old.test.ts", [' import { test } from "vitest";', '-test("obsolete", () => obsolete());',
+    ' test("renders", () => screen.getByText("Save changes"));']);
+
+  test("fail-before waiver applies only to the matching build and repo, even without review findings", () => withWaiver(async (input, quote) => {
+    const patch = Buffer.from(hunk("apps/web/view.tsx", ["-export const obsolete = true;"]) + removed);
+    const deps = fakeDeps({ boxTests: async () => { throw Error("unexpected test run"); } });
+    const q = await runQuality({ ...input, patch }, deps);
+    expect(q.ok).toBe(true);
+    expect(q.fail_before).toEqual([]);
+    expect(q.pr_body).toContain("fail-before waived by the principal for removal-only test changes");
+    expect(q.pr_body).toContain(`> ${quote}`);
+    expect(q.pr_body).not.toContain("No new or changed test files");
+    for (const scope of [{ runId: "build-two" }, { repo: "else/tools" }, { runId: undefined }]) {
+      const other = await runQuality({ ...input, patch, ...scope, runTests: false }, deps);
+      expect(other.ok).toBe(false);
+      expect(other.fail_before).toMatchObject([{ file: "apps/web/old.test.ts", proved: false }]);
+      expect(other.pr_body).not.toContain(quote);
+    }
+    const blocked = await runQuality({ ...input, patch }, fakeDeps({ workerOut: reply("fail", [{ severity: "high", summary: "Broken import" }]) }));
+    expect(qualityProblems(blocked)).toEqual([expect.stringContaining("review finding")]);
+    expect(blocked.ok).toBe(false);
+    const ledger = new Ledger(process.env.FLEET_LEDGER!);
+    await ledger.triage("fleet/tools#3", "take");
+    await ledger.dispatch("fleet/tools#3", { runId: input.runId, files: ["another.ts"], host: "box", leaseMs: 60000 });
+    const ambiguous = await runQuality({ ...input, patch, runTests: false }, deps);
+    expect(ambiguous.ok).toBe(false);
+    expect(ambiguous.pr_body).not.toContain(quote);
+  }));
+
+  test("fail-before waiver preserves added-line proof and the after run for a marker in a removal-only file", () => withWaiver(async (input, quote) => {
+    const patch = Buffer.concat([input.patch, Buffer.from(removed)]);
+    const q = await runQuality({ ...input, patch }, fakeDeps({ boxTests: async (_, plan) => {
+      expect(plan.tests).toContain(removed);
+      expect(plan.files.find(f => f.file.endsWith("old.test.ts"))?.before).toBe(false);
+      expect(plan.files.find(f => f.file.endsWith("view.test.ts"))?.before).toBe(true);
+      return plan.files.map(f => ({
+        before: f.before ? { code: 0, outcomes: ["passed" as const], tail: "" } : undefined,
+        after: { code: 0, outcomes: ["passed" as const], tail: "" },
+      }));
+    } }));
+    expect(q.fail_before).toMatchObject([{ file: "apps/web/view.test.ts", proved: false }]);
+    expect(q.markers.tests.map(t => t.status)).toEqual(["pass", "pass"]);
+    expect(q.pr_body).toContain(quote);
+    expect(qualityProblems(q)).toEqual([expect.stringContaining("view.test.ts")]);
+    expect(q.ok).toBe(false);
+    const edit = removed + "@@ -9 +8 @@\n-old();\n+newCall();\n";
+    const mixed = await runQuality({ ...input, patch: Buffer.from(edit), runTests: false }, fakeDeps());
+    expect(mixed.fail_before).toMatchObject([{ file: "apps/web/old.test.ts", proved: false }]);
+    expect(mixed.pr_body).not.toContain(quote);
+    expect(mixed.ok).toBe(false);
+  }));
 
   test("a parent config cannot move the check outside the nearest package", async () => {
     const input = fixture();
@@ -1427,116 +1574,27 @@ describe("box quality checks", () => {
     expect(proof?.proved).toBe(true);
   });
 
-  const installs = ["python -m pip install -r requirements.txt", "python -m pip install pytest"];
-  const workflow = `on: pull_request
+  test("a dedicated CI job cannot replace the package runner for fail-before proof", async () => {
+    const work = temp("quality-workflow-"), file = "apps/data/value.test.ts";
+    const spec = 'it("adds", () => expect(add(2, 3)).toBe(5));';
+    put(work, { "apps/data/package.json": JSON.stringify({ name: "@acme/data", scripts: { test: "vitest run" } }),
+      [file]: spec, ".github/workflows/data.yml": `on: pull_request
 jobs:
   workspace:
     steps:
       - run: bunx turbo run test --filter='!@acme/data'
   data:
-    defaults:
-      run:
-        working-directory: apps/data
     steps:
-      - run: |
-          ${installs.join("\n          ")}
-      - run: python -m pytest suite/tests/ -q
-`;
-  const file = "apps/data/suite/tests/test_report.py";
-  const base = {
-    "package.json": '{"workspaces":["apps/*"]}',
-    "apps/data/package.json": '{"name":"@acme/data","scripts":{"test":"vitest run"}}',
-    ".github/workflows/data.yml": workflow,
-    "apps/data/report.py": "value = 1\n",
-  };
-  const edits = { "apps/data/report.py": "value = 2\n", [file]: "from report import value\n\ndef test_value():\n    assert value == 2\n" };
-
-  function ciQuality(app: Record<string, string>, changes: Record<string, string>,
-    execute: (body: string, cwd: string) => { status: number; out?: string }, pinned = false) {
-    const input = run(app, changes);
-    const box = temp("quality-ci-");
-    put(join(box, "work"), app);
-    mkdirSync(join(box, "tmp"));
-    const from = pinned ? git(input.work, "rev-parse", "HEAD").trim() : undefined;
-    return runQuality({ ...fixture(), ...input, from }, fakeDeps({
-      boxTests: async (_, plan) => checkFiles(box, plan, await import("../jobs/claude-play"), (cmd, { cwd }) => {
-        expect(cwd).toBe(join(box, "work/apps/data"));
-        expect(cmd).toContain("--unshare-net");
-        expect(existsSync(join(box, "work", plan.files[0]!.file))).toBe(true);
-        return { started: true, timedOut: false, out: "", ...execute(cmd.at(-1)!, cwd) };
-      }),
-    }));
-  }
-
-  test("fail-before installs the pinned dedicated job on both sides and narrows its test command to this file", async () => {
-    const pinned = { ...base, ".github/workflows/data.yml": workflow.replace("      - run: python -m pytest", "      - run: python -m pytest api/tests/\n      - run: python -m pytest") };
-    const patch = { ...edits, ".github/workflows/data.yml": workflow.replace("pytest suite/tests/", "pytest --verbose") };
-    const launches: string[] = [];
-    const q = await ciQuality(pinned, patch, (body, cwd) => {
-      const step = body.split(" > ")[0]!;
-      const fixed = readFileSync(join(cwd, "report.py"), "utf8").includes("2");
-      launches.push((fixed ? "after " : "before ") + step);
-      return { status: installs.includes(step) || fixed ? 0 : 1 };
-    }, true);
-    expect(launches).toEqual(["before", "after"].flatMap(phase =>
-      [...installs, "python -m pytest 'suite/tests/test_report.py' -q"].map(step => phase + " " + step)));
-    expect(q.fail_before).toMatchObject([{ file, proved: true, exitBefore: 1, exitAfter: 0 }]);
-    expect(q.retry).toBeUndefined();
-  });
-
-  test("a dedicated Bun job keeps its test verb, flags and named case reports in a test directory", async () => {
-    const app = {
-      ...base, ".github/workflows/data.yml": workflow.replace(installs.join("\n          "), "bun install --frozen-lockfile")
-        .replace("python -m pytest suite/tests/ -q", "bun test --timeout=5000"),
-      "apps/data/value.ts": "export const value = 1;\n",
-    };
-    const spec = "apps/data/test/value.test.ts";
-    const patch = { "apps/data/value.ts": "export const value = 2;\n",
-      [spec]: 'import { value } from "../value";\ntest("value", () => expect(value).toBe(2));\n' };
-    const launches: string[] = [];
-    const q = await ciQuality(app, patch, body => {
-      launches.push(body.split(" '--reporter")[0]!);
-      const failed = launches.length === 2;
-      if (body.startsWith("bun test ")) {
-        const report = /--reporter-outfile=([^']+)/.exec(body)![1]!;
-        writeFileSync(report, `<testcase line="2" name="value">${failed ? "<failure/>" : ""}</testcase>`);
-      }
-      return { status: failed ? 1 : 0 };
-    });
-    const phase = ["bun install --frozen-lockfile", "bun test --max-concurrency=1 --timeout=5000 './test/value.test.ts'"];
-    expect(launches).toEqual([...phase, ...phase]);
-    expect(q.fail_before).toMatchObject([{ file: spec, test: "value", proved: true }]);
-  });
-
-  for (const side of ["before", "after"]) test(`a failed ${side} install stops that file and reports the CI setup tail`, async () => {
-    const application = { ".github/workflows/data.yaml": workflow.replace("@acme/data", "apps/data"), "apps/data/report.py": "value = 1\n" };
-    const error = "/usr/bin/python: No module named pip";
-    const launches: string[] = [];
-    const q = await ciQuality(application, edits, step => {
-      launches.push(step);
-      const fail = launches.length === (side === "before" ? 2 : 5);
-      return { status: fail || !installs.includes(step) ? 1 : 0, out: fail ? error : "" };
-    });
-    expect(launches).toHaveLength(side === "before" ? 2 : 5);
-    expect(launches.slice(-2)).toEqual(installs);
-    const note = "not run: CI setup failed: " + error;
-    expect(q.fail_before).toEqual([{ file, proved: false, failedBefore: null, passedAfter: null, note }]);
-    expect(q.pr_body).toContain(note);
-    expect(q.ok).toBe(false);
-    expect(qualityProblems(q)).toEqual([note]);
-  });
-
-  test("a failing test after successful setup still needs proof", async () => {
-    const app = { ...base, ".github/workflows/data.yml": workflow.replace("suite/tests/ -q", "-q") };
-    const spec = "apps/data/test_report.py";
-    const q = await ciQuality(app, { "apps/data/report.py": edits["apps/data/report.py"], [spec]: edits[file] }, step => {
-      const setup = installs.includes(step);
-      if (!setup) expect(step).toStartWith("python -m pytest -q 'test_report.py' > ");
-      return { status: setup ? 0 : 1, out: setup ? "" : "AssertionError" };
-    });
-    expect(q.retry).toBeUndefined();
-    expect(q.fail_before).toMatchObject([{ file: spec, proved: false, exitBefore: 1, exitAfter: 1 }]);
-    expect(qualityProblems(q)[0]).toContain("has no fail-before proof");
+      - working-directory: apps/data
+        run: bun test --timeout=5000
+` });
+    const patch = files(hunk("apps/data/value.ts", ["-const sum = a - b", "+const sum = a + b"]), hunk(file, ["+" + spec], { isNew: true }));
+    const [proof] = await failBeforeProof(patch, work, fakeDeps({ boxTests: async (_, plan) => {
+      expect(plan.files).toMatchObject([{ file, runner: "vitest", dir: "apps/data" }]);
+      expect(plan.files[0]).not.toHaveProperty("ci");
+      return [{ before: { code: 1, outcomes: ["failed"], tail: "" }, after: { code: 0, outcomes: ["passed"], tail: "" } }];
+    } }));
+    expect(proof?.proved).toBe(true);
   });
 
   test("a manifest-free repo reports fail-before as not applicable and starts no test runner", async () => {
@@ -1574,6 +1632,19 @@ jobs:
     expect(q.fail_before[0]?.proved).toBe(true);
     expect(q.markers.tests.map(t => t.status)).toEqual(["pass", "pass"]);
     expect(q.ok).toBe(true);
+  });
+
+  test("a box lacking a browser prerequisite stops both gates with its one line, neither a failed build nor a retry", async () => {
+    const line = prerequisiteLine(GAP("box3"));
+    const q = await runQuality(fixture(), fakeDeps({
+      boxTests: async () => ({ prerequisite: GAP("box3") }), runTests: async () => { throw Error("local fallback"); },
+    }));
+    expect(q.prerequisite).toBe(line);
+    expect(q.retry).toBeUndefined();
+    expect(q.ok).toBe(false);
+    expect(qualityProblems(q)).toEqual([line]);
+    expect(q.fail_before[0]).toMatchObject({ proved: false, failedBefore: null, passedAfter: null, note: line });
+    expect(q.markers.tests.every(t => t.status === "not-run" && t.note === line)).toBe(true);
   });
 
   test("an unavailable box gives neither a test failure nor publishable evidence", async () => {

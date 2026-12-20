@@ -1,3 +1,4 @@
+import taskRunner from "../jobs/task-runner.json";
 import { afterAll, describe, expect, mock, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,7 +8,7 @@ import { pickWorkerHost, writeSpec } from "../lib/worker";
 import type { Machine, MachineState } from "../lib/types";
 
 mock.module("../../TOOLS/LoadSecrets", () => ({}));
-const { parseWorkerArgs } = await import("../../TOOLS/Worker");
+const { parseWorkerArgs, helperArgs } = await import("../../TOOLS/Worker");
 import { baseCommit, workerRunRow } from "../../TOOLS/lib/WorkerRun";
 
 const roots: string[] = [];
@@ -132,7 +133,7 @@ describe("run report carries its checks", () => {
     expect(turbo).toEqual([{ kind: "typecheck", command: "npx turbo run typecheck --filter=@org/untrusted-file", exit: 2 }]);
     expect(checkRuns([use("t", "npx turbo run lint --filter=x"), res("t", false, "ok"), use("u", "turbo test"), res("u", false, "ok")]).map((c) => c.kind).sort()).toEqual(["lint", "test"]);
     // Fail closed: a dry run never reads as a pass.
-    const dry = checkRuns([use("v", "npm run typecheck"), res("v", true, "Exit code 2"), use("w", "npx turbo run typecheck --filter=x --dry=json"), res("w", false, "ok")]);
+    const dry = checkRuns([use("v", "npm run typecheck"), res("v", true, "Exit code 2"), use("w", `npx ${taskRunner.command} run typecheck --filter=x --dry=json`), res("w", false, "ok")]);
     expect(dry.map((c) => c.exit)).toEqual([null]);
     // the target repo's full gate: a failure covers every task it named; a pass proves all of them.
     const gate = "npx turbo run typecheck test lint bundle --filter=app-b";
@@ -147,7 +148,7 @@ describe("run report carries its checks", () => {
       use("e4", "npx turbo run bundle typecheck test lint --filter=app-b"), res("e4", true, "Exit code 1")]);
     expect(d3.map((c) => [c.kind, c.exit]).sort()).toEqual([["lint", null], ["test", null], ["typecheck", null]]);
     expect(checkRuns([use("e5", "npm test"), res("e5", true, "Exit code 3"), use("e6", "npm test -- --help"), res("e6", false, "usage")]).map((c) => c.exit)).toEqual([null]);
-    const red = checkRuns([use("e7", "npm run lint"), res("e7", true, "Exit code 1"), use("e8", "npx turbo run typecheck test lint>/tmp/t.log"), res("e8", false, "ok")]);
+    const red = checkRuns([use("e7", "npm run lint"), res("e7", true, "Exit code 1"), use("e8", `npx ${taskRunner.command} run typecheck test lint>/tmp/t.log`), res("e8", false, "ok")]);
     expect(red.map((c) => c.exit === 0)).not.toContain(true);
     expect(red.map((c) => c.kind).sort()).toEqual(["lint", "test", "typecheck"]);
     const passed = checkRuns([use("z2", gate), res("z2", false, "ok")]);
@@ -197,6 +198,22 @@ test("broker placement excludes macOS by name and on auto while plain Claude sti
   expect(pick("auto", true, [mac, linux])).toMatchObject({ ok: true, host: { name: "b" } });
 });
 
+test("a Codex worktree run is refused on a Linux box without working bubblewrap; a copied run is not", () => {
+  const at = new Date().toISOString();
+  const roster = [{ name: "b", ssh: "b", os: "linux", owned: true, enrolled: at } as Machine];
+  const machines = [{
+    name: "b", at, reachable: true, capabilities: { jobs: true }, facts: {
+      os: "linux", bwrapOk: false, tools: { codex: "1", bwrap: "/usr/bin/bwrap" }, logins: { codex: true },
+      codexSandbox: { confines: true }, cores: 8, ramGb: 16, load: { load1: 0.8, load5: 0.8, cpuPct: 10, memPct: 20, memUsedGb: 3.2 },
+    },
+  } as MachineState];
+  const pick = (worktree: boolean) => pickWorkerHost("b", {
+    ...progress.placementOptions(progress.parseArgs(["--slug=x", "--host", "b", ...(worktree ? ["--worktree"] : [])])),
+    roster, state: { at, machines } });
+  expect(pick(false).ok).toBe(true);
+  expect(pick(true)).toMatchObject({ ok: false, reason: expect.stringContaining("bubblewrap") });
+});
+
 test("the box receives host defaults and origin overrides in its private spec", async () => {
   const home = temp("fleet-check-spec-"), id = "run", host = { name: "box", ssh: "box" };
   const folder = join(home, "fleet/worker", id);
@@ -228,6 +245,38 @@ test("the box receives host defaults and origin overrides in its private spec", 
       else process.env[key] = value;
     }
   }
+});
+
+test("a read-only Codex worktree carries Git metadata without build checks", async () => {
+  const host = { name: "box", ssh: "box" };
+  const git = { url: "https://forge.invalid/team/project", root: "/tmp/repo", sub: ".", key: "a".repeat(16), base: "b".repeat(40), checkBase: "c".repeat(40), defaultBranch: "trunk" };
+  const spec = await progress.remoteBuildSpec({ host, id: "run", git }, { model: "model", effort: "high", sandbox: "read-only" }, 9000);
+  expect(spec).toMatchObject({ git: { key: git.key, base: git.base, defaultBranch: git.defaultBranch } });
+  expect(spec.git?.checkBase).toBeUndefined();
+  expect(spec.checks).toBeUndefined();
+  expect(spec.limits).toBeUndefined();
+  expect(spec.runId).toBeUndefined();
+  expect(spec.agentMs).toBeUndefined();
+});
+
+test("worktree build brief tells the worker to use the prepared toolchain and dependencies", () => {
+  const args = (worktree: boolean, mode = "build") => parseWorkerArgs(["sol", "--slug", "s", "--cwd", tmpdir(), "--host", "auto", "--mode", mode, ...(worktree ? ["--worktree"] : [])]);
+  const prompt = (worktree: boolean, mode = "build") => {
+    const argv = helperArgs(args(worktree, mode), "task");
+    return argv[argv.indexOf("--prompt") + 1]!;
+  };
+  const worktree = prompt(true);
+  expect(worktree).toContain("Fleet prepared the repository toolchain and installed dependencies.");
+  expect(worktree).toContain("Use the existing dependencies and repository check commands.");
+  expect(worktree).toContain("Do not reinstall packages or modify dependency trees.");
+  expect(worktree).toContain("Use the temporary directory for writable tool caches.");
+  expect(worktree).toContain("Report any missing prerequisite.");
+  expect(worktree).toContain("Use the repository's own package manager and scripts.");
+  expect(worktree).not.toContain("never npm/npx");
+  expect(prompt(false)).toContain("never npm/npx");
+  expect(prompt(false)).not.toContain("Fleet prepared the repository toolchain and installed dependencies.");
+  expect(prompt(true, "ask")).toBe("task\n");
+  expect(prompt(true, "audit")).not.toContain("Fleet prepared the repository toolchain and installed dependencies.");
 });
 
 test("the outer deadline allows extra setup time for many checks and discovery", () => {

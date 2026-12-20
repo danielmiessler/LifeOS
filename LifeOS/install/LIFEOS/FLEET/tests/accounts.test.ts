@@ -233,6 +233,9 @@ describe("reset timing", () => {
 
 function journal() {
   const dir = mkdtempSync(join(tmpdir(), "fleet-resume-"));
+  const agents = join(dir, ".claude/LIFEOS/DOCUMENTATION/Agents");
+  mkdirSync(agents, { recursive: true });
+  writeFileSync(join(agents, "AgentSystem.md"), "# Agents\n\n## Agent card\n\nA test worker.\n");
   const file = join(dir, "parked.jsonl"), entry = join(dir, "resume.ts");
   const add = (id: string, cwd = dir) => park({ id, entry, cwd, argv: ["--timeout-ms=1000"], prompt: "the brief", wakeAt: null, reason: "limit" }, file);
   return { dir, file, entry, add };

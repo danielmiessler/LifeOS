@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { promisify } from "node:util";
+import { commitIn, type Git, mergeWith } from "./gates";
 import { Ledger, ledgerFile, type Unit } from "./ledger";
 import { openPrsVia } from "./open-prs";
 import * as policy from "./policy";
@@ -15,11 +16,14 @@ import { writeFileNoFollow } from "../../TOOLS/lib/NoFollowWrite";
 
 /** `unit`: the ledger unit (owner/name#N) the action is for; its parks hold the action, and a denial parks it. */
 export type Operation = (
-  | { action: "push"; repo: string; worktree: string; branch: string; repair?: { prUrl: string; head: string; base: string } }
+  | { action: "push"; repo: string; worktree: string; branch: string; repair?: { prUrl: string; head: string; base: string };
+      /** The off-limits files the push carries and the hash of their diff, so a permit covers only that change. */
+      offLimits?: { files: string[]; change: string } }
   | { action: "open-pr"; repo: string; worktree: string; branch: string; base: string; title: string; body: string }
   | { action: "answer-review"; prUrl: string; threadId: string; body: string; reaction?: Reaction; expectedHead?: string }
   | { action: "request-review"; prUrl: string; reviewers: string[]; expectedHead?: string }
-  | { action: "merge"; prUrl: string; expectedHead?: string; queueDepth?: number }
+  | { action: "merge"; prUrl: string; expectedHead?: string; queueDepth?: number; dequeue?: boolean }
+  | { action: "rerun"; prUrl: string; runId: string; expectedHead: string }
   | { action: "comment"; issueUrl: string; body: string; expectedHead?: string }
   | { action: "open-issue"; repo: string; title: string; body: string; threadId?: string }
   | { action: "close"; issueUrl: string; runId: string }
@@ -49,11 +53,13 @@ export type Parked = { allow: false; reason: "parked"; key: string; why: string 
 /** An open PR touches the files this PR would: it is not opened beside it. */
 export type Overlapping = { allow: false; reason: "overlap"; why: string };
 type QueueFull = { allow: false; reason: "queue-full"; why: string };
-export type ActResult = (policy.GateResult | Refused | Unchecked | Parked | Overlapping | QueueFull) & { output?: string };
+/** The pushed branch on GitHub, read back with `git ls-remote`, is not at the head Fleet pushed: nothing acts on it. */
+export type Unverified = { allow: false; reason: "unverified"; branch: string; head: string; remote: string | null; why: string };
+export type ActResult = (policy.GateResult | Refused | Unchecked | Parked | Overlapping | QueueFull | Unverified) & { output?: string };
 
 /** Ends an operation under its lock without performing it, carrying the result `act` returns. */
 class Stop extends Error {
-  constructor(readonly result: Refused | Unchecked | Parked | Overlapping | QueueFull | { allow: true; output: string }) {
+  constructor(readonly result: Refused | Unchecked | Parked | Overlapping | QueueFull | Unverified | { allow: true; output: string }) {
     super(result.allow ? result.output : result.why);
   }
 }
@@ -111,13 +117,25 @@ async function checkPushUrl(git: (...args: string[]) => Promise<string>, url: st
   }
 }
 
+/** The commit `branch` points at on GitHub, read with `git ls-remote`, or null when GitHub has no such branch. */
+export async function remoteHead(runner: Runner, repo: string, branch: string, cwd: string): Promise<string | null> {
+  branchName(branch);
+  const ref = `refs/heads/${branch}`;
+  const listed = await runner("git", ["ls-remote", "--", `https://github.com/${repoName(repo)}.git`, ref], cwd);
+  for (const line of listed.split("\n")) {
+    const [oid, name] = line.trim().split("\t");
+    if (name === ref && oid) return sha(oid);
+  }
+  return null;
+}
+
 function content(...values: string[]) {
   if (values.some(v => typeof v !== "string" || v.includes("\0"))) throw new Error("Invalid message");
   return new Bun.CryptoHasher("sha256").update(JSON.stringify(values)).digest("hex");
 }
 
 const threadQuery = `query($id:ID!) {
-  node(id:$id) { ... on PullRequestReviewThread { isResolved pullRequest { url headRefOid state } } }
+  node(id:$id) { ... on PullRequestReviewThread { isResolved pullRequest { url headRefOid state } comments(last:100) { nodes { body } } } }
 }`;
 const replyMutation = `mutation($id:ID!, $body:String!) {
   addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$id, body:$body}) { comment { url } }
@@ -143,7 +161,10 @@ const queuedPrsQuery = `query($owner:String!, $name:String!, $endCursor:String) 
   }
 }`;
 const queueEntryQuery = `query($owner:String!, $name:String!, $number:Int!) {
-  repository(owner:$owner, name:$name) { pullRequest(number:$number) { mergeQueueEntry { state } } }
+  repository(owner:$owner, name:$name) { pullRequest(number:$number) { isInMergeQueue mergeQueueEntry { state } } }
+}`;
+const dequeueMutation = `mutation($id:ID!) {
+  dequeuePullRequest(input:{id:$id}) { mergeQueueEntry { state } }
 }`;
 
 export async function act(operation: Operation, runner: Runner = run, reserve?: () => Promise<void>): Promise<ActResult> {
@@ -162,15 +183,24 @@ export async function act(operation: Operation, runner: Runner = run, reserve?: 
     return refusal && { allow: false, reason: "refused", fingerprint: refusal.fingerprint, key: refusal.key, why: refusal.reason };
   };
   const ledgerPath = ledgerFile();
-  const ownUnit = (): Unit | undefined => {
-    const unit = unitOf(op, existsSync(ledgerPath) ? new Ledger(ledgerPath).peek() : []);
+  const readUnits = () => existsSync(ledgerPath) ? new Ledger(ledgerPath).peek() : [];
+  const ownUnit = (units = readUnits()): Unit | undefined => {
+    const unit = unitOf(op, units);
     if (op.unit && !unit) throw new Error(`${op.unit} is not a unit in the ledger`);
     return unit;
   };
   // A comment is how a parked unit asks and quotes the principal, so only the work-moving actions wait on a park.
   const parked = (): Parked | null => {
     if (action === "comment") return null;
-    const unit = ownUnit();
+    const units = readUnits();
+    const unit = ownUnit(units);
+    if (unit?.members) {
+      for (const member of units) {
+        if (member.state !== "batched" || member.batch?.leader !== unit.key) continue;
+        const why = heldForPrincipal(member);
+        if (why) return { allow: false, reason: "parked", key: member.key, why };
+      }
+    }
     if (unit?.triage.verdict === "verify" && (action === "push" || action === "open-pr")) {
       return { allow: false, reason: "parked", key: unit.key, why: "verification is read-only" };
     }
@@ -223,6 +253,20 @@ export async function act(operation: Operation, runner: Runner = run, reserve?: 
     const git = (...args: string[]) => runner("git", args, worktree);
     let head: string;
     let body = op.action === "open-pr" ? op.body : "";
+    const exits: Git = async (args) => {
+      try { return { code: 0, stdout: await git(...args) }; } catch (error) {
+        const code = (error as { code?: unknown }).code;
+        return { code: typeof code === "number" ? code : 128, stdout: "" };
+      }
+    };
+    const mergesAt = async (pr: { number: number; headSha: string }) => {
+      let prHead = await commitIn(exits, worktree, pr.headSha);
+      if (!prHead) {
+        await exits(["fetch", "--quiet", "origin", `refs/pull/${pr.number}/head`]);
+        prHead = await commitIn(exits, worktree, pr.headSha);
+      }
+      return prHead ? mergeWith(exits, worktree, head, prHead) : "unchecked";
+    };
     const subject = async () => {
       head = sha(await git("rev-parse", "HEAD"));
       // Only an active, single-commit repair may advance a Fleet branch named for an earlier head.
@@ -253,10 +297,21 @@ export async function act(operation: Operation, runner: Runner = run, reserve?: 
       if (tip !== evidence.base_sha) throw new Stop({ allow: false, reason: "quality", regate: true, why: `${base} on GitHub is at ${tip.slice(0, 12)}, but the quality result judged ${head.slice(0, 12)} against ${evidence.base_sha.slice(0, 12)}; fetch ${base} and run fleet quality again` });
       if (op.action === "push") return `${ref} repair ${op.repair!.prUrl}@${op.repair!.head}`;
       // A PR opened since this unit was dispatched may now touch the same files. The PR this one stacks on (its base) does not count.
+      // A shared file is no conflict when this head merges cleanly with the PR's current head.
       const mine = new Set(evidence.files);
-      const beside = (await openPrsVia(runner)({ repo })).filter((pr) => pr.headRef !== branch && pr.headRef !== op.base && pr.files.some((f) => mine.has(f)));
+      const beside = [];
+      for (const pr of (await openPrsVia(runner)({ repo })).filter((pr) => pr.headRef !== branch && pr.headRef !== op.base && pr.files.some((f) => mine.has(f))))
+        if (await mergesAt(pr) !== "clean") beside.push(pr);
       if (beside.length) throw new Stop({ allow: false, reason: "overlap", why: `open ${beside.map((pr) => `${pr.url} (${pr.files.filter((f) => mine.has(f)).join(", ")})`).join("; ")} touches the same files; it waits until that merges or the unit is stacked on it` });
-      body = `${op.body.trimEnd()}\n\n${evidence.quality.pr_body}`;
+      let description = op.body.trimEnd();
+      const members = ownUnit()?.members;
+      if (members) {
+        const refs = "Refs " + members.map(({ key }) => key.slice(key.indexOf("#"))).join(", ");
+        description = /^Refs #\d+$/m.test(description)
+          ? description.replace(/^Refs #\d+$/m, refs)
+          : `${description}\n\n${refs}`;
+      }
+      body = `${description}\n\n${evidence.quality.pr_body}`;
       return `push ${ref} -> ${op.base} ${content(op.title, body)}`;
     };
     return perform(repo, subject, async () => {
@@ -266,6 +321,9 @@ export async function act(operation: Operation, runner: Runner = run, reserve?: 
       await checkPushUrl(git, url);
       const pushed = await git("-c", "push.recurseSubmodules=no", "push", "--no-recurse-submodules", "--no-follow-tags", "--",
         url, `${head}:refs/heads/${branch}`);
+      const remote = await remoteHead(runner, repo, branch, worktree);
+      if (remote !== head) throw new Stop({ allow: false, reason: "unverified", branch, head, remote,
+        why: `${branch} on GitHub is at ${remote?.slice(0, 12) ?? "no commit"} after pushing ${head.slice(0, 12)}` });
       if (op.action === "push") return pushed;
       // PR creation takes a branch, so check its tip before creation and verify the returned PR too.
       const tip = await api(`repos/${repo}/git/ref/heads/${branch}`, "--jq", ".object.sha");
@@ -372,8 +430,21 @@ export async function act(operation: Operation, runner: Runner = run, reserve?: 
       api(`repos/${repo}/issues/${number}/comments`, "-f", `body=${body}`, "--jq", ".html_url"));
   }
 
-  if (action !== "merge" && action !== "answer-review" && action !== "request-review") throw new Error("Unknown action");
+  // There is deliberately no action that edits a PR's title or body: a correction is posted as a comment.
+  if (action !== "merge" && action !== "rerun" && action !== "answer-review" && action !== "request-review")
+    throw new Error(`Unknown action ${String(action)}: Fleet never edits a PR's title or body; post a correction as a comment`);
   const { repo, number } = pullRequest(op.prUrl);
+  if (op.action === "rerun") {
+    const { runId } = op;
+    if (typeof runId !== "string" || !/^[1-9]\d*$/.test(runId)) throw new Error("Invalid workflow run id");
+    const head = sha(op.expectedHead);
+    return perform(repo, async () => {
+      if (sha(await api(`repos/${repo}/pulls/${number}`, "--jq", ".head.sha")) !== head)
+        throw new Stop({ allow: false, reason: "quality", why: "PR head changed, waiting for fresh checks" });
+      if (sha(await api(`repos/${repo}/actions/runs/${runId}`, "--jq", ".head_sha")) !== head) throw new Error("Workflow run is not on the PR head");
+      return `#${number}@${head} run ${runId}`;
+    }, () => api(`repos/${repo}/actions/runs/${runId}/rerun-failed-jobs`, "-X", "POST"));
+  }
   if (op.action === "request-review") {
     const endpoint = `repos/${repo}/pulls/${number}`;
     const { reviewers } = op;
@@ -400,6 +471,7 @@ export async function act(operation: Operation, runner: Runner = run, reserve?: 
       head = sha(await api(endpoint, "--jq", ".head.sha"));
       if (op.expectedHead !== undefined && head !== op.expectedHead)
         throw new Stop({ allow: false, reason: "quality", why: "PR head changed, waiting for fresh checks" });
+      if (op.dequeue) return `dequeue #${number}@${head}`;
       if (op.queueDepth !== undefined) {
         if (!Number.isSafeInteger(op.queueDepth) || op.queueDepth < 1) throw new Error("Invalid queue depth");
         queue = await hasQueue();
@@ -413,6 +485,14 @@ export async function act(operation: Operation, runner: Runner = run, reserve?: 
       }
       return `#${number}@${head}`;
     }, async () => {
+      if (op.dequeue) {
+        const id = (await api(endpoint, "--jq", ".node_id")).trim();
+        await api("graphql", "-f", `query=${dequeueMutation}`, "-f", `id=${id}`);
+        const queued = await api("graphql", "-f", `query=${queueEntryQuery}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${number}`,
+          "--jq", ".data.repository.pullRequest.isInMergeQueue");
+        if (queued.trim() !== "false") throw new Error("PR removal from merge queue was not confirmed");
+        return "dequeued";
+      }
       queue ??= await hasQueue();
       if (!queue) {
         const merged = await api(`${endpoint}/merge`, "-X", "PUT", "-f", `sha=${head}`, "--jq", ".merged");
@@ -450,7 +530,9 @@ export async function act(operation: Operation, runner: Runner = run, reserve?: 
       if (!id || !login || !reviewSettings(repo).codexLogin.test(login)) throw new Error("A reaction goes only on a Codex review thread");
       reviewComment = id;
     }
-    const replied = await api(...thread, "-f", `query=${replyMutation}`, "-f", `body=${body}`,
+    // A reply that landed before its thread failed to resolve is not posted again.
+    const landed = node?.comments?.nodes?.some((c: { body?: string }) => c.body?.replaceAll("\r\n", "\n").trim() === body.trim());
+    const replied = landed ? "" : await api(...thread, "-f", `query=${replyMutation}`, "-f", `body=${body}`,
       "--jq", ".data.addPullRequestReviewThreadReply.comment.url");
     // An answered thread is resolved, so no addressed thread is left open.
     const resolved = await api(...thread, "-f", `query=${resolveMutation}`, "--jq", ".data.resolveReviewThread.thread.isResolved");
@@ -479,6 +561,10 @@ function report(result: ActResult, output?: string) {
   }
   if (result.reason === "overlap" || result.reason === "queue-full") {
     console.log(`refused: ${result.why}`);
+    return 3;
+  }
+  if (result.reason === "unverified") {
+    console.log(`unverified push: ${result.why}`);
     return 3;
   }
   if (result.reason === "off") {

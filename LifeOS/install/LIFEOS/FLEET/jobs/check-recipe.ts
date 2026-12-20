@@ -1,264 +1,44 @@
+import { createHash } from "node:crypto";
 import { cpus } from "node:os";
-import { join, posix } from "node:path";
+import { join } from "node:path";
+import taskRunner from "./task-runner.json";
 import type { tryKernelLock } from "../../TOOLS/lib/KernelLockHandle";
 
 export type CheckLimits = { workers?: number; budget?: number; repoBudget?: number; capacity?: number };
-type JobCheck = { install: string[]; test: string } | { unavailable: string };
-export type CheckSpec = { kind: "test" | "typecheck" | "lint" | "build"; script: string; timeoutMs: number; scope?: "root"; package?: string; ci?: JobCheck };
+export type CheckCache = { name: string; env: string[] };
+export type CheckSpec = { when?: string[]; caches?: CheckCache[]; coldTimeoutMs?: number; kind: "test" | "typecheck" | "lint" | "build"; script: string; timeoutMs: number; scope?: "root"; package?: string };
 export const perPackageChecks = (checks: CheckSpec[]) => !checks.length || checks.some(c => c.package !== undefined);
 export const automaticBudgetMs = 3 * 1_800_000;
 export const workerWaitMs = 1_800_000;
 export const executionBudgetMs = (checks: CheckSpec[]) =>
-  checks.reduce((sum, c) => sum + c.timeoutMs, 0) + (perPackageChecks(checks) ? automaticBudgetMs : 0);
-export const scriptName = /^[A-Za-z0-9][\w:.-]{0,63}$/;
-type Scripts = Record<string, unknown>;
-type Invocation = { partial?: boolean; dir: string; workspace?: string; script: string; kind: CheckSpec["kind"] };
-type Defaults = { run?: { "working-directory"?: string } };
-type Settings = { env?: unknown; services?: unknown; container?: unknown };
-type Conditional = { if?: unknown; "continue-on-error"?: unknown };
-type Step = Settings & Conditional & { name?: string; uses?: string; run?: string; "working-directory"?: string; shell?: string };
-type Job = Settings & Conditional & { defaults?: Defaults; uses?: string; steps?: Step[] };
-type Workflow = Settings & { on?: unknown; defaults?: Defaults; jobs?: Record<string, Job> };
-
-function kindOf(script: string): CheckSpec["kind"] | undefined {
-  if (/^build(?:$|[:.-])/.test(script)) return "build";
-  if (/^test(?:$|[:.-])/.test(script)) return "test";
-  if (/^(?:type-?check|check-types)(?:$|[:.-])/.test(script)) return "typecheck";
-  if (/^lint(?:$|[:.-])/.test(script)) return "lint";
-}
-
-/** Accept entire simple invocations only. Never return workflow arguments, expressions or shell text. */
-function invocation(line: string, cwd: string): Invocation | undefined {
-  if (typeof cwd !== "string" || cwd.includes("$")) return;
-  const cd = /^cd ([\w@./-]+)\s*&&\s*/.exec(line);
-  if (cd) { cwd = posix.join(cwd, cd[1]!); line = line.slice(cd[0].length); }
-  const words = line.split(/\s+/);
-  const manager = words.shift();
-  if (!manager || !["npm", "pnpm", "yarn", "bun"].includes(manager)) return;
-  let workspace: string | undefined;
-  const spec = /^(--workspace|-w|--prefix|--cwd|--dir|-C|--filter|workspace)(?:=(.+))?$/;
-  const selector = () => {
-    const m = spec.exec(words[0] ?? "");
-    if (!m) return true;
-    words.shift();
-    const value = m[2] ?? words.shift();
-    if (!value || !/^[\w@./-]+$/.test(value)) return false;
-    if (["--prefix", "--cwd", "--dir", "-C"].includes(m[1]!)) cwd = posix.join(cwd, value);
-    else workspace = value.replace(/^\.\//, "");
-    return true;
-  };
-  if (!selector()) return;
-  const explicit = words[0] === "run" || words[0] === "run-script";
-  if (explicit) words.shift();
-  const script = words.shift() ?? "", kind = kindOf(script);
-  if (!kind || !scriptName.test(script) || (!explicit && manager !== "pnpm" && manager !== "yarn" && !(manager === "npm" && script === "test"))) return;
-  if (words.length && (workspace || !selector())) return;
-  if (words.length || !/^[\w@./-]+$/.test(cwd) || cwd.startsWith("/") || cwd.split("/").includes("..")) return;
-  return { dir: posix.normalize(cwd).replace(/\/$/, ""), workspace, script, kind };
-}
-
-// Only complete setup commands can be ignored. A shell suffix or an expression might run another check.
-const setupAction = /^(?:actions\/(?:checkout|setup-[\w-]+|cache(?:\/(?:restore|save))?|upload-artifact)|oven-sh\/setup-bun|pnpm\/action-setup|codecov\/(?:codecov-action|test-results-action)|coverallsapp\/github-action)@[\w.-]+$/i;
-const setupCommand = /^(?:npm ci|(?:npm|pnpm|yarn|bun) install)(?: --(?:frozen-lockfile|immutable|ignore-scripts|no-audit|no-fund))*$/;
-const coverageUpload = /^(?:(?:bunx|npx) )?(?:codecov(?: upload-process)?|coveralls)(?: [\w@./:=+-]+)*$/;
-
-function branchMatches(patterns: unknown, branch: string) {
-  if (!Array.isArray(patterns)) throw new Error("Expected branch patterns");
-  let included = false;
-  for (const pattern of patterns) {
-    const negative = pattern.startsWith("!");
-    if (new Bun.Glob(negative ? pattern.slice(1) : pattern).match(branch)) included = !negative;
-  }
-  return included;
-}
-
-function runsOnDefault(on: unknown, branch?: string) {
-  if (typeof on === "string" || Array.isArray(on)) {
-    const events = Array.isArray(on) ? on : [on];
-    return events.includes("pull_request") || events.includes("push");
-  }
-  if (!on || typeof on !== "object") return false;
-  return ["pull_request", "push"].some(event => {
-    if (!Object.hasOwn(on, event)) return false;
-    const filters = (on as Record<string, Record<string, unknown> | null>)[event] ?? {};
-    if (event === "push" && ("tags" in filters || "tags-ignore" in filters) &&
-        !("branches" in filters || "branches-ignore" in filters)) return false;
-    if (!branch) return true;
-    return (!filters.branches || branchMatches(filters.branches, branch)) &&
-      (!filters["branches-ignore"] || !branchMatches(filters["branches-ignore"], branch));
+  checks.reduce((sum, c) => sum + Math.max(c.timeoutMs, c.coldTimeoutMs ?? 0), 0) + (perPackageChecks(checks) ? automaticBudgetMs : 0);
+export function checkBrief(checks?: CheckSpec[]) {
+  if (!checks?.length) return "";
+  const lines = checks.map(c => {
+    const where = c.scope === "root" || c.package === "." ? "at the repo root" : c.package ? "in " + c.package : "in each changed package";
+    const when = c.when ? " for changes to " + c.when.join(", ") + " or their dependencies" : "";
+    const env = (c.caches ?? []).flatMap(cache => cache.env.map(key => key + '="$TMPDIR/' + cache.name + '" ')).join("");
+    return "- Run `" + env + "bun run " + c.script + "` " + where + when + ".";
   });
+  return ["## Fleet checks", ...lines, "", ""].join("\n");
 }
 
-const staticValue = (value: unknown, expected: boolean) =>
-  value === expected || (typeof value === "string" && value.trim().replace(/^\$\{\{\s*|\s*\}\}$/g, "") === String(expected));
-const optional = (node: Conditional) => staticValue(node.if, false) || staticValue(node["continue-on-error"], true);
-const harmlessEnv = /^(?:CI|FORCE_COLOR|NO_COLOR|NODE_OPTIONS|TERM|TURBO_\w+|DO_NOT_TRACK|NEXT_TELEMETRY_DISABLED)$/;
-function dependsOnSettings({ env, services, container }: Settings) {
-  if (services !== undefined || container !== undefined) return true;
-  if (env === undefined) return false;
-  if (!env || typeof env !== "object" || Array.isArray(env)) return true;
-  return Object.entries(env).some(([key, value]) => !harmlessEnv.test(key) ||
-    !["string", "number", "boolean"].includes(typeof value) || /\$\{\{[\s\S]*\bsecrets\b/i.test(String(value)));
+export const scriptName = /^[A-Za-z0-9][\w:.-]{0,63}$/;
+/** In the run folder when staging installed dependencies the agent must resolve: reinstalls them before the checks. */
+export const REINSTALL_FILE = "reinstall-deps.sh";
+type Scripts = Record<string, unknown>;
+
+export function packageChecks(scripts: Scripts): CheckSpec[] {
+  return (["test", "typecheck", "lint"] as const).filter(kind => typeof scripts[kind] === "string")
+    .map(kind => ({ kind, script: kind, timeoutMs: 1_800_000 }));
 }
 
-function workingDirectory(workflow: Workflow, job: Job, step: Step) {
-  return step["working-directory"] ?? job.defaults?.run?.["working-directory"] ?? workflow.defaults?.run?.["working-directory"] ?? ".";
-}
+const taskName = taskRunner.command.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const runner = new RegExp(String.raw`^(?:(?:[\w]+=[^\s;&|]+|cross-env|bunx|npx|exec|env)\s+)*(?:(?:\.\/)?node_modules\/\.bin\/)?(vitest|jest|playwright\s+test|node\s+--test|bun\s+test|${taskName}\s+run)(?=\s|$)`);
 
-// Tie literal negative filters to the test run that owns them. A comment, another
-// workflow, or a lint-only exclusion is not evidence for replacing a test script.
-function testExclusions(job: Job) {
-  const excluded = new Set<string>();
-  if (optional(job) || !Array.isArray(job.steps)) return excluded;
-  for (const step of job.steps) {
-    if (optional(step) || typeof step.run !== "string") continue;
-    for (const line of step.run.replace(/\\\r?\n/g, " ").split(/\r?\n/)) {
-      const command = line.trim().split(/\s+#|[;&|]/)[0]!;
-      if (!/^(?:(?:npx|bunx|pnpm|yarn)\s+)?turbo\s+(?:run\s+)?(?:[\w:.-]+\s+)*test(?:\s|$)/.test(command)) continue;
-      for (const m of command.matchAll(/\s--filter(?:=|\s+)(['"]?)!([\w@./-]+)\1(?=\s|$)/g))
-        excluded.add(m[2]!.replace(/^\.\//, ""));
-    }
-  }
-  return excluded;
-}
-
-// Only simple literal commands are replayable. Actions themselves never run on
-// the box. Tool setup can use an existing executable in the sandbox.
-const localAction = /^(?:actions\/(?:checkout|setup-(?:python|node|go|java|dotnet|ruby)|cache)|oven-sh\/setup-bun)@[\w.-]+$/i;
-const literalCommand = /^[\w./-]+(?:[ \t]+(?:[\w@./:=,+%-]+|'[\w@./:=,+%<>!-]+'|"[\w@./:=,+%<>!-]+"))*$/;
-const installCommand = /^(?:[\w./-]+\s+(?:-m\s+pip\s+)?install|go mod download|cargo fetch|dotnet restore)(?:\s|$)/;
-const testCommand = /^(?:(?:[\w./-]+\s+)?(?:-m\s+)?(?:[\w./-]*tests?|jest|rspec|--test)|make check)(?:\s|$)/i;
-type Dedicated = { dir: string; excluded: Set<string>; check: JobCheck };
-
-export function excludedPackage(job: Dedicated, name?: unknown) {
-  return job.excluded.has(job.dir) || job.excluded.has(typeof name === "string" ? name : posix.basename(job.dir));
-}
-
-function dedicatedChecks(workflow: Workflow, jobs: Job[]): Dedicated[] {
-  const filters = jobs.map(testExclusions);
-  const checks: Dedicated[] = [];
-  if (!filters.some(f => f.size)) return checks;
-  for (const [index, job] of jobs.entries()) {
-    if (optional(job) || !Array.isArray(job.steps)) continue;
-    const excluded = new Set(filters.flatMap((f, i) => i === index ? [] : [...f]));
-    if (!excluded.size) continue;
-    const install: string[] = [];
-    let unavailable = [workflow, job].some(dependsOnSettings) ? "unsupported CI settings" : "";
-    let installDir: string | undefined;
-    for (const step of job.steps) {
-      if (optional(step)) continue;
-      if (dependsOnSettings(step) || (step.shell && !/^(?:ba)?sh$/.test(step.shell))) unavailable = "unsupported CI settings";
-      if (step.uses !== undefined) {
-        if (!localAction.test(step.uses)) unavailable = "unsupported CI setup action";
-        continue;
-      }
-      if (typeof step.run !== "string") continue;
-      let dir = workingDirectory(workflow, job, step);
-      if (typeof dir !== "string" || !/^[\w@./-]+$/.test(dir) || dir.startsWith("/") || dir.split("/").includes("..")) {
-        unavailable = "unsupported CI directory";
-        continue;
-      }
-      dir = posix.normalize(dir).replace(/\/$/, "");
-      const lines = step.run.replace(/\\\r?\n/g, " ").split(/\r?\n/).map(s => s.trim()).filter(s => s && !s.startsWith("#"));
-      // A directory guard before the test is not a setup command. Never copy
-      // its shell control flow or diagnostic text into the check.
-      if (/^if \[ ! -d [\w./-]+ \]; then$/.test(lines[0] ?? "") && lines[1]?.startsWith("echo ") &&
-          lines[2] === "exit 1" && lines[3] === "fi") lines.splice(0, 4);
-      for (let line of lines) {
-        const cd = /^cd ([\w@./-]+)(?:\s*&&\s*|$)/.exec(line);
-        if (cd && !cd[1]!.startsWith("/") && !cd[1]!.split("/").includes("..")) {
-          dir = posix.join(dir, cd[1]!).replace(/\/$/, "");
-          line = line.slice(cd[0].length);
-          if (!line) continue;
-        }
-        if (/^(?:echo|printf|:)(?:\s|$)/.test(line)) continue;
-        if (setupCommand.test(line) || installCommand.test(line)) {
-          if (!literalCommand.test(line) || (installDir && installDir !== dir)) unavailable = "unsupported CI install step";
-          else { installDir = dir; install.push(line); }
-          continue;
-        }
-        if (invocation(line, dir)) continue; // Script invocations already resolve against the pinned manifest.
-        if (!testCommand.test(line) && !/\btests?\b/i.test(step.name ?? "")) {
-          unavailable = "unsupported CI setup step";
-          continue;
-        }
-        if (!literalCommand.test(line)) unavailable = "unsupported CI test command";
-        if (installDir && installDir !== dir) unavailable = "unsupported CI install directory";
-        checks.push({ dir, excluded, check: unavailable ? { unavailable } : { install: [...install], test: line } });
-      }
-    }
-  }
-  return checks;
-}
-
-export function workflowChecks(sources: (string | { path: string; source: string })[], branch?: string) {
-  const commands: Invocation[] = [], disabled: Invocation[] = [];
-  const dedicated: Dedicated[] = [];
-  let partial = false;
-  for (const input of sources) {
-    try {
-      const workflow = Bun.YAML.parse(typeof input === "string" ? input : input.source) as Workflow;
-      if (!runsOnDefault(workflow.on, branch)) continue;
-      if (!workflow.jobs || typeof workflow.jobs !== "object" || !Object.keys(workflow.jobs).length) throw new Error("Missing jobs");
-      const jobs = Object.values(workflow.jobs);
-      dedicated.push(...dedicatedChecks(workflow, jobs));
-      for (const job of jobs) {
-        if (job.uses !== undefined || !Array.isArray(job.steps) || !job.steps.length) {
-          if (!optional(job)) partial = true;
-          continue;
-        }
-        for (const step of job.steps) {
-          const skip = optional(job) || optional(step);
-          if (step.uses !== undefined || typeof step.run !== "string") {
-            if (!skip && (step.run !== undefined || typeof step.uses !== "string" || !setupAction.test(step.uses))) partial = true;
-            continue;
-          }
-          const cwd = workingDirectory(workflow, job, step);
-          const lines = step.run.split(/\r?\n/).map(s => s.trim()).filter(s => s && !s.startsWith("#"));
-          const found = lines.filter(line => !setupCommand.test(line) && !coverageUpload.test(line)).map(line => invocation(line, cwd));
-          if (skip) {
-            for (const c of found) if (c) disabled.push(c);
-          } else {
-            if (!lines.length || found.includes(undefined)) partial = true;
-            const affected = [workflow, job, step].some(dependsOnSettings);
-            for (const c of found) if (c) commands.push(affected ? { ...c, partial: true } : c);
-          }
-        }
-      }
-    } catch { partial = true; }
-  }
-  return { commands, partial, disabled, dedicated };
-}
-
-export function packageChecks(ci: ReturnType<typeof workflowChecks>, dir: string, name: unknown, scripts: Scripts) {
-  const selected = new Map<string, CheckSpec>();
-  let partial = ci.partial;
-  const applies = (c: Invocation) => c.workspace ? c.workspace === name || c.workspace === dir : c.dir === dir;
-  const jobs = ci.dedicated.filter(j => j.dir === dir && excludedPackage(j, name));
-  for (const [i, job] of jobs.entries()) {
-    const script = jobs.length === 1 ? "test" : "test:ci:" + (i + 1);
-    selected.set(script, { script, kind: "test", timeoutMs: 1_800_000, ci: job.check });
-  }
-  for (const c of ci.commands) {
-    if (!applies(c)) continue;
-    if (jobs.length && c.script === "test") continue;
-    if (c.partial) partial = true;
-    if (typeof scripts[c.script] !== "string") { partial = true; continue; }
-    selected.set(c.script, { script: c.script, kind: c.kind, timeoutMs: 1_800_000 });
-  }
-  if (!selected.size) {
-    partial = true;
-    for (const kind of ["test", "typecheck", "lint"] as const)
-      if (typeof scripts[kind] === "string" && !ci.disabled.some(c => c.script === kind && applies(c)))
-        selected.set(kind, { kind, script: kind, timeoutMs: 1_800_000 });
-  }
-  return { checks: [...selected.values()], partial };
-}
-
-const runner = /^(?:(?:[\w]+=[^\s;&|]+|cross-env|bunx|npx|exec|env)\s+)*(?:(?:\.\/)?node_modules\/\.bin\/)?(vitest|jest|playwright\s+test|node\s+--test|bun\s+test|turbo\s+run)(?=\s|$)/;
-
-export function checkSteps(scripts: Scripts, script: string) {
-  return ["pre" + script, script, "post" + script].map(k => scripts[k])
+/** `args`: what a caller forwarded after `--`, which npm appends to the script itself and not to its hooks. */
+export function checkSteps(scripts: Scripts, script: string, args = "") {
+  return ["pre" + script, script, "post" + script].map(k => k === script && args && typeof scripts[k] === "string" ? scripts[k] + " " + args : scripts[k])
     .filter((v): v is string => typeof v === "string" && !!v.trim());
 }
 
@@ -272,7 +52,7 @@ export function needsFullBudget(steps: string[]) {
   return steps.some(step => {
     if (singleProcess([step])) return false;
     const match = runner.exec(step.trim());
-    return !match || match[1]!.startsWith("turbo") || /[^\w@./:=+% \t-]/.test(step);
+    return !match || match[1]!.endsWith("run") || /[^\w@./:=+% \t-]/.test(step);
   });
 }
 
@@ -282,11 +62,418 @@ export function capRunner(body: string, workers: number) {
     const m = runner.exec(command);
     if (!m || (m[1] === "jest" && /\s(?:--runInBand|-i)(?:\s|$)/.test(command))) return whole;
     const flag = m[1]!.startsWith("playwright") ? "--workers" : m[1]!.startsWith("node") ? "--test-concurrency"
-      : m[1]!.startsWith("bun") ? "--max-concurrency" : m[1]!.startsWith("turbo") ? "--concurrency" : "--maxWorkers";
+      : m[1]!.startsWith("bun") ? "--max-concurrency" : m[1]!.endsWith("run") ? "--concurrency" : "--maxWorkers";
     const args = command.slice(m[0].length).replace(flag === "--concurrency" ? /\s--concurrency(?:=|\s+)\S+/g
       : /\s(?:--maxWorkers|--max-workers|--workers|--test-concurrency|--max-concurrency|-w)(?:=|\s+)\S+/g, "");
     return sep + space + m[0] + " " + flag + "=" + workers + args;
   });
+}
+
+const scriptCall = /^(?:(?:npm|pnpm|yarn|bun)\s+run(?:-script)?\s+([\w:.-]+)|(?:npm|pnpm|yarn)\s+(test))$/;
+const forwardingCall = /^npm\s+(?:run(?:-script)?\s+([\w:.-]+)|(test))\s+--((?:\s+[\w@./:=,+%-]+)+)$/;
+const OPENS = new Map([["if", "fi"], ["while", "done"], ["until", "done"], ["for", "done"], ["case", "esac"], ["{", "}"]]);
+const LEADS = new Set(["if", "while", "until", "{", "then", "else", "elif", "do", "!"]);
+
+// Locate commands and safe cuts in the same pass so quoted separators cannot invent a runner.
+function shellCommands(body: string) {
+  const open: string[] = [], cuts: number[] = [], commands: { start: number; end: number }[] = [];
+  let word = "", plain = true, command = true, quote = "", start = -1, token = 0;
+  const endWord = () => {
+    if (!word) return;
+    if (plain && command) {
+      if (OPENS.has(word)) open.push(OPENS.get(word)!);
+      else if (word === open.at(-1)) open.pop();
+    }
+    if (command) {
+      command = plain && LEADS.has(word);
+      if (!command) start = token;
+    }
+    word = "";
+    plain = true;
+  };
+  const finish = (end: number) => {
+    endWord();
+    if (start >= 0) commands.push({ start, end });
+    start = -1;
+    command = true;
+  };
+  for (let i = 0; i < body.length; i++) {
+    const ch = body[i]!;
+    if (!word) token = i;
+    if (quote) {
+      if (ch === "\\" && quote !== "'") i++;
+      else if (ch === quote) quote = "";
+    } else if (ch === "\\") { i++; word += ch; plain = false; }
+    else if (ch === "'" || ch === '"' || ch === "`") { quote = ch; word += ch; plain = false; }
+    else if (ch === "#" && !word) {
+      finish(i);
+      while (i + 1 < body.length && body[i + 1] !== "\n") i++;
+    } else if (ch === " " || ch === "\t") endWord();
+    else if (";&|\n".includes(ch)) {
+      finish(i);
+      if (!open.length && (ch !== "|" || body[i + 1] === "|")) cuts.push(i);
+    } else if (ch === "(") { finish(i); open.push(")"); }
+    else if (ch === ")") { finish(i); if (open.at(-1) === ")") open.pop(); }
+    else word += ch;
+  }
+  finish(body.length);
+  return { commands, cuts };
+}
+
+const takesValue = new Set(["--config", "-c", "--project", "--environment", "--env", "--root", "--rootDir", "--dir",
+  "--mode", "--pool", "--testTimeout", "--hookTimeout", "--testNamePattern", "-t", "--exclude", "--outputFile",
+  "--reporter", "--reporters", "--maxWorkers", "--max-workers", "-w", "--minWorkers", "--maxConcurrency", "--shard"]);
+const switches = new Set(["--run", "--ci", "--silent", "--verbose", "--globals", "--isolate", "--no-isolate", "--forceExit",
+  "--detectOpenHandles", "--no-color", "--color", "--no-cache", "--no-file-parallelism", "--runInBand", "-i", "--passWithNoTests",
+  "--runTestsByPath"]);
+// Options kept only with an attached value the rerun can safely repeat. A bare watch flag would never exit.
+const settings = new Map([["--bail", /^\d+$/], ["--retry", /^\d+$/], ["--watch", /^false$/], ["--watchAll", /^false$/]]);
+const coverage = /^--(?:no-)?(?:coverage|collectCoverage)(?:$|[.A-Z=])/;
+const coverageSwitch = /^--(?:no-)?(?:coverage|collectCoverage)(?:$|=)/;
+
+// Preserve literal option arguments. Unknown arity or a shell expansion could turn a filter into an option value.
+function runnerOptions(rest: string, vitest: boolean): string[] | null {
+  if (/[$`\\<>]/.test(rest)) return null;
+  const words: string[] = [];
+  const token = /\s+((?:[^\s'"]|'[^']*'|"[^"]*")+)(?=\s|$)/y;
+  while (token.lastIndex < rest.length) {
+    const match = token.exec(rest);
+    if (!match) return null;
+    words.push(match[1]!);
+  }
+  if (vitest && words[0] === "run") words.shift();
+  else if (vitest && /^(?:related|watch|dev|bench|list|init|typecheck|collect|help)$/.test(words[0] ?? "")) return null;
+  const options: string[] = [];
+  for (let i = 0; i < words.length; i++) {
+    const arg = words[i]!;
+    if (arg === "--") break;
+    if (/^['"]-/.test(arg)) return null;
+    if (!arg.startsWith("-")) continue;
+    const flag = arg.split("=", 1)[0]!;
+    const attached = arg.includes("="), next = words[i + 1];
+    const valueNext = !attached && next !== undefined && !next.startsWith("-");
+    const pair = [arg];
+    if (coverage.test(arg)) {
+      // Narrowed reruns turn coverage off, so a threshold cannot fail a run of a few files.
+      if (valueNext && !coverageSwitch.test(arg)) return null;
+      continue;
+    }
+    const setting = settings.get(flag);
+    if (setting) {
+      if (!setting.test(arg.slice(flag.length + 1))) return null;
+    } else if (takesValue.has(flag) && !attached) {
+      const value = words[++i];
+      if (!value || /^['"]?-/.test(value)) return null;
+      pair.push(value);
+    } else if (!switches.has(flag) && !takesValue.has(flag) && (attached || valueNext)) return null;
+    if (!/^(?:--reporters?|--maxWorkers|--max-workers|-w|--passWithNoTests|--runTestsByPath|--run)$/.test(flag)) options.push(...pair);
+  }
+  return options;
+}
+
+type Rewritten = { narrowed: boolean; text: string };
+
+// A file alone cannot identify which of several invocations failed. Inspect even the steps we would cut.
+export function narrowSteps(scripts: Scripts, steps: string[], files: string[], workers: number): string[] | null {
+  if (!files.length || files.some(f => !safeFile(f))) return null;
+  const paths = files.map(f => /^[\w@./+-]+$/.test(f) ? f : "'" + f + "'").join(" ");
+  const { out, sure } = rewriteSteps(scripts, steps, workers, paths);
+  return sure ? out : null;
+}
+
+/** Expands nested script calls, with any arguments npm forwards, from the pinned scripts. A call it cannot safely expand runs as written. */
+export function fullSteps(scripts: Scripts, script: string, workers: number): string[] {
+  return rewriteSteps(scripts, checkSteps(scripts, script), workers).out;
+}
+
+const scriptValueOptions = {
+  npm: new Set(["--prefix", "--workspace", "-w"]),
+  pnpm: new Set(["--filter", "-F", "--dir", "-C"]),
+  yarn: new Set(["--cwd"]),
+  bun: new Set(["--cwd", "--config", "--filter", "-F"]),
+};
+const managerCommands = new Set(["add", "install", "remove", "update", "upgrade", "exec", "dlx", "init", "config",
+  "list", "link", "unlink", "pack", "publish", "help", "why", "workspaces"]);
+
+// Only the first operand after run (or the shorthand command itself) names a script. A word after an option not listed
+// here may be that option's value rather than the operand, so it is recorded as a possible name and reading goes on.
+function recordScript(names: Set<string>, command: string) {
+  const m = /^(?:(?:\w+=\S*|exec|env|cross-env)\s+)*(npm|pnpm|yarn|bun)\s+(.*)$/s.exec(command.trim());
+  if (!m) return;
+  const manager = m[1] as keyof typeof scriptValueOptions;
+  const tokens = m[2]!.matchAll(/(?:[^\s'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+/g);
+  let run = false, skipValue = false, maybeValue = false, named = false, positional = false;
+  for (const [token] of tokens) {
+    const word = token.replace(/\\(.)|['"]/g, "$1");
+    if (word === "--" && !positional) {
+      // npm ends its own options at --, so the next word still names the script when none came before it.
+      if (manager !== "npm" || named) return;
+      positional = true;
+      continue;
+    }
+    if (skipValue) { skipValue = false; continue; }
+    if (!positional && word.startsWith("-")) {
+      skipValue = scriptValueOptions[manager].has(word);
+      maybeValue = !skipValue && !word.includes("=");
+      continue;
+    }
+    const candidate = maybeValue;
+    maybeValue = false;
+    if (!run && manager === "yarn" && word === "workspace") { skipValue = true; continue; }
+    if (!run && manager === "yarn" && word === "workspaces") {
+      if (tokens.next().value?.[0] !== "foreach") return;
+      continue;
+    }
+    if (!run && (word === "run" || word === "run-script")) { run = true; continue; }
+    let name: string | undefined;
+    if (run) name = word;
+    else if (manager === "npm") name = word === "t" || word === "tst" ? "test" : /^(test|start|stop|restart)$/.test(word) ? word : undefined;
+    else if (manager !== "bun" && !managerCommands.has(word)) name = word;
+    if (name !== undefined) {
+      names.add(name);
+      named = true;
+    }
+    if (!candidate) return;
+  }
+}
+
+/** The scripts a full run takes from the checkout's own package.json rather than the pin: nested calls it runs as
+ *  written, with their hooks, and every script those pinned bodies call in turn. */
+export function scriptsAsWritten(scripts: Scripts, script: string): string[] {
+  const names = rewriteSteps(scripts, checkSteps(scripts, script), 1).written, read = new Set<string>();
+  for (const name of names) for (const key of ["pre" + name, name, "post" + name]) {
+    const body = scripts[key];
+    read.add(key);
+    if (typeof body !== "string") continue;
+    let moved = false;
+    for (const { start, end } of shellCommands(body).commands) {
+      const command = body.slice(start, end);
+      if (!moved) recordScript(names, command);
+      if (/^\s*(?:cd|pushd|popd)(?:\s|$)/.test(command)) moved = true;
+    }
+  }
+  return [...read];
+}
+
+function rewriteSteps(scripts: Scripts, steps: string[], workers: number, paths?: string) {
+  let calls = 0, uncertain = false;
+  const written = new Set<string>();
+  // After a directory change, a nested call names another package's script, not one in these scripts.
+  const segment = (command: string, depth: number, moved: boolean): Rewritten => {
+    const call = moved ? null : scriptCall.exec(command) ?? forwardingCall.exec(command);
+    if (call) {
+      const name = call[1] ?? call[2]!, body = scripts[name];
+      if (depth >= 4 || typeof body !== "string" || !body.trim()) uncertain = true;
+      else {
+        const nested = rewrite(checkSteps(scripts, name, call[3]?.trim()), depth + 1);
+        const wrapped = nested.map(s => "(" + s.text + (s.text.includes("#") ? "\n" : "") + ")");
+        return { narrowed: nested.some(s => s.narrowed), text: "(" + wrapped.join(" && ") + ")" };
+      }
+    }
+    if (!moved) recordScript(written, command);
+    if (!paths) return { narrowed: false, text: capRunner(command, workers) };
+    const m = runner.exec(command);
+    if (m?.[1] !== "vitest" && m?.[1] !== "jest") {
+      if (/\b(?:vitest|jest)\b|^(?:npm|pnpm|yarn|bun)\s+(?:run|test)\b/.test(command) ||
+          m?.[1]?.endsWith("run") || m?.[1]?.startsWith("node")) uncertain = true;
+      return { narrowed: false, text: capRunner(command, workers) };
+    }
+    calls++;
+    const vitest = m[1] === "vitest", options = runnerOptions(command.slice(m[0].length), vitest);
+    if (!options) {
+      uncertain = true;
+      return { narrowed: false, text: command };
+    }
+    const args = [m[0]];
+    if (vitest || !options.some(o => o === "-i" || o === "--runInBand")) args.push("--maxWorkers=" + workers);
+    args.push(vitest ? "run" : "--runTestsByPath", paths, "--passWithNoTests", vitest ? "--reporter=default" : "--reporters=default",
+      vitest ? "--coverage.enabled=false" : "--coverage=false", ...options);
+    return { narrowed: true, text: args.join(" ") };
+  };
+  function rewrite(bodies: string[], depth: number): Rewritten[] {
+    const result: Rewritten[] = [];
+    for (const body of bodies) {
+      if (body.includes("<<")) {
+        uncertain = true;
+        for (const { start, end } of shellCommands(body).commands) recordScript(written, body.slice(start, end));
+        if (!result.at(-1)?.narrowed) result.push({ narrowed: false, text: capRunner(body, workers) });
+        continue;
+      }
+      const { commands, cuts } = shellCommands(body);
+      let text = "", at = 0, cut = body.length, narrowed = false, moved = false;
+      for (const { start, end } of commands) {
+        const command = body.slice(start, end).trimEnd();
+        const part = segment(command, depth, moved);
+        if (/^(?:cd|pushd|popd)(?:\s|$)/.test(command)) moved = true;
+        if (start >= cut) continue;
+        text += body.slice(at, start) + part.text;
+        at = start + command.length;
+        if (part.narrowed) {
+          narrowed = true;
+          cut = cuts.find(offset => offset >= end) ?? body.length;
+        }
+      }
+      text += body.slice(at, cut);
+      if (!result.at(-1)?.narrowed) result.push({ narrowed, text: text.trimEnd() });
+    }
+    return result;
+  }
+  const out = rewrite(steps, 0).map(s => s.text);
+  return { out, sure: !uncertain && calls === 1, written };
+}
+
+const ANSI = /\x1b\[[0-9;?]*[A-Za-z]/g;
+const TEST_PATH = /[\p{L}\p{M}\p{N}_@.+\[\]()/ -]+?\.[cm]?[jt]sx?/u;
+const TEST_FILE = "(?:\\|([^|]+)\\|\\s+)?(" + TEST_PATH.source + ")";
+const literalPath = new RegExp("^" + TEST_PATH.source + "$", "u");
+const safeFile = (file: string) => literalPath.test(file) && !/^[-/ ]/.test(file) && !file.split("/").includes("..");
+// Vitest and Jest name every failing file on a FAIL line, and count the failed files in their summary. Vitest
+// repeats the path in brackets when the failure belongs to the whole file, such as a hook timeout or an import error.
+const FAILED_FILE = [
+  new RegExp("^\\s*FAIL\\s+" + TEST_FILE + "(?:\\s+>\\s+(.+)|\\s+\\(.*\\)|\\s+\\[\\s+(" + TEST_PATH.source + ")\\s+\\])?\\s*$", "u"),
+  new RegExp("^\\s*❯\\s+" + TEST_FILE + "\\s+\\(\\d+ tests?\\s*\\|\\s*\\d+ failed", "u"),
+];
+// Vitest marks each file that passed with a check mark, and Jest puts PASS before it.
+const PASSED_FILE = new RegExp("^\\s*(?:✓|PASS)\\s+" + TEST_FILE + "(?:\\s+\\(|\\s+\\d+ms|\\s*$)", "u");
+const FAILED_COUNT = [/^\s*Test Files\s+(\d+) failed\b/, /^\s*Test Suites:\s+(\d+) failed\b/];
+// Where a whole-file error ends: the next test, a Vitest section rule, or the run's summary.
+const SECTION = /^\s*(?:●|⎯|(?:Test Files|Tests|Duration)\s{2,}|(?:Tests|Test Suites|Snapshots|Time):\s)/;
+// Failures no file accounts for: errors outside any test, and other runners' failure summaries.
+const UNTIED = [/\bUnhandled (?:Errors?|Rejection)\b/, /^\s*Errors\s+\d+ errors?\b/, /^=+ .*\b[1-9]\d* (?:failed|errors?)\b.* =+$/,
+  /^ℹ fail [1-9]/, /^\s*[1-9]\d* fail$/, /^\s+[1-9]\d* failed$/, /^FAIL\t|^--- FAIL:/,
+  // A missed coverage threshold fails the whole run, and narrowed reruns turn coverage off.
+  /^\s*Jest: (?:"[^"]*" )?coverage threshold for \w+ \(.*\) not met\b/, /^\s*ERROR: Coverage for \w+ \(.*\) does not meet\b/];
+// Jest prints a named project's display name between the status and the path. A first word without a slash is
+// taken as that name; the project identity then keeps a misread from matching a rerun.
+function named(file: string, project?: string) {
+  const split = project ? null : /^([^\s/]+)\s+(\S.*)$/.exec(file);
+  return split ? { project: split[1]!, file: split[2]! } : { file, project };
+}
+export const MAX_FAILING = 100;
+const MAX_RAN = 5000;
+const MAX_LINE = 4000;
+
+/** `suite`: for a failure of the whole file, a digest of its whole error text, or "" until the output shows it. */
+type Identity = { project?: string; tests: string[]; suite?: string };
+export type Failing = { files: string[]; complete: boolean; unaccounted?: boolean; identities?: Record<string, Identity> };
+/** Reads a check's output line by line as it streams and names the test files that failed. `complete` only when the
+ *  runners' own failed-file counts match the files found and no failure is left that no file accounts for. `ran` names
+ *  the test files the output shows running, passed or failed. */
+export function failureScan() {
+  const files = new Set<string>(), ran = new Set<string>();
+  const identities = new Map<string, Identity>();
+  let counted = 0, untied = false, partial = "", names = 0, current = "";
+  // Whole-file failures whose error text is every line with content up to the next marker, since a heading such as Jest's
+  // "encountered an unexpected token" names no cause. Vitest prints a shared error once, below all its files.
+  let awaiting: string[] = [], diagnostic = createHash("sha256"), described = false;
+  const settle = () => {
+    if (described) {
+      const suite = diagnostic.digest("hex");
+      for (const file of awaiting) identities.get(file)!.suite = suite;
+    }
+    awaiting = [];
+    diagnostic = createHash("sha256");
+    described = false;
+  };
+  const wholeFile = (file: string) => {
+    const identity: Identity = identities.get(file) ?? { tests: [] };
+    identity.suite ??= "";
+    identities.set(file, identity);
+    if (identity.suite === "") awaiting.push(file);
+  };
+  const identify = (file: string, project?: string, test?: string) => {
+    if (!project && !test) return;
+    const identity: Identity = identities.get(file) ?? { project, tests: [] };
+    if (project && identity.project && project !== identity.project) untied = true;
+    if (project) identity.project = project;
+    if (test && !identity.tests.includes(test)) {
+      if (++names > MAX_RAN) untied = true;
+      else identity.tests.push(test);
+    }
+    identities.set(file, identity);
+  };
+  const read = (raw: string) => {
+    const line = raw.replace(ANSI, "");
+    if (awaiting.length) {
+      const file = FAILED_FILE.some(re => re.test(line));
+      if (file || PASSED_FILE.test(line) || SECTION.test(line) || FAILED_COUNT.some(re => re.test(line))) {
+        if (described || !file) settle();
+      } else if (line.trim()) {
+        diagnostic.update(line.trim() + "\n");
+        described = true;
+      }
+    }
+    if (raw.length > MAX_LINE) {
+      if (/^\s*(?:FAIL|❯|●|Test Files|Test Suites:)/.test(line)) untied = true;
+      return;
+    }
+    for (const re of FAILED_FILE) {
+      const match = re.exec(line);
+      if (!match) continue;
+      const { file, project } = named(match[2]!, match[1]);
+      current = "";
+      if (!safeFile(file) || (files.size >= MAX_FAILING && !files.has(file)) || (match[4] && match[4] !== file)) untied = true;
+      else {
+        files.add(file);
+        current = file;
+        if (ran.size < MAX_RAN) ran.add(file);
+        identify(file, project, match[4] ?? match[3]?.trim());
+        if (match[4]) wholeFile(file);
+      }
+      return;
+    }
+    const passed = PASSED_FILE.exec(line);
+    if (passed) {
+      current = "";
+      const { file, project } = named(passed[2]!, passed[1]);
+      if (safeFile(file) && (ran.size < MAX_RAN || ran.has(file))) {
+        ran.add(file);
+        identify(file, project);
+      }
+      return;
+    }
+    const test = /^\s*●\s+(.+)$/.exec(line)?.[1];
+    if (current && test) {
+      identify(current, undefined, test.trim());
+      if (test.trim() === "Test suite failed to run") wholeFile(current);
+    }
+    for (const re of FAILED_COUNT) {
+      const n = re.exec(line)?.[1];
+      if (n) { current = ""; counted += Number(n); return; }
+    }
+    if (/^\s*FAIL\b/.test(line) || UNTIED.some(re => re.test(line))) untied = true;
+  };
+  const flush = () => { if (partial) { read(partial); partial = ""; } };
+  return {
+    push(text: string) {
+      const lines = (partial + text).split(/\r\n|\n|\r/);
+      partial = lines.pop()!.slice(0, MAX_LINE + 1);
+      for (const line of lines) read(line);
+    },
+    result(): Failing {
+      flush();
+      if (awaiting.length) settle();
+      const complete = !untied && counted > 0 && counted === files.size;
+      return { files: [...files], complete, ...(!complete && (untied || counted > 0) && { unaccounted: true }),
+        ...(identities.size && { identities: Object.fromEntries(identities) }) };
+    },
+    ran(): string[] {
+      flush();
+      return [...ran];
+    },
+  };
+}
+
+export function scanFailures(out: string): Failing {
+  const scan = failureScan();
+  scan.push(out);
+  return scan.result();
+}
+
+export function scanRan(out: string): string[] {
+  const scan = failureScan();
+  scan.push(out);
+  return scan.ran();
 }
 
 export const hostBudget = (cores: number) => Math.max(1, cores - 2);

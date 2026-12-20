@@ -16,12 +16,13 @@ const thread = (value: unknown) => { const m = numbered(value); return m ? `${m[
 export function fingerprint(op: Operation): string {
   // Callers may park the request before act adds the publication header.
   const body = "body" in op && typeof op.body === "string" && op.body.trim() ? attribute(op.body) : undefined;
-  const parts: unknown[] = op.action === "push" ? [op.repo.toLowerCase(), op.branch]
+  const parts: unknown[] = op.action === "push" ? [op.repo.toLowerCase(), op.branch, ...op.offLimits ? [[...op.offLimits.files].sort(), op.offLimits.change] : []]
     : op.action === "open-pr" ? [op.repo.toLowerCase(), op.branch, op.base, op.title, op.body]
     : op.action === "open-issue" ? [op.repo.toLowerCase(), op.threadId, op.title, op.body]
     : op.action === "answer-review" ? [url(op.prUrl), op.threadId, op.body]
     : op.action === "request-review" ? [url(op.prUrl), op.reviewers.map(login => login.trim().toLowerCase()).sort()]
-    : op.action === "merge" ? [url(op.prUrl)]
+    : op.action === "merge" ? (op.dequeue ? [url(op.prUrl), "dequeue"] : [url(op.prUrl)])
+    : op.action === "rerun" ? [url(op.prUrl), op.runId]
     : op.action === "close" ? [thread(op.issueUrl)]
     : op.action === "comment" ? [thread(op.issueUrl), body]
     : [];
@@ -78,7 +79,7 @@ export function heldForPrincipal(unit: Unit): string | null {
 export function unitOf(op: Operation, units: Unit[]): Unit | undefined {
   if (op.unit) return units.find((u) => u.key.toLowerCase() === op.unit!.toLowerCase());
   if (op.action === "comment" || op.action === "close") return units.find((u) => u.key.toLowerCase() === thread(op.issueUrl));
-  if (op.action === "merge" || op.action === "answer-review" || op.action === "request-review") {
+  if (op.action === "merge" || op.action === "rerun" || op.action === "answer-review" || op.action === "request-review") {
     const pr = url(op.prUrl);
     return units.find(u => url(u.dependencyPr?.prUrl) === pr || u.attempts.some(a => a.prUrl && url(a.prUrl) === pr));
   }

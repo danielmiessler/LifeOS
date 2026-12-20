@@ -17,7 +17,7 @@ import { withLeaseLock, pidAlive, type Alive } from "./leases";
 import { SLOT_NAME } from "./orchestrate-config";
 import { recordRefusal } from "./refusal";
 import { lifeosDir } from "./roster";
-import { answerFor, approvalFor, ownWords, type RulingSource, sameLogin, squash, verifyRuling, type Verified } from "./ruling";
+import { answerFor, approvalFor, ownWords, releaseFor, type RulingSource, sameLogin, squash, verifyRuling, type Verified } from "./ruling";
 
 export { principalFile, principalLogin, type RulingSource, verifyRuling, type Verified } from "./ruling";
 
@@ -100,11 +100,14 @@ export interface OpenPr { number: number; url: string; headRef: string; headSha:
 /** The GitHub reader the caller injects: every open PR in the repo with its files and its head right now. */
 export type OpenPrReader = () => Promise<OpenPr[]>;
 export interface Candidate { files: string[]; patch?: string }
-/** `stack`: build on the PR's head; `base` is that head's commit and `branch` the name a PR built on it targets. */
+/**
+ * `stack`: build on the PR's head; `base` is that head's commit and `branch` the name a PR built on it targets.
+ * `clean`: open PRs a content check found to merge cleanly with the candidate, so their shared files are no conflict.
+ */
 export type Overlap =
-  | { decision: "build" }
+  | { decision: "build"; clean?: OpenPr[] }
   | { decision: "skip"; pr: OpenPr; reason: string }
-  | { decision: "stack"; pr: OpenPr; base: string; branch: string; reason: string }
+  | { decision: "stack"; pr: OpenPr; base: string; branch: string; reason: string; clean?: OpenPr[] }
   | { decision: "hold"; prs: OpenPr[]; reason: string };
 export type Git = (args: string[], o?: { cwd: string; env?: Record<string, string>; input?: string }) => Promise<{ code: number; stdout: string }>;
 
@@ -145,6 +148,21 @@ async function candidateCommit(git: Git, cwd: string, base: string, patch: strin
   }
 }
 
+/** The commit `rev` names in `cwd`, or null when this clone does not hold it. */
+export async function commitIn(git: Git, cwd: string, rev: string): Promise<string | null> {
+  const r = await git(["rev-parse", "--verify", "--quiet", `${rev}^{commit}`], { cwd });
+  return r.code === 0 ? r.stdout.trim() : null;
+}
+
+/** How `commit` merges with an open PR's `head`, both held in `cwd`: cleanly, in conflict, or already carried by the head. */
+export async function mergeWith(git: Git, cwd: string, commit: string, head: string): Promise<"clean" | "conflict" | "carried"> {
+  const merged = await git(["merge-tree", "--write-tree", "--no-messages", commit, head], { cwd });
+  if (merged.code === 1) return "conflict";
+  if (merged.code !== 0) throw new Error(`git merge-tree against ${head.slice(0, 12)} failed (exit ${merged.code})`);
+  const headTree = (await git(["rev-parse", `${head}^{tree}`], { cwd })).stdout.trim();
+  return lines(merged.stdout)[0] === headTree ? "carried" : "clean";
+}
+
 /**
  * Before a unit is built: its expected files (and, when there is one, its candidate patch) against every open PR's
  * files and live head. A PR sharing no file is no conflict. With a patch, `git merge-tree` against the head decides: a
@@ -156,10 +174,7 @@ async function candidateCommit(git: Git, cwd: string, base: string, patch: strin
 export async function checkOverlap(candidate: Candidate, o: { repoDir: string; base: string; openPrs: OpenPrReader; git?: Git }): Promise<Overlap> {
   const git = o.git ?? runGit;
   const prs = await o.openPrs();
-  const rev = async (rev: string) => {
-    const r = await git(["rev-parse", "--verify", "--quiet", `${rev}^{commit}`], { cwd: o.repoDir });
-    return r.code === 0 ? r.stdout.trim() : null;
-  };
+  const rev = (rev: string) => commitIn(git, o.repoDir, rev);
   let built: { commit: string; files: string[] } | null = null;
   if (candidate.patch !== undefined) {
     const base = await rev(o.base);
@@ -170,21 +185,25 @@ export async function checkOverlap(candidate: Candidate, o: { repoDir: string; b
 
   const conflicting: OpenPr[] = [];
   const unchecked: OpenPr[] = [];
+  // With a candidate commit, a PR sharing no file with it merges cleanly too.
+  const clean: OpenPr[] = [];
   for (const pr of prs) {
-    if (!pr.files.map(tidy).some((f) => mine.has(f))) continue;
+    if (!pr.files.map(tidy).some((f) => mine.has(f))) {
+      if (built) clean.push(pr);
+      continue;
+    }
     const head = await rev(pr.headSha);
     if (head === null) { unchecked.push(pr); continue; }
     if (!built) { conflicting.push(pr); continue; }
-    const merged = await git(["merge-tree", "--write-tree", "--no-messages", built.commit, head], { cwd: o.repoDir });
-    if (merged.code === 1) { conflicting.push(pr); continue; }
-    if (merged.code !== 0) throw new Error(`git merge-tree against #${pr.number} failed (exit ${merged.code})`);
-    const headTree = (await git(["rev-parse", `${head}^{tree}`], { cwd: o.repoDir })).stdout.trim();
-    if (lines(merged.stdout)[0] === headTree) return { decision: "skip", pr, reason: `#${pr.number} already carries this change` };
+    const merged = await mergeWith(git, o.repoDir, built.commit, head);
+    if (merged === "conflict") conflicting.push(pr);
+    else if (merged === "carried") return { decision: "skip", pr, reason: `#${pr.number} already carries this change` };
+    else clean.push(pr);
   }
   if (unchecked.length) return { decision: "hold", prs: unchecked, reason: `head of ${unchecked.map((p) => `#${p.number}`).join(", ")} is not in this clone, so the overlap cannot be checked` };
-  if (!conflicting.length) return { decision: "build" };
+  if (!conflicting.length) return { decision: "build", ...(clean.length && { clean }) };
   const [only] = conflicting;
-  if (conflicting.length === 1 && only.headRef.startsWith("fleet/")) return { decision: "stack", pr: only, base: only.headSha, branch: only.headRef, reason: `edits the same lines as #${only.number}; build on its head` };
+  if (conflicting.length === 1 && only.headRef.startsWith("fleet/")) return { decision: "stack", pr: only, base: only.headSha, branch: only.headRef, reason: `edits the same lines as #${only.number}; build on its head`, ...(clean.length && { clean }) };
   return { decision: "hold", prs: conflicting, reason: `edits the same lines as ${conflicting.map((p) => `#${p.number}`).join(", ")}; wait for ${conflicting.length === 1 ? "it" : "them"} to merge` };
 }
 
@@ -228,17 +247,18 @@ export interface QuestionDeps {
   readComments(): Promise<IssueComment[]>;
   /** The principal's words outside the issue: transcript lines and the ISA. */
   readSources(): Promise<RulingSource[]>;
-  /** Shared memory. A hit is the principal's words it rests on; it answers only when `quote` verifies, and the answer is that quote. */
-  searchMemory(question: string): Promise<{ quote: string } | null>;
-  /** AskJev for judgment calls; absent where no AskJev can be reached from code, and then the question goes to the principal. */
-  askJev?(question: string): Promise<string | null>;
+  /** Shared memory. Each hit is the principal's words it rests on; one answers only when its `quote` verifies, and the answer is that quote. */
+  searchMemory(question: string, issueUrl: string): Promise<{ quote: string } | { quote: string; source: string }[] | null>;
+  /** AskJev for judgment calls; absent where no AskJev can be reached from code, and then the question goes to the principal.
+   * A plain string is private guidance. Configured commands return a decision for the issue. */
+  askJev?(question: string, issueUrl: string): Promise<string | { decision: string } | null>;
   /** Posts through act.ts, so policy gates the comment. */
   post(op: Operation): Promise<ActResult>;
   questionsPath?: string;
 }
 
 export type Asked =
-  | { status: "answered"; via: "ledger" | "memory" | "askjev"; answer: string }
+  | { status: "answered"; via: "ledger" | "memory" | "askjev" | "advisor"; answer: string }
   | { status: "resumed"; quote: string }
   | { status: "parked"; ref: string; posted: boolean }
   | { status: "held"; reason: string };
@@ -248,7 +268,7 @@ const questionMarker = (ref: string) => `<!-- fleet-question:${ref} -->`;
 const answerMarker = (ref: string) => `<!-- fleet-answer:${ref} -->`;
 const answerTag = (ref: string) => new RegExp(`\\banswer\\s+${ref}\\b\\s*:?`, "i");
 const asSources = (comments: IssueComment[]): RulingSource[] => comments.map((c) => ({ kind: "issue-comment", author: c.author, text: c.body, url: c.url }));
-const quoted = (text: string) => text.trim().split("\n").map((l) => `> ${l}`).join("\n");
+const quoted = (text: string) => text.trim().split(/\r\n?|\n/).map((l) => `> ${l}`).join("\n");
 const quotedPart = (body: string) => squash(body.split("\n").filter((l) => /^\s*>/.test(l)).map((l) => l.replace(/^\s*>\s?/, "")).join("\n")).toLowerCase();
 
 /**
@@ -267,9 +287,11 @@ function replyTo(ref: string, question: string, comments: IssueComment[], princi
   return null;
 }
 
-/** Resume a parked unit on a verified answer, quoted verbatim on the issue first. Anything less leaves the unit parked. */
+/** Resume a parked unit on a verified answer, quoted verbatim on the issue first. Anything less leaves the unit parked. An off-limits release question needs an affirmative release. */
 async function settle(key: string, ref: string, quote: string, comments: IssueComment[], d: QuestionDeps): Promise<Asked> {
-  const answer = answerFor(ref, quote, [...asSources(comments), ...await d.readSources()], d.principal);
+  const sources = [...asSources(comments), ...await d.readSources()];
+  const release = (await d.ledger.get(key))?.parked?.some(p => p.ref === ref && p.release);
+  const answer = release ? releaseFor(ref, key, quote, sources, d.principal) : answerFor(ref, quote, sources, d.principal);
   if (!answer.ok) return { status: "held", reason: answer.reason };
   const said = answer.ruling.quote;
   const onIssue = comments.some((c) => sameLogin(c.author, d.principal) && squash(ownWords(c.body)).includes(said));
@@ -302,8 +324,20 @@ function noteQuestion(path: string, row: { key: string; ref: string; question: s
   if (!noted) appendFileSync(path, JSON.stringify({ at: new Date().toISOString(), ...row }) + "\n");
 }
 
+async function consultAdvisor(key: string, ref: string, question: string, d: QuestionDeps): Promise<Asked | null> {
+  const advice = await d.askJev?.(question, d.issueUrl);
+  if (!advice) return null;
+  if (typeof advice === "string") return { status: "answered", via: "askjev", answer: advice };
+
+  const body = `**Question**\n\n${quoted(question)}\n\n**Advisor's call**\n\n${quoted(advice.decision)}`;
+  const posted = await d.post({ action: "comment", issueUrl: d.issueUrl, body });
+  if (!posted.allow) return null;
+  await d.ledger.recordAdvice(key, ref, question, advice.decision);
+  return { status: "answered", via: "advisor", answer: advice.decision };
+}
+
 /**
- * A question for the principal. Memory, the issue's earlier rulings and (for a judgment call) AskJev answer it first.
+ * A question for the principal. Earlier rulings, verified memory and (for judgment calls) the advisor can answer it first.
  * Otherwise it is noted once in the questions file and posted once as a Needs-user comment, and the unit parks. Only
  * this unit waits: the call returns at once, and every other unit stays due.
  */
@@ -324,11 +358,20 @@ export async function askPrincipal(key: string, question: string, o: { judgment?
       return settle(key, ref, reply, comments, d);
     }
     if (!parked) {
-      const hit = await d.searchMemory(question);
-      if (hit && verifyRuling(hit.quote, [...asSources(comments), ...await d.readSources()], d.principal).verified) return { status: "answered", via: "memory", answer: squash(hit.quote) };
+      const result = await d.searchMemory(question, d.issueUrl);
+      const hits = Array.isArray(result) ? result : result ? [result] : [];
+      if (hits.length) {
+        const sources = [...asSources(comments), ...await d.readSources()];
+        for (const hit of hits) {
+          if (verifyRuling(hit.quote, sources, d.principal).verified)
+            return { status: "answered", via: "memory", answer: squash(hit.quote) };
+        }
+      }
       if (o.judgment && d.askJev) {
-        const advice = await d.askJev(question);
-        if (advice) return { status: "answered", via: "askjev", answer: advice };
+        const prior = unit.advice?.[ref];
+        if (prior) return { status: "answered", via: "advisor", answer: prior.decision };
+        const answer = await consultAdvisor(key, ref, question, d);
+        if (answer) return answer;
       }
       await d.ledger.ask(key, ref, squash(question));
     }

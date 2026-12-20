@@ -1,4 +1,4 @@
-import { FINISHED_BYTES, LEASE_MINUTES, TOOLCHAIN_BYTES, retainBoxFiles } from "./retention";
+import { FINISHED_BYTES, LEASE_MINUTES, TOOLCHAIN_BYTES, TOOL_CACHE_BYTES, retainBoxFiles } from "./retention";
 
 /** Also shipped to the bare-repo reader. A range, missing pin or ambiguous graph cannot select an installer. */
 export function playwrightVersion(lockfile: string): string | undefined {
@@ -173,7 +173,7 @@ mv -f "$env_temp" "$run/toolchain-path.sh"`);
 export async function withLock(
   path: string,
   wait: boolean,
-  action: () => void,
+  action: () => void | Promise<void>,
 ) {
   // A kernel lock (flock(2), the same mechanism as LifeOS's KernelLockHandle): the kernel drops it when its holder
   // exits or is killed, so there is no stale lock and no takeover race. The lock file is never removed, since removing
@@ -190,7 +190,7 @@ export async function withLock(
       if (!wait) return;
       await Bun.sleep(100);
     }
-    action();
+    await action();
   } finally {
     fs.closeSync(fd);
   }
@@ -360,10 +360,15 @@ async function collectDeps(lock: typeof withLock, remove: typeof removeTree) {
   if (size() > limit) throw new Error("deps cache still over its ceiling: every remaining master is in use");
 }
 
-export function gcCommand(limitBytes: number, versions = TOOLCHAIN_BYTES, results = FINISHED_BYTES): string {
-  if (![limitBytes, versions, results].every(n => Number.isSafeInteger(n) && n >= 0)) throw new Error("invalid Fleet disk ceiling");
+export function leaseCommand(runDir: string) {
+  const script = `await (${withLock})(process.env.HOME + "/fleet-cache/tools.lock", true, () => require("node:fs").writeFileSync(process.argv[1], "", { flag: "wx" }))`;
+  return `bun --no-env-file -e ${quote(script)} -- ${runDir}/lease`;
+}
+
+export function gcCommand(limitBytes: number, versions = TOOLCHAIN_BYTES, results = FINISHED_BYTES, tools = TOOL_CACHE_BYTES, clean = false): string {
+  if (![limitBytes, versions, results, tools].every(n => Number.isSafeInteger(n) && n >= 0)) throw new Error("invalid Fleet disk ceiling");
   // The deps cache is trimmed even when a retention budget stays over; then every ceiling still exceeded is one stderr line.
-  const script = `const over = [(${retainBoxFiles})((${removeTree}), ${versions}, ${results}, ${LEASE_MINUTES})];
+  const script = `const over = [await (${retainBoxFiles})((${removeTree}), ${versions}, ${results}, ${LEASE_MINUTES}, ${tools}, (${withLock}), ${clean})];
     await (${collectDeps})((${withLock}), (${removeTree})).catch(e => over.push(e instanceof Error ? e.message : String(e)));
     if (over.some(Boolean)) { console.error(over.filter(Boolean).join("; ")); process.exit(1); }`;
   return shell(`exec bun --no-env-file -e ${quote(script)} -- ${limitBytes}`);

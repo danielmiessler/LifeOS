@@ -7,25 +7,26 @@
  * `fleet policy open-pr` requires (pr-evidence.ts, quality-commits.ts).
  *
  *   review       an independent read of the diff by a model from another lineage than its builder
- *   simplify     a deterministic pass over the added lines, and fail-before proof for the change
+ *   simplify     a deterministic pass over the added lines, and fail-before proof for the change; an added
+ *                line that skips, defers or focuses a test, or lets a test command pass without tests, blocks the PR
  *   timeouts     raised test timeouts, flagged unless they carry a why, a spawn and a timing table
- *   markers      the tests that use a string, role or data marker the diff removed, found with rg and run
+ *   markers      the tests that use a string, role or data marker any changed source file removed, found with rg in
+ *                the test code of the packages the diff touches and those that import it, and run
  *
  * Test execution goes through the same staged Linux worktree and check supervisor as the build.
  */
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { writeFileNoFollow } from "../../TOOLS/lib/NoFollowWrite";
 import { tryKernelLock } from "../../TOOLS/lib/KernelLockHandle";
 import { launchFile, launchWorker } from "./live-worker";
 import { FLEET_PATH } from "./probe";
 import { unitStateCommand } from "./unit";
-import { boxTests, type BoxContext, type BoxTests } from "./quality-box";
-import { packageChecks, workflowChecks } from "../jobs/check-recipe";
-import { readManifest } from "../jobs/check-scope";
-import { ciFileCommand, type Pair, type Sample, type TestCase, type TestFile, type TestPlan } from "../jobs/quality-checks";
+import { boxGap, boxTests, type BoxContext, type BoxResult, type BoxTests } from "./quality-box";
+import { knownGaps, PREREQUISITE, prerequisiteLine } from "./prerequisites";
+import { type Pair, type Sample, type TestCase, type TestFile, type TestPlan } from "../jobs/quality-checks";
 import { importedRunner } from "./verify";
 export { caseOutcome, type TestCase } from "../jobs/quality-checks";
 import { type AccountsState, loadAccounts, MAC, MIN_HEADROOM, pickAccount } from "./accounts";
@@ -37,6 +38,8 @@ import { checkLimits, gitSource, type QualityConfig, repoKey, repoQuality } from
 import { loadRoster, loadState, runOn, sshTransport } from "./roster";
 import { squash } from "./ruling";
 import { packageRunner, type TestRunner, testRunners } from "./test-runner";
+import { isTestPath } from "./test-path";
+export { isTestPath } from "./test-path";
 import { cleanup, pickWorkerHost, remoteDir, stage, textHoldsSecret } from "./worker";
 
 export type Exec = (argv: string[], o: { cwd: string; timeoutMs?: number; input?: string; env?: Record<string, string> }) => Promise<{ code: number; out: string; err: string }>;
@@ -108,7 +111,6 @@ export function parsePatch(patch: Uint8Array): DiffFile[] {
   return files;
 }
 
-export const isTestPath = (p: string) => /(^|\/)(__tests__|tests?|e2e(?:-tests)?|cypress|playwright)\//i.test(p) || /[._-](test|spec)\.[cm]?[jt]sx?$/.test(p) || /(?:^|\/)test_[^/]+\.py$|_test\.py$/.test(p);
 const LOCKFILE = /(^|\/)(bun\.lockb?|package-lock\.json|yarn\.lock|pnpm-lock\.yaml)$/;
 const changedLines = (files: DiffFile[]) => files.filter((f) => !f.binary && !LOCKFILE.test(f.path)).reduce((n, f) => n + f.hunks.flat().filter((l) => l.kind !== "ctx").length, 0);
 const added = (f: DiffFile) => f.hunks.flatMap((h) => h.filter((l) => l.kind === "add"));
@@ -289,18 +291,98 @@ export async function reviewDiff(o: { files: DiffFile[]; work: string; builderMo
 
 // ---------------------------------------------------------------------------------------------- simplify and fail-before
 
-export type SimplifyFinding = { kind: "marker" | "debug" | "focused-test" | "commented-code" | "duplicate-block"; file: string; line: number; text: string };
+/** `focused-test` and `weakened-test` block the PR: either one lets a suite pass without running the tests it holds. */
+export type SimplifyFinding = { kind: "marker" | "debug" | "focused-test" | "weakened-test" | "commented-code" | "duplicate-block"; file: string; line: number; text: string };
 
-/** What a reviewer would ask to remove from the added lines of a diff: leftover markers, debug output, focused tests, commented-out code, repeated blocks. Pure. */
+const SKIPPED_TEST = /\bx(?:it|test|describe|context|specify)\s*\(|\b(?:test|it|describe|suite|context|specify|bench)(?:\.\w+)*\.(?:skip|skipIf|runIf|todo|fixme)\b|\bthis\.skip\(\s*\)|@pytest\.mark\.(?:skip|skipif|xfail)\b|\bpytest\.skip\(|@unittest\.skip|\bself\.skipTest\(/;
+const NO_TESTS_KEY = /\bpassWithNoTests\b["']?\s*[:=]\s*true\b/i;
+const NO_TESTS_FLAG = /--pass-?with-?no-?tests(?![\w-])(?:=(["']?)(\w*)\1)?/gi;
+const SWALLOWED_TESTS = /\b(?:jest|vitest|mocha|pytest|playwright\s+test|bun\s+test|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test)\b[^|&;\n]*\|\|\s*(?:true\b|exit\s+0\b|:(?=\s|$|["'`]))/;
+const PROSE = /\.(?:md|mdx|markdown|rst|adoc|txt)$/i;
+/** Data a test reads. Nothing in it runs as a test or a runner option. */
+const FIXTURE = /(?:^|\/)(?:__fixtures__|fixtures?|__snapshots__|testdata|test-data)\//i;
+/** Source whose test declarations are read with strings and comments set aside. Other files carry runner commands and options. */
+const SOURCE = /\.(?:[cm]?[jt]sx?|py)$/i;
+
+const closing = (line: string, from: number, quote: string) => {
+  for (let i = from; i < line.length; i++) {
+    if (line[i] === "\\") i++;
+    else if (line.startsWith(quote, i)) return i;
+  }
+  return -1;
+};
+
+/**
+ * Each line of new-side source as code alone: comments dropped and string contents emptied, except strings used as object
+ * keys. Block comments, template literals and Python triple quotes carry across lines.
+ */
+function sourceCode(lines: string[], python: boolean): string[] {
+  let open = "";
+  return lines.map((line) => {
+    let out = "", i = 0;
+    while (i < line.length) {
+      if (open) {
+        const end = open === "/*" ? line.indexOf("*/", i) : closing(line, i, open);
+        if (end < 0) break;
+        i = end + open.length;
+        open = "";
+        continue;
+      }
+      const c = line[i]!;
+      if (python ? c === "#" : line.startsWith("//", i)) break;
+      if (!python && line.startsWith("/*", i)) { open = "/*"; i += 2; continue; }
+      const triple = python ? /^(?:"""|''')/.exec(line.slice(i, i + 3))?.[0] : undefined;
+      const quote = triple ?? (c === '"' || c === "'" || (!python && c === "`") ? c : "");
+      if (!quote) { out += c; i++; continue; }
+      const end = closing(line, i + quote.length, quote);
+      if (end < 0) {
+        if (triple || quote === "`") open = quote;
+        out += quote + quote;
+        break;
+      }
+      const text = line.slice(i + quote.length, end);
+      i = end + quote.length;
+      out += /^\s*:/.test(line.slice(i)) ? quote + text + quote : quote + quote;
+    }
+    return out;
+  });
+}
+
+/** What runs on each added line: code for source files, the command or setting with `#` comments dropped for the rest. */
+function executable(f: DiffFile): Map<DiffLine, string> {
+  const run = new Map<DiffLine, string>();
+  if (PROSE.test(f.path) || FIXTURE.test(f.path)) return run;
+  for (const hunk of f.hunks) {
+    const lines = hunk.filter((l) => l.kind !== "del");
+    const text = SOURCE.test(f.path) ? sourceCode(lines.map((l) => l.text), /\.py$/i.test(f.path))
+      : lines.map((l) => l.text.replace(/(?:^|\s)#.*$/, ""));
+    lines.forEach((l, i) => run.set(l, text[i]!.trim()));
+  }
+  return run;
+}
+
+/** A runner told to pass when it finds no tests. `--passWithNoTests=false` leaves the default. */
+const passesWithNoTests = (command: string) =>
+  NO_TESTS_KEY.test(command) || [...command.matchAll(NO_TESTS_FLAG)].some((m) => m[2] === undefined || !/^(?:false|0|no|off)$/i.test(m[2]));
+
+/** Whether an added line lets the tests pass without running: a skipped, todo or pending case, or a runner told to pass with no tests or with failures. */
+function weakensTests(path: string, run: string): boolean {
+  if (!run) return false;
+  if (SOURCE.test(path)) return (isTestPath(path) && SKIPPED_TEST.test(run)) || NO_TESTS_KEY.test(run);
+  return passesWithNoTests(run) || SWALLOWED_TESTS.test(run);
+}
+
+/** What a reviewer would ask to remove from the added lines of a diff: weakened or focused tests, leftover markers, debug output, commented-out code, repeated blocks. Pure. */
 export function simplifyPass(files: DiffFile[]): SimplifyFinding[] {
   const out: SimplifyFinding[] = [], windows = new Map<string, { file: string; line: number }[]>();
   for (const f of files.filter((x) => !x.binary && !x.isDeleted)) {
-    const test = isTestPath(f.path), adds = added(f);
+    const test = isTestPath(f.path), adds = added(f), runs = executable(f);
     for (const l of adds) {
-      const t = l.text.trim(), at = (kind: SimplifyFinding["kind"]) => out.push({ kind, file: f.path, line: l.no, text: t.slice(0, 120) });
-      if (/\b(TODO|FIXME|XXX|HACK)\b/.test(t)) at("marker");
+      const t = l.text.trim(), run = runs.get(l) ?? "", at = (kind: SimplifyFinding["kind"]) => out.push({ kind, file: f.path, line: l.no, text: t.slice(0, 120) });
+      if (weakensTests(f.path, run)) at("weakened-test");
+      else if (/\b(TODO|FIXME|XXX|HACK)\b/.test(t)) at("marker");
       else if (!test && /\bconsole\.log\(|^debugger\b/.test(t)) at("debug");
-      else if (test && /\b(?:test|it|describe)\.only\(/.test(t)) at("focused-test");
+      else if (test && SOURCE.test(f.path) && /\b(?:test|it|describe)\.only\(/.test(run)) at("focused-test");
       else if (/^\/\/\s*(?:const|let|var|import|export|function|return|if|for|await)\b.*[;{(=]$/.test(t)) at("commented-code");
     }
     const long = adds.filter((l) => l.text.trim().length > 12);
@@ -348,6 +430,11 @@ const PARAMETERIZED = /\b(?:test|it)(?:\.(?:only|concurrent|serial|sequential|sk
 const declares = (line: string) => DECLARATION.test(line) || PARAMETERIZED.test(line);
 const INERT = /^\s*(?:$|import\b|\/\/|\/\*|\*)/;
 
+export function declaredTestName(line: string) {
+  const m = !PARAMETERIZED.test(line) && DECLARATION.exec(line);
+  if (m && !(m[1] === "`" && m[2]!.includes("${"))) return m[2]!.replace(/\\(.)/g, "$1");
+}
+
 /**
  * The test cases the diff adds or changes in one test file (`text` is the file after the change): the declaration on or
  * above each added line. `whole` when an added line belongs to no test whose name is a plain string.
@@ -367,60 +454,19 @@ export function changedCases(f: DiffFile, text: string): { cases: TestCase[]; wh
     if (imports.has(l.no) || INERT.test(l.text)) continue;
     let at = l.no - 1;
     while (at >= 0 && !declares(lines[at] ?? "")) at--;
-    const m = at >= 0 && !PARAMETERIZED.test(lines[at]!) ? DECLARATION.exec(lines[at]!) : null;
-    if (!m || (m[1] === "`" && m[2]!.includes("${"))) { whole = true; continue; }
-    cases.set(at + 1, { name: m[2]!.replace(/\\(.)/g, "$1"), line: at + 1 });
+    const name = at >= 0 ? declaredTestName(lines[at]!) : undefined;
+    if (name === undefined) { whole = true; continue; }
+    cases.set(at + 1, { name, line: at + 1 });
   }
   return { cases: [...cases.values()], whole };
 }
 
 const unavailable = "not run, deps unavailable";
-const setupFailed = "not run: CI setup failed: ";
 type TestDeps = Pick<QualityDeps, "exec" | "boxTests">;
-
-/** Resolve dedicated jobs from the same base as the box. The source patch
- * must not be able to change the commands or package name on either side. */
-async function dedicatedJobs({ checkout, base }: BoxContext, exec: Exec) {
-  const git = (...args: string[]) => exec(["git", "--no-replace-objects", ...args], { cwd: checkout });
-  const pinned = async (...args: string[]) => {
-    const r = await git(...args);
-    if (r.code) throw Error("Could not read the pinned CI recipe: " + r.err.trim().slice(-200));
-    return r.out;
-  };
-  const sources: string[] = [];
-  let branch: string | undefined;
-  if (base) {
-    const tree = await pinned("ls-tree", "-rz", base, "--", ".github/workflows");
-    for (const line of tree.split("\0")) {
-      const blob = /^100(?:644|755) blob ([a-f0-9]+)\t\.github\/workflows\/[^/]+\.ya?ml$/.exec(line);
-      if (blob) sources.push(await pinned("cat-file", "blob", blob[1]!));
-    }
-    if (sources.length) branch = (await git("symbolic-ref", "--quiet", "refs/remotes/origin/HEAD")).out.trim().replace(/^refs\/remotes\/origin\//, "");
-  } else {
-    const dir = join(realpathSync(checkout), ".github/workflows");
-    if (existsSync(dir) && realpathSync(dir) === dir)
-      for (const entry of readdirSync(dir, { withFileTypes: true }))
-        if (entry.isFile() && /\.ya?ml$/.test(entry.name)) sources.push(readFileSync(join(dir, entry.name), "utf8"));
-  }
-  const workflows = workflowChecks(sources, branch);
-  const jobs = new Map<string, NonNullable<TestFile["ci"]>[]>();
-  for (const dir of new Set(workflows.dedicated.map(job => job.dir))) {
-    let name: unknown;
-    if (base) {
-      const manifest = await pinned("ls-tree", "-z", base, "--", join(dir, "package.json"));
-      const oid = /^100(?:644|755) blob ([a-f0-9]+)\t/.exec(manifest)?.[1];
-      if (oid) name = JSON.parse(await pinned("cat-file", "blob", oid)).name;
-    } else name = readManifest(join(checkout, dir))?.name;
-    const checks = packageChecks(workflows, dir, name, {}).checks.flatMap(c => c.ci ? [c.ci] : []);
-    if (checks.length) jobs.set(dir, checks);
-  }
-  return jobs;
-}
 
 function proof(file: string, c: TestCase | undefined, index: number, pair: Pair | undefined, skip?: string): FailBefore {
   const id = { file, ...(c && { test: c.name }) };
-  if (!pair?.before || !pair.after) return { ...id, proved: false, failedBefore: null, passedAfter: null,
-    note: pair?.setupFailure ? setupFailed + pair.setupFailure : skip ?? unavailable };
+  if (!pair?.before) return { ...id, proved: false, failedBefore: null, passedAfter: null, note: skip ?? unavailable };
   const { before: b, after: a } = pair;
   const before = b.outcomes[index], after = a.outcomes[index];
   const failedBefore = c ? before == null ? null : before === "failed" : b.code === 1;
@@ -436,10 +482,13 @@ function proof(file: string, c: TestCase | undefined, index: number, pair: Pair 
   return { ...base, proved: failedBefore === true && passedAfter === true, ...(note && { note }) };
 }
 
-/** Both gates consume the same after report. A file-level failure never proves an individual case. */
+const changedTest = (f: DiffFile) => isTestPath(f.path) && !f.isDeleted && !f.binary;
+const removalOnly = (f: DiffFile) => f.hunks.some(h => h.some(l => l.kind === "del")) && !added(f).length;
+
+/** Both gates consume the same after report. A file-level failure never proves an individual case. A waiver changes only the proof selection, never the patch or marker cases. */
 export async function failBeforeProof(files: DiffFile[], work: string, deps: TestDeps,
-  o: { run?: boolean; markers?: MarkerSelection; context?: BoxContext } = {}): Promise<FailBefore[]> {
-  const changed = files.filter(f => isTestPath(f.path) && !f.isDeleted && !f.binary);
+  o: { run?: boolean; markers?: MarkerSelection; context?: BoxContext; waiver?: QualityResult["fail_before_waiver"] } = {}): Promise<FailBefore[]> {
+  const changed = files.filter(f => changedTest(f) && !(o.waiver && removalOnly(f)));
   const markers: MarkerSelection = o.markers ?? new Map();
   const paths = [...new Set([...changed.map(f => f.path), ...markers.keys()])];
   if (!paths.length) return [];
@@ -449,20 +498,13 @@ export async function failBeforeProof(files: DiffFile[], work: string, deps: Tes
     : !source ? "the patch changes tests only, so there is no non-test change to reverse" : undefined;
   const jobs: TestFile[] = [];
   const context = o.context ?? { checkout: work };
-  const dedicated = await dedicatedJobs(context, deps.exec);
   const probes: { file: string; c?: TestCase; index: number; notApplicable?: boolean }[] = [];
   for (const file of paths) {
     const marker = markers.get(file), change = changed.find(f => f.path === file);
     let text = "";
     try { text = readFileSync(join(work, file), "utf8"); } catch { /* no named cases */ }
     const target = marker?.target ?? testTarget(work, file, text);
-    let dir = dirname(file);
-    while (!dedicated.has(dir) && dir !== target.dir && dir !== dirname(dir)) dir = dirname(dir);
-    const recipes = dedicated.get(dir) ?? [];
-    const path = relative(dir, file);
-    const ci = recipes.find(c => "test" in c && ciFileCommand(c.test, path).matched)
-      ?? recipes.find(c => "test" in c) ?? recipes[0];
-    const packaged = target.packaged || !!ci;
+    const { dir, runner, packaged } = target;
     const cases: TestCase[] = [];
     if (change && !packaged) {
       probes.push({ file, index: -1, notApplicable: true });
@@ -476,18 +518,19 @@ export async function failBeforeProof(files: DiffFile[], work: string, deps: Tes
     }
     const before = !!change && packaged && !skip;
     if (o.run !== false && (before || marker?.cases.length)) {
-      const command = ci && "test" in ci ? ciFileCommand(ci.test, path) : undefined;
-      if (marker && command) marker.test.command = command.words;
-      jobs.push({ file, dir, runner: command?.runner ?? target.runner, cases, before, ci });
+      jobs.push({ file, dir, runner, cases, before });
     }
   }
-  const results = jobs.length ? await deps.boxTests(context, { files: jobs, tests: patch(true), source }) : [];
+  const boxed = jobs.length ? await deps.boxTests(context, { files: jobs, tests: patch(true), source }) : [];
+  // A box without the browser prerequisites judged nothing: every check carries the same loud line instead of a verdict.
+  const missing = boxed && "prerequisite" in boxed ? prerequisiteLine(boxed.prerequisite) : undefined;
+  const results = Array.isArray(boxed) ? boxed : null;
   const byFile = new Map(jobs.map((job, i) => [job.file, results?.[i]]));
   for (const job of jobs) {
     const marker = markers.get(job.file), t = marker?.test;
     if (!marker || !t?.cases) continue;
-    const pair = byFile.get(job.file), r = pair?.after;
-    if (!r) { t.note = pair?.setupFailure ? setupFailed + pair.setupFailure : unavailable; continue; }
+    const r = byFile.get(job.file)?.after;
+    if (!r) { t.note = missing ?? unavailable; continue; }
     const outcomes = marker.cases.map(m => r.outcomes[job.cases.findIndex(c => c.line === m.line)]);
     t.exit = r.code;
     if (outcomes.includes("failed") || (r.code !== 0 && outcomes.every(Boolean))) { t.status = "fail"; t.tail = r.tail; }
@@ -498,7 +541,7 @@ export async function failBeforeProof(files: DiffFile[], work: string, deps: Tes
   }
   return probes.map(p => p.notApplicable
     ? { file: p.file, proved: false, notApplicable: true, failedBefore: null, passedAfter: null, note: "not applicable: no package.json above the test in this checkout" }
-    : proof(p.file, p.c, p.index, byFile.get(p.file), skip));
+    : proof(p.file, p.c, p.index, byFile.get(p.file), skip ?? missing));
 }
 
 // ---------------------------------------------------------------------------------------------- raised timeouts
@@ -647,8 +690,9 @@ export function timeoutRaises(files: DiffFile[], o: { evidence: string; read?: (
 
 // ---------------------------------------------------------------------------------------------- markers
 
-export type Marker = { kind: "string" | "role" | "testid" | "aria" | "data"; attribute?: string; value: string; file: string; line: number; movedTo?: string[] };
-const UI_FILE = /\.(?:[cm]?[jt]sx?|vue|svelte|html?|astro)$|(?:^|\/)(?:locales?|i18n|lang|translations?)\/.+\.json$/i;
+/** `quoted`: a role named in server code, which tests use as a whole quoted string rather than as an ARIA role. */
+export type Marker = { kind: "string" | "role" | "testid" | "aria" | "data"; attribute?: string; value: string; file: string; line: number; movedTo?: string[]; quoted?: true };
+const SOURCE_FILE = /\.(?:[cm]?[jt]sx?|vue|svelte|html?|astro|py|rb|go|java|kts?|scala|php|cs|rs|swift|exs?)$|(?:^|\/)(?:locales?|i18n|lang|translations?)\/.+\.json$/i;
 const DIRECTIVES = new Set(["utf-8", "use strict", "use client", "use server"]);
 const LITERAL = /"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|`((?:[^`\\\n$]|\\.|\$(?!\{))*)`/g;
 const JSX_TEXT = /(?<!=)>([^<>{}=;]*[\p{L}\p{N}][^<>{}=;]*)</gu;
@@ -661,15 +705,17 @@ const TESTID = /^(?:data-(?:test-?id|test|cy|qa)|testId)$/i;
 const ARIA = /^(?:aria-[\w-]+|ariaLabel|label|placeholder|alt|title)$/;
 const COPY = /^(?:okText|cancelText|buttonText|defaultMessage|caption|tooltip|message|description|content|heading|subtitle|helperText|errorMessage|emptyText)$/;
 const UI_CALL = /(?:\b(?:confirm|alert|toast(?:\.\w+)?|setError)|\.(?:required|email))\s*\(\s*$/;
+/** A literal compared with, assigned to, listed in or passed to something named for a role: `user.role === "admin"`, `roles: ["admin", …]`, `hasRole("admin")`. */
+const ROLE_CONTEXT = /(?:(?<![A-Za-z])role|Role|ROLE)\w*\s*(?:\??\.\w+\s*)*(?:[!=]==?|[:=]|\(|\bin\b)?\s*(?:[[({]\s*(?:""\s*,\s*)*)?$/;
 const QUIET = /^\s*(?:import\b|export\s+(?:type\s+)?(?:\*|\{)|\/\/|\*|\/\*)/;
 
 function markersOn(file: string, line: DiffLine, before: string, next: string, react: boolean): Marker[] {
   const text = line.text;
   if (QUIET.test(text) || /\brequire\(/.test(text)) return [];
   const markers: Marker[] = [];
-  const add = (kind: Marker["kind"], value: string, attribute?: string) => {
+  const add = (kind: Marker["kind"], value: string, attribute?: string, quoted?: true) => {
     value = value.trim();
-    if (value) markers.push({ kind, value, file, line: line.no, ...(attribute ? { attribute } : {}) });
+    if (value) markers.push({ kind, value, file, line: line.no, ...(attribute ? { attribute } : {}), ...(quoted && { quoted }) });
   };
   const locale = /\.json$/i.test(file);
   const render = RENDER_FILE.test(file) || react || (/\.[cm]?js$/i.test(file) && JSX_LINE.test(text));
@@ -681,9 +727,10 @@ function markersOn(file: string, line: DiffLine, before: string, next: string, r
     const context = prefix.trim() ? prefix : before;
     const key = PROPERTY.exec(context)?.[1] ?? "";
     if (TESTID.test(key)) add("testid", value);
-    else if (key === "role") add("role", value);
     else if (key.startsWith("data-")) add("data", value, key);
     else if (ARIA.test(key)) add("aria", value);
+    else if (!render && ROLE_CONTEXT.test(context.replace(LITERAL, '""'))) add("role", value, undefined, true);
+    else if (key === "role") add("role", value);
     else if (COPY.test(key) || UI_CALL.test(context) || />\s*\{\s*$/.test(context)
       || (key === "name" && [before, text, next].some((s) => /\b(?:href|to|path)\s*:/.test(s)))
       || SENTENCE.test(value)
@@ -721,7 +768,7 @@ function markerMoves(files: DiffFile[]) {
 /** Keep each origin: identical labels in two modules can have different consumers. */
 export function changedMarkers(files: DiffFile[], read?: (path: string) => string | null): Marker[] {
   const found = new Map<string, Marker>();
-  const sources = files.filter((x) => !x.binary && UI_FILE.test(x.path) && !isTestPath(x.path));
+  const sources = files.filter((x) => !x.binary && SOURCE_FILE.test(x.path) && !isTestPath(x.path));
   const moves = markerMoves(sources), destinations = new Set([...moves.values()].flat());
   const identity = (m: Marker) => `${m.attribute ?? (m.kind === "role" ? "role" : "text")}\0${m.value}`;
   for (const f of sources) {
@@ -751,6 +798,7 @@ const rustEscape = (s: string) => s.replace(/[\\.+*?()|[\]{}^$#&\-~]/g, "\\$&");
 function markerPattern(m: Marker): string {
   // Generic state values like "open" only identify a test together with their attribute.
   if (m.attribute) return String.raw`\b${rustEscape(m.attribute)}["']?\s*[=:,]\s*\{?\s*["']?${rustEscape(m.value)}(?:["'\]]|\s|$)`;
+  if (m.quoted) return String.raw`["'\x60]${rustEscape(m.value)}["'\x60]`;
   if (m.kind === "role") return String.raw`(?:\brole\s*[=:]\s*["'{]*\s*["']?|getByRole\(\s*["'])${rustEscape(m.value)}\b`;
   // Fold phrases and explicit /label/i assertions, but keep Name distinct from a name: option.
   if (/^\w+$/.test(m.value)) return String.raw`(?:\b${m.value}\b|/\^?(?i:${m.value})\$?/[dgimsuvy]*i[dgimsuvy]*\b)`;
@@ -758,6 +806,8 @@ function markerPattern(m: Marker): string {
   return /\S\s+\S/.test(m.value) ? `(?i:${literal})` : literal;
 }
 const TEST_GLOBS = ["*.test.*", "*.spec.*", "*.cy.*", "*.e2e.*", "*.feature", "**/e2e/**", "**/e2e-tests/**", "**/tests/**", "**/test/**", "**/__tests__/**", "**/cypress/**", "**/playwright/**"];
+/** Test code only: the folder globs also match a README or notes kept beside the tests, which are never searched. */
+const TEST_SCRIPT = /\.(?:[cm]?[jt]sx?|vue|svelte|astro|feature)$/i;
 
 /** rg itself when it is on PATH; else the Claude Code binary, which carries rg and runs as it when argv0 is rg. */
 export function ripgrep(env: NodeJS.ProcessEnv = process.env): { argv: string[]; env: Record<string, string> } {
@@ -813,7 +863,7 @@ async function selectMarkers(markers: Marker[], work: string, deps: Pick<Quality
   const found = await search(["--files-with-matches", "--case-sensitive", "--null", "--no-messages", ...TEST_GLOBS.flatMap((g) => ["--glob", g]),
     ...[...new Set(markers.map(markerPattern))].flatMap((p) => ["-e", p])]);
   if (!found) return selected;
-  const files = found.split("\0").filter(Boolean).map((p) => p.replace(/^\.\//, "")).sort();
+  const files = found.split("\0").filter(Boolean).map((p) => p.replace(/^\.\//, "")).filter((p) => TEST_SCRIPT.test(p)).sort();
   const moves = new Map<string, string[]>();
   for (const m of markers) if (m.movedTo) moves.set(m.file, m.movedTo);
   const inScope = await markerScope(work, [...new Set(markers.map((m) => m.file))], files, search, moves);
@@ -850,7 +900,10 @@ export async function testsUsingMarkers(markers: Marker[], work: string, deps: T
 
 export type QualityResult = {
   at: string; ok: boolean; patch_sha256: string; retry?: string;
+  /** The box lacked what the browser tests need: neither a pass nor a failed build. */
+  prerequisite?: string;
   review: DiffReview; simplify: SimplifyFinding[]; fail_before: FailBefore[];
+  fail_before_waiver?: { key: string; quote: string };
   timeouts: { raises: TimeoutRaise[]; violations: TimeoutRaise[] };
   markers: { changed: Marker[] } & MarkerCoverage;
   pr_body: string;
@@ -880,8 +933,10 @@ export function prBody(r: Omit<QualityResult, "pr_body" | "ok" | "at" | "patch_s
     ...rv.fixed.map((f) => `- ${f.severity}: ${cell(f.summary)} (${cell(f.note ?? "")})`));
   lines.push("", "### Simplify pass", "", r.simplify.length ? r.simplify.map((s) => `- ${s.kind}: ${s.file}:${s.line} \`${s.text.replace(/`/g, "'")}\``).join("\n") : "Nothing to remove from the added lines.");
   lines.push("", "### Fail-before proof", "");
-  if (!r.fail_before.length) lines.push("No new or changed test files.");
-  else lines.push("| test | fails without the change | passes with it |", "|---|---|---|", ...r.fail_before.map((p) => p.notApplicable ? `| ${cell(p.file)} | not applicable | — |` : `| ${cell(`${p.file}${p.test !== undefined ? ` > ${p.test}` : ""}`)} | ${p.unproved ? "**unproved** (file level)" : p.failedBefore === null ? "not run" : p.failedBefore ? `yes (exit ${p.exitBefore})` : p.passedAfter ? "regression guard" : "**no**"} | ${p.unproved ? "**unproved** (file level)" : p.passedAfter === null ? "not run" : p.passedAfter ? "yes" : "**no**"} |`));
+  const waiver = r.fail_before_waiver;
+  if (waiver) lines.push("fail-before waived by the principal for removal-only test changes", "", `> ${waiver.quote}`, "");
+  if (!waiver && !r.fail_before.length) lines.push("No new or changed test files.");
+  if (r.fail_before.length) lines.push("| test | fails without the change | passes with it |", "|---|---|---|", ...r.fail_before.map((p) => p.notApplicable ? `| ${cell(p.file)} | not applicable | — |` : `| ${cell(`${p.file}${p.test !== undefined ? ` > ${p.test}` : ""}`)} | ${p.unproved ? "**unproved** (file level)" : p.failedBefore === null ? "not run" : p.failedBefore ? `yes (exit ${p.exitBefore})` : p.passedAfter ? "regression guard" : "**no**"} | ${p.unproved ? "**unproved** (file level)" : p.passedAfter === null ? "not run" : p.passedAfter ? "yes" : "**no**"} |`));
   for (const p of r.fail_before.filter(x => x.note && !(x.failedBefore === false && x.passedAfter && !x.unproved))) lines.push("", `${p.file}${p.test ? ` > ${p.test}` : ""}: ${p.note!.split("\n")[0]}`);
   lines.push("", "### Test timeouts", "", r.timeouts.raises.length
     ? r.timeouts.raises.map((t) => `- ${t.file}:${t.line} ${t.form} ${t.before ?? "unset"} → ${t.unlimited ? "no limit" : t.after}: ${t.allowed ? "allowed (spawns a process, why line, timing table)" : `**violation** (${[!t.spawns && "no spawn", !t.why && "no why line", !t.timingTable && "no before/after timing table"].filter(Boolean).join(", ")}); split or speed the test instead`}`).join("\n")
@@ -902,20 +957,27 @@ export async function runQuality(i: QualityInput, deps: QualityDeps): Promise<Qu
   const fresh: DiffReview = reuse ? prior! : { ...await reviewDiff({ files, work: i.work, builderModel: i.builderModel, repo: i.repo, repoUrl: i.repoUrl, slug: i.slug, answered }, deps), patch_sha256 };
   const fixed = reuse ? prior!.fixed ?? [] : fixedSince(prior, fresh, responses);
   const findings = applyResponses(fresh, responses);
-  const unit = i.runId && findings.some(needsAdvisoryAnswer)
-    ? new Ledger(ledgerFile()).peek().find(u => u.key.toLowerCase().startsWith(`${i.repo.toLowerCase()}#`) && u.attempts.some(a => a.runId === i.runId))
-    : undefined;
+  const hasRemovals = files.some(f => changedTest(f) && removalOnly(f));
+  const units = i.runId && (hasRemovals || findings.some(needsAdvisoryAnswer))
+    ? new Ledger(ledgerFile()).peek().filter(u => u.key.toLowerCase().startsWith(`${i.repo.toLowerCase()}#`) && u.attempts.some(a => a.runId === i.runId))
+    : [];
+  const unit = units[0];
+  // Run ids are unique within a unit. An ambiguous build cannot inherit a waiver.
+  const waiver = hasRemovals && units.length === 1 && unit?.failBeforeWaiver
+    ? { key: unit.key, quote: unit.failBeforeWaiver.quote } : undefined;
   const review: DiffReview = { ...fresh, findings: findings.map(f => answerAdvisory(f, unit)), fixed: fixed.length ? fixed : undefined, answered: answered?.length ? answered : undefined };
   const read = (p: string) => { try { return readFileSync(join(i.work, p), "utf8"); } catch { return null; } };
   const raises = timeoutRaises(files, { evidence: i.evidence, read });
   const run = i.runTests ?? true, changed = changedMarkers(files, read);
   const markers = await selectMarkers(changed, i.work, deps, { run });
-  const fail_before = await failBeforeProof(files, i.work, deps, { run, markers, context: { checkout: i.checkout ?? i.work, base: i.from, host: i.host } });
+  const fail_before = await failBeforeProof(files, i.work, deps, { run, markers, waiver, context: { checkout: i.checkout ?? i.work, base: i.from, host: i.host } });
   const tests = [...markers.values()].map(m => m.test);
   const checks = [...fail_before, ...tests];
-  const retry = checks.find(p => p.note?.startsWith(setupFailed))?.note ??
-    (review.status === "deferred" ? reviewProblems(review)[0] : checks.some(p => p.note === unavailable) ? unavailable : undefined);
-  const parts = { ...(retry && { retry }), review, simplify: simplifyPass(files), fail_before, timeouts: { raises, violations: raises.filter((t) => !t.allowed) }, markers: { changed, tests } };
+  const prerequisite = checks.find(p => p.note?.startsWith(PREREQUISITE))?.note;
+  const retry = prerequisite ? undefined : review.status === "deferred" ? reviewProblems(review)[0]
+    : checks.some(p => p.note === unavailable) ? unavailable : undefined;
+  const parts = { ...(prerequisite && { prerequisite }), ...(retry && { retry }), review, simplify: simplifyPass(files), fail_before, ...(waiver && { fail_before_waiver: waiver }),
+    timeouts: { raises, violations: raises.filter((t) => !t.allowed) }, markers: { changed, tests } };
   return { at: new Date(deps.now()).toISOString(), ok: !qualityProblems(parts).length, patch_sha256, ...parts, pr_body: prBody(parts) };
 }
 
@@ -993,12 +1055,14 @@ const USAGE = "usage: fleet quality <run-dir> [--checkout <dir> --base <branch>]
 function withRunNotes(reportFile: string, run: BoxTests): BoxTests {
   return async (context, plan) => {
     const results = await run(context, plan);
-    if (results) {
-      const notes = results.flatMap(({ before, after, setupFailure }, i) => {
-        const { file, runner, dir, ci } = plan.files[i]!;
+    if (results && !Array.isArray(results)) {
+      writeFileNoFollow(qualityFileFor(reportFile).replace(/\.json$/, ".log"), prerequisiteLine(results.prerequisite) + "\n", { mode: 0o600, durable: true });
+    } else if (results) {
+      const notes = results.flatMap(({ before, after }, i) => {
+        const { file, runner, dir } = plan.files[i]!;
         const phase = (label: string, result: Sample) =>
-          `## ${file} (${ci && "test" in ci ? ci.test : runner} in ${dir}, ${label}, exit ${result.code})\n${result.output ?? result.tail}\n`;
-        return [...(before ? [phase("before", before)] : []), after ? phase("after", after) : `## ${file}\n${setupFailed}${setupFailure}\n`];
+          `## ${file} (${runner} in ${dir}, ${label}, exit ${result.code})\n${result.output ?? result.tail}\n`;
+        return [...(before ? [phase("before", before)] : []), phase("after", after)];
       }).join("\n");
       if (textHoldsSecret(Buffer.from(notes))) throw new Error("credential-shaped value in the test output; nothing was written");
       writeFileNoFollow(qualityFileFor(reportFile).replace(/\.json$/, ".log"), notes, { mode: 0o600, durable: true });
@@ -1053,12 +1117,12 @@ export async function judgeRun(o: { runDir: string; checkout?: string; base?: st
       responses: [...readResponses(runDir), ...answers], priorReview: o.rereview ? undefined : priorQuality(reportFile)?.review ?? repair, runTests: o.runTests ?? true,
     }, { ...deps, boxTests: withRunNotes(reportFile, deps.boxTests) });
     const written = writeQuality(reportFile, result);
-    const recorded = published && base && !result.retry ? recordEvidence({ repo, base, base_sha: published.baseSha, head: published.head, files: published.files, quality: result }) : null;
+    const recorded = published && base && !result.retry && !result.prerequisite ? recordEvidence({ repo, base, base_sha: published.baseSha, head: published.head, files: published.files, quality: result }) : null;
     return { result, written, recorded, repo, published };
   } finally { isolated?.remove(); }
 }
 
-export type GateVerdict = { ok: boolean; problems: string[]; findings: Pick<Finding, "id" | "severity" | "file" | "line" | "summary">[]; retry?: string };
+export type GateVerdict = { ok: boolean; problems: string[]; findings: Pick<Finding, "id" | "severity" | "file" | "line" | "summary">[]; retry?: string; prerequisite?: string };
 type GateInput = { runDir: string; checkout: string; base: string; lane: string; repoUrl: string; builtOn?: string[] };
 type BoxRun = { runId: string; host: string };
 type QualityJob = GateInput & BoxRun;
@@ -1067,22 +1131,26 @@ export type Gates = (o: GateInput & { avoid?: string; reserve: (run: BoxRun) => 
 
 /** No SSH here. Rank the last readings, preferring the builder's warm checkout. The child refreshes
  * admission before staging, including when all cached load readings have aged out. */
-function qualityHost(input: GateInput, avoid?: string) {
+function qualityHost(input: GateInput, avoid?: string): { host?: string; gap?: string } {
   const config = loadRoster(), state = loadState();
   const preferred: string | undefined = buildLocation(input.runDir, input.lane).host ??
     JSON.parse(readFileSync(reportFileFor(input.runDir, input.lane), "utf8")).host;
-  const eligible = config.machines.filter(m => !m.self && m.os === "linux" && !config.exclude?.includes(m.name)
+  const key = repoKey(input.checkout), gaps = knownGaps(key, state);
+  const linux = config.machines.filter(m => !m.self && m.os === "linux" && !config.exclude?.includes(m.name)
     && (m.name === preferred || m.prefer !== "manual"));
+  const eligible = linux.filter(m => !gaps.has(m.name));
+  const lacking = linux.map(m => gaps.get(m.name)).find(Boolean);
+  if (!eligible.length && lacking) return { gap: prerequisiteLine(lacking) };
   const candidates = eligible.filter(m => m.name !== avoid);
   const machines = candidates.length ? candidates : eligible;
   const snapshot = { config: { ...config, machines }, stateAt: state?.at, byName: new Map(state?.machines.map(m => [m.name, m])) };
-  const opts = { linuxOnly: true, runner: "claude" as const, repoKey: repoKey(input.checkout) };
-  if (preferred) {
+  const opts = { linuxOnly: true, runner: "claude" as const, repoKey: key };
+  if (preferred && !gaps.has(preferred)) {
     const pick = pickWorkerHost(preferred, opts, snapshot);
-    if (pick.ok) return pick.host.name;
+    if (pick.ok) return { host: pick.host.name };
   }
   const auto = pickWorkerHost("auto", opts, snapshot);
-  return auto.ok ? auto.host.name : (machines.find(m => m.name === preferred) ?? machines[0])?.name;
+  return { host: auto.ok ? auto.host.name : (machines.find(m => m.name === preferred) ?? machines[0])?.name };
 }
 
 function handBack(job: QualityJob, result: Handback) {
@@ -1093,7 +1161,8 @@ function handBack(job: QualityJob, result: Handback) {
 
 /** The child owns the launch lock from spawn through review, staging, checks and evidence recording. */
 export async function launchQuality({ reserve, avoid, ...input }: Parameters<Gates>[0], spawn = launchWorker): ReturnType<Gates> {
-  const host = qualityHost(input, avoid);
+  const { host, gap } = qualityHost(input, avoid);
+  if (gap) return { ok: false, prerequisite: gap, problems: [gap], findings: [] };
   if (!host) return { ok: false, retry: "no Linux quality host available", problems: [], findings: [] };
   const runId = "quality-" + randomUUID(), job = { ...input, runId, host };
   const dir = join(input.runDir, runId);
@@ -1127,7 +1196,7 @@ class BoxLost extends Error {}
 
 /** The supervisor is a Linux user service. Only the detached collector polls it or transfers test output. */
 export async function runQualityService(runId: string, plan: TestPlan, limits: ReturnType<typeof checkLimits>,
-  remote: (command: string, input?: Blob, timeoutMs?: number) => Promise<string>): Promise<Pair[] | null> {
+  remote: (command: string, input?: Blob, timeoutMs?: number) => Promise<string>, gap: (output: unknown) => BoxResult | undefined = () => undefined): Promise<BoxResult | null> {
   const dir = remoteDir(runId);
   await remote(`cat > ${dir}/quality-checks.ts`, Bun.file(join(import.meta.dir, "../jobs/quality-checks.ts")));
   const unit = `fleet-run-${runId}.service`;
@@ -1146,8 +1215,9 @@ systemd-run --user --quiet --collect --same-dir --setenv=PATH --unit=${unit} --p
   // Full before/after transcripts can be large. Transfer them only after the service has stopped.
   const pairs = JSON.parse(await remote(`cat ${dir}/pairs.json`, undefined, 600_000));
   if (pairs === null) return null;
-  if (!Array.isArray(pairs) || pairs.length !== plan.files.length ||
-    pairs.some(p => !Array.isArray(p?.after?.outcomes) && !(typeof p?.setupFailure === "string" && p.setupFailure)))
+  const missing = gap(pairs);
+  if (missing) return missing;
+  if (!Array.isArray(pairs) || pairs.length !== plan.files.length || pairs.some(p => !Array.isArray(p?.after?.outcomes)))
     throw new BoxLost("incomplete quality output");
   return pairs;
 }
@@ -1171,7 +1241,7 @@ function detachedTests({ host, runId }: BoxRun): BoxTests {
     try {
       await stage({ host: box, id: runId, cwd: checkout, git, runner: "claude", prompt: "Run pre-PR quality checks" });
       try {
-        return await runQualityService(runId, plan, checkLimits(git.url, host), remote);
+        return await runQualityService(runId, plan, checkLimits(git.url, host), remote, output => boxGap(output, host, git.key));
       } catch (error) {
         // A lost launch acknowledgement can leave the service using the worktree.
         await remote(`systemctl --user stop fleet-run-${runId}.service`).catch(() => {});
@@ -1187,9 +1257,7 @@ export async function runQualityJob(job: QualityJob, deps: QualityDeps) {
     // AsyncLocalStorage does not cross the launch boundary. Use the build id for drafted done checks.
     const judged = await withRunEvidence(new Ledger(ledgerFile()), job.runDir, () => judgeRun({ ...job, agent: job.lane }, deps));
     const q = judged.result;
-    // The live collector replaces a lost box once. An ordinary retry parks indefinitely.
-    result = q.retry?.startsWith(setupFailed) ? { kind: "gone", why: q.retry }
-      : { kind: "result", verdict: { retry: q.retry, ok: q.ok && judged.recorded !== null,
+    result = { kind: "result", verdict: { ...(q.prerequisite && { prerequisite: q.prerequisite }), retry: q.retry, ok: q.ok && judged.recorded !== null,
       problems: qualityProblems(q), findings: q.review.findings.filter(blocksReview) } };
   } catch (error) {
     result = { kind: error instanceof BoxLost ? "gone" : "error", why: String(error).slice(0, 400) };
@@ -1217,7 +1285,7 @@ export async function qualityCli(args: string[], deps: QualityDeps = realDeps())
     }, deps);
     const skipped = result.fail_before.filter(p => p.notApplicable).length;
     if (args.includes("--json")) console.log(JSON.stringify(result, null, 2));
-    else console.log(`${result.retry ?? (result.ok ? "pass" : "fail")}: review ${result.review.status}${result.review.verdict ? ` ${result.review.verdict}` : ""}${result.review.review_id ? ` (review_id ${result.review.review_id}, patch_sha256 ${result.patch_sha256})` : ""}, ${result.review.findings.filter((f) => f.status === "open").length} open findings; ${result.fail_before.filter(p => p.proved).length} fail-before proofs, ${result.fail_before.filter(p => p.failedBefore === false && p.passedAfter).length} regression guards${skipped ? `, fail-before not applicable to ${skipped} file(s) without package.json` : ""}; ${result.timeouts.violations.length} timeout violations; ${result.markers.tests.filter((t) => t.status !== "pass").length} marker tests not passing${result.markers.partial ? ` (${partialSummary(result.markers)})` : ""}\nwritten to ${written}${recorded && published ? `\nPR evidence for ${repo} ${base}@${published.baseSha.slice(0, 12)}..${published.head.slice(0, 12)}: ${recorded}` : ""}`);
+    else console.log(`${result.prerequisite ?? result.retry ?? (result.ok ? "pass" : "fail")}: review ${result.review.status}${result.review.verdict ? ` ${result.review.verdict}` : ""}${result.review.review_id ? ` (review_id ${result.review.review_id}, patch_sha256 ${result.patch_sha256})` : ""}, ${result.review.findings.filter((f) => f.status === "open").length} open findings; ${result.fail_before.filter(p => p.proved).length} fail-before proofs, ${result.fail_before.filter(p => p.failedBefore === false && p.passedAfter).length} regression guards${skipped ? `, fail-before not applicable to ${skipped} file(s) without package.json` : ""}; ${result.timeouts.violations.length} timeout violations; ${result.markers.tests.filter((t) => t.status !== "pass").length} marker tests not passing${result.markers.partial ? ` (${partialSummary(result.markers)})` : ""}\nwritten to ${written}${recorded && published ? `\nPR evidence for ${repo} ${base}@${published.baseSha.slice(0, 12)}..${published.head.slice(0, 12)}: ${recorded}` : ""}`);
     return result.ok ? 0 : 1;
   } catch (error) { console.error(String(error)); return 1; }
 }

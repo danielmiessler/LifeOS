@@ -7,7 +7,8 @@ import type { RulingSource } from "./ruling";
 
 const WINDOW_MS = 48 * 60 * 60_000;
 const MAX_FILES = 20;
-const MAX_LINES = 2_000;
+// A busy session writes thousands of rows an hour, so the window must reach well past a short tail.
+const MAX_LINES = 25_000;
 
 function recentSessions(): string[] {
   const cwd = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "projects");

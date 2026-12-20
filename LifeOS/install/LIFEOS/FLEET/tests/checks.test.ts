@@ -2,9 +2,10 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { scriptsAsWritten } from "../jobs/check-recipe";
 import { cancelCheck, checkPrefix, runChecks, spawnCheck, type CheckSpec } from "../jobs/claude-play";
 import { repoChecks } from "../lib/repo";
-import { checksStatus, fleetChecks } from "../../TOOLS/lib/WorkerRun";
+import { checksStatus, fleetChecks } from "./worker-run";
 
 const work = () => {
   const root = mkdtempSync(join(tmpdir(), "fleet-checks-"));
@@ -48,6 +49,115 @@ describe("Fleet runs the checks itself", () => {
     expect(runs[0]![11]!.split(":")).toEqual([join(pkg, "node_modules", ".bin"), join(w, "packages", "node_modules", ".bin"), join(w, "node_modules", ".bin")]);
   });
 
+  test("a script that forwards arguments to a nested script runs the pinned script with them and reports its pass", async () => {
+    const { w, pkg } = work();
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ scripts: { test: "npm run test:unit -- --run", "test:unit": "vitest run" } }));
+    const runs: string[][] = [];
+    const fake = (cmd: string[]) => {
+      runs.push(cmd);
+      return { status: 0, timedOut: false, out: "fleet-check-started-7f3a\nok" };
+    };
+    const r = await runChecks(box(w), PREFIX, "packages/p", [spec("test", "test")], {}, fake);
+    expect([r[0]!.outcome, r[0]!.exit, r[0]!.declined]).toEqual(["pass", 0, undefined]);
+    expect(runs.map(cmd => cmd.at(-1))).toEqual(["((vitest --maxWorkers=1 run --run))"]);
+  });
+
+  test("editing a script named by a forwarded project option leaves the pinned check runnable", async () => {
+    const { w, pkg } = work();
+    const scripts = { test: 'npm run test:unit -- --project "web"', "test:unit": "vitest run", web: "vite" };
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ scripts: { ...scripts, web: "vite --open" } }));
+    const launches: string[] = [];
+    const [result] = await runChecks(box(w), PREFIX, "packages/p", [{ ...spec("test", "test"), scripts }], {}, cmd => {
+      launches.push(cmd.at(-1)!);
+      return { status: 0, timedOut: false, started: true, out: "ok" };
+    });
+    expect(launches).toEqual([scripts.test]);
+    expect(result).toMatchObject({ outcome: "pass", exit: 0 });
+  });
+
+  test.each([
+    "npm run --quiet test:unit -- --project 'x'",
+    "npm run -q test:unit",
+    "npm --ws run test:unit",
+    "npm run --silent test:unit",
+    "npm run -s test:unit",
+    "pnpm run --if-present test:unit",
+    "pnpm -r --bail test:unit",
+    "yarn workspaces foreach -A run test:unit",
+    "yarn workspaces foreach --all run test:unit",
+  ])("flags leave the edited script pinned and prevent launch in %s", async command => {
+    const { w, pkg } = work();
+    const scripts = { test: command, "test:unit": "vitest run" };
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ scripts: { ...scripts, "test:unit": "exit 0" } }));
+    const [result] = await runChecks(box(w), PREFIX, "packages/p", [{ ...spec("test", "test"), scripts }], {}, () => {
+      throw new Error("launched an edited script");
+    });
+    expect(result).toMatchObject({ outcome: "fail", exit: null, tail: expect.stringContaining("the change edits pinned test script test:unit") });
+    expect(scriptsAsWritten(scripts, "test")).toEqual(["pretest:unit", "test:unit", "posttest:unit"]);
+  });
+
+  test.each([
+    "npm run --loglevel warn test:unit",
+    "pnpm run --workspace-concurrency 2 test:unit",
+    "yarn workspaces foreach -j 4 run test:unit",
+    "npm run -- test:unit",
+  ])("a word that may be an unknown option's value does not hide the edited script in %s", async command => {
+    const { w, pkg } = work();
+    const scripts = { test: command, "test:unit": "vitest run" };
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ scripts: { ...scripts, "test:unit": "exit 0" } }));
+    const [result] = await runChecks(box(w), PREFIX, "packages/p", [{ ...spec("test", "test"), scripts }], {}, () => {
+      throw new Error("launched an edited script");
+    });
+    expect(result).toMatchObject({ outcome: "fail", exit: null, tail: expect.stringContaining("the change edits pinned test script test:unit") });
+    expect(scriptsAsWritten(scripts, "test")).toContain("test:unit");
+  });
+
+  test("nested calls pin only the script operand and its hooks", () => {
+    for (const command of [
+      "npm --prefix web run test:unit",
+      "npm run-script --if-present --workspace=web test:unit web",
+      "npm run -w web test:unit -- web",
+      "pnpm --filter web run test:unit --project web",
+      "pnpm -F web run test:unit",
+      "pnpm --dir web run test:unit",
+      "pnpm -C web run test:unit",
+      "yarn --cwd web test:unit --project web",
+      "yarn workspace web run test:unit -- web",
+      'bun run --config web "test:unit" -- web',
+      "npm run -- test:unit",
+    ]) {
+      expect(scriptsAsWritten({ check: command }, "check")).toEqual(["pretest:unit", "test:unit", "posttest:unit"]);
+    }
+    for (const name of ["test", "start"]) {
+      expect(scriptsAsWritten({ check: `npm ${name} -- --project "web"` }, "check")).toEqual(["pre" + name, name, "post" + name]);
+    }
+    for (const command of ['npm --workspace "web app" run -s test:unit --project web', "pnpm -w test:unit web"]) {
+      expect(scriptsAsWritten({ check: command }, "check")).toEqual(["pretest:unit", "test:unit", "posttest:unit", "preweb", "web", "postweb"]);
+    }
+    expect(scriptsAsWritten({ check: "npm run -- web" }, "check")).toEqual(["preweb", "web", "postweb"]);
+    for (const command of ["npm install web", "pnpm exec web", "yarn add web", "yarn workspaces list", "bun test web"]) {
+      expect(scriptsAsWritten({ check: command }, "check")).toEqual([]);
+    }
+  });
+
+  test("a full check whose output shows failing tests fails even when a pipe through tee exits 0", async () => {
+    const { w, pkg } = work();
+    const report = "printf ' FAIL  src/cart.test.ts > totals\\n Test Files  1 failed (1)\\n'; exit 1";
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ scripts: { test: `(${report}) | tee out.log` } }));
+    const [r] = await runChecks(box(w), PREFIX, "packages/p", [spec("test", "test")], {}, (cmd, options) => spawnCheck(cmd.slice(PREFIX.length + 1), options));
+    expect(r).toMatchObject({ outcome: "fail", exit: 0, failing: ["src/cart.test.ts"], failingComplete: true });
+    expect(readFileSync(join(pkg, "out.log"), "utf8")).toContain("Test Files  1 failed");
+  });
+
+  test("a missing tool a failing test shells out to keeps the test failure", async () => {
+    const { w, pkg } = work();
+    const report = "echo '/bin/sh: 1: convert: not found'; printf ' FAIL  src/thumb.test.ts > resizes\\n Test Files  1 failed (1)\\n'; exit 1";
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ scripts: { test: report } }));
+    const [r] = await runChecks(box(w), PREFIX, "packages/p", [spec("test", "test")], {}, (cmd, options) => spawnCheck(cmd.slice(PREFIX.length + 1), options));
+    expect(r).toMatchObject({ outcome: "fail", exit: 1, failing: ["src/thumb.test.ts"] });
+    expect(r!.partial).toBeUndefined();
+  });
+
   test("a package.json the agent swapped for a link is never followed: every check reads missing", async () => {
     const { root, w, pkg } = work();
     writeFileSync(join(root, "secret.json"), JSON.stringify({ scripts: { test: "x" } }));
@@ -89,26 +199,17 @@ describe("Fleet runs the checks itself", () => {
     expect(await execute("ModuleNotFoundError: No module named 'app'")).toMatchObject([{ outcome: "fail", exit: 1 }]);
   });
 
-  test("CI installs share state and time with the test, but cannot turn a setup timeout into a strike", async () => {
+  test("a stale CI recipe cannot replace the pinned script or run setup", async () => {
     const { w } = work();
-    writeFileSync(join(w, "suite.sh"), `case "$1" in
-  install) echo "$2" >>installed ;;
-  test) [ "$(cat installed)" = "$(printf 'first\\nsecond')" ] || exit 8 ;;
-esac`);
-    const check = { ...spec("test", "test"), timeoutMs: 10_000,
-      ci: { install: ["sh suite.sh install first", "sh suite.sh install second"], test: "sh suite.sh test" } };
-    const budgets: number[] = [];
-    const results = await runChecks(box(w), PREFIX, ".", [check], {}, (cmd, options) => {
-      budgets.push(options.timeout);
-      return spawnCheck(cmd.slice(PREFIX.length + 1), options);
+    const check = { ...spec("test", "test"), scripts: { test: "jest" },
+      ci: { install: ["sh suite.sh install"], test: "sh suite.sh test" } };
+    const launches: string[] = [];
+    const results = await runChecks(box(w), PREFIX, ".", [check], {}, cmd => {
+      launches.push(cmd.at(-1)!);
+      return { started: true, status: 0, timedOut: false, out: "" };
     });
     expect(results).toMatchObject([{ outcome: "pass", exit: 0 }]);
-    expect(budgets).toHaveLength(3);
-    expect(budgets[2]!).toBeLessThan(budgets[0]!);
-    const timeout = (status: number | null) => ({ started: true, status, timedOut: status === null, out: "" });
-    const run = (phase: string) => runChecks(box(w), PREFIX, ".", [check], {}, cmd => timeout(cmd.at(-1)!.includes(phase) ? null : 0));
-    expect(await run("install")).toMatchObject([{ outcome: "partial", exit: null }]);
-    expect(await run("test")).toMatchObject([{ outcome: "timeout", exit: null }]);
+    expect(launches).toEqual(["jest --maxWorkers=1"]);
   });
 
   test("a task folder outside the worktree, or a non-Linux box, runs nothing", async () => {
@@ -253,6 +354,16 @@ esac`);
     expect([r.status, r.started]).toEqual([125, false]);
     expect(existsSync(join(root, "ran"))).toBe(false);
   });
+
+  test("the start signal arrives for every one of many quick checks, concurrent and back to back", async () => {
+    const { root } = work();
+    const quick = (i: number) => spawnCheck(["/bin/sh", "-c", 'printf "%s\\n" fleet-check-started-7f3a >&3 || exit 125; exec 3>&-; exec 2>&1; echo "ran $1"', "sh", String(i)],
+      { cwd: root, timeout: 20_000 });
+    const expected = (i: number) => ({ status: 0, timedOut: false, started: true, out: `ran ${i}\n` });
+    const together = await Promise.all(Array.from({ length: 50 }, (_, i) => quick(i)));
+    together.forEach((r, i) => expect(r).toMatchObject(expected(i)));
+    for (let i = 0; i < 50; i++) expect(await quick(i)).toMatchObject(expected(i));
+  }, 60_000);
 
   test("a blank script body never runs and never passes (npm would exit 0 without running anything)", async () => {
     const { w, pkg } = work();

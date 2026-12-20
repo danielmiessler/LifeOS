@@ -15,7 +15,10 @@ export type BuildLook =
 
 export type Builds = {
   dir(slug: string): string;
-  start(o: { slug: string; lane: string; cwd: string; brief: string; oomRetry?: boolean; readOnly?: boolean; localReview?: boolean; verifyVite?: string[]; verifyReverse?: string }, launchFd: number): Promise<void>;
+  /** `host`: Worker's `--host`, `auto` or a roster machine. A local delta review runs without one. */
+  /** `checkBase`: the clean commit the build's checks judge its change against, when the checkout starts elsewhere. */
+  start(o: { slug: string; lane: string; cwd: string; brief: string; host: string; oomRetry?: boolean; readOnly?: boolean; localReview?: boolean; verifyVite?: string[]; verifyReverse?: string;
+    checkBase?: string }, launchFd: number): Promise<void>;
   look(slug: string, lane: string): Promise<BuildLook>;
 };
 
@@ -46,7 +49,7 @@ export async function launchWorker(dir: string, args: string[], fd: number, brie
   }
 }
 
-async function onBox(record: RunRecord, transport: Transport): Promise<"staging" | "running" | "finished" | "gone"> {
+export async function onBox(record: RunRecord, transport: Transport = sshTransport): Promise<"staging" | "running" | "finished" | "gone"> {
   const box = loadRoster().machines.find(m => m.name === record.host);
   if (!box || box.self || box.os !== "linux" || box.ssh !== record.ssh) throw new Error("original Linux host is no longer enrolled");
   const { code, out } = await runOn(transport, box, unitStateCommand(record.runId));
@@ -101,12 +104,13 @@ export function workerBuilds(transport: Transport = sshTransport, spawnWorker = 
   const fleet = join(import.meta.dir, "..", "Fleet.ts");
   return {
     dir,
-    start: ({ slug, lane, cwd, brief, oomRetry, readOnly, localReview, verifyVite, verifyReverse }, fd) => spawnWorker(dir(slug), [
+    start: ({ slug, lane, cwd, brief, host, oomRetry, readOnly, localReview, verifyVite, verifyReverse, checkBase }, fd) => spawnWorker(dir(slug), [
       worker, lane, "--slug", slug, "--cwd", cwd,
-      ...(localReview && readOnly ? [] : ["--host", "auto", "--worktree"]),
+      ...(localReview && readOnly ? [] : ["--host", host, "--worktree"]),
       ...(oomRetry ? ["--oom-retry"] : []),
       ...(readOnly ? ["--mode", "ask"] : []),
       ...(verifyReverse ? ["--verify-reverse", verifyReverse] : []),
+      ...(checkBase ? ["--check-base", checkBase] : []),
       ...(verifyVite ? ["--verify-vite", JSON.stringify(verifyVite)] : []),
     ], fd, brief),
     look: (slug, lane) => inspect(dir(slug), lane, transport, (id, fd) => spawnWorker(dir(slug), [fleet, "reattach", id], fd)),

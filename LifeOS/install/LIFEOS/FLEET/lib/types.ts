@@ -19,6 +19,7 @@ export interface Machine extends AdmissionLimits {
   checkWorkers?: number;
   checkBudget?: number;
   runCaps?: import("./run-caps").RunCaps;
+  runSize?: import("./run-caps").RunSize;
 }
 /** prefer: placed first while it has room · less: only when no other machine has room · manual: never by `auto`. */
 export type Preference = "prefer" | "less" | "manual";
@@ -30,6 +31,10 @@ export interface AdmissionLimits {
 }
 export interface Roster extends AdmissionLimits {
   machines: Machine[];
+  runSize?: import("./run-caps").RunSize;
+  /** Bring older boxes up to the manifest before placement. Defaults to true. */
+  autoCatchUp?: boolean;
+  transcriptDir?: string;
   exclude?: string[];
   /** Short names for model tags (`qwen` → the Ollama tag), moved here from the local lane's old config. */
   aliases?: Record<string, string>;
@@ -87,6 +92,7 @@ export interface Facts {
   load?: Load;
   /** Last bundle fetch, in Unix seconds by standing repo key. */
   cloneSync?: Record<string, number>;
+  toolCacheBytes?: Record<string, number>;
   /** Whether work is stalling here (ISC-248): macOS's memory-pressure level (1 normal, 2 warn, 4 critical), or Linux's
    *  pressure-stall shares over the last minute, each the percent of time some task waited. Absent when unreadable. */
   pressure?: { memLevel?: number; memSome60?: number; cpuSome60?: number; ioSome60?: number };
@@ -110,8 +116,7 @@ export interface InstallReadings {
   shellRead?: boolean;
   shell?: Record<string, { path: string; version: string }>;
 }
-/** The record on a machine (ISC-230): the manifest version it was last fully brought to, and when. It decides nothing;
- *  the live readings do. */
+/** Placement compares this version with the manifest. The installer checks the live pieces. */
 export interface InstallRecord { version: string; at: string }
 
 export type PieceStatus = "ok" | "missing" | "behind" | "signed-out";

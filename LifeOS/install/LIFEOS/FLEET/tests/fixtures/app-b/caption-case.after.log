@@ -1,0 +1,60 @@
+Running 6 tests using 1 worker
+×F×F°×F×F°
+
+  1) [desktop-1536] › e2e/caption-case.spec.ts:66:3 › Details caption keeps the source mixed case 
+
+    Error: browserType.launch: Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome
+    Run "npx playwright install chrome"
+
+    Error Context: test-results/caption-case-Details-desktop-1536/error-context.md
+
+    Retry #1 ───────────────────────────────────────────────────────────────────────────────────────
+
+    Error: browserType.launch: Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome
+    Run "npx playwright install chrome"
+
+    Error Context: test-results/caption-case-Details-desktop-1536-retry1/error-context.md
+
+  2) [desktop-1536] › e2e/caption-case.spec.ts:66:3 › Notes caption keeps the source mixed case 
+
+    Error: browserType.launch: Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome
+    Run "npx playwright install chrome"
+
+    Error Context: test-results/caption-case-Notes-desktop-1536/error-context.md
+
+    Retry #1 ───────────────────────────────────────────────────────────────────────────────────────
+
+    Error: browserType.launch: Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome
+    Run "npx playwright install chrome"
+
+    Error Context: test-results/caption-case-Notes-desktop-1536-retry1/error-context.md
+
+  3) [desktop-1920] › e2e/caption-case.spec.ts:66:3 › Details caption keeps the source mixed case 
+
+    Error: browserType.launch: Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome
+    Run "npx playwright install chrome"
+
+    Error Context: test-results/caption-case-Details-desktop-1920/error-context.md
+
+    Retry #1 ───────────────────────────────────────────────────────────────────────────────────────
+
+    Error: browserType.launch: Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome
+    Run "npx playwright install chrome"
+
+    Error Context: test-results/caption-case-Details-desktop-1920-retry1/error-context.md
+
+  4) [desktop-1920] › e2e/caption-case.spec.ts:66:3 › Notes caption keeps the source mixed case 
+
+    Error: browserType.launch: Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome
+    Run "npx playwright install chrome"
+
+    Error Context: test-results/caption-case-Notes-desktop-1920/error-context.md
+
+    Retry #1 ───────────────────────────────────────────────────────────────────────────────────────
+
+    Error: browserType.launch: Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome
+    Run "npx playwright install chrome"
+
+    Error Context: test-results/caption-case-Notes-desktop-1920-retry1/error-context.md
+
+  4 failed

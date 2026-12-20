@@ -1,16 +1,15 @@
-import "./offline";
-import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tryKernelLock } from "../../TOOLS/lib/KernelLockHandle";
-import { launchFile, launchWorker, workerBuilds } from "../lib/live-worker";
 import { saveRoster } from "../lib/roster";
-import { lockRun, runRecordFor, saveRun } from "../lib/run-record";
 import type { Transport } from "../lib/types";
 
-// The standalone snapshot omits the identity hook's YAML package.
-try { Bun.resolveSync("yaml", import.meta.dir); }
-catch { mock.module("yaml", () => ({ parse: Bun.YAML.parse })); }
+process.env.FLEET_TEST_OFFLINE = "1";
+await import("./offline");
+const { launchFile, launchWorker, workerBuilds } = await import("../lib/live-worker");
+const { lockRun, runRecordFor, saveRun } = await import("../lib/run-record");
+
 const saved = { LIFEOS_DIR: process.env.LIFEOS_DIR, FLEET_ROSTER: process.env.FLEET_ROSTER };
 const host = { name: "test", ssh: "box" };
 let root: string, dir: string, box: string;
@@ -45,7 +44,7 @@ afterEach(() => {
 
 test("a local change review on Sol reads the pinned local checkout without the Claude-only box flag", async () => {
   const { parseWorkerArgs, helperArgs } = await import("../../TOOLS/Worker");
-  await builds.start({ slug: "slug", lane: "sol", cwd: dir, brief: "Review delta", readOnly: true, localReview: true }, 3);
+  await builds.start({ slug: "slug", lane: "sol", cwd: dir, brief: "Review delta", host: "local", readOnly: true, localReview: true }, 3);
   const options = parseWorkerArgs(calls[0]!);
   expect(options).toMatchObject({ host: null, mode: "ask", cwd: dir });
   const helper = helperArgs(options, "Review delta");
@@ -53,19 +52,47 @@ test("a local change review on Sol reads the pinned local checkout without the C
   expect(helper[helper.indexOf("--sandbox") + 1]).toBe("read-only");
 });
 
+test("a verification starts Worker on the proof host it was given", async () => {
+  await builds.start({ slug: "slug", lane: "opus", cwd: dir, brief: "Verify", host: "boxa", readOnly: true, verifyReverse: "c".repeat(40) }, 3);
+  const args = calls[0]!;
+  expect(args.slice(args.indexOf("--host"), args.indexOf("--host") + 2)).toEqual(["--host", "boxa"]);
+  expect(args).toContain("--worktree");
+  expect(args).not.toContain("auto");
+});
+
 test("an OOM retry reaches the helper and survives parking", async () => {
   const { parseWorkerArgs, helperArgs } = await import("../../TOOLS/Worker");
   const { parseArgs, parkedArgv } = await import("../../TOOLS/CodexProgress");
-  await builds.start({ slug: "slug", lane: "opus", cwd: dir, brief: "Repair", oomRetry: true }, 3);
+  await builds.start({ slug: "slug", lane: "opus", cwd: dir, brief: "Repair", host: "auto", oomRetry: true }, 3);
   const args = parseArgs(helperArgs(parseWorkerArgs(calls[0]!), "Repair"));
   expect(args.oomRetry).toBe(true);
   expect(parseArgs(parkedArgv(args)).oomRetry).toBe(true);
 });
 
+test("a merge-in repair's clean base commit reaches the box's check spec and survives parking and reattach", async () => {
+  const { parseWorkerArgs, helperArgs } = await import("../../TOOLS/Worker");
+  const { parseArgs, parkedArgv, remoteBuildSpec } = await import("../../TOOLS/CodexProgress");
+  const tip = "c".repeat(40);
+  await builds.start({ slug: "slug", lane: "opus", cwd: dir, brief: "Repair", host: "auto", checkBase: tip }, 3);
+  const options = parseWorkerArgs(calls[0]!);
+  expect(options).toMatchObject({ worktree: true, mode: "build", checkBase: tip });
+  const args = parseArgs(helperArgs(options, "Repair"));
+  expect(args).toMatchObject({ worktree: true, sandbox: "workspace-write", checkBase: tip });
+  expect(parseArgs(parkedArgv(args)).checkBase).toBe(tip);
+  const record = runRecordFor({ host, id: "id1", runner: "claude", shipped: [], stayed: [], bytes: 0 }, args,
+    { cwd: dir, build: true, binding: null, startMs: 1, startCommit: null, eventsStart: 0, localBytes: 0, promptBytes: 6, staging: true });
+  expect(record.settings.checkBase).toBe(tip);
+  const git = { url: "https://forge.invalid/team/project", root: dir, sub: ".", key: "a".repeat(16), base: "b".repeat(40), checkBase: tip };
+  const spec = await remoteBuildSpec({ host: { ...host, linux: true }, id: "id1", git }, { model: "model", effort: "high", sandbox: "workspace-write" }, 9000);
+  expect(spec.git).toEqual({ key: git.key, base: git.base, checkBase: tip, defaultBranch: undefined });
+  expect(() => parseWorkerArgs([...calls[0]!.filter(a => a !== "--worktree"), "--mode", "ask"])).toThrow("--check-base needs a commit SHA and a worktree build");
+  expect(() => parseArgs(helperArgs({ ...options, checkBase: "main" }, "Repair"))).toThrow("--check-base needs a commit SHA and a Fleet worktree build");
+});
+
 test("the real Worker arguments give a verification a read-only box worktree", async () => {
   const { parseWorkerArgs, helperArgs } = await import("../../TOOLS/Worker");
   const cwd = join(dir, "apps/app-b/server");
-  await builds.start({ slug: "slug", lane: "opus", cwd, brief: "Verify", readOnly: true, verifyReverse: "c".repeat(40), verifyVite: ["apps/app-b"] }, 3);
+  await builds.start({ slug: "slug", lane: "opus", cwd, brief: "Verify", host: "auto", readOnly: true, verifyReverse: "c".repeat(40), verifyVite: ["apps/app-b"] }, 3);
   const options = parseWorkerArgs(calls[0]!);
   expect(options).toMatchObject({ host: "auto", worktree: true, mode: "ask", cwd });
   const helper = helperArgs(options, "Verify");

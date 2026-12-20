@@ -5,7 +5,7 @@ import { lifeosDir } from "./roster";
 import { inAgentSession } from "../../TOOLS/lib/AgentSession";
 import { tryKernelLock } from "../../TOOLS/lib/KernelLockHandle";
 
-export const actions = ["push", "open-pr", "answer-review", "request-review", "merge", "comment", "open-issue", "close"] as const;
+export const actions = ["push", "open-pr", "answer-review", "request-review", "merge", "rerun", "comment", "open-issue", "close"] as const;
 export type Action = typeof actions[number];
 export type Mode = "off" | "ask" | "auto";
 type Rules = Partial<Record<Action, Mode>>;

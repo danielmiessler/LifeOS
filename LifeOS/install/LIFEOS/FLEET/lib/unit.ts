@@ -3,7 +3,35 @@ import { checkedCaps, type RunCaps } from "./run-caps";
 import { sshTransport } from "./roster";
 import { shQuote } from "./skiff";
 import type { Transport } from "./types";
-import { forwardTransport, installBrokerGrant, remoteDir, RUN_ID, type RemoteSpec, type WorkerHost } from "./worker";
+import { remoteDir, RUN_ID } from "./worktree";
+import type { WorkerHost } from "./placement";
+
+// Read exactly one grant from SSH stdin. Rename only a complete private file, even on a dropped connection.
+export function installBrokerGrant(port?: number) {
+  if (port !== undefined && (!Number.isInteger(port) || port < 1024 || port > 65535)) throw new Error("invalid Fleet forward port");
+  return [
+    "umask 077",
+    "mkdir -p broker || exit 42",
+    "tmp=$(mktemp broker/.grant.XXXXXXXX) || exit 42",
+    'dd bs=1 count=64 > "$tmp" 2>/dev/null && grep -Eq "^[0-9a-f]{64}$" "$tmp" &&',
+    ...(port === undefined ? [] : [`printf '\\n%s' ${port} >> "$tmp" &&`]),
+    'mv -f "$tmp" broker/grant || { rm -f "$tmp"; exit 42; }',
+  ].join("\n");
+}
+
+/**
+ * An ssh transport that also forwards the box's loopback `boxPort` to this machine's `macPort` for the key broker.
+ * ClearAllForwardings=yes would drop the -R, so it is flipped; ExitOnForwardFailure makes a taken box port fail the run
+ * rather than leave Claude talking to whatever holds that port. Pure over the base transport.
+ */
+export function forwardTransport(boxPort: number, macPort: number, base: Transport = sshTransport): Transport {
+  return (m, command) => {
+    const t = base(m, command), argv = t.argv.map((a) => (a === "ClearAllForwardings=yes" ? "ClearAllForwardings=no" : a));
+    // A shared SSH master could retain the port beyond the lifetime of this coordinator.
+    argv.splice(1, 0, "-T", "-o", "ControlPath=none", "-o", "ExitOnForwardFailure=yes", "-R", `127.0.0.1:${boxPort}:127.0.0.1:${macPort}`);
+    return { ...t, argv };
+  };
+}
 
 function service(id: string) {
   if (typeof id !== "string" || !RUN_ID.test(id)) throw new Error("invalid Fleet run id");
@@ -31,13 +59,16 @@ export function unitStateCommand(id: string): string {
   ].join("\n");
 }
 
-export function unitArgv(id: string, spec: RemoteSpec, budgetMs: number, caps: RunCaps): string[] {
-  const unit = service(id);
-  const { memoryMax, cpuQuota } = checkedCaps(caps);
-  const agentMs = spec.agentMs;
+export function unitRuntimeSeconds(agentMs: number | undefined, budgetMs: number) {
   if (!agentMs || !Number.isSafeInteger(agentMs) || agentMs < 1 || !Number.isSafeInteger(budgetMs) || budgetMs < 0
     || !Number.isSafeInteger(agentMs + budgetMs + 300_000)) throw new Error("invalid Fleet run deadline");
-  const seconds = Math.ceil((agentMs + budgetMs) / 1000) + 300;
+  return Math.ceil((agentMs + budgetMs) / 1000) + 300;
+}
+
+export function unitArgv<T extends { agentMs?: number }>(id: string, spec: T, budgetMs: number, caps: RunCaps): string[] {
+  const unit = service(id);
+  const { memoryMax, cpuQuota } = checkedCaps(caps);
+  const seconds = unitRuntimeSeconds(spec.agentMs, budgetMs);
   // --collect can unload the unit before the next poll, including while the coordinator is away.
   const saveResult = `${show(unit)} > unit.tmp; printenv SERVICE_RESULT >> unit.tmp; mv unit.tmp unit.result`;
   // Keep both systemd expansion and the shell away from the JSON, especially check names and the broker grant.
@@ -80,7 +111,7 @@ export function unitExit(exit: string, properties: string): UnitExit {
   return { code: 1, fault: `Fleet unit ${failure ? "failed" : "ended without exit"}: ${reason || "unit unavailable"} (ExecMainStatus=${fields.ExecMainStatus ?? "?"}, ExecMainCode=${fields.ExecMainCode ?? "?"})` };
 }
 
-export function followCommand(id: string, offset: number, launch?: string[], brokered = false, port?: number): string {
+export function followCommand(id: string, offset: number, launch?: string[], brokered = false, port?: number, poll = false): string {
   const unit = service(id);
   if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("invalid Fleet byte offset");
   // Sample state before the final size. Once inactive, no writer in the cgroup can extend this snapshot.
@@ -108,13 +139,13 @@ export function followCommand(id: string, offset: number, launch?: string[], bro
     '    *ActiveState=*) done_run=0;;',
     `    *) units=$(systemctl --user list-units --all --no-legend ${unit}) || exit 1; [ -z "$units" ] || exit 1; state=LoadState=not-found; done_run=1;;`,
     '  esac',
-    '  n=0; if [ -f out.jsonl ]; then n=$(stat -c %s out.jsonl) || exit 1; fi',
+    '  n=0; if [ -f out.jsonl ]; then n=$(wc -c < out.jsonl) || exit 1; n=$((n + 0)); fi',
     '  if [ "$n" -gt "$pos" ]; then',
     '    tail -c "+$((pos+1))" out.jsonl | head -c "$((n-pos))" || exit 1',
     '    pos=$n',
     '  fi',
     '  [ "$done_run" = 0 ] || break',
-    '  sleep 1',
+    poll ? '  exit 45' : '  sleep 1',
     'done',
     'case "$state" in *LoadState=not-found*) if [ ! -e exit ] && [ ! -e out.jsonl ] && [ ! -e unit.result ]; then echo "Fleet unit never launched" >&2; exit 43; fi;; esac',
     'if [ -f err.log ]; then tail -c 8000 err.log >&2; fi',
@@ -126,7 +157,7 @@ export function followCommand(id: string, offset: number, launch?: string[], bro
 }
 
 type End = UnitExit & { stderrTail: string; neverLaunched?: boolean };
-type Attempt = (offset: number, data: (chunk: Uint8Array) => void) => Promise<End | null>;
+type Attempt = (offset: number, data: (chunk: Uint8Array) => void) => Promise<End | "running" | null>;
 
 export async function followBytes(start: number, attempt: Attempt, append: (lines: Buffer, synthetic?: boolean) => void,
   sleep: (ms: number) => Promise<void> = Bun.sleep, now = Date.now): Promise<End & { endBytes: number }> {
@@ -148,6 +179,12 @@ export async function followBytes(start: number, attempt: Attempt, append: (line
       }
       if (end < bytes.length) partial.push(bytes.subarray(end));
     });
+    if (result === "running") {
+      deadline = 0;
+      delay = 1000;
+      await sleep(2000);
+      continue;
+    }
     if (result) {
       const endBytes = offset + partial.reduce((n, chunk) => n + chunk.length, 0);
       if (partial.length) append(Buffer.concat([...partial, Buffer.from("\n")]), true);
@@ -163,13 +200,15 @@ export async function followBytes(start: number, attempt: Attempt, append: (line
 export type BrokerForward = { nextPort: () => number; macPort: number };
 
 export async function followUnit(host: WorkerHost, id: string, start: number, append: (lines: Buffer, synthetic?: boolean) => void,
-  launch?: string[], transport: Transport = sshTransport, grant?: string, forward?: BrokerForward) {
+  startCommand?: string[] | { poll: string[] }, transport: Transport = sshTransport, grant?: string, forward?: BrokerForward) {
+  const poll = !!startCommand && !Array.isArray(startCommand);
+  let launch = poll ? startCommand.poll : startCommand;
   return followBytes(start, async (offset, data) => {
     // A half-open predecessor can retain its listener even after this Mac has
     // given up on SSH. Each retry binds a different port before publishing it.
     const port = forward?.nextPort();
     const connect = forward && port ? forwardTransport(port, forward.macPort, transport) : transport;
-    const { argv, env } = connect(host, followCommand(id, offset, launch, !!grant, port));
+    const { argv, env } = connect(host, followCommand(id, offset, launch, !!grant, port, poll));
     const ssh = Bun.spawn(argv, { stdin: grant ? "pipe" : "ignore", stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
     const stderr = new Response(ssh.stderr).text();
     let received = offset;
@@ -189,6 +228,8 @@ export async function followUnit(host: WorkerHost, id: string, start: number, ap
       // A lost acknowledgement in any other case must never start a second unit.
       if (port && code === 255 && received === offset && err.trim() === `Error: remote port forwarding failed for listen port ${port}`) return null;
       launch = undefined;
+      if (poll && code === 45) return "running";
+      if (poll && code === 42) return { code: 1, neverLaunched: true, fault: "Fleet launch refused", stderrTail: err.trim().slice(-500) };
       if (code === 43) return { code: 1, neverLaunched: true, fault: "Fleet unit never launched", stderrTail: "" };
       if (code === 42 || code === 44) throw new Error(`Fleet launch or run folder unavailable: ${err.trim().slice(-500)}`);
       const marker = err.lastIndexOf("\nFLEET_END ");

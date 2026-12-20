@@ -5,167 +5,46 @@
  * Mac holds (lib/credentials.ts), carried in its private spec, or else with the box's own login. Linux runs belong to transient user units. On macOS,
  * the SSH connection remains the run's lifeline. After it ends, a build run's changes
  * come back into the folder (changed files written, deleted files removed), the box's session log comes back so the
- * model it actually ran on can be read, and the box keeps nothing.
+ * model it actually ran on can be read, and the box keeps nothing. Staging first removes the folders of runs that ended
+ * without their coordinator removing them (sweepCommand).
  *
  * CodexProgress.ts calls this when it is given --host; Worker.ts passes --host through. The private trees never leave.
  */
 import { limitHit, signInPath } from "./accounts";
 import { createHash } from "node:crypto";
 import { reverseSetup } from "./verify";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, lstatSync, mkdirSync, readlinkSync, renameSync, symlinkSync, rmdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { firstSecretShape, SECRET_VALUE_SHAPES } from "../../../hooks/lib/egress-shapes";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import { invariant } from "../../TOOLS/Invariant";
-import { writeFileNoFollow } from "../../TOOLS/lib/NoFollowWrite";
-import { defaultClaudeDir } from "../../TOOLS/Paths";
+import { assertSafeDestination, isRegularFile, writeFileNoFollow } from "../../TOOLS/lib/NoFollowWrite";
+import { defaultClaudeDir, expandPathFrom } from "../../TOOLS/Paths";
+import { threadIdFromText } from "../../TOOLS/CodexObserved";
 import { agyHome, agyRunsRoot } from "../../TOOLS/lib/AgyHome";
 import { credentialReadDenies } from "../../TOOLS/lib/Sandbox";
-import { STATE_STALE_S } from "./check";
+import { catchUp, catchUpTarget } from "./catch-up";
 import { FLEET_PATH, keepAwake } from "./probe";
-import { lifeosDir, sshTransport } from "./roster";
-import { assertPlacementAllowed, limitsFor, loadRefusal, pendingReservations, workerSnapshot, RUN_SIZE, type PlacementOptions } from "./placement";
-import { usableRamGb } from "./run-caps";
+import { lifeosDir, loadRoster, sshTransport } from "./roster";
+import { assertPlacementAllowed, type WorkerHost, type WorkerRunner } from "./placement";
+export { RUN_SIZE, freeRamGb, pickWorkerHost, roomFor, workerRefusal, type HostPick, type PlacedRun, type WorkerHost, type WorkerOptions, type WorkerRunner } from "./placement";
+import { installBrokerGrant } from "./unit";
+export { forwardTransport, installBrokerGrant } from "./unit";
 import { CREDENTIAL_NAMES, ENV_TEMPLATE, PRIVATE_PATHS } from "../jobs/run";
-import type { AdmissionLimits, Machine, MachineState, Transport } from "./types";
+import type { Transport } from "./types";
 import { applyPatch, ensureBase, handbackCommand, worktreeAddCommand, type GitSource } from "./repo";
-import { depsCommand, gcCommand, setupCommand, toolchainCommand } from "./toolchain";
+import { depsCommand, gcCommand, leaseCommand } from "./toolchain";
 import { sendArchive } from "./stage-archive";
 import { DEPS_CACHE_BYTES, HANDED_BACK } from "./retention";
+import { CLAUDE_PLAY_FILE, LINK_GUARD, PLAY_FILE, PLAYWRIGHT_FILE, RUN_CREDENTIAL_FILE, RUN_ID, must, pipe, prepareWorktree, remoteDir, stageCaps, stageCheckModules, stageClaudeSupervisor, writeRunSpec } from "./worktree";
+export { CLAUDE_PLAY_FILE, CHECK_SCOPE_FILE, INFERENCE_ENDPOINT_FILE, PLAY_FILE, RUN_CREDENTIAL_FILE, RUN_ID, remoteDir, stageClaudeSupervisor, stageSandboxModules } from "./worktree";
+import { REINSTALL_FILE } from "../jobs/check-recipe";
+import { USE_LONGEST_MS } from "./use";
 export { DEPS_CACHE_BYTES };
-
-export type WorkerHost = { name: string; ssh: string; linux?: { machine: MachineState; caps?: Machine["runCaps"] } };
-/** Which harness a worker run is: codex (F11), Claude Code (F16, inside the OS sandbox claude-play.ts sets up), or a heavy
- *  shell command a busy coordinator sends out (F30, lib/command.ts, inside the same sandbox). */
-export type WorkerRunner = "codex" | "claude" | "command";
-export type HostPick = { ok: true; host: WorkerHost; why: string } | { ok: false; reason: string };
-/** A run this coordinator already placed on a machine (lib/leases.ts): the machine and what the run is counted as taking. */
-export type PlacedRun = { exclusive?: true; host: string; cores: number; ramGb: number; at: string };
-export { RUN_SIZE };
-
-function freeRamGb(m: MachineState, pending: PlacedRun[]) {
-  const facts = m.facts;
-  if (!facts?.ramGb || !facts.load) return Infinity;
-  return facts.ramGb - facts.load.memUsedGb - pending.reduce((sum, p) => sum + p.ramGb, 0);
-}
-
-/** Estimate physical room for ranking and explicit package sizes. Admission uses loadRefusal. */
-export function roomFor(m: MachineState | undefined, placed: PlacedRun[], size: { cores: number; ramGb: number } = RUN_SIZE): number {
-  if (!m?.facts?.load || !m.facts.cores) return -1;
-  const pending = pendingReservations(m, placed);
-  const freeCores = m.facts.cores - m.facts.load.load5 - pending.reduce((sum, p) => sum + p.cores, 0);
-  return Math.min(freeCores / size.cores, freeRamGb(m, pending) / size.ramGb);
-}
 
 /** The most a task folder may weigh to travel (2 GiB). A larger folder runs here. */
 export const MAX_TRAVEL_BYTES = 2 * 1024 ** 3;
-
-/** Why a machine cannot take a codex worker run right now, or null when it can. Pure. */
-export function workerRefusal(row: Machine | undefined, m: MachineState | undefined, stateAt: string | undefined, nowMs = Date.now(), runner: WorkerRunner = "codex", placed: PlacedRun[] = [], limits: AdmissionLimits = row ?? {}, morph = false): string | null {
-  if (!row) return "is not enrolled in Fleet";
-  if (row.self) return "is this machine; run without --host";
-  if (!m || !stateAt) return "has no Fleet check yet; run fleet check";
-  // Use the machine's row timestamp because a check of any peer can refresh the state file timestamp.
-  const age = (t: string | undefined) => { const ms = t ? Date.parse(t) : NaN; return Number.isNaN(ms) ? Infinity : nowMs / 1000 - ms / 1000; };
-  if (age(m.at) > STATE_STALE_S || age(stateAt) > STATE_STALE_S) return "has a stale Fleet check; run fleet check"; // a missing or unreadable time is stale
-  if (!m.reachable) return `is unreachable (${m.error ?? "no answer"})`;
-  if (m.trouble) return `is in trouble (${m.trouble.detail}); new runs wait until a check reads it clear`;
-  if (!m.capabilities.jobs) return `takes no jobs (${m.capabilities.why.jobs ?? "unknown"})`;
-  const busy = loadRefusal(m, placed, limits, nowMs);
-  if (busy) return busy;
-  if (runner === "claude") return claudeRefusal(m);
-  if (runner === "command") return commandRefusal(m);
-  if (!m.facts?.tools.codex) return "has no codex installed";
-  if (!morph && !m.facts.logins.codex && !m.facts.macHeld?.codex) return "has codex signed out and the Mac holds no Codex account (fleet account add codex <slug>)";
-  if (!m.facts.codexSandbox?.confines) return `cannot sandbox a codex run (${m.facts.codexSandbox?.reason ?? "not probed yet; run fleet check"})`;
-  return null;
-}
-
-/** Why a machine that is up and takes jobs cannot take a heavy command (ISC-1500): it needs bun and the OS sandbox claude-play.ts uses. Pure. */
-function commandRefusal(m: MachineState): string | null {
-  const f = m.facts;
-  if (!f?.tools.bun) return "has no bun installed";
-  if (f.os === "macos" && !f.tools.sandboxExec) return "cannot sandbox a command (no sandbox-exec)";
-  if (f.os === "linux" && !f.bwrapOk) return "cannot sandbox a command (" + (f.tools.bwrap ? "bubblewrap is refused" : "no bubblewrap") + ")";
-  return null;
-}
-
-/** Why a machine that is up and takes jobs cannot take a Claude Code run (ISC-127), or null. Pure. */
-function claudeRefusal(m: MachineState): string | null {
-  const f = m.facts;
-  if (!f?.tools.claude) return "has no Claude Code installed";
-  if (!f.logins.claude && !f.macHeld?.claude) return "has Claude Code signed out and the Mac holds no Claude account (fleet account add claude <slug>)";
-  if (f.os === "macos" && !f.tools.sandboxExec) return "cannot sandbox a Claude run (no sandbox-exec)";
-  if (f.os === "linux" && !f.bwrapOk) return "cannot sandbox a Claude run (" + (f.tools.bwrap ? "bubblewrap is refused" : "no bubblewrap") + ")";
-  return null;
-}
-
-export interface WorkerOptions extends PlacementOptions {
-  repoKey?: string;
-  runner?: WorkerRunner;
-  size?: { cores: number; ramGb: number };
-  os?: "macos" | "linux";
-  linuxOnly?: boolean;
-  exclusive?: boolean;
-  morph?: boolean;
-}
-
-/** Automatic placement ranks eligible machines by requested clone freshness, preference, spread and room. */
-export function pickWorkerHost(want: string, o: WorkerOptions & { placed?: PlacedRun[] } = {}, snapshot = workerSnapshot(want, o)): HostPick {
-  const { config, stateAt, byName } = snapshot;
-  const { placed = [], nowMs = Date.now() } = o;
-  const { machines: roster, exclude } = config;
-  const host = (row: Machine): WorkerHost => {
-    const machine = byName.get(row.name)!;
-    const linux = machine.facts?.os === "linux" || (machine.facts?.os !== "macos" && row.os === "linux");
-    return { name: row.name, ssh: row.ssh, ...(linux ? { linux: { machine, caps: row.runCaps } } : {}) };
-  };
-  const runner = o.runner ?? "codex";
-  const linux = (r?: Machine) => (o.linuxOnly && r && byName.get(r.name)?.facts?.os !== "linux" ? "is not Linux (--broker and --worktree require Linux, macOS is unsupported)" : null);
-  const on = (r: Machine) => placed.filter((p) => p.host === r.name);
-  const room = (r: Machine) => roomFor(byName.get(r.name), on(r), o.size);
-  const full = (r: Machine) => {
-    const machine = byName.get(r.name)!;
-    const facts = machine.facts;
-    if (o.size) {
-      if (!facts?.ramGb || !facts.cores) return "needs RAM and core facts to place a package run";
-      const usable = usableRamGb(facts.ramGb);
-      if (o.size.ramGb > usable) return `cannot fit a ${o.size.ramGb} GiB package cap in ${usable} GiB of usable RAM`;
-      if (!(room(r) >= 1)) return `has no room for a package needing ${o.size.ramGb} GiB and ${o.size.cores} cores`;
-      return null;
-    }
-    // The load limit already reserves burst capacity. Only an explicit package asks for a CPU allocation.
-    return freeRamGb(machine, pendingReservations(machine, on(r))) >= RUN_SIZE.ramGb ? null : "has no room for another run";
-  };
-  const refusal = (r?: Machine) => {
-    if (r && exclude?.includes(r.name)) return "is excluded by fleet.json";
-    if (r && on(r).some(p => o.exclusive || p.exclusive)) return "cannot share an exclusive reservation";
-    return workerRefusal(r, r ? byName.get(r.name) : undefined, stateAt, nowMs, runner, r ? on(r) : [], r && limitsFor(config, r.name), o.morph) ?? linux(r);
-  };
-  if (want !== "auto") {
-    const row = roster.find((r) => r.name === want);
-    const why = refusal(row) ?? full(row!);
-    return why ? { ok: false, reason: `${want} ${why}` } : { ok: true, host: host(row!), why: `${want} as named` };
-  }
-  // A manual-only machine is used only when named (ISC-263).
-  // A run that must see the coordinator's own OS (Fleet ISC-1509) skips machines on another one.
-  const osWhy = (r: Machine) => (o.os && byName.get(r.name)?.facts?.os !== o.os ? `is not ${o.os}` : null);
-  const why = (r: Machine) => refusal(r) ?? osWhy(r) ?? (r.prefer === "manual" ? "is manual-only; name it to use it" : null) ?? full(r);
-  // Equal or unknown clone times keep the normal spread and preference rules.
-  const less = (r: Machine) => (r.prefer === "less" ? 1 : 0);
-  const pref = (r: Machine) => (r.prefer === "prefer" ? 0 : 1);
-  const synced = (r: Machine) => o.repoKey ? byName.get(r.name)?.facts?.cloneSync?.[o.repoKey] ?? 0 : 0;
-  const eligible = roster.filter((r) => !r.self && why(r) === null)
-    .sort((a, b) => synced(b) - synced(a) || less(a) - less(b) || on(a).length - on(b).length || pref(a) - pref(b) || room(b) - room(a) || a.name.localeCompare(b.name));
-  if (!eligible.length) {
-    const reasons = roster.filter((r) => !r.self).map((r) => `${r.name} ${why(r)}`);
-    return { ok: false, reason: `no fleet machine can take a ${runner === "claude" ? "Claude Code" : runner === "command" ? "heavy command" : "codex"} run: ${reasons.join("; ") || "none enrolled"}` };
-  }
-  const best = eligible[0]!;
-  const n = on(best).length;
-  return { ok: true, host: host(best), why: `${best.name}: ${n === 0 ? "no run" : n === 1 ? "1 run" : `${n} runs`} placed there, best of ${eligible.length} that qualify` };
-}
 
 /** Why a path inside the task folder may not travel, or null. One definition with Fleet's job payloads (ISC-15). Pure. */
 export function stayReason(rel: string): string | null {
@@ -252,14 +131,32 @@ export function snapshot(dir: string, m: Manifest): { root: string; m: Manifest 
   return { root, m: { travel, stay, bytes } };
 }
 
-/** The box-side layout for one run, under Fleet's own folder so fleet clean and the leftover probe see it (ISC-14). */
-export function remoteDir(id: string): string {
-  invariant(typeof id === "string" && RUN_ID.test(id), "invalid Fleet run id");
-  return `"$HOME/fleet/worker/${id}"`;
+/**
+ * Removes the run folders on a box whose coordinator never removed them, because it died or lost the box: no live
+ * supervisor, no unit still active, and nothing at the folder's top level touched for longer than any run may take.
+ * A folder whose unit state cannot be read is kept. Runs under /bin/sh on Linux and macOS.
+ */
+export function sweepCommand(idleMinutes = Math.ceil(USE_LONGEST_MS / 60_000)): string {
+  invariant(Number.isSafeInteger(idleMinutes) && idleMinutes > 0, "invalid Fleet sweep age");
+  return [
+    LINK_GUARD,
+    'W="$HOME/fleet/worker"; [ -d "$W" ] || exit 0; rc=0; swept=',
+    // A box's login shell may be zsh, where an unmatched glob is an error, so list with find, not a glob.
+    'L=$(mktemp) || exit 1; find "$W" -mindepth 1 -maxdepth 1 -type d > "$L" 2>/dev/null || { rm -f "$L"; exit 0; }',
+    'while IFS= read -r d; do',
+    '  [ -d "$d" ] && [ ! -L "$d" ] || continue',
+    `  [ -z "$(find "$d" -maxdepth 1 -mmin -${idleMinutes} 2>/dev/null | head -n 1)" ] || continue`,
+    '  p=$(cat "$d/play.pid" 2>/dev/null); [ -n "$p" ] && kill -0 "$p" 2>/dev/null && continue',
+    '  if command -v systemctl >/dev/null 2>&1; then',
+    '    s=$(systemctl --user show "fleet-run-${d##*/}.service" -p ActiveState 2>/dev/null) || continue',
+    '    case "$s" in ActiveState=inactive|ActiveState=failed) ;; *) continue ;; esac',
+    '  fi',
+    '  find "$d" -type d -exec chmod u+rwx {} + 2>/dev/null; rm -rf "$d" || rc=1; swept=1',
+    'done < "$L"; rm -f "$L"',
+    'if [ -n "$swept" ] && [ -d "$HOME/fleet-repos" ]; then find "$HOME/fleet-repos" -mindepth 1 -maxdepth 1 -type d -name "*.git" | while IFS= read -r b; do git -C "$b" worktree prune || rc=1; done; fi',
+    'exit $rc',
+  ].join("\n");
 }
-/** Stops a reset or teardown from following a linked $HOME/fleet or worker folder outside Fleet. */
-const LINK_GUARD = `if [ -L "$HOME/fleet" ] || [ -L "$HOME/fleet/worker" ]; then echo "refusing: a fleet folder is a link" >&2; exit 3; fi`;
-export const RUN_ID = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,120}$/;
 /** The run's scratch codex home on the box: the Mac-held login worker-play.ts writes from the spec, or a link to the box's own. */
 export const CODEX_DIR = "codexhome";
 
@@ -301,26 +198,6 @@ export function readTar(buf: Uint8Array): TarEntry[] {
   return out;
 }
 
-async function pipe(transport: Transport, host: WorkerHost, command: string, input?: Uint8Array, timeoutMs = 600_000): Promise<{ code: number; out: Uint8Array; err: string }> {
-  const { argv, env } = transport(host, command);
-  const p = Bun.spawn(argv, { stdin: input ?? "ignore", stdout: "pipe", stderr: "pipe", env: { ...process.env, ...env } });
-  const timer = setTimeout(() => p.kill(), timeoutMs);
-  const [out, err, code] = await Promise.all([new Response(p.stdout).arrayBuffer(), new Response(p.stderr).text(), p.exited]);
-  clearTimeout(timer);
-  return { code, out: new Uint8Array(out), err };
-}
-const must = (r: { code: number; err: string }, what: string) => { if (r.code !== 0) throw new Error(`${what} failed (exit ${r.code}): ${r.err.trim().slice(-300)}`); };
-
-const PLAYWRIGHT_FILE = join(import.meta.dir, "..", "jobs", "playwright.ts");
-export const PLAY_FILE = join(import.meta.dir, "..", "jobs", "worker-play.ts");
-/** The box-side supervisor for a Claude Code run: the same lifeline, inside the OS sandbox (ISC-125). */
-export const CLAUDE_PLAY_FILE = join(import.meta.dir, "..", "jobs", "claude-play.ts");
-/** claude-play.ts imports this from beside itself on the box for the run's subscription inference endpoint. */
-export const INFERENCE_ENDPOINT_FILE = join(import.meta.dir, "..", "jobs", "inference-endpoint.ts");
-/** claude-play.ts imports this from beside itself on the box: what its checks judge. */
-export const CHECK_SCOPE_FILE = join(import.meta.dir, "..", "jobs", "check-scope.ts");
-/** Both play scripts import this from beside themselves on the box: a Mac-held account's credential out of the spec. */
-export const RUN_CREDENTIAL_FILE = join(import.meta.dir, "..", "jobs", "run-credential.ts");
 /** The box-side Rex view of a run (F19): the play script starts it; the run never depends on it (ISC-236). */
 export const VIEW_FILE = join(import.meta.dir, "..", "jobs", "rex-view.ts");
 
@@ -368,6 +245,21 @@ function clearOwnedStaging(owner: string) {
 fi`;
 }
 
+/** Every bounded step of `stage` together. A staging run silent for longer, with no coordinator, has ended. */
+export const STAGING_LIMIT_MS = 7_200_000;
+
+const INSTALL_INPUT = /(?:^|\/)(?:package\.json|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|\.nvmrc|\.npmrc)$|^\.fleet\/setup\.sh$/;
+
+/** Whether `merge` in `root` merges its two parents with no conflict in a file that selects the toolchain or dependencies,
+ *  or in the setup script staging runs before the agent. */
+export function installableMerge(root: string, merge: string): boolean {
+  const merged = spawnSync("git", ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", merge + "^1", merge + "^2"],
+    { cwd: root, encoding: "utf8" });
+  const [tree, ...conflicted] = (merged.stdout ?? "").split("\0");
+  if ((merged.status !== 0 && merged.status !== 1) || !/^[0-9a-f]{40,64}$/.test(tree!)) return false;
+  return !conflicted.some(file => INSTALL_INPUT.test(file));
+}
+
 export type Staged = { hashes?: Record<string, string>; host: WorkerHost; id: string; shipped: string[]; stayed: Manifest["stay"]; bytes: number; runner?: WorkerRunner; git?: GitSource };
 export type CollectSource = Omit<Staged, "git"> & { git?: Pick<GitSource, "root" | "base" | "key"> };
 
@@ -378,7 +270,14 @@ export type CollectSource = Omit<Staged, "git"> & { git?: Pick<GitSource, "root"
  * record owns the retry.
  */
 export async function stage(o: { host: WorkerHost; id: string; cwd: string; prompt: string; transport?: Transport; runner?: WorkerRunner; git?: GitSource; unit?: boolean; verify?: boolean; verifyReverse?: string; stagingOwner?: string; onToolchain?: (note: string) => void; account?: string; macHeld?: boolean }): Promise<Staged> {
-  assertPlacementAllowed(o.host.name);
+  // Quality checks can stage directly without reserving a worker lease.
+  const { roster, machine } = assertPlacementAllowed(o.host.name, o.transport);
+  const target = catchUpTarget(roster, machine);
+  if (target) {
+    const reason = await catchUp(target, o.transport);
+    if (reason) throw new Error(`${target.name} ${reason}`);
+    assertPlacementAllowed(o.host.name, o.transport);
+  }
   const codexAuth = signInPath("codex", o.account ?? "default");
   const linkLogin = o.macHeld ? "" : `if [ -f "${codexAuth}" ]; then ln -s "${codexAuth}" "$d/${CODEX_DIR}/auth.json"; fi`;
   const claude = o.runner === "claude";
@@ -391,6 +290,7 @@ export async function stage(o: { host: WorkerHost; id: string; cwd: string; prom
   let hashes: Record<string, string> | undefined;
   let m = o.git ? { travel: [], stay: [], bytes: 0 } as Manifest : manifest(o.cwd);
   if (m.bytes > MAX_TRAVEL_BYTES) throw new Error(`the task folder is ${Math.round(m.bytes / 1024 ** 2)} MB, over the ${MAX_TRAVEL_BYTES / 1024 ** 3} GB a worker folder may carry; run it here`);
+  must(await pipe(t, o.host, `export PATH=${FLEET_PATH}; ${sweepCommand()}`, undefined, 600_000), "removing the folders of ended runs");
   // Check retention before creating the run folder. Uncollected runs may already exceed the box's storage limit.
   const room = await pipe(t, o.host, `export PATH=${FLEET_PATH}; ${gcCommand(DEPS_CACHE_BYTES)}`, undefined, 600_000);
   if (room.code !== 0) throw new Error(`${o.host.name} refuses a new run: ${room.err.trim().split("\n").at(-1) || `retention exited ${room.code}`}`);
@@ -403,25 +303,17 @@ mkdir "$d/.staging-${owner}"` : 'mkdir "$d"';
   // Never enter the cleanup handler until exclusive creation has succeeded.
   must(await pipe(t, o.host, `set -e; umask 077; ${LINK_GUARD}; d=${d}; mkdir -p "$HOME/fleet/worker"; ${claim}`), "claiming the run folder");
   try {
-    must(await pipe(t, o.host, `set -e; umask 077; d=${d}; : > "$d/lease"; ${claude ? `mkdir -p "$d/work" "$d/home" "$d/tmp"` : `mkdir -p "$d/work" "$d/${CODEX_DIR}"; ${linkLogin}`}`), "making the run folder");
+    must(await pipe(t, o.host, `set -e; umask 077; export PATH=${FLEET_PATH}; d=${d}; ${leaseCommand('"$d"')}; ${claude ? `mkdir -p "$d/work" "$d/home" "$d/tmp"` : `mkdir -p "$d/work" "$d/${CODEX_DIR}"; ${linkLogin}`}`), "making the run folder");
     if (o.git) {
       await ensureBase((cmd, input) => pipe(t, o.host, cmd, input), o.git);
-      must(await pipe(t, o.host, `set -e; d=${d}; rmdir "$d/work"; ${worktreeAddCommand("$d", o.git)}`), "making the run's worktree");
-      // The repo's own toolchain, setup and warm deps run here, outside the agent's sandbox, before the agent starts.
-      // Setup runs before the deps are linked: the linked files are the shared master's inodes, which setup could change.
-      const home = await pipe(t, o.host, `printf %s "$HOME"`);
-      must(home, "reading the box's home folder");
-      const runDir = `${new TextDecoder().decode(home.out)}/fleet/worker/${o.id}`;
-      invariant(/^\/[A-Za-z0-9._\/-]+$/.test(runDir), `unexpected run folder on the box: ${runDir}`);
-      const fallback = o.git.defaultPins;
-      const tools = await pipe(t, o.host, `export PATH=${FLEET_PATH}; ${toolchainCommand(runDir, { fallback: fallback?.pins })}`, undefined, 1_200_000);
-      if (new TextDecoder().decode(tools.out).startsWith("fallback\n")) {
-        const source = fallback ? `pins from origin/${o.git.defaultBranch} at ${fallback.commit}` : "the box default toolchain";
-        o.onToolchain?.(`Checkout lacks Node/npm pins. Using ${source}.`);
-      }
-      must(tools, "fetching the repo's Node and npm");
-      for (const [cmd, what, ms] of [[setupCommand(runDir), "running the repo's .fleet/setup.sh", 1_200_000], [depsCommand(runDir), "linking the repo's dependencies", 2_400_000], [gcCommand(DEPS_CACHE_BYTES), "trimming finished runs and caches", 600_000]] as const) {
-        must(await pipe(t, o.host, `export PATH=${FLEET_PATH}; ${cmd}`, undefined, ms), what);
+      // A merge that conflicts in a manifest, lockfile or pin installs from its clean tip parent, and again after the agent.
+      const fromTip = !!o.git.checkBase && !installableMerge(o.git.root, o.git.base);
+      const setupSource = fromTip ? { ...o.git, base: o.git.checkBase! } : o.git;
+      must(await pipe(t, o.host, `set -e; d=${d}; rmdir "$d/work"; ${worktreeAddCommand("$d", setupSource)}`), "making the run's worktree");
+      const runDir = await prepareWorktree(t, o.host, o.id, fromTip ? undefined : o.git.defaultPins, o.git.defaultBranch, o.onToolchain);
+      if (setupSource.base !== o.git.base) {
+        must(await pipe(t, o.host, `d=${d}; git -C "$d/work" -c core.hooksPath=/dev/null checkout -q --force --detach ${o.git.base}`), "checking out the merge for repair");
+        must(await pipe(t, o.host, `d=${d}; cat > "$d/${REINSTALL_FILE}"`, new TextEncoder().encode(`export PATH=${FLEET_PATH}; ${depsCommand(runDir)}\n`)), "writing the dependency reinstall");
       }
       if (o.verifyReverse) {
         invariant(o.verify && claude && /^[a-f0-9]{40}$/.test(o.verifyReverse), "reverse proof requires a verification worktree");
@@ -462,38 +354,13 @@ mkdir "$d/.staging-${owner}"` : 'mkdir "$d"';
       must(await pipe(t, o.host, `d=${d}; cat > "$d/play.ts"`, readFileSync(PLAY_FILE)), "writing the supervisor");
       must(await pipe(t, o.host, `d=${d}; cat > "$d/run-credential.ts"`, readFileSync(RUN_CREDENTIAL_FILE)), "writing the credential handoff");
     }
-    if (o.unit || o.host.linux) must(await pipe(t, o.host, `d=${d}; cat > "$d/run-caps.ts"`, readFileSync(join(import.meta.dir, "run-caps.ts"))), "writing the cap check");
+    if (o.unit || o.host.linux) await stageCaps(o.host, o.id, t);
     must(await pipe(t, o.host, `d=${d}; cat > "$d/view.ts"`, readFileSync(VIEW_FILE)), "writing the Rex view");
   } catch (e) {
     if (!o.unit) await cleanup({ host: o.host, id: o.id, transport: t }).catch(() => undefined);
     throw e;
   }
   return { host: o.host, id: o.id, hashes, shipped: m.travel, stayed: m.stay, bytes: m.bytes, ...(claude ? { runner: "claude" as const } : {}), ...(o.git ? { git: o.git } : {}) };
-}
-
-async function stageCheckModules(host: WorkerHost, d: string, transport: Transport) {
-  for (const [name, file] of [
-    ["check-scope.ts", CHECK_SCOPE_FILE],
-    ["check-recipe.ts", join(import.meta.dir, "../jobs/check-recipe.ts")],
-    ["KernelLockHandle.ts", join(import.meta.dir, "../../TOOLS/lib/KernelLockHandle.ts")],
-  ] as const) {
-    must(await pipe(transport, host, `d=${d}; cat > "$d/${name}"`, readFileSync(file)), "writing " + name);
-  }
-}
-
-export async function stageClaudeSupervisor(host: WorkerHost, id: string, transport: Transport = sshTransport) {
-  const d = remoteDir(id);
-  await stageSandboxModules(host, id, transport);
-  must(await pipe(transport, host, `d=${d}; cat > "$d/play.ts"`, readFileSync(CLAUDE_PLAY_FILE)), "writing the supervisor");
-}
-
-/** Shared by the Claude supervisor and command-play, which imports its sandbox. */
-export async function stageSandboxModules(host: WorkerHost, id: string, transport: Transport) {
-  const d = remoteDir(id);
-  must(await pipe(transport, host, `d=${d}; cat > "$d/playwright.ts"`, readFileSync(PLAYWRIGHT_FILE)), "writing browser discovery");
-  must(await pipe(transport, host, `d=${d}; cat > "$d/inference-endpoint.ts"`, readFileSync(INFERENCE_ENDPOINT_FILE)), "writing the inference endpoint");
-  await stageCheckModules(host, d, transport);
-  must(await pipe(transport, host, `d=${d}; cat > "$d/run-credential.ts"`, readFileSync(RUN_CREDENTIAL_FILE)), "writing the credential handoff");
 }
 
 /** What the coordinator asks of one codex run on a box. `net: "local"` is CodexProgress's `--net local`. `credential`
@@ -503,7 +370,7 @@ export async function stageSandboxModules(host: WorkerHost, id: string, transpor
 export type RemoteSpec = {
   limits?: import("../jobs/check-recipe").CheckLimits; verifyVite?: { packageDir: string; dirs: string[] };
   model: string; effort: string; sandbox: string; net?: "off" | "local"; title?: string; group?: string;
-  checks?: import("./repo").CheckSpec[]; git?: Pick<GitSource, "key" | "base" | "defaultBranch">;
+  checks?: import("./repo").CheckSpec[]; git?: Pick<GitSource, "key" | "base" | "checkBase" | "defaultBranch">;
   runId?: string; agentMs?: number; account?: string; accountHeld?: "mac"; credential?: import("./credentials").Credential;
   broker?: { port: number; grant: string; cfAccount?: string };
   mcpServers?: import("../jobs/claude-play").McpEndpoint[];
@@ -520,19 +387,6 @@ export function boxDenies(): { home: string[]; abs: string[] } {
   const d = credentialReadDenies(root, join(root, ".claude")), agy = agyHome({}, root);
   const all = [...new Set([...d.subpath, ...d.literal, agy, agyRunsRoot(agy), join(root, ".claude.json"), join(root, ".claude", "LIFEOS", "USER", "SECURITY"), join(root, ".config", "LIFEOS", "USER", "SECURITY")])];
   return { home: all.filter((p) => p.startsWith(`${root}/`)).map((p) => p.slice(root.length + 1)), abs: all.filter((p) => !p.startsWith(`${root}/`)) };
-}
-
-// Read exactly one grant from SSH stdin. Rename only a complete private file, even on a dropped connection.
-export function installBrokerGrant(port?: number) {
-  if (port !== undefined && (!Number.isInteger(port) || port < 1024 || port > 65535)) throw new Error("invalid Fleet forward port");
-  return [
-    "umask 077",
-    "mkdir -p broker || exit 42",
-    "tmp=$(mktemp broker/.grant.XXXXXXXX) || exit 42",
-    'dd bs=1 count=64 > "$tmp" 2>/dev/null && grep -Eq "^[0-9a-f]{64}$" "$tmp" &&',
-    ...(port === undefined ? [] : [`printf '\\n%s' ${port} >> "$tmp" &&`]),
-    'mv -f "$tmp" broker/grant || { rm -f "$tmp"; exit 42; }',
-  ].join("\n");
 }
 
 // Read over SSH, independent of caller-supplied HTTP headers. Never let an
@@ -553,28 +407,13 @@ export async function writeSpec(host: WorkerHost, id: string, spec: RemoteSpec, 
   if (spec.broker && !caps) {
     must(await pipe(transport, host, `cd ${remoteDir(id)} || exit 44\n${installBrokerGrant()}`, Buffer.from(spec.broker.grant)), "writing the broker grant");
   }
-  const cmd = `set -e; umask 077; cd ${remoteDir(id)}; cat >spec.tmp; chmod 600 spec.tmp; mv spec.tmp spec.json`;
-  must(await pipe(transport, host, cmd, bytes), "writing the private run spec");
+  await writeRunSpec(host, id, bytes, transport);
 }
 
 /** The command that runs codex on the box under the supervisor; its stdin is the lifeline. */
 export function playCommand(id: string): string {
   invariant(RUN_ID.test(id), `worker run id must be a short safe label, got ${id}`);
   return `export PATH=${FLEET_PATH}; d=${remoteDir(id)}; ${keepAwake('bun "$d/play.ts" "$d"')}`;
-}
-
-/**
- * An ssh transport that also forwards the box's loopback `boxPort` to this machine's `macPort` for the key broker.
- * ClearAllForwardings=yes would drop the -R, so it is flipped; ExitOnForwardFailure makes a taken box port fail the run
- * rather than leave Claude talking to whatever holds that port. Pure over the base transport.
- */
-export function forwardTransport(boxPort: number, macPort: number, base: Transport = sshTransport): Transport {
-  return (m, command) => {
-    const t = base(m, command), argv = t.argv.map((a) => (a === "ClearAllForwardings=yes" ? "ClearAllForwardings=no" : a));
-    // A shared SSH master could retain the port beyond the lifetime of this coordinator.
-    argv.splice(1, 0, "-T", "-o", "ControlPath=none", "-o", "ExitOnForwardFailure=yes", "-R", `127.0.0.1:${boxPort}:127.0.0.1:${macPort}`);
-    return { ...t, argv };
-  };
 }
 
 /** Spawns the remote run as a detached local process (the ssh), stdin held open, so CodexProgress supervises it like a local child. */
@@ -599,14 +438,14 @@ export type Collected = { final: string; changed: string[]; removed: string[]; s
  * part is a file: a path built that way cannot leave root. Returns the folder, or why it cannot be used. Makes nothing
  * outside root, since it stops at the first part that is not a plain folder.
  */
-function safeDir(root: string, rel: string): { ok: true; dir: string } | { ok: false; why: string } {
+function safeDir(root: string, rel: string, mode = 0o755): { ok: true; dir: string } | { ok: false; why: string } {
   let dir = realpathSync(root);
   for (const part of rel.split("/").filter((p) => p && p !== ".")) {
     if (part === "..") return { ok: false, why: "outside the folder" };
     dir = join(dir, part);
     let st: ReturnType<typeof lstatSync> | null = null;
     try { st = lstatSync(dir); } catch { /* missing */ }
-    if (!st) { mkdirSync(dir, { mode: 0o755 }); continue; }
+    if (!st) { mkdirSync(dir, { mode }); continue; }
     if (st.isSymbolicLink()) return { ok: false, why: "its folder here is a link" };
     if (!st.isDirectory()) return { ok: false, why: "its folder here is a file" };
   }
@@ -666,13 +505,61 @@ function savePartial({ resultDir, reason }: { resultDir: string; reason: string 
   writeFileNoFollow(target, data, { mode: 0o600, durable: true });
 }
 
+function claudeSessionId(events: string): string | null {
+  for (const line of events.split("\n")) {
+    if (!line.includes("session_id")) continue;
+    try {
+      const row = JSON.parse(line);
+      if (typeof row.session_id === "string" && (row.type === "result" || (row.type === "system" && row.subtype === "init"))) return row.session_id;
+    } catch { continue; }
+  }
+  return null;
+}
+
+function transcriptTarget(dir: string, name: string): string | null {
+  const parent = safeDir(isAbsolute(dir) ? "/" : ".", dir, 0o700);
+  if (!parent.ok) throw new Error(parent.why);
+  const target = assertSafeDestination(join(parent.dir, name));
+  return isRegularFile(target) && (lstatSync(target).mode & 0o777) === 0o600 ? null : target;
+}
+
+async function copyTranscript(staged: CollectSource, transport: Transport, events: string, sessions: TarEntry[]) {
+  const { transcriptDir } = loadRoster();
+  if (!transcriptDir) return;
+  const { host, id } = staged, claude = staged.runner === "claude";
+  if (!RUN_ID.test(host.name)) throw new Error("invalid transcript host");
+  const dir = expandPathFrom(transcriptDir, homedir());
+  const name = `${host.name}-${id}${claude ? "" : ".codex"}.jsonl`;
+  let target = transcriptTarget(dir, name);
+  if (!target) return;
+
+  const session = claude ? claudeSessionId(events) : threadIdFromText(events);
+  if (session !== null && !RUN_ID.test(session)) throw new Error("invalid session id");
+  if (claude) {
+    const archive = await pipe(transport, host, `${LINK_GUARD}; d=${remoteDir(id)}
+      [ ! -L "$d" ] && [ ! -L "$d/home" ] && [ ! -L "$d/home/.claude" ] && cd "$d/home/.claude" || exit 3
+      find projects -mindepth 2 -maxdepth 2 -type f -name '${session ?? "*"}.jsonl' -print0 | COPYFILE_DISABLE=1 tar --null -cf - -T -`, undefined, 30_000);
+    must(archive, "reading the Claude session");
+    sessions = readTar(archive.out);
+    // A reattach or a directory replacement can race the transfer.
+    target = transcriptTarget(dir, name);
+    if (!target) return;
+  }
+  // A run has a fresh home. Without an event id only a single candidate is unambiguous.
+  const candidates = sessions.filter(e => e.kind === "file" && !unsafeEntry(e.name) && (claude
+    ? /^projects\/[^/]+\/[^/]+\.jsonl$/.test(e.name) && (!session || e.name.endsWith(`/${session}.jsonl`))
+    : /^sessions\/(?:[^/]+\/)*rollout-[^/]+\.jsonl$/.test(e.name) && (!session || e.name.endsWith(`-${session}.jsonl`))));
+  if (candidates.length !== 1) throw new Error(`found ${candidates.length} matching sessions`);
+  writeFileNoFollow(target, candidates[0]!.data, { mode: 0o600, durable: true });
+}
+
 /**
  * After the run: the final message, and for a build run the folder's changes (files written since staging come back;
  * files that were sent and are gone there are removed here, and nothing else here is touched). The box's codex session
  * log lands in `sessionsHome` so the model it ran on can be read. Throws with the reason on a failed step.
  * Only the coordinator knows when it has durably published the result and recovered any outstanding login.
  */
-export async function collect(o: { staged: CollectSource; cwd: string; build: boolean; loginExpiredDir?: string; limitOutput?: { events: string; stderrTail: string; resultDir: string }; sessionsHome: string; transport?: Transport }): Promise<Collected> {
+export async function collect(o: { staged: CollectSource; cwd: string; build: boolean; events?: string; loginExpiredDir?: string; partialDir?: string; limitOutput?: { events: string; stderrTail: string; resultDir: string }; sessionsHome: string; transport?: Transport }): Promise<Collected> {
   invariant(RUN_ID.test(o.staged.id), `worker run id must be a short safe label, got ${o.staged.id}`);
   const t = o.transport ?? sshTransport, d = remoteDir(o.staged.id), host = o.staged.host;
   const fin = await pipe(t, host, `d=${d}; [ -d "$d" ] || exit 44; if [ -f "$d/final.txt" ]; then cat "$d/final.txt"; fi`);
@@ -684,10 +571,11 @@ export async function collect(o: { staged: CollectSource; cwd: string; build: bo
   must(to, "reading the agent's outcome");
   const outcome = new TextDecoder().decode(to.out).trim();
   const agentTimedOut = outcome === "timeout", signal = outcome.startsWith("SIG") ? outcome : undefined;
-  // An expired login leaves recoverable work, but never applies partial edits or parks a quota retry.
+  // An expired login, a quota hit or a stopped agent leaves recoverable work: it is saved beside the result, never applied.
   const archive = o.loginExpiredDir ? { resultDir: o.loginExpiredDir, reason: "login-expired" }
     : !agentTimedOut && !signal && o.limitOutput && limitHit(o.limitOutput.stderrTail, o.limitOutput.events, o.staged.runner)
-      ? { resultDir: o.limitOutput.resultDir, reason: "limited" } : null;
+      ? { resultDir: o.limitOutput.resultDir, reason: "limited" }
+      : (agentTimedOut || signal) && o.partialDir ? { resultDir: o.partialDir, reason: agentTimedOut ? "timeout" : "stopped" } : null;
   const retrieve = archive || (o.build && !agentTimedOut && !signal);
   if (retrieve && o.staged.git) {
     // One patch against the base, checked against local changes: an edit made here meanwhile is merged or reported, never overwritten.
@@ -779,14 +667,20 @@ export async function collect(o: { staged: CollectSource; cwd: string; build: bo
     }
   }
   let sessionsDir: string | null = null;
-  // Only a codex run has a session log to bring home; a Claude run's folder never feeds this cache.
-  const ses = o.staged.runner === "claude" ? { code: 1, out: new Uint8Array(), err: "" } : await pipe(t, host, `d=${d}; if [ -d "$d/${CODEX_DIR}/sessions" ]; then cd "$d/${CODEX_DIR}" && tar -cf - sessions; fi`);
-  if (o.staged.runner !== "claude") must(ses, "reading the worker sessions");
-  if (ses.code === 0 && ses.out.length) {
+  let sessions: TarEntry[] = [];
+  if (o.staged.runner !== "claude") {
+    const ses = await pipe(t, host, `${LINK_GUARD}; d=${d}
+      if [ ! -L "$d" ] && [ ! -L "$d/${CODEX_DIR}" ] && [ ! -L "$d/${CODEX_DIR}/sessions" ] && [ -d "$d/${CODEX_DIR}/sessions" ]; then
+        cd "$d/${CODEX_DIR}" && tar -cf - sessions
+      fi`);
+    must(ses, "reading the worker sessions");
+    sessions = readTar(ses.out);
+  }
+  if (sessions.length) {
     mkdirSync(o.sessionsHome, { recursive: true, mode: 0o700 });
     // Only regular files under sessions/ are kept; a link sent as the folder or inside it carries nothing here.
     let kept = 0;
-    for (const e of readTar(ses.out)) {
+    for (const e of sessions) {
       if (e.kind !== "file" || unsafeEntry(e.name) || !e.name.startsWith("sessions/")) continue;
       const why = placeFile(e.data, 0o600, o.sessionsHome, e.name);
       if (why) throw new Error(`cannot place worker session ${e.name}: ${why}`);
@@ -794,6 +688,8 @@ export async function collect(o: { staged: CollectSource; cwd: string; build: bo
     }
     if (kept) sessionsDir = o.sessionsHome;
   }
+  try { await copyTranscript(o.staged, t, o.events ?? o.limitOutput?.events ?? "", sessions); }
+  catch (error) { skipped.push(`session transcript for ${o.staged.id} (${error instanceof Error ? error.message : String(error)})`); }
   return { final, changed, removed, skipped, sessionsDir, agentTimedOut, signal, limited: archive?.reason === "limited", ...(patch && { patch }) };
 }
 

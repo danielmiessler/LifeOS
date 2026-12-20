@@ -33,11 +33,11 @@ for (const [pkg, installed] of [["apps/app-c", true], ["apps/app-d", false]] as 
     const dir = join(linux.work, pkg), modules = join(dir, "node_modules");
     const scratch = join(linux.run, "vite", pkg, "node_modules");
     const box = { ...linux, ro: installed ? [modules] : [], packages: [dir] };
-    const prefix = sandboxPrefix(box);
+    const prefix = sandboxPrefix(box, true);
     const expected = [
       "--bind", linux.work, linux.work,
       "--ro-bind", modules, modules,
-      ...[".vite-temp", ".vite", ".vitest", ".tmp", ".cache"].flatMap((name) => ["--bind", join(scratch, name), join(modules, name)]),
+      ...[".vite-temp", ".vite", ".vitest", ".vitest-cache", ".tmp", ".cache"].flatMap((name) => ["--bind", join(scratch, name), join(modules, name)]),
     ];
     for (const args of [prefix, checkPrefix(prefix, dir)]) {
       expect(args.slice(args.indexOf(linux.work) - 1, args.indexOf("--unshare-pid"))).toEqual(expected);
@@ -81,7 +81,7 @@ test("prepares fresh caches for root and nested packages, leaving linked cache f
 });
 
 test("Vite sources and targets stay inside the run even if a package directory is replaced by a link", () => {
-  expect(() => sandboxPrefix({ ...linux, packages: [join(linux.work, "..", "work-other")] })).toThrow("outside the worktree");
+  expect(() => sandboxPrefix({ ...linux, packages: [join(linux.work, "..", "work-other")] }, true)).toThrow("outside the worktree");
   const run = mkdtempSync(join(home, "moved-")), work = join(run, "work"), pkg = join(work, "app");
   mkdirSync(pkg, { recursive: true });
   writeFileSync(join(pkg, "package.json"), "{}");
@@ -247,21 +247,21 @@ test("a check's tool caches under node_modules are writable per run; every other
   for (const name of ["home", "tmp"]) mkdirSync(join(run, name));
   const box = { ...linux, realHome: home, run, work, ...runExtras(home, run) };
   prepareViteMounts(box);
-  const prefix = sandboxPrefix(box);
+  const prefix = sandboxPrefix(box, true);
   for (const args of [prefix, checkPrefix(prefix, appA)]) {
     const ro = args.indexOf(modules);
     expect(args.slice(ro - 1, ro + 2)).toEqual(["--ro-bind", modules, modules]);
-    for (const name of [".tmp", ".cache", ".vite", ".vitest"]) {
+    for (const name of [".tmp", ".cache", ".vite", ".vitest", ".vitest-cache"]) {
       const target = join(modules, name), at = args.indexOf(target);
       const source = args[at - 1]!;
       expect([args[at - 2], at > ro]).toEqual(["--bind", true]);
       expect(source.startsWith(join(run, "vite") + "/")).toBe(true);
       expect(readdirSync(source)).toEqual([]);
     }
-    expect(args.filter((a) => a.startsWith(modules)).filter((a) => !/\/node_modules(\/\.(vite-temp|vite|vitest|tmp|cache))?$/.test(a))).toEqual([]);
+    expect(args.filter((a) => a.startsWith(modules)).filter((a) => !/\/node_modules(\/\.(vite-temp|vite|vitest|vitest-cache|tmp|cache))?$/.test(a))).toEqual([]);
     if (namespaces) {
       const result = Bun.spawnSync([...args, "/bin/sh", "-c",
-        'echo built > "$1/.tmp/tsconfig.test.tsbuildinfo" && touch "$1/.cache/c" "$1/.vite/v" "$1/.vitest/t" && ! touch "$1/typescript.js" && ! touch "$1/new.js"', "sh", modules]);
+        'echo built > "$1/.tmp/tsconfig.test.tsbuildinfo" && touch "$1/.cache/c" "$1/.vite/v" "$1/.vitest/t" "$1/.vitest-cache/m" && ! touch "$1/typescript.js" && ! touch "$1/new.js"', "sh", modules]);
       expect(result.exitCode, result.stderr.toString()).toBe(0);
       expect(statSync(master).mode & 0o222).toBe(0);
     }
@@ -308,5 +308,88 @@ if [ "$1" = sandbox ]; then echo "LIFEOS_PROBE_RAN r= w=1"; else test "$1" = exe
 `, { mode: 0o755 });
   const result = Bun.spawnSync([process.execPath, "--no-env-file", join(import.meta.dir, "../jobs/worker-play.ts"), run],
     { env: { HOME: realHome, PATH: realHome + ":/usr/bin:/bin" }, timeout: 4500 });
+  expect(result.exitCode, result.stderr.toString()).toBe(0);
+});
+
+function codexWorktreeRun() {
+  const realHome = mkdtempSync(join(home, "codex-wt-")), run = join(realHome, "fleet/worker/test");
+  const work = join(run, "work"), node = join(realHome, "fleet-cache/node/26.13.1/bin"), npm = join(realHome, "fleet-cache/npm/11.21.2/bin");
+  const bare = join(realHome, "fleet-repos/0123456789abcdef.git"), wt = join(bare, "worktrees/work");
+  const rootModules = join(work, "node_modules"), nestedModules = join(work, "packages/a/node_modules");
+  for (const dir of [node, npm, wt, work, join(run, "home"), join(run, "tmp"), rootModules, nestedModules]) mkdirSync(dir, { recursive: true });
+  writeFileSync(join(wt, "commondir"), "../..\n");
+  writeFileSync(join(work, ".git"), `gitdir: ${wt}\n`);
+  writeFileSync(join(run, "toolchain-path.sh"), `export PATH='${npm}:${node}:/etc':"$PATH"\n`);
+  writeFileSync(join(run, "prompt.txt"), "test");
+  return { realHome, run, work, node, npm, bare, rootModules, nestedModules };
+}
+
+test.skipIf(process.platform !== "linux")("Codex probe and exec receive the repo-pinned node and npm ahead of box defaults", () => {
+  const { realHome, run, node, npm, bare, rootModules, nestedModules } = codexWorktreeRun();
+  const nodeRoot = dirname(node), npmRoot = dirname(npm);
+  writeFileSync(join(run, "spec.json"), JSON.stringify({ model: "m", effort: "low", sandbox: "workspace-write", git: { key: "0123456789abcdef", base: "a".repeat(40) },
+    unit: true, agentMs: 10000, deny: { home: ["absent"] } }));
+  writeFileSync(join(realHome, "codex"), `#!/bin/sh
+set -eu
+test "$(printf '%s' "$PATH" | cut -d: -f1)" = '${npm}'
+test "$(printf '%s' "$PATH" | cut -d: -f2)" = '${node}'
+printf '%s\\n' "$@" | grep -Fq '"${bare}"="read"'
+printf '%s\\n' "$@" | grep -Fq '"${nodeRoot}"="read"'
+printf '%s\\n' "$@" | grep -Fq '"${npmRoot}"="read"'
+printf '%s\\n' "$@" | grep -Fq '"${rootModules}"="read"'
+printf '%s\\n' "$@" | grep -Fq '"${nestedModules}"="read"'
+printf '%s\\n' "$@" | grep -Fq '.network={enabled=false}'
+! printf '%s\\n' "$@" | grep -Fq '"${bare}"="write"'
+! printf '%s\\n' "$@" | grep -Fq '"${rootModules}"="write"'
+if [ "$1" = sandbox ]; then echo "LIFEOS_PROBE_RAN r= w=1"; else test "$1" = exec; fi
+`, { mode: 0o755 });
+  const result = Bun.spawnSync([process.execPath, "--no-env-file", join(import.meta.dir, "../jobs/worker-play.ts"), run],
+    { env: { HOME: realHome, PATH: realHome + ":/usr/bin:/bin" }, timeout: 5000, stdout: "ignore", stderr: "pipe" });
+  expect(result.exitCode, result.stderr.toString()).toBe(0);
+});
+
+test.skipIf(process.platform !== "linux")("Codex protects dependency directories created during cache preparation", () => {
+  const realHome = mkdtempSync(join(home, "codex-cache-")), run = join(realHome, "fleet/worker/test"), work = join(run, "work");
+  const node = join(realHome, "fleet-cache/node/26.13.1/bin"), npm = join(realHome, "fleet-cache/npm/11.21.2/bin");
+  const bare = join(realHome, "fleet-repos/0123456789abcdef.git"), wt = join(bare, "worktrees/work"), pkg = join(work, "packages/a");
+  for (const dir of [node, npm, wt, work, pkg, join(run, "home"), join(run, "tmp")]) mkdirSync(dir, { recursive: true });
+  writeFileSync(join(wt, "commondir"), "../..\n");
+  writeFileSync(join(work, ".git"), `gitdir: ${wt}\n`);
+  writeFileSync(join(run, "toolchain-path.sh"), `export PATH='${npm}:${node}:/etc':"$PATH"\n`);
+  writeFileSync(join(work, "package.json"), "{}");
+  writeFileSync(join(pkg, "package.json"), "{}");
+  writeFileSync(join(run, "prompt.txt"), "test");
+  writeFileSync(join(run, "spec.json"), JSON.stringify({ model: "m", effort: "low", sandbox: "workspace-write", git: { key: "0123456789abcdef", base: "a".repeat(40) },
+    unit: true, agentMs: 10000, checks: [], deny: { home: ["absent"] } }));
+  const rootModules = join(work, "node_modules"), nestedModules = join(pkg, "node_modules");
+  writeFileSync(join(realHome, "codex"), `#!/bin/sh
+set -eu
+printf '%s\\n' "$@" | grep -Fq '"${rootModules}"="read"'
+printf '%s\\n' "$@" | grep -Fq '"${nestedModules}"="read"'
+! printf '%s\\n' "$@" | grep -Fq '"${rootModules}"="write"'
+! printf '%s\\n' "$@" | grep -Fq '"${nestedModules}"="write"'
+if [ "$1" = sandbox ]; then echo "LIFEOS_PROBE_RAN r= w=1"; else test "$1" = exec; fi
+`, { mode: 0o755 });
+  const result = Bun.spawnSync([process.execPath, "--no-env-file", join(import.meta.dir, "../jobs/worker-play.ts"), run],
+    { env: { HOME: realHome, PATH: realHome + ":/usr/bin:/bin" }, timeout: 5000, stdout: "ignore", stderr: "pipe" });
+  expect(result.exitCode, result.stderr.toString()).toBe(0);
+});
+
+test.skipIf(process.platform !== "linux")("a read-only Codex second look can read the pinned Git history and toolchain", () => {
+  const { realHome, run, node, npm, bare } = codexWorktreeRun();
+  const nodeRoot = dirname(node), npmRoot = dirname(npm);
+  writeFileSync(join(run, "spec.json"), JSON.stringify({ model: "m", effort: "low", sandbox: "read-only", git: { key: "0123456789abcdef", base: "a".repeat(40) },
+    unit: true, agentMs: 10000, deny: { home: ["absent"] } }));
+  writeFileSync(join(realHome, "codex"), `#!/bin/sh
+set -eu
+test "$(printf '%s' "$PATH" | cut -d: -f1)" = '${npm}'
+test "$(printf '%s' "$PATH" | cut -d: -f2)" = '${node}'
+printf '%s\\n' "$@" | grep -Fq '"${bare}"="read"'
+printf '%s\\n' "$@" | grep -Fq '"${nodeRoot}"="read"'
+printf '%s\\n' "$@" | grep -Fq '"${npmRoot}"="read"'
+if [ "$1" = sandbox ]; then echo "LIFEOS_PROBE_RAN r= w=1"; else test "$1" = exec; fi
+`, { mode: 0o755 });
+  const result = Bun.spawnSync([process.execPath, "--no-env-file", join(import.meta.dir, "../jobs/worker-play.ts"), run],
+    { env: { HOME: realHome, PATH: realHome + ":/usr/bin:/bin" }, timeout: 5000 });
   expect(result.exitCode, result.stderr.toString()).toBe(0);
 });

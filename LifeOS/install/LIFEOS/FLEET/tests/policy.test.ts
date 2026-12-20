@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { tryKernelLock } from "../../TOOLS/lib/KernelLockHandle";
 import { decide, gate, reask, loadPolicy, modeFor, type Action, type Ask, type Policy } from "../lib/policy";
 
-const actions: Action[] = ["push", "open-pr", "answer-review", "request-review", "merge", "comment", "open-issue", "close"];
+const actions: Action[] = ["push", "open-pr", "answer-review", "request-review", "merge", "rerun", "comment", "open-issue", "close"];
 const repo = "Fleet/Tools";
 const created = new Date("2026-01-01T00:00:00Z");
 const decided = new Date("2026-01-01T00:01:00Z");

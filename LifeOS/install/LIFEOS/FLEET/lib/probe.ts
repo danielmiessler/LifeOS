@@ -74,6 +74,22 @@ export const CLONE_PROBE = [
   "done'",
 ].join("\n");
 
+export const TOOL_CACHE_PROBE = `/bin/sh -c '
+root="$HOME/fleet-cache"
+[ ! -L "$root" ] || exit 0
+for repo in "$root"/????????????????; do
+  [ -d "$repo" ] && [ ! -L "$repo" ] || continue
+  key=\${repo##*/}
+  case "$key" in *[!0-9a-f]*) continue;; esac
+  for dir in "$repo"/*; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+    name=\${dir##*/}
+    case "$name" in *[!a-zA-Z0-9_.-]*) continue;; esac
+    size=$(du -sk "$dir" 2>/dev/null) || continue
+    echo "toolcache.$key/$name=\${size%%[!0-9]*}"
+  done
+done'`;
+
 /** The probe a machine runs: one `key=value` per line, nothing that needs a terminal or root. */
 const BASE_PROBE = [
   // The PATH this login got, kept for the manifest's interactive shell read (ISC-230), before Fleet sets its own.
@@ -113,7 +129,7 @@ const BASE_PROBE = [
   `if codex login status 2>&1 | grep -qi '^logged in'; then echo codexLogin=yes; else echo codexLogin=no; fi`,
   // Whether codex's own sandbox confines a command here (Fleet ISA F11): seatbelt on a Mac, bubblewrap on Linux.
   `if command -v codex >/dev/null 2>&1; then e=$(codex sandbox -- /bin/sh -c true 2>&1 >/dev/null) && echo codexsbx=yes || echo "codexsbxerr=$(printf %s "$e" | tr '\\n' ' ' | cut -c1-200)"; fi`,
-  CLONE_PROBE,
+  CLONE_PROBE, TOOL_CACHE_PROBE,
   `echo "leftover=$(du -sk ${FLEET_DIR} 2>/dev/null | awk '{printf "%.0f\\n", $1*1024}')"`,
   // printf, never print: some awks print a large product in exponent form, which parses as nothing. A disk past full
   // (root's reserved blocks) reports negative space, read as zero free.
@@ -201,6 +217,7 @@ export const AWAY_S = 15 * 60;
 /** Parses the probe's output into facts; the model server half is filled by the coordinator. */
 export function parseProbe(out: string): Omit<Facts, "modelServer"> {
   const kv = new Map<string, string>();
+  const toolCacheBytes: Record<string, number> = {};
   const cloneSync: Record<string, number> = {};
   const gpus: { model: string; mib: number | null }[] = [];
   for (const l of out.split("\n")) {
@@ -208,6 +225,7 @@ export function parseProbe(out: string): Omit<Facts, "modelServer"> {
     if (i <= 0) continue;
     const k = l.slice(0, i), v = l.slice(i + 1).trim();
     if (/^clone\.[a-f0-9]{16}$/.test(k) && /^\d{1,12}$/.test(v)) cloneSync[k.slice(6)] = Number(v);
+    else if (/^toolcache\.[a-f0-9]{16}\/[A-Za-z0-9][\w.-]{0,63}$/.test(k) && /^\d+$/.test(v)) toolCacheBytes[k.slice(10)] = Number(v) * 1024;
     else if (k === "gpu") { const [model, mem] = v.split(",").map((x) => x.trim()); gpus.push({ model: model ?? "", mib: num(mem) }); }
     else kv.set(k, v);
   }
@@ -242,6 +260,7 @@ export function parseProbe(out: string): Omit<Facts, "modelServer"> {
     sandbox, leftoverBytes: num(v("leftover")) ?? 0,
     ...(privateTree.length ? { privateTree } : {}),
     ...(v("codex") ? { codexSandbox: kv.get("codexsbx") === "yes" ? { confines: true } : { confines: false, reason: v("codexsbxerr") ?? "codex sandbox did not run" } } : {}),
+    ...(Object.keys(toolCacheBytes).length ? { toolCacheBytes } : {}),
     ...(Object.keys(cloneSync).length ? { cloneSync } : {}),
     ...(parseLoad(out) ? { load: parseLoad(out) } : {}), idleS: num(v("idle")),
     ...(pressureOf(kv) ? { pressure: pressureOf(kv) } : {}),

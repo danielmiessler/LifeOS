@@ -4,15 +4,17 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import type { TestRunner } from "../lib/test-runner";
-import type { CheckLimits, CheckSpec } from "./check-recipe";
+import type { CheckLimits } from "./check-recipe";
 import type { CheckRunner } from "./claude-play";
+import type { Missing } from "./playwright";
 
 export type TestCase = { name: string; line: number };
-export type TestFile = { file: string; dir: string; runner: TestRunner; before: boolean; cases: TestCase[]; ci?: CheckSpec["ci"] };
+export type TestFile = { file: string; dir: string; runner: TestRunner; before: boolean; cases: TestCase[] };
 export type TestPlan = { files: TestFile[]; tests: string; source: string };
 export type Sample = { code: number; outcomes: ReturnType<typeof caseOutcome>[]; tail: string; output?: string };
-type SetupFailure = { setupFailure: string };
-export type Pair = { before?: Sample } & ({ after: Sample; setupFailure?: never } | (SetupFailure & { after?: never }));
+export type Pair = { before?: Sample; after: Sample };
+/** The box lacks what a browser test needs. The whole run stops there: it judges nothing about the change. */
+export type Prerequisite = { prerequisite: Missing };
 
 const xmlText = (s: string) => s.replace(/&quot;/g, "\"").replace(/&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n))).replace(/&amp;/g, "&");
 
@@ -72,25 +74,8 @@ export function sample(file: TestFile, report: string, code: number, output: str
 
 const quote = (arg: string) => "'" + arg.replaceAll("'", "'\\''") + "'";
 
-// The recipe accepts only literal words. Replace a suite directory in place so
-// the job keeps its wrapper and options, without also running the whole suite.
-export function ciFileCommand(test: string, file: string) {
-  const words = test.split(/\s+/);
-  const tool = /(?:^|[\s/])(bun\s+test|vitest|jest|playwright\s+test)(?=\s|$)/.exec(test);
-  const runner = tool?.[1]?.split(/\s+/)[0] as TestRunner | undefined;
-  const index = words.findLastIndex((word, i) => {
-    if (!i || word.startsWith("-") || (word === "test" && /(?:^|\/)(bun|playwright|go|cargo|dotnet)$/.test(words[i - 1]!))) return false;
-    const path = word.replace(/^['"]|['"]$/g, "").replace(/^\.\//, "").replace(/\/$/, "");
-    return path === "." || word === "./" || file === path || file.startsWith(path + "/");
-  });
-  const target = quote(runner === "bun" || file.startsWith("-") ? "./" + file : file);
-  if (index < 0) words.push(target);
-  else words[index] = target;
-  return { words, runner, matched: index >= 0 };
-}
-
 /** Start from the build base with only the test edits. Each file runs once per side, even when both gates need it. */
-export async function checkFiles(run: string, plan: TestPlan, supervisor: typeof import("./claude-play"), runner?: CheckRunner): Promise<Pair[] | null> {
+export async function checkFiles(run: string, plan: TestPlan, supervisor: typeof import("./claude-play"), runner?: CheckRunner): Promise<Pair[] | Prerequisite | null> {
   const realHome = realpathSync(homedir()), work = join(run, "work");
   const apply = (patch: string) => {
     if (!patch) return;
@@ -103,59 +88,60 @@ export async function checkFiles(run: string, plan: TestPlan, supervisor: typeof
   supervisor.prepareViteMounts(box);
   const prefix = supervisor.sandboxPrefix(box, true);
   const env = { PATH: [...path, process.env.PATH ?? "/usr/bin:/bin"].join(":"), HOME: join(run, "home"),
-    TMPDIR: join(run, "tmp"), LANG: "C.UTF-8", CI: "true", BUN_OPTIONS: "--no-env-file" };
+    TMPDIR: "/tmp", LANG: "C.UTF-8", CI: "true", BUN_OPTIONS: "--no-env-file" };
   for (const f of plan.files) {
-    if (f.ci || f.runner === "bun") continue;
+    if (f.runner === "bun") continue;
     let dir = join(work, f.dir);
     while (!existsSync(join(dir, "node_modules", ".bin", f.runner))) {
       if (dir === work || !dir.startsWith(work + "/")) return null;
       dir = dirname(dir);
     }
   }
-  const check = async (f: TestFile): Promise<Sample | SetupFailure | null> => {
-    if (f.ci && "unavailable" in f.ci) return null;
+  for (const f of plan.files) {
+    if (f.runner !== "playwright") continue;
+    const prerequisite = supervisor.browserGap({ dir: join(work, f.dir), work, file: f.file, env,
+      registry: box.browser?.env.PLAYWRIGHT_BROWSERS_PATH, channels: box.channels ?? [] });
+    if (prerequisite) return { prerequisite };
+  }
+  const check = async (f: TestFile): Promise<Sample | Prerequisite | null> => {
     const report = join(run, "tmp", crypto.randomUUID() + ".report");
     const file = relative(f.dir, f.file);
-    const ci = f.ci && ciFileCommand(f.ci.test, file);
-    const { flags, env: reportEnv } = reportOptions(ci ? ci.runner : f.runner, report);
+    const { flags, env: reportEnv } = reportOptions(f.runner, report);
     // runChecks supplies package and ancestor .bin directories. Invoke installed tools directly.
-    const words = ci?.words ?? fileArgs(f.runner, file).map((word, i, args) => i === args.length - 1 ? quote(word) : word);
+    const words = fileArgs(f.runner, file).map((word, i, args) => i === args.length - 1 ? quote(word) : word);
     const body = [...words, ...flags.map(quote)].join(" ");
     // The supervisor returns only a short tail. Keep one complete transcript per file and phase.
     const log = report + ".log";
     const test = `${body} > ${quote(log)} 2>&1`;
     const envForFile = { ...env, ...reportEnv };
-    // runChecks reduces a failed install to "partial". Keep the diagnostic
-    // from that launch without treating its exit as the test's exit.
-    const install = f.ci?.install ?? [];
-    let launches = 0, tail = "";
-    const observe: CheckRunner = async (argv, options) => {
-      const step = await (runner ? runner(argv, options) : supervisor.spawnCheck(argv, options, envForFile));
-      if (++launches <= install.length && (step.status !== 0 || step.timedOut)) tail = step.out.trim().slice(-600);
-      return step;
-    };
     const [result] = await supervisor.runChecks(box, prefix, f.dir, [
-      { kind: "test", script: "quality", timeoutMs: 600_000, ...(f.ci ? { ci: { install, test } } : { scripts: { quality: test } }) },
-    ], envForFile, install.length ? observe : runner);
-    if (result?.outcome === "partial" && install.length && launches <= install.length)
-      return { setupFailure: tail || result.tail };
+      { kind: "test", script: "quality", timeoutMs: 600_000, scripts: { quality: test } },
+    ], envForFile, runner);
     if (!result || result.outcome === "error" || result.outcome === "partial" || result.exit === 127 || result.exit === 126) return null;
-    return sample(f, report, result.exit ?? 124, existsSync(log) ? readFileSync(log, "utf8") : result.tail);
+    const seen = sample(f, report, result.exit ?? 124, existsSync(log) ? readFileSync(log, "utf8") : result.tail);
+    if (f.runner !== "playwright" || seen.code === 0) return seen;
+    let written = "";
+    try { written = readFileSync(report, "utf8"); } catch { /* The runner never produced a report. */ }
+    const config = supervisor.packageConfig(join(work, f.dir), undefined, env);
+    const prerequisite = supervisor.environmentFailure(seen.output ?? seen.tail, written,
+      { where: f.file + (config ? `, run with ${join(f.dir, config.path)}` : ""), baseURL: config?.config.baseURL });
+    return prerequisite ? { prerequisite } : seen;
   };
-  const before = new Map<TestFile, Sample | SetupFailure>();
+  const before = new Map<TestFile, Sample>();
   for (const f of plan.files) if (f.before) {
     const seen = await check(f);
     if (!seen) return null;
+    if ("prerequisite" in seen) return seen;
     before.set(f, seen);
   }
   apply(plan.source);
   const pairs: Pair[] = [];
   for (const f of plan.files) {
     const first = before.get(f);
-    if (first && "setupFailure" in first) { pairs.push(first); continue; }
     const after = await check(f);
     if (!after) return null;
-    pairs.push({ before: first, ...("setupFailure" in after ? after : { after }) });
+    if ("prerequisite" in after) return after;
+    pairs.push({ before: first, after });
   }
   return pairs;
 }

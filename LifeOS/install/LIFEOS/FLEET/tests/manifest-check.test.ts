@@ -183,7 +183,7 @@ test("check, plan and install share the repo manifest, only provisioning missing
     mkdirSync(bin, { recursive: true });
     const origin = "https://forge.invalid/fruit/pear";
     process.env.FLEET_REPOS = join(home, "repos.json");
-    const needs = { packages: ["pear-cli", "pear-lib"], fonts: ["fonts-pear"], playwright: { browsers: ["firefox"] } };
+    const needs = { packages: ["pear-cli", "pear-lib", "python3"], fonts: ["fonts-pear"], playwright: { browsers: ["firefox"] } };
     writeFileSync(process.env.FLEET_REPOS, JSON.stringify({ repos: [origin, origin + "-two"],
       prerequisites: { [origin]: needs, [origin + "-two"]: needs } }));
     const program = (name: string, body: string) => writeFileSync(join(bin, name), "#!/bin/sh\nset -eu\n" + body + "\n", { mode: 0o755 });
@@ -210,7 +210,9 @@ else
   test "$3" = install-deps
 fi`);
     writeFileSync(join(home, "pear-cli"), "");
-    const baseFacts = ["os=Linux", "bwrapworker=yes", ...piecesFor({ os: "linux" }).map(p => {
+    const python = ["python3", "python3-venv"];
+    expect(piecesFor({ os: "macos" }).filter(p => python.includes(p.id))).toEqual([]);
+    const baseFacts = ["os=Linux", "bwrapworker=yes", ...piecesFor({ os: "linux" }).filter(p => !python.includes(p.id)).map(p => {
       const key = "fact" in p.check ? p.check.fact : "piece." + p.id;
       return key + "=" + ("exact" in p.pin ? p.pin.exact : "installed");
     })].join("\n");
@@ -225,7 +227,7 @@ fi`);
         return { argv: ["/bin/sh", "-c", 'echo "$1"\n' + (command.includes("piece.repo.apt.pear-cli=") ? repoProbe : "true"), "probe", baseFacts], env };
       }
       if (command.includes("install.json.fleet-tmp")) return { argv: ["/bin/sh", "-c", "cat >/dev/null"], env };
-      if (!command.includes("apt_get pear-lib") && !command.includes("apt_get fonts-pear") && !command.includes("playwright@1.55.4")) {
+      if (!command.includes("apt_get python3") && !command.includes("apt_get pear-lib") && !command.includes("apt_get fonts-pear") && !command.includes("playwright@1.55.4")) {
         throw new Error("unexpected installer");
       }
       return { argv: ["/bin/sh", "-c", command], env };
@@ -234,7 +236,9 @@ fi`);
     const manifest = await machineManifest(machine, transport);
     const pieces = manifest.pieces.filter(p => p.id.startsWith("repo."));
     expect(pieces).toHaveLength(5);
-    repoProbe = manifestProbe(pieces);
+    const pythonPieces = manifest.pieces.filter(p => python.includes(p.id));
+    expect(pythonPieces.map(p => p.id)).toEqual(python);
+    repoProbe = manifestProbe([...pythonPieces, ...pieces]);
     const check = () => checkMachine(machine, { ...options, deep: false });
     const before = await check();
     expect(before.workflowDrift).toEqual(["uncovered apt-get install pear-missing"]);
@@ -242,14 +246,15 @@ fi`);
     expect(line).toContain("CI drift: uncovered apt-get install pear-missing");
     expect(line).toContain("repo.apt.pear-cli present");
     for (const piece of pieces.slice(1)) expect(line).toContain(piece.id + " missing");
-    expect((await installPlan(machine, options)).steps.map(s => s.id)).toEqual(pieces.slice(1).map(p => p.id));
+    for (const name of python) expect(line).toContain(name + " missing: sudo apt-get install -y " + name);
+    expect((await installPlan(machine, options)).steps.map(s => s.id)).toEqual([...python, ...pieces.slice(1).map(p => p.id)]);
     const log = join(home, "actions");
     expect(existsSync(log)).toBe(false);
     writeFileSync(join(home, "blocked"), "");
     writeFileSync(join(home, "interrupted"), "");
     const blocked = await installMachine(machine, options);
     expect(blocked.pieces.filter(p => p.outcome === "blocked").map(p => p.id)).toEqual([
-      "repo.apt.pear-lib", "repo.font.fonts-pear", "repo.playwright.1.55.4.deps.firefox",
+      ...python, "repo.apt.pear-lib", "repo.font.fonts-pear", "repo.playwright.1.55.4.deps.firefox",
     ]);
     expect(blocked.pieces.filter(p => p.outcome === "failed").map(p => p.id)).toEqual(["repo.playwright.1.55.4.firefox"]);
     unlinkSync(join(home, "interrupted"));
@@ -257,10 +262,13 @@ fi`);
     const installed = await installMachine(machine, options);
     expect(installed.pieces.filter(p => p.id.startsWith("repo.")).map(p => p.status)).toEqual(Array(5).fill("ok"));
     expect((await installMachine(machine, options)).pieces.every(p => p.outcome === "current")).toBe(true);
-    const after = machineLine(await check());
+    const current = await check();
+    expect(current.install?.pieces.filter(p => python.includes(p.id))).toMatchObject(
+      python.map(id => ({ id, status: "ok", tier: "prereq", have: "installed" })));
+    const after = machineLine(current);
     for (const piece of pieces) expect(after).toContain(piece.id + " present");
     expect(readFileSync(log, "utf8").trim().split("\n").sort()).toEqual([
-      "apt fonts-pear", "apt pear-lib", "install firefox", "install firefox", "install-deps firefox",
+      "apt fonts-pear", "apt pear-lib", "apt python3", "apt python3-venv", "install firefox", "install firefox", "install-deps firefox",
     ]);
     unlinkSync(join(home, "fleet-cache/playwright", version, "firefox-221/firefox/firefox"));
     expect((await installPlan(machine, options)).steps.map(p => p.id)).toEqual(["repo.playwright.1.55.4.firefox"]);

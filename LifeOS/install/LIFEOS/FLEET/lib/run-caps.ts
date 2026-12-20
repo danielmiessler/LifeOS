@@ -1,13 +1,23 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import type { MachineState } from "./types";
+import type { Machine, MachineState, Roster } from "./types";
 
 export type RunCaps = { memoryMax: string; cpuQuota: string };
-export const RUN_SIZE = { cores: 2, ramGb: 4 } as const;
+export type RunSize = { cores: number; ramGb: number };
+export const RUN_SIZE: RunSize = { cores: 2, ramGb: 4 };
+
+export function checkedSize(value: unknown): RunSize {
+  const size = value as Partial<RunSize> | null;
+  if (typeof size?.cores !== "number" || !Number.isFinite(size.cores) || size.cores <= 0 ||
+      typeof size.ramGb !== "number" || !Number.isFinite(size.ramGb) || size.ramGb <= 0 ||
+      Object.keys(size).some(k => k !== "cores" && k !== "ramGb"))
+    throw new Error("runSize needs only cores and ramGb, both positive finite numbers");
+  return { cores: size.cores, ramGb: size.ramGb };
+}
 
 export function checkedCaps(value: unknown): RunCaps {
   const caps = value as Partial<RunCaps> | null;
-  if (typeof caps?.memoryMax !== "string" || !/^[1-9]\d{0,15}[KMGT]?$/.test(caps.memoryMax)
+  if (typeof caps?.memoryMax !== "string" || Object.keys(caps).some(k => k !== "cpuQuota" && k !== "memoryMax") || !/^[1-9]\d{0,15}[KMGT]?$/.test(caps.memoryMax)
     || typeof caps.cpuQuota !== "string" || !/^[1-9]\d{0,8}(?:\.\d{1,2})?%$/.test(caps.cpuQuota)) {
     throw new Error("runCaps needs a positive memoryMax (bytes or K/M/G/T) and cpuQuota (percent)");
   }
@@ -24,7 +34,26 @@ export function packageSize(caps: RunCaps) {
   return { ramGb: Number(memoryBytes(memoryMax)) / 1024 ** 3, cores: Number(cpuQuota.slice(0, -1)) / 100 };
 }
 
-/** Use the same RAM per core as placement. Even a fractional quota can run one worker. */
+export function assertFits(size: RunSize, caps: RunCaps, label: string) {
+  const limit = packageSize(caps);
+  if (size.cores > limit.cores || size.ramGb > limit.ramGb)
+    throw new Error(`${label} runSize (${size.cores} cores, ${size.ramGb} GiB) exceeds burst cap (${caps.cpuQuota}, ${caps.memoryMax})`);
+}
+
+export function defaultSize(caps?: RunCaps): RunSize {
+  if (!caps) return RUN_SIZE;
+  const limit = packageSize(caps);
+  return { cores: Math.min(RUN_SIZE.cores, limit.cores), ramGb: Math.min(RUN_SIZE.ramGb, limit.ramGb) };
+}
+
+export function machineSizing(roster: Roster, row: Machine, machine?: MachineState) {
+  let caps = row.runCaps;
+  if (!caps && row.os === "linux" && machine?.facts?.ramGb && machine.facts.cores && machine.capabilities.slots > 0)
+    caps = runCaps(undefined, machine);
+  return { runSize: row.runSize ?? roster.runSize ?? defaultSize(row.runCaps), runCaps: caps };
+}
+
+/** Even a fractional quota can run one worker. */
 export function checkCapacity(caps: RunCaps) {
   const { cores, ramGb } = packageSize(caps);
   return Math.max(1, Math.floor(Math.min(cores, ramGb * RUN_SIZE.cores / RUN_SIZE.ramGb)));
@@ -33,13 +62,19 @@ export function checkCapacity(caps: RunCaps) {
 export const usableRamGb = (ramGb: number) => ramGb * 0.9;
 
 export function runCaps(override: RunCaps | undefined, machine: MachineState, exclusive = false): RunCaps {
-  if (override !== undefined) return checkedCaps(override);
+  const caps = override === undefined ? undefined : checkedCaps(override);
+  if (caps && !exclusive) return caps;
   const { cores, ramGb } = machine.facts ?? {};
   const { slots } = machine.capabilities;
-  if (!cores || !ramGb || !Number.isSafeInteger(slots) || slots < 1) throw new Error("Linux run needs Fleet core, RAM and slot facts or explicit runCaps");
+  if (!ramGb) throw new Error("Linux run needs Fleet RAM facts for its memory limit");
+  let cpuQuota = caps?.cpuQuota;
+  if (!cpuQuota) {
+    if (!cores || !Number.isSafeInteger(slots) || slots < 1) throw new Error("Linux run needs Fleet core and slot facts for its CPU quota");
+    cpuQuota = `${Number((cores * 100 / slots).toFixed(2))}%`;
+  }
   return checkedCaps({
     memoryMax: String(Math.floor(usableRamGb(ramGb) * 1024 ** 3 / (exclusive ? 1 : slots))),
-    cpuQuota: `${Number((cores * 100 / slots).toFixed(2))}%`,
+    cpuQuota,
   });
 }
 

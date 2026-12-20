@@ -74,8 +74,9 @@ export function reviewProblems(r: DiffReview): string[] {
   ];
 }
 
-/** Every reason this quality result cannot open a PR: unanswered review, unproved test, unexplained timeout raise, marker test not passing. Pure. */
-export function qualityProblems(q: Pick<QualityResult, "retry" | "review" | "fail_before" | "timeouts" | "markers">): string[] {
+/** Every reason this quality result cannot open a PR: unanswered review, weakened or focused test, unproved test, unexplained timeout raise, marker test not passing. Pure. */
+export function qualityProblems(q: Pick<QualityResult, "retry" | "review" | "fail_before" | "timeouts" | "markers"> & Partial<Pick<QualityResult, "simplify" | "prerequisite">>): string[] {
+  if (q.prerequisite) return [q.prerequisite];
   if (q.retry) return [q.retry];
   // Older results can contain a redundant file-level row beside the named cases.
   const named = new Set(q.fail_before.filter(p => p.test !== undefined).map(p => p.file));
@@ -86,6 +87,8 @@ export function qualityProblems(q: Pick<QualityResult, "retry" | "review" | "fai
   const markers = q.markers.tests.filter((t) => t.status !== "pass");
   return [
     ...reviewProblems(q.review),
+    ...(q.simplify ?? []).filter((s) => s.kind === "weakened-test" || s.kind === "focused-test")
+      .map((s) => `${s.file}:${s.line} lets the tests pass without running them: ${s.text}`),
     ...(q.markers.partial ? ["partial marker coverage: rerun quality to check every matching test"] : []),
     ...unproved.map((p) => `${p.file}${p.test ? ` > ${p.test}` : ""} has no fail-before proof${p.note ? `: ${p.note.split("\n")[0]}` : ""}`),
     ...raises.map((t) => `${t.file}:${t.line} raises a test timeout without a spawn, a why line and a timing table`),
@@ -93,7 +96,7 @@ export function qualityProblems(q: Pick<QualityResult, "retry" | "review" | "fai
   ];
 }
 
-export function draftedDoneCheck(unit: Unit): string | undefined {
+export function draftedDoneCheck(unit: Pick<Unit, "triage">): string | undefined {
   const evidence = unit.triage.evidence;
   if (evidence && "doneCheckSource" in evidence && evidence.doneCheckSource === "drafted")
     return `Done check (drafted by Fleet): ${evidence.doneCheck}`;
@@ -109,7 +112,12 @@ export function withRunEvidence<T>(ledger: Ledger, runDir: string, gates: () => 
 export function recordEvidence(e: PrEvidence, dir = qualityDir()): string {
   const run = qualityRun.getStore();
   const unit = run?.ledger.peek().find(u => u.key.toLowerCase().startsWith(`${e.repo.toLowerCase()}#`) && u.attempts.at(-1)?.runId === run.runId);
-  const drafted = unit && draftedDoneCheck(unit);
+  const drafted = unit?.members
+    ? unit.members.flatMap(m => {
+      const check = draftedDoneCheck(m);
+      return check ? [`${m.key} — ${check}`] : [];
+    }).join("\n\n")
+    : unit && draftedDoneCheck(unit);
   if (drafted) e = { ...e, quality: { ...e.quality, pr_body: `${drafted}\n\n${e.quality.pr_body}` } };
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const file = fileFor(e.repo, e.base, e.head, dir);

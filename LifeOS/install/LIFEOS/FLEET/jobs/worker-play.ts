@@ -62,6 +62,9 @@ async function main() {
   writeFileSync(join(runDir, "play.pid"), String(process.pid)); // fleet clean keeps a run whose supervisor is alive
   const boxHome = real(process.env.HOME || homedir());
   const buildRun = spec.sandbox === "workspace-write";
+  const worktree = Boolean(spec.git && !mac);
+  const supervisor = worktree ? await import("./claude-play") : undefined;
+  const extras = supervisor?.runExtras(boxHome, runDir);
   // On a Mac the home folder's dotenv pattern would cover a temp folder kept in the run folder, and a test's own .env
   // fixture must stay readable, so the temp folder goes outside the home folder and is removed when this process ends.
   const hostTmp = real(tmpdir());
@@ -145,16 +148,19 @@ async function main() {
   }
   const { modules } = dependencyTrees(work);
   if (buildRun) for (const path of modules) put(tableSafe(path), "read");
-  const browser = cachedBrowser(boxHome, runDir, modules);
+  if (extras) for (const path of extras.ro) put(tableSafe(path), "read");
+  const browser = extras ? extras.browser : cachedBrowser(boxHome, runDir, modules);
   if (browser) {
     for (const p of [...browser.readOnly, browser.env.PLAYWRIGHT_BROWSERS_PATH]) put(tableSafe(p), "read");
   }
   // Resolve mounts before the worktree is writable. The check namespace never mounts the supervisor directory.
-  const checks = buildRun && spec.checks && !mac ? await import("./claude-play") : undefined;
-  const checkBox = checks && { os: "linux" as const, realHome: boxHome, run: runDir, work, audit: false, ...checks.runExtras(boxHome, runDir) };
+  const checks = buildRun && spec.checks && !mac ? (supervisor ?? await import("./claude-play")) : undefined;
+  const checkExtras = checks && (extras ?? checks.runExtras(boxHome, runDir));
+  const checkBox = checks && { os: "linux" as const, realHome: boxHome, run: runDir, work, audit: false, ...checkExtras };
   if (checks && checkBox) {
     mkdirSync(join(runDir, "home"), { recursive: true, mode: 0o700 });
     checks.prepareViteMounts(checkBox);
+    if (worktree) for (const path of dependencyTrees(work).modules) put(tableSafe(path), "read");
   }
   const permission = [
     "-c", `default_permissions="${profile}"`, ...(buildRun ? ["-c", `permissions.${profile}.extends=":workspace"`] : []),
@@ -168,6 +174,7 @@ async function main() {
   // subscription login rides the scratch codex home, never a key from the environment.
   const env: Record<string, string> = { CODEX_HOME: join(dir, "codexhome"), ...browser?.env };
   for (const k of ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR"]) if (process.env[k]) env[k] = process.env[k]!;
+  if (extras?.path.length) env.PATH = [...extras.path, env.PATH ?? ""].join(":");
   // The run's own temp folder (zsh takes heredoc temp files from TMPPREFIX), and a bun that skips the dotenv files it may not read.
   Object.assign(env, { TMPDIR: tmp, TMPPREFIX: join(tmp, "zsh"), BUN_OPTIONS: "--no-env-file" });
   if (!mac && !env.TZ && existsSync("/etc/localtime")) env.TZ = ":" + real("/etc/localtime");
@@ -288,11 +295,12 @@ async function main() {
       relay?.stop();
       killGroup("SIGKILL");
       if (checkBox.path.length) process.env.PATH = [...checkBox.path, process.env.PATH ?? ""].join(":");
-      await checks.postRunChecks(checkBox, checks.sandboxPrefix(checkBox, true), spec, () => ending, event => {
+      const say = (event: object) => {
         const line = JSON.stringify({ ...event, run: spec.runId }) + "\n";
-        process.stdout.write(line);
-        if (viewFd >= 0) { try { writeSync(viewFd, line); } catch { viewFd = -1; } }
-      });
+        if (!ending) process.stdout.write(line);
+        if (viewFd >= 0 && !ending) { try { writeSync(viewFd, line); } catch { viewFd = -1; } }
+      };
+      await checks.postRunChecks(checkBox, checks.sandboxPrefix(checkBox, true), spec, () => ending, say);
     }
     if (signal && !ending) writeFileSync(join(dir, "agent-signal"), signal);
     end(code ?? 1, false);

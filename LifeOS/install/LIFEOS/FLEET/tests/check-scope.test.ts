@@ -1,11 +1,16 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { workflowReader } from "../lib/ci-drift";
+import taskRunner from "../jobs/task-runner.json";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, posix } from "node:path";
 import { runChecks, type CheckResult, type CheckSpec } from "../jobs/claude-play";
-import { changedPackages, scopedChecks } from "../jobs/check-scope";
+import { scriptName } from "../jobs/check-recipe";
+import { agentChecks, changeOwns, changedPackages, scopedChecks } from "../jobs/check-scope";
 import { repoChecks } from "../lib/repo";
-import { checksStatus, fleetChecks } from "../../TOOLS/lib/WorkerRun";
+import { checksStatus, fleetChecks } from "./worker-run";
+
+const workflowChecks = workflowReader(taskRunner, scriptName, posix);
 
 const roots: string[] = [];
 afterAll(() => { for (const r of roots) rmSync(r, { recursive: true, force: true }); });
@@ -135,6 +140,227 @@ describe("checks judge the packages the change touches", () => {
     const r = await scopedChecks([spec("test", "test", { timeoutMs: 50 })], ["a/x", "b/x"], ["a", "b"], slow);
     expect(budgets).toEqual([50]);
     expect(r[0]!.outcome).toBe("timeout");
+    expect(r[0]!.tail).toEndWith("ran out of time: b");
     expect(r[0]!.packages!.map((p) => [p.dir, p.outcome])).toEqual([["a", "pass"], ["b", "timeout"]]);
   });
+
+  test("a test owns a change it reaches through an import written ./index.js that TypeScript resolves to index.ts or index.tsx", () => {
+    for (const ext of [".ts", ".tsx"]) {
+      const root = mkdtempSync(join(tmpdir(), "fleet-owns-"));
+      roots.push(root);
+      mkdirSync(join(root, "src"));
+      writeFileSync(join(root, "src/cart.test.ts"), 'import { cart } from "./index.js";\n');
+      writeFileSync(join(root, "src/index" + ext), 'export { cart } from "./cart";\n');
+      writeFileSync(join(root, "src/cart.ts"), "export const cart = 1;\n");
+      expect(changeOwns(root, "src/cart.test.ts", "src/cart.test.ts", ["src/cart.ts"], [])).toBe(true);
+      expect(changeOwns(root, "src/cart.test.ts", "src/cart.test.ts", ["src/other.ts"], [])).toBe(false);
+      // An emitted .js file that exists is the one the import names.
+      writeFileSync(join(root, "src/index.js"), "export const cart = 2;\n");
+      expect(changeOwns(root, "src/cart.test.ts", "src/cart.test.ts", ["src/cart.ts"], [])).toBe(false);
+    }
+  });
+});
+
+// A bare repo holding the base tree, and a worktree holding it with the agent's edits.
+function pinned(base: Record<string, string>, edits: Record<string, string>) {
+  const home = mkdtempSync(join(tmpdir(), "fleet-split-"));
+  roots.push(home);
+  const key = "0123456789abcdef", bare = join(home, "fleet-repos", key + ".git"), run = join(home, "run");
+  const git = (args: string[], input = "") => {
+    const r = Bun.spawnSync(["git", "--git-dir=" + bare, ...args], { stdin: Buffer.from(input) });
+    if (r.exitCode) throw new Error(r.stderr.toString());
+    return r.stdout.toString().trim();
+  };
+  mkdirSync(bare, { recursive: true });
+  git(["init", "-q", "--bare"]);
+  const tree = (files: Record<string, string>): string => {
+    const dirs = new Map<string, Record<string, string>>(), rows: string[] = [];
+    for (const [path, text] of Object.entries(files)) {
+      const [head, ...rest] = path.split("/");
+      if (rest.length) dirs.set(head!, { ...dirs.get(head!), [rest.join("/")]: text });
+      else rows.push(`100644 blob ${git(["hash-object", "-w", "--stdin"], text)}\t${head}`);
+    }
+    for (const [name, sub] of dirs) rows.push(`040000 tree ${tree(sub)}\t${name}`);
+    return git(["mktree"], rows.join("\n") + "\n");
+  };
+  for (const [path, text] of Object.entries({ ...base, ...edits })) {
+    mkdirSync(dirname(join(run, "work", path)), { recursive: true });
+    writeFileSync(join(run, "work", path), text);
+  }
+  return { run, home, git: { key, base: tree(base) } };
+}
+
+const SUITES = {
+  test: "npm run test:server && npm run test:web",
+  "test:server": "npm run test:server:a && npm run test:server:b",
+  "test:server:a": "vitest run --dir server/a",
+  "test:server:b": "vitest run --dir server/b",
+  "test:smoke": "vitest run --dir smoke",
+  "test:web": "npm run test:web:area:x && npm run test:web:area:y",
+  "test:web:area:x": "vitest run --dir web/x",
+  "test:web:area:y": "vitest run --dir web/y",
+};
+const SPLIT_CI = `on: pull_request
+jobs:
+  checks:
+    strategy:
+      matrix:
+        include:
+          - group: static
+            tasks: typecheck,lint
+          - group: server
+            tasks: test:server:a,test:server:b
+          - group: rest
+            tasks: build,test:smoke
+    steps:
+      - uses: actions/checkout@v4
+      - run: node scripts/run-tasks.mjs "\${{ matrix.tasks }}" --filter=shop
+  web:
+    strategy:
+      matrix:
+        area: [x, y]
+    steps:
+      - run: |
+          node scripts/run-tasks.mjs \\
+            test:web:area:\${{ matrix.area }} \\
+            --filter=shop
+`;
+
+describe("CI evidence is advisory", () => {
+  test("changing the pinned workflow leaves automatic and configured checks unchanged", async () => {
+    const select = async (ci: string, checks: CheckSpec[]) => {
+      const { run, home, git } = pinned({
+        "package.json": JSON.stringify({ workspaces: ["apps/*"] }),
+        "apps/shop/package.json": JSON.stringify({ name: "shop", scripts: { ...SUITES, lint: "eslint ." } }),
+        ".github/workflows/ci.yml": ci,
+      }, { "apps/shop/change.ts": "export const ready = true;" });
+      const calls: string[] = [];
+      const results = await agentChecks({ run, realHome: home, git, checks, limits: { budget: 4 },
+        runIn: async (dir, c) => {
+          calls.push([dir, c.script, c.scripts?.[c.script], c.workers].join(" "));
+          return { kind: c.kind, script: c.script, outcome: "pass", exit: 0, ms: 1, tail: "" };
+        } });
+      return { calls, results };
+    };
+    const changed = "on: push\njobs: {suite: {steps: [{run: 'pnpm --filter shop run test:smoke'}]}}";
+    for (const checks of [[], [spec("test", "test")]]) {
+      const before = await select(SPLIT_CI, checks);
+      expect(before.results.map(c => c.script)).toEqual(checks.length ? ["test"] : ["test", "lint"]);
+      expect(await select(changed, checks)).toEqual(before);
+    }
+  });
+
+  test("legacy ciSplit loads with a deprecation warning and cannot select scripts", () => {
+    const f = join(monorepo().w, "..", "repos.json");
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      for (const ciSplit of [true, false]) {
+        writeFileSync(f, JSON.stringify({ checks: { "git@h:o/project": [{ kind: "test", script: "test", ciSplit }] } }));
+        expect(repoChecks("git@h:o/project", f)).toEqual([{ kind: "test", script: "test", timeoutMs: 1_800_000 }]);
+        expect(warn).toHaveBeenCalledWith(expect.stringMatching(/ciSplit.*deprecated.*ignored/));
+      }
+    } finally { warn.mockRestore(); }
+  });
+
+  const tasks = (ci: ReturnType<typeof workflowChecks>, dir: string, name: string) =>
+    ci.forPackage(dir, name).checks.map(c => c.script);
+
+  test("each command on a CI line runs its scripts for the packages its own filters select", () => {
+    const ci = workflowChecks(["on: pull_request\njobs:\n  test:\n    steps:\n" +
+      "      - run: pnpm --filter shop run test:api && pnpm --filter admin run test:ui\n" +
+      `      - run: bunx ${taskRunner.command} run test:unit --filter=shop --filter=admin --filter=!docs\n`]);
+    expect(tasks(ci, "apps/shop", "shop")).toEqual(["test:api", "test:unit"]);
+    expect(tasks(ci, "apps/admin", "admin")).toEqual(["test:ui", "test:unit"]);
+    expect(tasks(ci, "apps/docs", "docs")).toEqual([]);
+  });
+
+  const MATRIX = (matrix: string, run: string, extra = "") => `on: pull_request\njobs:\n  test:\n${extra}    strategy:\n      matrix:\n${matrix}` +
+    `    steps:\n      - run: ${run}\n`;
+
+  test("no script name comes from inside an unresolved expression", () => {
+    for (const expression of ["${{ matrix.pkg == 'shop' && 'test:ui' || 'test:admin' }}", "${{ case(matrix.pkg == 'shop', 'test:ui', 'test:admin') }}"]) {
+      const ci = workflowChecks([MATRIX("        pkg: [shop, admin]\n", `bunx ${taskRunner.command} run ${expression} --filter=\${{ matrix.pkg }}`)]);
+      expect(tasks(ci, "apps/shop", "shop")).toEqual([]);
+      expect(tasks(ci, "apps/admin", "admin")).toEqual([]);
+    }
+  });
+
+  test("a quoted task list keeps its spaces and splits on its commas", () => {
+    const ci = workflowChecks([MATRIX("        include:\n          - tasks: test:api, test:web\n          - tasks: test:docs\n",
+      'node scripts/run-tasks.mjs "${{ matrix.tasks }}" --filter=shop')]);
+    expect(tasks(ci, "apps/shop", "shop")).toEqual(["test:api", "test:web", "test:docs"]);
+  });
+
+  test("a quoted filter and a quoted script call read like their unquoted forms", () => {
+    const ci = workflowChecks([
+      MATRIX("        pkg: [shop]\n", `bunx ${taskRunner.command} run test:unit --filter="\${{ matrix.pkg }}" --filter='admin'`),
+      MATRIX("        suite: [test:e2e]\n", 'npm run "${{ matrix.suite }}"', "    defaults:\n      run:\n        working-directory: apps/shop\n"),
+    ]);
+    expect(tasks(ci, "apps/shop", "shop")).toEqual(["test:unit", "test:e2e"]);
+    expect(tasks(ci, "apps/admin", "admin")).toEqual(["test:unit"]);
+  });
+
+  test("words after a standalone -- are the runner's arguments, not scripts", () => {
+    const ci = workflowChecks(["on: pull_request\njobs:\n  test:\n    steps:\n" +
+      `      - run: bunx ${taskRunner.command} run test:ui --filter=shop -- --config "test.config.ts"\n`]);
+    expect(tasks(ci, "apps/shop", "shop")).toEqual(["test:ui"]);
+  });
+
+  test("configured parts retain their timeout names after long output", async () => {
+    const names = ["test:server:a", "test:server:b", "test:smoke"];
+    const { run, home, git } = pinned({ "package.json": JSON.stringify({ scripts: SUITES }), ".github/workflows/ci.yml": SPLIT_CI },
+      { "change.ts": "export const ready = true;" });
+    const reserved: number[] = [];
+    const results = await agentChecks({ run, realHome: home, git, checks: names.map(s => spec("test", s)), limits: { budget: 4, workers: 1 },
+      reserve: async (slots, _, start) => { reserved.push(slots); await start(); },
+      runIn: async (_, c) => ({ kind: c.kind, script: c.script, outcome: c.script === "test:smoke" ? "fail" : "timeout",
+        exit: null, ms: 1000, tail: "assertion output\n".repeat(100) }) });
+    expect(reserved).toEqual([2, 1]);
+    expect(results.map(r => r.outcome)).toEqual(["timeout", "timeout", "fail"]);
+    for (const r of results.slice(0, 2)) {
+      expect(r.tail.length).toBeLessThanOrEqual(1500);
+      expect(r.tail).toEndWith(r.script + " ran out of time after 60s");
+    }
+  });
+
+  const STEPS = (steps: string) => "on: pull_request\njobs:\n  test:\n    steps:\n" + steps;
+
+  test("a script CI runs with its own environment, services or container leaves partial evidence", () => {
+    const run = "    steps:\n      - run: pnpm --filter shop run test:db\n";
+    for (const settings of ["    env:\n      INTEGRATION: 1\n", "    services:\n      db:\n        image: postgres:16\n", "    container: node:22\n"]) {
+      const ci = workflowChecks([`on: pull_request\njobs:\n  test:\n${settings}${run}`]);
+      expect(tasks(ci, "apps/shop", "shop")).toEqual(["test:db"]);
+      expect(ci.forPackage("apps/shop", "shop").partial).toBe(true);
+    }
+  });
+
+  test("a script run after a cd on an earlier line leaves the package it moved to partial, not the root", () => {
+    const ci = workflowChecks([STEPS("      - run: pnpm --filter shop run test:unit\n      - run: |\n          cd apps/shop\n          npm run test:e2e\n")]);
+    expect(tasks(ci, "apps/shop", "shop")).toEqual(["test:unit"]);
+    expect(tasks(ci, ".", "project")).toEqual([]);
+    expect(ci.forPackage("apps/shop", "shop").partial).toBe(true);
+    expect(ci.forPackage("apps/admin", "admin").partial).toBe(false);
+  });
+
+  test("a job whose matrix axis holds objects is still read, and what it runs leaves partial evidence", () => {
+    const ci = workflowChecks([STEPS("      - run: pnpm --filter shop run test:unit\n"),
+      MATRIX("        target:\n          - pkg: shop\n            task: test:e2e\n", "pnpm --filter ${{ matrix.target.pkg }} run ${{ matrix.target.task }}")]);
+    expect(tasks(ci, "apps/shop", "shop")).toEqual(["test:unit"]);
+    expect(ci.forPackage("apps/shop", "shop").partial).toBe(true);
+  });
+
+  test("a selector that may name other packages is never read as one package", () => {
+    for (const selector of ["shop...", "...shop", '"./apps/*"']) {
+      const ci = workflowChecks([STEPS(`      - run: pnpm --filter shop run test:unit\n      - run: pnpm --filter ${selector} run test:e2e\n`)]);
+      expect(ci.commands.map(t => t.workspace)).toEqual(["shop"]);
+      expect(ci.forPackage("apps/shop", "shop").partial).toBe(true);
+    }
+  });
+
+  test("a shell comment is not read as part of the command before it", () => {
+    const ci = workflowChecks([STEPS("      - run: |\n          pnpm --filter shop run test:unit\n          pnpm --filter shop run test:e2e # don't run in parallel\n")]);
+    expect(tasks(ci, "apps/shop", "shop")).toEqual(["test:unit", "test:e2e"]);
+    expect(ci.forPackage("apps/shop", "shop").partial).toBe(false);
+  });
+
 });

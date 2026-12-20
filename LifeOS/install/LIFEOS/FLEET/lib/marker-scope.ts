@@ -3,7 +3,6 @@ import { posix } from "node:path";
 
 const extensions = ["ts", "tsx", "js", "jsx", "mts", "mjs", "cts", "cjs", "vue", "svelte", "astro"];
 const inventory = `*.{${extensions.join(",")}}`;
-const browserSuite = /^(?:e2e|cypress|playwright)(?:[-_.][\w.-]+)?$/i;
 
 type Manifest = {
   name?: string;
@@ -158,11 +157,6 @@ export async function markerScope(work: string, origins: string[], candidates: s
   const dirsInUse = new Set([...origins, ...candidates].map(owner));
   if (dirsInUse.size === 1) return () => true;
 
-  const configured = new Set<string>();
-  for (const file of scripts) {
-    if (/^(?:playwright|cypress)\.config\./i.test(posix.basename(file))) configured.add(posix.dirname(file));
-  }
-
   const resolve = moduleResolver(new Set([...scripts, ...origins]), packages, pathConfigs(json, read));
   const parents = new Map<string, Set<string>>();
   const link = (target: string, file: string) => {
@@ -191,7 +185,6 @@ export async function markerScope(work: string, origins: string[], candidates: s
   const ts = new Bun.Transpiler({ loader: "ts" }), tsx = new Bun.Transpiler({ loader: "tsx" });
   for (const file of scripts) {
     const dir = owner(file);
-    dirsInUse.add(dir);
     let text = read(file);
     if (/\.(vue|svelte)$/.test(file)) text = [...text.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1]).join("\n");
     if (file.endsWith(".astro")) text = text.split("---")[1] ?? "";
@@ -220,16 +213,6 @@ export async function markerScope(work: string, origins: string[], candidates: s
     }
     observers.set(origin, dirs);
   }
-  // Browser suites can drive an app through its URL alone. Associate a companion web-e2e
-  // workspace with web, and allow shared suites and the default Playwright test directory.
-  return (origin: string, test: string) => {
-    const dirs = observers.get(origin)!, dir = owner(test);
-    if (dirs.has(dir)) return true;
-    const companion = /^(.*)[-_.](?:e2e|cypress|playwright)$/i.exec(dir)?.[1];
-    if (companion) return dirs.has(companion) || (!dirsInUse.has(companion) && !packages.has(companion));
-    return browserSuite.test(posix.basename(dir)) || configured.has(dir)
-      || browserSuite.test(test.split("/", 1)[0]!)
-      || /^tests\/.+\.spec\.[cm]?[jt]sx?$/i.test(test)
-      || (dir === "." && /(?:^|[\/._-])(?:e2e|cypress|playwright)(?:[-_][\w.-]+)?[\/.]/i.test(test));
-  };
+  // Only the packages the change touches and the packages that import them, never another app's own suite.
+  return (origin: string, test: string) => observers.get(origin)!.has(owner(test));
 }

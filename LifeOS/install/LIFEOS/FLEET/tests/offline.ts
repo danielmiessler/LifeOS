@@ -39,6 +39,7 @@ if (!existsSync(join(import.meta.dir, "../../TOOLS/models.ts"))) {
   mock.module("../../TOOLS/models", () => ({ CROSS_VENDOR: { astra: "test-model" } }));
   mock.module("../../TOOLS/Env", () => ({ parseEnv: () => ({}) }));
   mock.module("../../TOOLS/CodexObserved", () => ({ summarize: (s: string) => s, observeRun: () => ({ observed: null }), appendRun() {} }));
+  mock.module("../../../hooks/lib/route-label", () => ({ agentLaneTag: String, laneLabel: String }));
   mock.module("../../TOOLS/lib/ModelUse", () => ({ recordModelUse() {} }));
   mock.module("../../TOOLS/lib/WorkerRun", () => ({
     baseCommit: () => null, recordWorkerRun: () => "skipped", codexTokens: () => null,

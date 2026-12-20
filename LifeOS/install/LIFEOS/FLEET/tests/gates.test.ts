@@ -149,7 +149,7 @@ test("the same file on different lines is no conflict: merge-tree is clean, so t
   const r = scratch();
   const pr1 = r.pr(1, "fleet/one", { "a.txt": "3=pr one" });
   const patch = r.patch("cand", { "a.txt": "18=candidate" });
-  expect(await checkOverlap({ files: ["a.txt"], patch }, { repoDir: r.root, base: "main", openPrs: reader([pr1]) })).toEqual({ decision: "build" });
+  expect(await checkOverlap({ files: ["a.txt"], patch }, { repoDir: r.root, base: "main", openPrs: reader([pr1]) })).toEqual({ decision: "build", clean: [pr1] });
 });
 
 test("a candidate the open PR already carries is skipped", async () => {
@@ -178,7 +178,7 @@ test("the head is read live: the same candidate builds, then stacks once the PR 
   const patch = r.patch("cand", { "a.txt": "3=candidate" });
   let live = early;
   const o = { repoDir: r.root, base: "main", openPrs: async () => [live] };
-  expect(await checkOverlap({ files: ["a.txt"], patch }, o)).toEqual({ decision: "build" });
+  expect(await checkOverlap({ files: ["a.txt"], patch }, o)).toEqual({ decision: "build", clean: [early] });
   live = moved;
   expect(await checkOverlap({ files: ["a.txt"], patch }, o)).toMatchObject({ decision: "stack", base: moved.headSha });
 });
@@ -187,7 +187,7 @@ test("a PR sharing no file never conflicts; expected files alone count a shared 
   const r = scratch();
   const other = r.pr(1, "fleet/one", { "b.txt": "1=changed b" });
   const patch = r.patch("cand", { "a.txt": "3=candidate" });
-  expect(await checkOverlap({ files: ["a.txt"], patch }, { repoDir: r.root, base: "main", openPrs: reader([other]) })).toEqual({ decision: "build" });
+  expect(await checkOverlap({ files: ["a.txt"], patch }, { repoDir: r.root, base: "main", openPrs: reader([other]) })).toEqual({ decision: "build", clean: [other] });
   expect(await checkOverlap({ files: ["a.txt"] }, { repoDir: r.root, base: "main", openPrs: reader([other]) })).toEqual({ decision: "build" });
   expect(await checkOverlap({ files: ["./b.txt"] }, { repoDir: r.root, base: "main", openPrs: reader([other]) })).toMatchObject({ decision: "stack", pr: { number: 1 } });
 });
@@ -611,4 +611,33 @@ test("a no in the sentence around the quoted words keeps the refusal, and the ye
   expect(await act(merge, fakeRunner().runner)).toMatchObject({ reason: "refused" });
   expect(await approveRefusal(ledger, fp, "merge fleet/tools#31", fromPrincipal("CI is green. Yes, merge fleet/tools#31 now."))).toEqual({ approved: true, keys: [KEY] });
   expect(await act(merge, fakeRunner().runner)).toMatchObject({ allow: true });
+});
+
+test("an off-limits release is minted only from the principal's affirmative ruling for exactly this unit", async () => {
+  const key = "fleet/tools#2";
+  await triaged(key);
+  const release = { change: "https://github.com/fleet/tools/pull/9@" + "a".repeat(40), files: ["auth/key.ts"] };
+  const words = `allow off-limits auth/key.ts for ${key}`;
+  const ask = `${key} is held because its change touches off-limits paths: auth/key.ts.`;
+  await ledger.ask(key, questionId(ask), ask, undefined, release);
+  for (const said of [`Do not allow off-limits auth/key.ts for ${key}`, `Don't. ${words}`, `${words} once the audit says yes, not before`,
+    `Should we \`${words}\`?`, `Would ${words} be safe here?`, `${words}0`, `dis${words}`]) {
+    const w = world();
+    principalSays(w, said);
+    expect(await answerQuestion(key, ask, { quote: words }, w.deps), said).toMatchObject({ status: "held" });
+  }
+  // A ruling for another unit is not one for this unit, even when the text contains this unit's key as a prefix.
+  const other = world();
+  principalSays(other, `allow off-limits auth/key.ts for ${key}0`);
+  expect(await answerQuestion(key, ask, { quote: `allow off-limits auth/key.ts for ${key}0` }, other.deps)).toMatchObject({ status: "held" });
+  // An answer minted by the plain answer path cannot resume a release question.
+  const { answerFor } = await import("../lib/ruling");
+  const plain = answerFor(questionId(ask), words, fromPrincipal(words));
+  if (!plain.ok) throw new Error(plain.reason);
+  await expect(ledger.resume(key, plain.ruling)).rejects.toThrow("affirmative ruling");
+  expect((await ledger.get(key))?.parked).toHaveLength(1);
+  const w = world();
+  principalSays(w, `Checked with security. ${words}.`);
+  expect(await answerQuestion(key, ask, { quote: words }, w.deps)).toMatchObject({ status: "resumed", quote: words });
+  expect((await ledger.get(key))?.answers?.[questionId(ask)]).toMatchObject({ quote: words, release });
 });

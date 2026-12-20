@@ -33,6 +33,7 @@ async function runFixture(mode: string, root: string, resumeId?: string) {
   mock.module("../../TOOLS/models", () => ({ CROSS_VENDOR: { astra: "gpt-test" } }));
   mock.module("../../TOOLS/Overage", () => ({ priceFor: unused }));
   mock.module("../../TOOLS/Env", () => ({ parseEnv: unused }));
+  mock.module("../../TOOLS/StartupContext", () => ({ withAgentCard: (prompt: string) => prompt }));
   mock.module("../../PULSE/endpoint", () => ({ PULSE_BASE: "https://pulse.invalid" }));
   mock.module("../../TOOLS/CodexObserved", () => ({ observeRun: unused, appendRun: unused, summarize: unused }));
   mock.module("../../TOOLS/lib/CacheDir", () => ({ codexHomesRoot: () => root }));
@@ -70,13 +71,16 @@ async function runFixture(mode: string, root: string, resumeId?: string) {
       return { code: 0, endBytes: 0, stderrTail: "" };
     },
   }));
-  const { RUN_SIZE } = await import("../lib/placement");
+  const placement = await import("../lib/placement");
+  const { RUN_SIZE } = placement;
+  const pickWorkerHost = (want: string) => {
+    call("pick", { want });
+    return want === host.name ? { ok: true, host, why: "test" } : { ok: false, reason: `unexpected host ${want}` };
+  };
+  mock.module("../lib/placement", () => ({ ...placement, pickWorkerHost }));
   mock.module("../lib/worker", () => ({
     RUN_SIZE,
-    pickWorkerHost: (want: string) => {
-      call("pick", { want });
-      return want === host.name ? { ok: true, host, why: "test" } : { ok: false, reason: `unexpected host ${want}` };
-    },
+    pickWorkerHost,
     textHoldsSecret: () => false, RUN_ID: /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,120}$/, stayReason: () => null, unsafeEntry: () => null,
     remoteDir: (id: string) => `"$HOME/fleet/worker/${id}"`, privateTreeRefusal: () => null, forwardTransport: () => null,
     brokerDeadline: async () => Date.now() + 60_000,

@@ -12,13 +12,15 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileS
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { invariant } from "../../TOOLS/Invariant";
-import { lifeosDir, loadRoster, workerCount } from "./roster";
+import { configKeys, lifeosDir, loadRoster, workerCount } from "./roster";
 import { toolchainPins } from "./toolchain";
-import { checkedCaps, type RunCaps } from "./run-caps";
-import { scriptName, type CheckSpec } from "../jobs/check-recipe";
+import { assertFits, checkedCaps, checkedSize, type RunCaps, type RunSize } from "./run-caps";
+import { scriptName, type CheckCache, type CheckSpec } from "../jobs/check-recipe";
 import { AGENT_PATCH } from "../jobs/check-scope";
 
-export type GitSource = { root: string; base: string; sub: string; key: string; url: string; defaultBranch?: string; defaultPins?: { commit: string; pins: string } };
+/** `checkBase`: the clean commit the box's checks judge the run's change against when `base` is not one (check-scope.ts). */
+export type GitSource = { root: string; base: string; sub: string; key: string; url: string; defaultBranch?: string; defaultPins?: { commit: string; pins: string };
+  checkBase?: string };
 
 const git = (dir: string, ...args: string[]) => {
   const r = Bun.spawnSync(["git", "-C", dir, ...args], { stdout: "pipe", stderr: "pipe", timeout: 120_000 });
@@ -33,7 +35,7 @@ const normUrl = (u: string) => u.trim().replace(/\.git$/, "").replace(/\/+$/, ""
 const keyOf = (identity: string) => createHash("sha256").update(identity).digest("hex").slice(0, 16);
 /** A stable key for a repo: its origin url, or its root commit when it has no origin. Pure given git. */
 export function repoKey(root: string): string {
-  const url = normUrl(git(root, "config", "--get", "remote.origin.url").out);
+  const url = cloneOrigin(root);
   const first = url ? "" : git(root, "rev-list", "--max-parents=0", "HEAD").out.split("\n")[0] ?? "";
   return keyOf(url || `root:${first}`);
 }
@@ -41,6 +43,11 @@ export function repoKey(root: string): string {
 /** USER/CONFIG/fleet-repos.json: `{ "repos": ["<origin url>", ...] }`. A repo listed there may go to fleet machines whole. */
 export const reposFile = (env: NodeJS.ProcessEnv = process.env) => env.FLEET_REPOS ?? join(lifeosDir(env), "USER", "CONFIG", "fleet-repos.json");
 type PackageCap = { prefix: string; caps: RunCaps };
+type PackageRule<T> = { prefix: string; value: T };
+
+function matchPackage<T>(rules: PackageRule<T>[] | undefined, sub: string) {
+  return rules?.find(({ prefix }) => sub === prefix || sub.startsWith(prefix + "/"));
+}
 
 export const BROWSERS = ["chromium", "firefox", "webkit"] as const;
 export type Browser = typeof BROWSERS[number];
@@ -73,10 +80,10 @@ function checkedPrerequisites(value: unknown): Prerequisites {
 
 /** Like checks, packageCaps is keyed by origin URL. Validate all folders before using any of them. */
 function repoConfig(file = reposFile(), warnings?: string[]) {
-  const j: { repos?: unknown; checkWorkers?: unknown; checkBudget?: unknown; prerequisites?: unknown; packageCaps?: unknown; checks?: Record<string, unknown>; quality?: Record<string, unknown>; mcpServers?: Record<string, unknown> } =
+  const j: { repos?: unknown; checkWorkers?: unknown; checkBudget?: unknown; prerequisites?: unknown; packageCaps?: unknown; packageSizes?: unknown; checks?: Record<string, unknown>; quality?: Record<string, unknown>; mcpServers?: Record<string, unknown> } =
     existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
+  configKeys(j, ["repos", "checks", "checkWorkers", "checkBudget", "prerequisites", "packageCaps", "packageSizes", "quality", "mcpServers", "orchestrate"], "fleet-repos.json");
   const repos = Array.isArray(j.repos) ? j.repos.filter((r): r is string => typeof r === "string").map(normUrl) : [];
-  const packageCaps = new Map<string, PackageCap[]>();
   const entries = (value: unknown, label: string) => {
     invariant(value !== null && typeof value === "object" && !Array.isArray(value), `fleet-repos.json ${label} must be a map`);
     return Object.entries(value);
@@ -106,20 +113,45 @@ function repoConfig(file = reposFile(), warnings?: string[]) {
       prerequisites.set(url, null);
     }
   }
-  if (j.packageCaps !== undefined) for (const [origin, folders] of entries(j.packageCaps, "packageCaps by origin")) {
-    const url = normUrl(origin);
-    invariant(url && repos.includes(url), `fleet-repos.json packageCaps names an unregistered origin: ${origin}`);
-    invariant(!packageCaps.has(url), `fleet-repos.json packageCaps lists ${url} twice`);
-    const rules = entries(folders, `packageCaps for ${url}`).map(([prefix, value]) => {
-      invariant(prefix.trim() === prefix && !/[\\\x00-\x1f]/.test(prefix)
-        && prefix.split("/").every(part => part !== "" && part !== "." && part !== ".."),
-        `fleet-repos.json packageCaps needs a relative package path, got ${JSON.stringify(prefix)}`);
-      try { return { prefix, caps: checkedCaps(value) }; }
-      catch (error) { throw new Error(`fleet-repos.json packageCaps for ${url} ${prefix}: ${String(error)}`); }
-    });
-    packageCaps.set(url, rules.sort((a, b) => b.prefix.length - a.prefix.length));
+  function packageRules<T>(label: "packageCaps" | "packageSizes", parse: (value: unknown) => T) {
+    const map = new Map<string, PackageRule<T>[]>();
+    if (j[label] === undefined) return map;
+    for (const [origin, folders] of entries(j[label], label + " by origin")) {
+      const url = normUrl(origin);
+      invariant(url && repos.includes(url), "fleet-repos.json " + label + " names an unregistered origin: " + origin);
+      invariant(!map.has(url), "fleet-repos.json " + label + " lists " + url + " twice");
+      const rules = entries(folders, label + " for " + url).map(([prefix, value]) => {
+        invariant(prefix.trim() === prefix && !/[\\\x00-\x1f]/.test(prefix)
+          && prefix.split("/").every(part => part !== "" && part !== "." && part !== ".."),
+          "fleet-repos.json " + label + " needs a relative package path, got " + JSON.stringify(prefix));
+        try { return { prefix, value: parse(value) }; }
+        catch (error) { throw new Error("fleet-repos.json " + label + " for " + url + " " + prefix + ": " + String(error)); }
+      });
+      map.set(url, rules.sort((a, b) => b.prefix.length - a.prefix.length));
+    }
+    return map;
   }
-  return { repos, checkWorkers, checkBudget, prerequisites, packageCaps, checks: j.checks ?? {}, quality: j.quality ?? {}, mcpServers: j.mcpServers };
+  const packageCaps = packageRules("packageCaps", checkedCaps);
+  const packageSizes = packageRules("packageSizes", checkedSize);
+  if (packageSizes.size || packageCaps.size) {
+    const roster = loadRoster();
+    for (const url of new Set([...packageSizes.keys(), ...packageCaps.keys()])) {
+      const sizes = packageSizes.get(url), caps = packageCaps.get(url);
+      // The effective pair can change at a boundary in either prefix map.
+      for (const prefix of new Set([...(sizes ?? []), ...(caps ?? [])].map(rule => rule.prefix))) {
+        const size = matchPackage(sizes, prefix)?.value, cap = matchPackage(caps, prefix)?.value;
+        const label = "fleet-repos.json packageSizes for " + url + " " + prefix;
+        if (size && cap) assertFits(size, cap, label);
+        else for (const row of roster.machines) {
+          if (row.self || row.os !== "linux" || roster.exclude?.includes(row.name)) continue;
+          const reservation = size ?? row.runSize ?? roster.runSize;
+          const burst = cap ?? row.runCaps;
+          if (reservation && burst) assertFits(reservation, burst, label + " on " + row.name);
+        }
+      }
+    }
+  }
+  return { repos, checkWorkers, checkBudget, prerequisites, packageCaps, packageSizes, checks: j.checks ?? {}, quality: j.quality ?? {}, mcpServers: j.mcpServers };
 }
 
 export type McpServer = { name: string; url: string; key?: string; codeGraph?: boolean };
@@ -132,7 +164,7 @@ export function repoMcpServers(cwd: string, source?: Pick<GitSource, "key">, fil
   const { repos, mcpServers } = config;
   if (!mcpServers || typeof mcpServers !== "object") return [];
   const origin = source ? repos.find(url => keyOf(url) === source.key)
-    : normUrl(git(cwd, "config", "--get", "remote.origin.url").out);
+    : cloneOrigin(cwd);
   if (!origin || !repos.includes(origin)) return [];
   const list = Object.entries(mcpServers).find(([url]) => normUrl(url) === origin)?.[1];
   if (!Array.isArray(list)) return [];
@@ -154,9 +186,46 @@ export function repoMcpServers(cwd: string, source?: Pick<GitSource, "key">, fil
 
 /** Include undeclared repos too, so the first CI requirement can drift. Identify origins by opaque keys. */
 export function repoPrerequisites(file = reposFile(), warnings?: string[]) {
-  const { repos, prerequisites } = repoConfig(file, warnings);
+  const { repos, prerequisites, checks } = repoConfig(file, warnings);
   return [...new Set(repos)].filter(url => prerequisites.get(url) !== null)
-    .map(url => ({ key: keyOf(url), ...(prerequisites.get(url) ?? checkedPrerequisites({})) }));
+    .map(url => {
+      const repo = { key: keyOf(url), ...(prerequisites.get(url) ?? checkedPrerequisites({})) };
+      if (warnings) {
+        try { return { ...repo, checks: checkedScripts(url, checks) }; }
+        catch { warnings.push(repo.key + " could not compare invalid checks"); }
+      }
+      return repo;
+    });
+}
+
+function sizingFor(config: Pick<ReturnType<typeof repoConfig>, "packageSizes" | "packageCaps">, url: string, sub: string) {
+  const size = matchPackage(config.packageSizes.get(url), sub);
+  const cap = matchPackage(config.packageCaps.get(url), sub);
+  const packageDir = (size?.prefix.length ?? 0) > (cap?.prefix.length ?? 0) ? size?.prefix : cap?.prefix;
+  return { size: size?.value, cap, packageDir };
+}
+
+export function packageSizing(url: string, file = reposFile()) {
+  const config = repoConfig(file), origin = normUrl(url);
+  return (scope: string | readonly string[]) => {
+    const sub = typeof scope === "string" ? scope : scope[0];
+    const { size, cap, packageDir } = sizingFor(config, origin, sub ?? ".");
+    if (typeof scope === "string") return { size, packageCaps: cap?.value };
+    if (!packageDir || scope.some(path => sizingFor(config, origin, path).packageDir !== packageDir)) return {};
+    return { size, packageCaps: cap?.value, packageDir };
+  };
+}
+
+export function cloneOrigin(clone: string) {
+  return normUrl(git(clone, "config", "--get", "remote.origin.url").out);
+}
+
+export function registeredProject(slug: string, file = reposFile()) {
+  invariant(/^[\w.-]+\/[\w.-]+$/.test(slug), "expected owner/repo");
+  const matches = registeredRepos(file).filter(url => url.endsWith(":" + slug) || url.endsWith("/" + slug));
+  invariant(matches.length === 1, "expected one registered origin for " + slug);
+  const url = matches[0]!;
+  return { url, key: keyOf(url) };
 }
 
 export function registeredRepos(file = reposFile()): string[] {
@@ -174,28 +243,66 @@ export function checkLimits(url: string, host: string, file = reposFile(), roste
   return { workers: config.checkWorkers.get(origin) ?? machine?.checkWorkers, budget: machine?.checkBudget,
     ...(repoBudget !== undefined && { repoBudget }) };
 }
+function packagePath(value: unknown): value is string {
+  return typeof value === "string" && value.split("/").every(p => /^[\w@.-]+$/.test(p) && p !== "." && p !== "..");
+}
+
+function checkCaches(value: unknown): CheckCache[] {
+  invariant(Array.isArray(value) && value.length > 0, "check caches must be a nonempty list");
+  const names = new Set<string>(), variables = new Set<string>();
+  return value.map(item => {
+    invariant(item && typeof item === "object" && Object.keys(item).every(k => k === "name" || k === "env"), "Invalid check cache");
+    const { name, env } = item;
+    invariant(typeof name === "string" && /^[A-Za-z0-9][\w.-]{0,63}$/.test(name) && !names.has(name), "Invalid or duplicate cache name");
+    names.add(name);
+    invariant(Array.isArray(env) && env.length > 0, "cache env must be a nonempty list");
+    for (const key of env) {
+      invariant(typeof key === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && !variables.has(key) &&
+        !/^(?:HOME|PATH|TMPDIR|PWD|SHELL|CI|BUN_OPTIONS|NODE_OPTIONS|LD_.*|DYLD_.*)$/.test(key), "Invalid or duplicate cache variable");
+      variables.add(key);
+    }
+    return { name, env };
+  });
+}
+
+function checkTimeout(value: unknown, field: string): asserts value is number {
+  invariant(typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 7_200_000,
+    `check ${field} must be a whole number 1..7200000, got ${String(value)}`);
+}
+
 /** `"checks": { "<origin url>": [{ "kind": "test", "script": "test", "timeoutMs": 1800000, "scope": "root" }] }` in the same file; scope is "packages" (the default) or "root". Malformed entries are refused, not skipped. */
 export function repoChecks(url: string, file = reposFile()): CheckSpec[] {
-  const all = repoConfig(file).checks;
+  return checkedScripts(url, repoConfig(file).checks);
+}
+
+function checkedScripts(url: string, all: Record<string, unknown>): CheckSpec[] {
   const entry = Object.entries(all).find(([u]) => normUrl(u) === normUrl(url))?.[1];
   if (entry === undefined) return [];
   invariant(Array.isArray(entry), `fleet-repos.json checks for ${url} must be a list`);
   const seen = new Set<string>();
   const targeted = entry.some(c => c?.package !== undefined);
-  return entry.map((c: { kind?: unknown; script?: unknown; timeoutMs?: unknown; scope?: unknown; package?: unknown }) => {
-    invariant(c && typeof c === "object" && Object.keys(c).every(k => ["kind", "script", "timeoutMs", "scope", "package"].includes(k)),
+  return entry.map((c: Record<string, unknown>) => {
+    invariant(c && typeof c === "object" && Object.keys(c).every(k => ["kind", "script", "timeoutMs", "scope", "package", "ciSplit", "when", "caches", "coldTimeoutMs"].includes(k)),
       "Invalid check entry");
-    if (targeted) invariant(typeof c.package === "string" && c.scope === undefined &&
-      (c.package === "." || c.package.split("/").every(p => /^[\w@.-]+$/.test(p) && p !== "." && p !== "..")),
+    if (targeted && c.when === undefined) invariant(c.scope === undefined && (c.package === "." || packagePath(c.package)),
       "Targeted checks need a relative package directory on each entry and no scope");
     invariant(c.kind === "test" || c.kind === "typecheck" || c.kind === "lint" || c.kind === "build", `check kind must be test, typecheck, lint or build, got ${String(c.kind)}`);
     invariant(typeof c.script === "string" && scriptName.test(c.script), `check script must be a plain package.json script name, got ${String(c.script)}`);
-    const t = c.timeoutMs ?? 1_800_000;
-    invariant(typeof t === "number" && Number.isInteger(t) && t > 0 && t <= 7_200_000, `check timeoutMs must be a whole number 1..7200000, got ${String(t)}`);
+    const { when, coldTimeoutMs, timeoutMs: t = 1_800_000 } = c;
+    checkTimeout(t, "timeoutMs");
+    if (when !== undefined) invariant(c.scope === "root" && c.package === undefined && Array.isArray(when) &&
+      when.length > 0 && when.every(packagePath) && new Set(when).size === when.length, "when requires a root check and unique package paths");
+    const caches = c.caches === undefined ? undefined : checkCaches(c.caches);
+    if (coldTimeoutMs !== undefined) {
+      invariant(caches, "coldTimeoutMs requires check caches");
+      checkTimeout(coldTimeoutMs, "coldTimeoutMs");
+    }
     invariant(c.scope === undefined || c.scope === "packages" || c.scope === "root", `check scope must be packages or root, got ${String(c.scope)}`);
+    if ("ciSplit" in c) console.warn("fleet-repos.json: ciSplit is deprecated and ignored. Fleet runs the configured script.");
     const id = JSON.stringify([c.package, c.script]);
     invariant(!seen.has(id), `check script ${c.script} is listed twice`); seen.add(id);
-    return { ...(typeof c.package === "string" && { package: c.package }), kind: c.kind, script: c.script, timeoutMs: t, ...(c.scope === "root" ? { scope: "root" as const } : {}) };
+    return { ...(when && { when }), ...(caches && { caches }), ...(coldTimeoutMs && { coldTimeoutMs }),
+      ...(typeof c.package === "string" && { package: c.package }), kind: c.kind, script: c.script, timeoutMs: t, ...(c.scope === "root" ? { scope: "root" as const } : {}) };
   });
 }
 
@@ -230,11 +337,11 @@ function syncedPins(root: string, ref: string, base: string): GitSource["default
  * tracked files must carry no uncommitted change. Quality can instead stage a pinned commit and replay
  * the verified patch, independent of the checkout's current contents.
  */
-export function gitSource(cwd: string, repos?: string[], pinnedBase?: string): { ok: true; src: GitSource; packageCap?: PackageCap } | { ok: false; why: string } {
-  const config = repos ? { repos, packageCaps: undefined } : repoConfig();
+export function gitSource(cwd: string, repos?: string[], pinnedBase?: string): { ok: true; src: GitSource; packageCap?: PackageCap; packageSize?: RunSize } | { ok: false; why: string } {
+  const config = repos ? { repos, packageCaps: new Map(), packageSizes: new Map() } : repoConfig();
   const top = git(cwd, "rev-parse", "--show-toplevel");
   if (!top.ok) return { ok: false, why: "the folder is not in a git checkout" };
-  const url = normUrl(git(top.out, "config", "--get", "remote.origin.url").out);
+  const url = cloneOrigin(top.out);
   if (!url || !config.repos.includes(url)) return { ok: false, why: `the repo${url ? ` ${url}` : ""} is not registered for fleet machines (${reposFile()}); its whole tree and history would travel` };
   if (!pinnedBase) {
     const dirty = git(top.out, "--no-optional-locks", "status", "--porcelain", "--untracked-files=no");
@@ -245,11 +352,12 @@ export function gitSource(cwd: string, repos?: string[], pinnedBase?: string): {
   invariant(/^[0-9a-f]{40}$/.test(base), "expected a full base commit hash");
   const sub = relative(realpathSync(top.out), realpathSync(cwd)) || ".";
   invariant(!sub.startsWith(".."), "the folder lies outside its own checkout");
-  const packageCap = config.packageCaps?.get(url)?.find(({ prefix }) => sub === prefix || sub.startsWith(prefix + "/"));
+  const { size: packageSize, cap: rule } = sizingFor(config, url, sub);
+  const packageCap = rule && { prefix: rule.prefix, caps: rule.value };
   const head = git(top.out, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD").out;
   const defaultBranch = head.startsWith("refs/remotes/origin/") ? head.slice("refs/remotes/origin/".length) : undefined;
   const defaultPins = defaultBranch ? syncedPins(top.out, head, base) : undefined;
-  return { ok: true, src: { root: top.out, base, sub, key: repoKey(top.out), url, defaultBranch, defaultPins }, packageCap };
+  return { ok: true, src: { root: top.out, base, sub, key: repoKey(top.out), url, defaultBranch, defaultPins }, packageCap, packageSize };
 }
 
 type Pipe = (command: string, input?: Uint8Array) => Promise<{ code: number; out: Uint8Array; err: string }>;
@@ -290,7 +398,7 @@ export async function ensureBase(pipe: Pipe, src: GitSource): Promise<number> {
 }
 
 /** The shell that puts a detached worktree of the base at the run's work folder. runDir is a shell word such as "$d". */
-export function worktreeAddCommand(runDir: string, src: GitSource): string {
+export function worktreeAddCommand(runDir: string, src: Pick<GitSource, "key" | "base">): string {
   invariant(/^[0-9a-f]{40}$/.test(src.base), "base must be a full commit hash");
   return `[ "$(uname -s)" = Linux ] || [ -n "$FLEET_TEST_ANY_OS" ] || { echo "worktree runs need a Linux box for now (macOS Seatbelt lacks the toolchain cache)" >&2; exit 9; }; b=${bareDir(src.key)}; git -C "$b" worktree prune; git -C "$b" worktree add -q --detach "${runDir}/work" ${src.base}`;
 }

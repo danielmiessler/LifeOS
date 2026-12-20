@@ -1,12 +1,13 @@
+import "./offline";
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCaps } from "../lib/run-caps";
 import { loadRoster, saveRoster } from "../lib/roster";
-import { eventLog, findRun, lockRun, runRecordFor, saveRun } from "../lib/run-record";
+const { eventLog, findRun, lockRun, runRecordFor, saveRun } = await import("../lib/run-record");
 import { followBytes, followCommand, followUnit, unitArgv, unitExit } from "../lib/unit";
-import { pickWorkerHost, playCommand } from "../lib/worker";
+const { pickWorkerHost, playCommand } = await import("../lib/worker");
 import type { Machine, MachineState, Transport } from "../lib/types";
 
 const root = mkdtempSync(join(tmpdir(), "fleet-unit-"));
@@ -145,6 +146,17 @@ describe("reconnect and recovery", () => {
     expect(now).toBe(600_000);
   });
 
+  test("unit polling resumes by byte offset with padded byte counts and no GNU stat", () => {
+    const dir = join(root, "fleet", "worker", "portable");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "out.jsonl"), "é\ntwo\n");
+    const shell = 'systemctl() { echo ActiveState=inactive; }; stat() { return 1; }; wc() { printf "    "; command wc "$@"; }; ';
+    const result = Bun.spawnSync(["/bin/sh", "-c", shell + followCommand("portable", 3)], { env: { ...process.env, HOME: root } });
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.toString()).toBe("two\n");
+    expect(result.stderr.toString()).toContain("FLEET_END 7 ");
+  });
+
   test("real shell drains the final bytes after --collect and preserves the saved OOM reason", async () => {
     const dir = join(root, "fleet", "worker", "run-1");
     mkdirSync(dir, { recursive: true });
@@ -152,7 +164,7 @@ describe("reconnect and recovery", () => {
     writeFileSync(join(dir, "err.log"), "diagnostic");
     writeFileSync(join(dir, "unit.result"), "Result=oom-kill\nExecMainStatus=9\nExecMainCode=2\n");
     const transport: Transport = (_, command) => ({ argv: ["/bin/sh", "-c",
-      'systemctl() { echo LoadState=not-found; echo ActiveState=inactive; return 4; }; stat() { wc -c < out.jsonl | tr -d " "; }; ' + command], env: { HOME: root } });
+      'systemctl() { echo LoadState=not-found; echo ActiveState=inactive; return 4; }; ' + command], env: { HOME: root } });
     const lines: string[] = [];
     const end = await followUnit(host, "run-1", 4, bytes => lines.push(bytes.toString()), undefined, transport);
     expect(end.fault).toContain("oom-kill");

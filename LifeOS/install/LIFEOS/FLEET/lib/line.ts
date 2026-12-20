@@ -2,6 +2,7 @@
  * One machine as `fleet list` and `fleet check` print it: hardware, load, what it serves, its harness CLIs, and any
  * private install found on it (Fleet ISA ISC-114), and its official install against the manifest (ISC-231). Pure.
  */
+import { TOOL_CACHE_BYTES } from "./retention";
 import type { InstallStatus, MachineState } from "./types";
 
 export function machineLine(m: MachineState): string {
@@ -20,8 +21,12 @@ export function machineLine(m: MachineState): string {
   const harness = [h("claude", f.tools.claude, signin("claude")), h("codex", f.tools.codex, signin("codex")), h("agy", f.tools.agy)].filter(Boolean).join(" · ");
   // A private install on any machine but the coordinator breaks the anti-criterion "No credential, .env value or USER data on any Fleet machine" (ISC-114).
   const priv = !m.self && f.privateTree?.length ? `\n${"".padEnd(18)}private install found: ${f.privateTree.join(", ")}` : "";
+  const caches = Object.entries(f.toolCacheBytes ?? {});
+  const total = caches.reduce((sum, [, bytes]) => sum + bytes, 0);
   // The official install against the manifest (ISC-231); the coordinator is its source and carries none.
   const inst = (m.install ? `\n${"".padEnd(18)}${installLine(m.install)}` : "") +
+    (total > TOOL_CACHE_BYTES ? `\n${"".padEnd(18)}tool caches over the ${TOOL_CACHE_BYTES / 1024 ** 3} GiB ceiling by ${((total - TOOL_CACHE_BYTES) / 1024).toLocaleString()} KiB` : "") +
+    caches.map(([key, bytes]) => `\n${"".padEnd(18)}check cache ${key} · ${(bytes / 1024).toLocaleString()} KiB`).join("") +
     (m.workflowDrift ?? []).map(w => `\n${"".padEnd(18)}CI drift: ${w}`).join("");
   return `${m.name.padEnd(8)} up        ${hw}${m.self ? " · this machine" : ""}\n${trouble}${ld}${"".padEnd(18)}${inf}\n${"".padEnd(18)}${jobs}\n${"".padEnd(18)}${skiff}\n${"".padEnd(18)}${harness ? `harness: ${harness}` : "no harness CLI"}${priv}${inst}`;
 }

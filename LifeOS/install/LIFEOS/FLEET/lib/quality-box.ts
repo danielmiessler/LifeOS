@@ -1,17 +1,28 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { Pair, TestPlan } from "../jobs/quality-checks";
+import { knownGaps, recordGap, type Gap } from "./prerequisites";
 import { FLEET_PATH } from "./probe";
 import { checkLimits, gitSource } from "./repo";
 import { loadRoster, runOn, sshTransport } from "./roster";
 import { cleanup, pickWorkerHost, remoteDir, stage } from "./worker";
 
 export type BoxContext = { checkout: string; base?: string; host?: string };
-export type BoxTests = (context: BoxContext, plan: TestPlan) => Promise<Pair[] | null>;
+export type BoxResult = Pair[] | { prerequisite: Gap };
+export type BoxTests = (context: BoxContext, plan: TestPlan) => Promise<BoxResult | null>;
+
+/** A box's report that it lacks a browser prerequisite, named after the box and kept so placement avoids it for this repo. */
+export function boxGap(output: unknown, host: string, repo: string): { prerequisite: Gap } | undefined {
+  const p = (output as { prerequisite?: Record<string, unknown> } | null)?.prerequisite;
+  if (!p || Array.isArray(output) || !["what", "where", "how"].every(k => typeof p[k] === "string" && p[k])) return;
+  const gap: Gap = { host, what: String(p.what), where: String(p.where), how: String(p.how), ...(p.byFleet === true && { byFleet: true }) };
+  recordGap(repo, gap);
+  return { prerequisite: gap };
+}
 
 /** Recreate the build on its registered base. The normal stage links the workspace dependency cache
  * before any patch is applied. No model or account is needed to run the check supervisor. */
-async function runOnBox({ checkout, base, host }: BoxContext, plan: TestPlan): Promise<Pair[] | null> {
+async function runOnBox({ checkout, base, host }: BoxContext, plan: TestPlan): Promise<BoxResult | null> {
   const source = gitSource(checkout, undefined, base);
   if (!source.ok) return null;
   const git = source.src;
@@ -19,10 +30,17 @@ async function runOnBox({ checkout, base, host }: BoxContext, plan: TestPlan): P
   const id = "quality-" + randomUUID();
   const roster = loadRoster();
   const exclude = [...(roster.exclude ?? [])];
+  const gaps = knownGaps(git.key);
+  const skipped = new Map([...gaps].map(([name, gap]) => [name, `lacks ${gap.what} for this repo's browser tests`]));
   let target = host ?? "auto";
   while (true) {
-    const pick = pickWorkerHost(target, { ...options, roster: { ...roster, exclude } });
-    if (!pick.ok && target === "auto") return null;
+    const pick = pickWorkerHost(target, { ...options, roster: { ...roster, exclude }, skipped });
+    if (!pick.ok && target === "auto") {
+      // Only when every box lacks it is the gap the answer. A busy box is a retry.
+      const boxes = roster.machines.filter(m => !m.self && m.os === "linux" && !roster.exclude?.includes(m.name));
+      const gap = boxes.length && boxes.every(m => gaps.has(m.name)) ? gaps.get(boxes[0]!.name) : undefined;
+      return gap ? { prerequisite: gap } : null;
+    }
     target = "auto";
     if (!pick.ok) continue;
     exclude.push(pick.host.name);
@@ -39,6 +57,8 @@ async function runOnBox({ checkout, base, host }: BoxContext, plan: TestPlan): P
           7_200_000, new Blob([JSON.stringify({ plan, limits })]));
         if (r.code !== 0) continue;
         const pairs = JSON.parse(r.out);
+        const missing = boxGap(pairs, box.name, git.key);
+        if (missing) return missing;
         if (Array.isArray(pairs) && pairs.length === plan.files.length) return pairs;
       } finally { await cleanup({ host: box, id }).catch(() => {}); }
     } catch { /* Placement or transport lost. Try normal placement, never the coordinator. */ }

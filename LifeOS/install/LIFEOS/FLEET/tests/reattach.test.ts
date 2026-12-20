@@ -84,6 +84,9 @@ for (const [phase, title] of [
   try {
     mkdirSync(bin, { recursive: true });
     symlinkSync(process.execPath, join(bin, "bun"));
+    const agents = join(root, ".claude/LIFEOS/DOCUMENTATION/Agents");
+    mkdirSync(agents, { recursive: true });
+    writeFileSync(join(agents, "AgentSystem.md"), "# Agents\n\n## Agent card\n\nA test worker.\n");
     mkdirSync(cwd);
     const at = new Date().toISOString();
     writeFileSync(env.FLEET_ROSTER, JSON.stringify({ machines: [{ name: "box", ssh: "box", os: "linux", owned: true, enrolled: at }] }));

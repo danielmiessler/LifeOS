@@ -78,7 +78,7 @@ export async function enroll(
     else probeMachine.os = state.facts.os;
     if (!refused.length) {
       const previous = roster.machines.find((m) => m.name === a.name);
-      if (previous) Object.assign(probeMachine, checkedLimits(previous));
+      if (previous) Object.assign(probeMachine, checkedLimits(previous), { runSize: previous.runSize, runCaps: previous.runCaps });
       const others = roster.machines.filter((m) => m.name !== a.name);
       invariant(a.self || !others.some((m) => m.ssh === a.ssh), `alias ${a.ssh} is already enrolled under another name`);
       saveRoster({ ...roster, machines: [...others, probeMachine].sort((x, y) => x.name.localeCompare(y.name)) }, o.roster);

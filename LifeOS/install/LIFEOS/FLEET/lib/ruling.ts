@@ -8,6 +8,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isAttributed } from "../../TOOLS/AgentComment";
 import { invariant } from "../../TOOLS/Invariant";
+import { RELEASE_GRAMMAR } from "./release";
 import { lifeosDir } from "./roster";
 
 /** Where a ruling can be found verbatim. A transcript line counts only from the principal's side; an issue comment only from their login. */
@@ -48,10 +49,11 @@ function quotedSpans(text: string): [number, number][] {
   return spans;
 }
 
-/** Where `q` first occurs in `text` outside every quoted span, or -1. A quote that itself carries the quote marks is outside. */
-function outsideQuotes(text: string, q: string): number {
+/** Where `q` first occurs in `text` outside every quoted span, or -1. A quote that itself carries the quote marks is outside. `whole` also skips an occurrence inside a longer word or number. */
+function outsideQuotes(text: string, q: string, whole = false): number {
   const spans = quotedSpans(text);
   for (let at = text.indexOf(q); at >= 0; at = text.indexOf(q, at + 1)) {
+    if (whole && (/[\w-]/.test(text[at - 1] ?? "") || /[\w-]/.test(text[at + q.length] ?? ""))) continue;
     if (!spans.some(([open, close]) => open < at && at + q.length <= close)) return at;
   }
   return -1;
@@ -65,17 +67,18 @@ function sentenceAround(text: string, at: number, length: number): string {
   return text.slice(start, end);
 }
 
-type Found = { verified: true; source: RulingSource["kind"]; where?: string; said: string } | { verified: false; reason: string };
+/** `message` is the principal's whole message the ruling was found in, and `at` where in it. */
+type Found = { verified: true; source: RulingSource["kind"]; where?: string; said: string; message: string; at: number } | { verified: false; reason: string };
 
-function findRuling(quote: string, sources: RulingSource[], principal?: string): Found {
+function findRuling(quote: string, sources: RulingSource[], principal?: string, whole = false): Found {
   const q = squash(quote);
   if (q === "") return { verified: false, reason: "the ruling quotes nothing" };
   for (const s of sources) {
     if (s.kind === "transcript" && s.role !== "user") continue;
     if (s.kind === "issue-comment" && !sameLogin(s.author, (principal ??= principalLogin()))) continue;
     const text = s.kind === "isa" ? squash(s.text) : squash(ownWords(s.text));
-    const at = s.kind === "isa" ? text.indexOf(q) : outsideQuotes(text, q);
-    if (at >= 0) return { verified: true, source: s.kind, where: s.kind === "issue-comment" ? s.url : s.kind === "isa" ? s.path : undefined, said: sentenceAround(text, at, q.length) };
+    const at = s.kind === "isa" && !whole ? text.indexOf(q) : outsideQuotes(text, q, whole);
+    if (at >= 0) return { verified: true, source: s.kind, where: s.kind === "issue-comment" ? s.url : s.kind === "isa" ? s.path : undefined, said: sentenceAround(text, at, q.length), message: text, at };
   }
   return { verified: false, reason: "no verbatim source in the principal's own words" };
 }
@@ -92,6 +95,7 @@ const NEGATION = /\b(?:no|nope|not|never|don'?t|doesn'?t|won'?t|shouldn'?t|mustn
 const YES = /\b(?:yes|ok|okay|approved?|go ahead|do it|allowed?|fine|sure|proceed|lgtm)\b/i;
 const VERBS: Record<string, RegExp> = {
   merge: /\bmerg/i,
+  rerun: /\bre-?run/i,
   close: /\bclos(?:e|ing)\b/i,
   push: /\bpush/i,
   "open-pr": /\b(?:pr|pull request)\b/i,
@@ -123,8 +127,8 @@ export function approvalGap(quote: string, refused: { action: string; target?: s
 
 // ── tokens ────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-/** A ruling this module verified: a permit for one refused action, or the answer to one question. Only `mint` makes one. */
-export type Ruling = Readonly<{ kind: "permit" | "answer"; ref: string; quote: string; source: RulingSource["kind"] }>;
+/** A ruling this module verified: a permit for one refused action, or the answer to one question. Only `mint` makes one. `release`: an affirmative off-limits release. */
+export type Ruling = Readonly<{ kind: "permit" | "answer"; ref: string; quote: string; source: RulingSource["kind"]; release?: true }>;
 const minted = new WeakSet<object>();
 const mint = (r: Ruling): Ruling => { const token = Object.freeze({ ...r }); minted.add(token); return token; };
 
@@ -139,6 +143,21 @@ export function approvalFor(fingerprint: string, refused: { action: string; targ
   const gap = approvalGap(quote, refused, v.said);
   if (gap) return { ok: false, reason: `not an approval of this ${refused.action}: ${gap}` };
   return { ok: true, ruling: mint({ kind: "permit", ref: fingerprint, quote: squash(quote), source: v.source }) };
+}
+
+/**
+ * The principal's affirmative `allow off-limits <paths> for <key>` answering release question `ref`, as a resume token;
+ * or why there is none. It must name this exact unit, stand in a message of the principal's own that says no "no"
+ * anywhere, and not be asked about inside a question.
+ */
+export function releaseFor(ref: string, key: string, quote: string, sources: RulingSource[], principal?: string): { ok: true; ruling: Ruling } | { ok: false; reason: string } {
+  const q = squash(quote);
+  if (RELEASE_GRAMMAR.exec(q)?.[2]?.toLowerCase() !== key.toLowerCase()) return { ok: false, reason: `not a release of the form "allow off-limits <paths> for ${key}"` };
+  const v = findRuling(q, sources.filter(s => s.kind !== "isa"), principal, true);
+  if (!v.verified) return { ok: false, reason: v.reason };
+  if (NEGATION.test(v.message.slice(0, v.at) + " " + v.message.slice(v.at + q.length))) return { ok: false, reason: "the principal's message says no" };
+  if (/\?/.test(v.said)) return { ok: false, reason: "the release is asked about inside a question" };
+  return { ok: true, ruling: mint({ kind: "answer", ref, quote: q, source: v.source, release: true }) };
 }
 
 /** The principal's verified answer to question `ref`, as a resume token; or why there is none. */
