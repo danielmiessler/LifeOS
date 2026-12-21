@@ -1025,3 +1025,23 @@ export function touchesSendGateState(args: { paths?: string[]; command?: string 
   }
   return false;
 }
+
+/**
+ * True when a Bash command reaches for the mint key or for the evidence that a prompt came from the principal: the
+ * service name (also quote-split), a secret-tool lookup or search, a direct Secret Service client (D-Bus name, secretstorage),
+ * the prompt-origin state dir, or the HookBridge call that writes it. A deterrent like touchesSendGateState, not a boundary:
+ * uid is the boundary, and the HMAC and the mint log are what cover a script this text cannot read. Pure.
+ */
+export function touchesMintAuthority(command: string): boolean {
+  if (typeof command !== "string" || !command) return false;
+  const text = unglue(expandHome(command, homedir()));
+  const bare = text.replace(/["'`]/g, ""); // a quote splitting a word (lifeos-send"gate"-mint, secret-to'o'l) joins when removed
+  return MINT_AUTHORITY.some((re) => re.test(text) || re.test(bare));
+}
+const MINT_AUTHORITY: readonly RegExp[] = [
+  new RegExp(MINT_KEY_SERVICE, "i"),
+  /\bsecret-tool\b[^\n;|&]*\b(?:lookup|search)\b/i,
+  /org\.freedesktop\.secrets\b|org\.freedesktop\.Secret\.|\bsecretstorage\b/i,
+  /STATE\/+prompt-origin/i,
+  /\bHookBridge(?:\.ts)?["']?\s+["']?prompt-origin(?![\w./-])/i,
+];

@@ -141,6 +141,8 @@ export const PUBLIC_DENY: readonly string[] = [
   ...CREDENTIAL_PATHS.map((p) => `Bash(* ${p}*)`),
   ...KEYCHAIN_COMMANDS.flatMap((bin) => KEYCHAIN_DENIES.map((verb) => `Bash(${bin} ${verb})`)),
   ...LINUX_KEYRING_DENIES.map((rule) => `Bash(${rule})`),
+  // The evidence GrantMint reads that a prompt came from the principal: nothing an agent runs may read or write it.
+  "Bash(*STATE/prompt-origin*)", "Bash(*HookBridge.ts prompt-origin*)", `Edit(${MEMORY}/STATE/prompt-origin/**)`,
 ];
 
 /** A project's own env files are often needed for dev work, so they ask instead of deny. */

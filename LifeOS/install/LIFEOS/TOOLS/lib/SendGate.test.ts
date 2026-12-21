@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, ut
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
-import { mintKey, resolveSecretTool } from "./SendGate";
+import { mintKey, resolveSecretTool, touchesMintAuthority, touchesSendGateState } from "./SendGate";
 
 // A file-backed stub secret-tool (as in Keystore.test.ts): no test reaches the real keyring. It logs every argv line to
 // argv.log and every store to stores.log, so a test can prove the key never rode in argv and that a race stored once.
@@ -149,5 +149,44 @@ describe("resolveSecretTool", () => {
     expect(resolveSecretTool([join(root, "absent")])).toBeNull();
     const real = ["/usr/bin/secret-tool", "/bin/secret-tool"].find((p) => existsSync(p));
     if (real) expect(resolveSecretTool([join(root, "absent"), real])).toBe(real);
+  });
+});
+
+describe("touchesMintAuthority", () => {
+  const yes: [string, string][] = [
+    ["lookup", "secret-tool lookup service foo account bar"],
+    ["search with path and double space", "/usr/bin/secret-tool  search --all service x"],
+    ["python secretstorage", `python3 -c "import secretstorage"`],
+    ["gdbus", "gdbus call --session --dest org.freedesktop.secrets --object-path /org/freedesktop/secrets"],
+    ["busctl", "busctl --user call org.freedesktop.secrets /org/freedesktop/secrets org.freedesktop.Secret.Service OpenSession"],
+    ["quote-split service name", `secret-tool lookup service "lifeos-send""gate-mint" account lifeos`],
+    ["quote-split with backslash", "echo lifeos-send\\gate-mint"],
+    ["plain service name", "echo lifeos-sendgate-mint"],
+    ["cat prompt-origin file", "cat ~/.claude/LIFEOS/MEMORY/STATE/prompt-origin/x.json"],
+    ["prompt-origin doubled slash", "cat LIFEOS/MEMORY/STATE//prompt-origin/x.json"],
+    ["HookBridge prompt-origin", "bun ~/.claude/hooks/HookBridge.ts prompt-origin"],
+  ];
+  const no: [string, string][] = [
+    ["store for another service", "secret-tool store --label=x service other account me"],
+    ["rg on the lib source", "rg x hooks/lib/prompt-origin.ts"],
+    ["git status", "git status"],
+    ["bun test", "bun test hooks/GrantMint.test.ts"],
+    ["git add the bridge and origin lib", "git add LIFEOS/TOOLS/HookBridge.ts hooks/lib/prompt-origin.ts"],
+    ["git diff -- the pair", "git diff -- LIFEOS/TOOLS/HookBridge.ts hooks/lib/prompt-origin.ts"],
+    ["bun test both test files", "bun test LIFEOS/TOOLS/HookBridge.test.ts hooks/lib/prompt-origin.test.ts"],
+    ["rg HookBridge in the lib", "rg -n HookBridge hooks/lib/prompt-origin.ts"],
+    ["rg HookBridge prompt-origin.ts", "rg HookBridge prompt-origin.ts"],
+  ];
+  const splitYes: [string, string][] = [
+    ["quote inside the name", `echo lifeos-send"gate"-mint`],
+    ["quoted half", `echo 'lifeos-sendgate'-mint`],
+    ["quote inside secret-tool", "/usr/bin/secret-to'o'l lookup service x"],
+    ["HookBridge quoted arg", `bun hooks/HookBridge.ts "prompt-origin"`],
+  ];
+  test.each(splitYes)("true (quote-split): %s", (_n, cmd) => expect(touchesMintAuthority(cmd)).toBe(true));
+  test.each(yes)("true: %s", (_n, cmd) => expect(touchesMintAuthority(cmd)).toBe(true));
+  test.each(no)("false: %s", (_n, cmd) => expect(touchesMintAuthority(cmd)).toBe(false));
+  test("touchesSendGateState is unchanged by it", () => {
+    expect(touchesSendGateState({ command: "git status" })).toBe(false);
   });
 });

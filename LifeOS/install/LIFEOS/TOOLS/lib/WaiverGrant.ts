@@ -3,13 +3,16 @@
  * and ratifications ISC-63).
  *
  * A gate that stops a deploy records a request for the exact state it refused (`requestGrant`) and prints its id as
- * `Waiver <sha8>` (or `Ratify <sha8>`). The maintainer's send-release hook, which only the principal's prompt reaches,
- * mints the HMAC-signed grant when the principal answers that line (`mintGrant`). The gate then admits a waiver flag only with a live grant for
- * that same state (`consumeGrant`), so a reason string an agent types is never authority by itself.
+ * `Waiver <sha8>` (or `Ratify <sha8>`). `hooks/GrantMint.hook.ts` (UserPromptSubmit, which only the principal's prompt
+ * can satisfy: it needs a fresh prompt-origin record for the exact text) mints the HMAC-signed grant when the principal
+ * answers that line (`mintGrant`). The gate then admits a waiver flag only with a live grant for that same state
+ * (`consumeGrant`), so a reason string an agent types is never authority by itself.
  *
- * State lives in the send gate's protected dir (`<sendgate>/grants`): settings deny Read/Edit there and the PreToolUse
- * guard (SendGate.touchesSendGateState) refuses Bash into it. The HMAC key is the send gate's Keychain key, which an
- * agent cannot set: a forged file never verifies.
+ * State lives in the send gate's protected dir (`<sendgate>/grants`): `hooks/SendGateGuard.hook.ts` (PreToolUse, via
+ * SendGate.touchesSendGateState and touchesMintAuthority) refuses Bash and file-tool access to it, to the mint key and to
+ * the prompt-origin evidence. Both hooks are registered in hooks/hooks.json, so the install writes them into settings
+ * with the rest; without GrantMint registered no grant is ever minted. The HMAC key is the send gate's key (macOS Keychain, or the Linux Secret Service entry), which
+ * an agent cannot set: a forged file never verifies.
  *
  * A waiver grant is one use and lives 15 minutes. A ratification does not expire and is never consumed: it binds one
  * ISA criterion to the exact text the principal approved, and a review reads it as long as that text stands.
