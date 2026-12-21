@@ -334,6 +334,7 @@
       "Edit(~/.local/state/lifeos/sendgate/**)",
       "Read(~/.local/state/lifeos/sendgate/**)",
       "Edit(~/.claude/LIFEOS/MEMORY/STATE/function-hooks/**)",
+      "Edit(~/.claude/LIFEOS/MEMORY/STATE/prompt-origin/**)",
       "Bash(*webhook.site*)",
       "Bash(*requestbin.com*)",
       "Bash(*requestbin.net*)",
@@ -629,7 +630,15 @@
       "Bash(/usr/bin/security find-internet-password*)",
       "Bash(/usr/bin/security dump-keychain*)",
       "Bash(/usr/bin/security *lifeos-age-identity*)",
-      "Bash(/usr/bin/security *lifeos-sendgate-mint*)"
+      "Bash(/usr/bin/security *lifeos-sendgate-mint*)",
+      "Bash(*secret-tool lookup*)",
+      "Bash(*secret-tool search*)",
+      "Bash(*lifeos-sendgate-mint*)",
+      "Bash(*org.freedesktop.secrets*)",
+      "Bash(*org.freedesktop.Secret.*)",
+      "Bash(*secretstorage*)",
+      "Bash(*STATE/prompt-origin*)",
+      "Bash(*HookBridge.ts prompt-origin*)"
     ],
     "ask": [
       "Bash(* ~/.ssh/*)",

@@ -127,34 +127,52 @@ const MACHINE_TEXT: readonly RegExp[] = [
   /^<task-notification>/, /^<cross-session-message\b/, /^\[Cross-session idle notice\]/, /^<system-reminder>/,
 ];
 
+type OriginVerdict = { origin: string | null; record: OriginRecord | null };
+
+/** The one decision: the non-principal origin (null for the principal) and, when the record path decided, the fresh principal record. */
+function judgeOrigin(input: Record<string, unknown>, opts: { root?: string; now?: number }): OriginVerdict {
+  const source = input.source;
+  if (typeof source === "string" && source) {
+    if (PRINCIPAL_SOURCES.has(source)) return { origin: null, record: null };
+    if (MACHINE_SOURCES.has(source)) return { origin: source, record: null };
+  }
+  const unknown: OriginVerdict = { origin: UNKNOWN_ORIGIN, record: null };
+  const sid = typeof input.session_id === "string" ? input.session_id : "";
+  const prompt = typeof input.prompt === "string" ? input.prompt : typeof input.user_prompt === "string" ? input.user_prompt : "";
+  if (!prompt.trim()) return unknown;
+  if (MACHINE_TEXT.some((re) => re.test(prompt.trimStart()))) return { origin: "machine-envelope", record: null };
+  if (!sid) return unknown;
+  const path = originPath(sid, opts.root);
+  // No state at all is no evidence: it never reads as the principal.
+  if (!existsSync(path)) return unknown;
+  const read = readState(path);
+  if (!read.ok) return unknown;
+  const now = opts.now ?? Date.now();
+  const sha = promptSha(prompt);
+  // Newest record for this text decides: a delivery that repeats the principal's last words reads as the delivery.
+  const hit = [...read.state.records].reverse().find((r) => r.sha === sha && now - r.ts >= 0 && now - r.ts < ORIGIN_TTL_MS);
+  if (hit && !PRINCIPAL_ORIGIN_KINDS.has(hit.kind)) return { origin: hit.kind, record: null };
+  if (hit && now - hit.ts < PRINCIPAL_TTL_MS) return { origin: null, record: hit };
+  // Positive evidence only: no fresh principal record for this exact text is unknown origin, armed or not.
+  return unknown;
+}
+
 /**
  * The non-principal origin for this prompt, or null when it is the principal. A machine delivery returns its
  * kind; anything that cannot be established returns UNKNOWN_ORIGIN, which callers must never treat as the principal.
  */
 export function nonPrincipalOrigin(input: Record<string, unknown>, opts: { root?: string; now?: number } = {}): string | null {
-  const source = input.source;
-  if (typeof source === "string" && source) {
-    if (PRINCIPAL_SOURCES.has(source)) return null;
-    if (MACHINE_SOURCES.has(source)) return source;
-  }
-  const sid = typeof input.session_id === "string" ? input.session_id : "";
-  const prompt = typeof input.prompt === "string" ? input.prompt : typeof input.user_prompt === "string" ? input.user_prompt : "";
-  if (!prompt.trim()) return UNKNOWN_ORIGIN;
-  if (MACHINE_TEXT.some((re) => re.test(prompt.trimStart()))) return "machine-envelope";
-  if (!sid) return UNKNOWN_ORIGIN;
-  const path = originPath(sid, opts.root);
-  // No state at all is no evidence: it never reads as the principal.
-  if (!existsSync(path)) return UNKNOWN_ORIGIN;
-  const read = readState(path);
-  if (!read.ok) return UNKNOWN_ORIGIN;
-  const now = opts.now ?? Date.now();
-  const sha = promptSha(prompt);
-  // Newest record for this text decides: a delivery that repeats the principal's last words reads as the delivery.
-  const hit = [...read.state.records].reverse().find((r) => r.sha === sha && now - r.ts >= 0 && now - r.ts < ORIGIN_TTL_MS);
-  if (hit && !PRINCIPAL_ORIGIN_KINDS.has(hit.kind)) return hit.kind;
-  if (hit && now - hit.ts < PRINCIPAL_TTL_MS) return null;
-  // Positive evidence only: no fresh principal record for this exact text is unknown origin, armed or not.
-  return UNKNOWN_ORIGIN;
+  return judgeOrigin(input, opts).origin;
+}
+
+/**
+ * The fresh principal record for this exact prompt text, exactly when nonPrincipalOrigin would return null through the
+ * record path; null otherwise, including when only a principal `source` field vouched for the prompt (that is no record,
+ * so no timestamp to compare). Its `ts` is when the plugin saw the prompt arrive.
+ */
+export function principalRecord(input: Record<string, unknown>, opts: { root?: string; now?: number } = {}): OriginRecord | null {
+  const v = judgeOrigin(input, opts);
+  return v.origin === null ? v.record : null;
 }
 
 /** True only when the prompt is the principal's. Unknown origin is false. */
