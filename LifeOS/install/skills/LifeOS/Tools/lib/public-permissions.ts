@@ -108,6 +108,13 @@ const CREDENTIAL_FILES = [
 const KEYCHAIN_COMMANDS = ["security", "/usr/bin/security"];
 const KEYCHAIN_DENIES = ["find-generic-password*", "find-internet-password*", "dump-keychain*", "*lifeos-age-identity*", "*lifeos-sendgate-mint*"];
 
+// Linux keeps the send-gate mint key in the Secret Service (libsecret), so the same key gets the Linux readers denied
+// by name: the secret-tool verbs, the service name, and the D-Bus and Python clients that reach it without secret-tool.
+const LINUX_KEYRING_DENIES = [
+  "*secret-tool lookup*", "*secret-tool search*", "*lifeos-sendgate-mint*",
+  "*org.freedesktop.secrets*", "*org.freedesktop.Secret.*", "*secretstorage*",
+];
+
 // With the sandbox unavailable, path-bearing arguments can be relative to the shell's cwd or expanded from HOME.
 const credentialOperand = (path: string) => path.replace(/^(?:~\/|\/)/, "");
 const CREDENTIAL_OPERANDS = [
@@ -133,6 +140,7 @@ export const PUBLIC_DENY: readonly string[] = [
   ].map((p) => `Read(${p})`)),
   ...CREDENTIAL_PATHS.map((p) => `Bash(* ${p}*)`),
   ...KEYCHAIN_COMMANDS.flatMap((bin) => KEYCHAIN_DENIES.map((verb) => `Bash(${bin} ${verb})`)),
+  ...LINUX_KEYRING_DENIES.map((rule) => `Bash(${rule})`),
 ];
 
 /** A project's own env files are often needed for dev work, so they ask instead of deny. */
