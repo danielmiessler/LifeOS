@@ -414,13 +414,16 @@ export async function drain(deps: DispatchDeps, defs: Map<string, Loaded>, opts:
       for (const job of queue) {
         if (job.state !== "waiting") continue;
         const entry = defs.get(job.workflow);
-        if (!entry) continue;
+        // ISC-123 analog (issue 3582): a per-workflow pause is a pause — a job whose definition has enabled: false stays queued, like the global pause leaves it.
+        if (!entry || !enabled(entry.def)) continue;
         snapshot ??= reader.read();
         if (!claimedBy.has(job.workflow)) claimedBy.set(job.workflow, activeKeysIn(snapshot, job.workflow, now));
         if (activeCount(deps, job.workflow, claimedBy.get(job.workflow)!, queue) < entry.def.max_concurrent_runs) job.state = "ready";
       }
       const held = (j: Job) => j.not_before !== undefined && Date.parse(j.not_before) > now.getTime();
-      let ready = queue.filter(j => j.state === "ready" && defs.has(j.workflow) && !held(j));
+      let ready = queue.filter(j => j.state === "ready" && defs.has(j.workflow) && !held(j)
+        // Issue 3582: a job already ready when its workflow gets paused must not start either.
+        && enabled(defs.get(j.workflow)!.def));
       // ISC-609..612: a job the Mac cannot take yet stays in the queue as ready, unchanged, and the next pass asks again.
       let overdue: ReturnType<typeof admit>["overdue"] = [];
       let over: ReturnType<typeof admit>["over"] = null;
