@@ -6,7 +6,7 @@
  */
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { notVisibleWalk, stalledPr, type Unit } from "./ledger";
+import { currentPrUrl, notVisibleWalk, stalledPr, type Unit } from "./ledger";
 import { lifeosDir } from "./roster";
 
 const HOUR_MS = 60 * 60_000;
@@ -52,6 +52,8 @@ export function digest(units: Unit[], now: number): string {
   const escalated = units.filter(u => u.state === "escalated").map(u => `- ${u.key} ${oneLine(u.note?.reason ?? "")}`);
   for (const u of units) if (u.state === "pr-open" && u.prStall?.escalation)
     escalated.push(`- ${u.key} ${oneLine(u.prStall.escalation)}`);
+  const monitoring = units.filter(u => u.state === "pr-open" && u.prStall?.waiting)
+    .map(u => `- ${u.key} ${currentPrUrl(u)} resumes when its hold clears or its head changes (at ${u.prStall!.head.slice(0, 12)})`);
   const stalled = units.filter(stalledPr).map(u => {
     const stall = u.prStalled!;
     return `- ${u.key} ${oneLine(stall.reason)} (held ${heldFor(now - stall.since)} at ${stall.head.slice(0, 12)})`;
@@ -76,6 +78,7 @@ export function digest(units: Unit[], now: number): string {
     ...section("Held out of the merge queue", queueHeld),
     ...section("Needs a walk with write access or seeded data", needsWalk),
     ...section("Escalated", escalated),
+    ...section("PRs under monitoring", monitoring),
     ...section("Stalled", stalled),
     ...section("Second looks that could not run", looks),
     ...section("Deployable areas with no production host", areas),

@@ -10,19 +10,22 @@ import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { ghRun } from "../../TOOLS/lib/GhGuard";
-import type { Runner } from "./act";
+import { queueMembership, type Runner } from "./act";
+import { defaultBranch } from "./second-look";
 import { type Brief, buildBrief } from "./brief";
 import { DEPLOY_HOLD_LIMIT, deployWalkLane, noDeployTarget, walksConfirmDeploy } from "./close-proof";
 import { digestDir, digestDue, digestPath, writeDigest } from "./digest";
+import { openPrFiles } from "./open-prs";
 import { giveBack, heldForPrincipal, openPrsVia, type OpenPrsFor, overlapVerdict, releaseEnded, type StackOn, takeSlots } from "./dispatch-gates";
 import { type Git, questionId, slotsPath } from "./gates";
 import { backoffRunner, RateLimited, transientGitHub } from "./github-errors";
 import { canKeepVerification, keyedByPr, Ledger, ledgerFile, legacyClose, type Reconciled, type Reconciliation, type Route, type Unit, type Verdict, keepsProofForWalk } from "./ledger";
-import { durationMs, loadOrchestrate, RETRIAGE, type OrchestrateConfig, type RepoOrchestration } from "./orchestrate-config";
+import { durationMs, loadOrchestrate, RETRIAGE, secondLookLanes, type OrchestrateConfig, type RepoOrchestration } from "./orchestrate-config";
 import { closeInstructions } from "./policy";
+import { reposFile } from "./repo";
 import { withRunEvidence } from "./pr-evidence";
 import { questionCommands } from "./question-commands";
-import { carriesRelease, confirmed, defaultJudge, fallbackDue, gather, type Gathered, type Issue, issueKey, type Judge, type Judgment, linkedIssue, MAX_FILES, mergedPrs, modelDraft, newRuling, offLimitsHeld, offLimitsIn, offLimitsQuestion, overriding, prFiles, rankOf, releasedPaths, ruledChange, TRIAGE_CODE, triageRow, verifyOffLimits } from "./triage";
+import { APPROVAL_REASON, approvalQuestion, approves, carriesRelease, confirmed, defaultJudge, fallbackDue, gather, type Gathered, type Issue, issueKey, type Judge, linkedIssue, MAX_FILES, mergedPrs, modelDraft, newRuling, offLimitsHeld, offLimitsIn, offLimitsQuestion, overriding, prFiles, rankOf, releasedPaths, ruledChange, TRIAGE_CODE, triageRow, verifyOffLimits } from "./triage";
 
 /** With triaged work and a free slot, a run is placed within this long. The poll interval is capped to it. */
 export const PLACE_WITHIN_MS = 5 * 60_000;
@@ -51,7 +54,7 @@ const readIssue = (repo: string, r: IssueRow): Issue => ({
 });
 
 export async function openIssues(repo: string, runner: Runner): Promise<Issue[]> {
-  const rows: IssueRow[] = JSON.parse(await runner("gh", ["issue", "list", "--repo", repo, "--state", "open", "--limit", "500", "--json", issueFields]));
+  const rows: IssueRow[] = JSON.parse(await runner("gh", ["issue", "list", "--repo", repo, "--state", "open", "--limit", "10000", "--json", issueFields]));
   return rows.map(r => readIssue(repo, r));
 }
 
@@ -97,21 +100,6 @@ type OpenPr = {
   author: { login: string } | null; labels: { name: string }[]; changedFiles: number; files: { path: string; changeType?: string }[];
 };
 const openPrFields = "number,url,headRefName,headRefOid,isCrossRepository,author,labels,changedFiles,files";
-
-async function openPrFiles(pr: OpenPr, repo: RepoOrchestration, runner: Runner) {
-  const files = pr.files?.map(f => f.path) ?? [];
-  const count = pr.changedFiles ?? files.length;
-  if (files.length === count && !pr.files?.some(f => f.changeType === "RENAMED")) return files;
-  // gh limits nested file lists. Read both names of renames and make sure the pages still describe this head.
-  if (!count || count > 3000) return [];
-  const output = await runner("gh", ["api", "--paginate", `repos/${repo.repo}/pulls/${pr.number}/files`,
-    "--jq", ".[] | [.filename, .previous_filename] | @json"]);
-  const pairs = output.split("\n").filter(Boolean).map(line => JSON.parse(line) as [string, string | null]);
-  if (pairs.length !== count) return [];
-  const current = JSON.parse(await runner("gh", ["pr", "view", pr.url, "--json", "headRefOid,state"]));
-  if (current.state !== "OPEN" || current.headRefOid !== pr.headRefOid) return [];
-  return [...new Set(pairs.flatMap(([path, previous]) => previous ? [path, previous] : [path]))];
-}
 
 /** The PR's changed paths and, when off-limits paths, a hold label or an unreadable file list stop Fleet, the reason. */
 async function adoptionGate(pr: OpenPr, repo: RepoOrchestration, runner: Runner, labels: string[]) {
@@ -228,35 +216,74 @@ export async function triageIssue(issue: Issue, repo: RepoOrchestration, ledger:
 
 async function judged(issue: Issue, repo: RepoOrchestration, gathered: Gathered, judge: Judge, judgeModel?: string) {
   const judgment = await judge({ issue, gathered, repo });
-  return { judgment, row: triageRow(issue, gathered, judgment, repo, { judgeModel }) };
+  const row = triageRow(issue, gathered, judgment, repo, { judgeModel });
+  if (row.verdict === "blocked" && gathered.change) {
+    const files = offLimitsHeld(gathered, judgment, repo);
+    if (files.length) row.release = { change: gathered.change, files };
+  }
+  return row;
 }
 
 async function recordTriage(issue: Issue, repo: RepoOrchestration, ledger: Ledger, gathered: Gathered, judge: Judge, judgeModel?: string, previous?: Unit) {
-  const { judgment, row: { verdict, ...details } } = await judged(issue, repo, gathered, judge, judgeModel);
+  const { verdict, ...details } = await judged(issue, repo, gathered, judge, judgeModel);
   const key = previous?.key ?? issueKey(issue);
   if (previous?.state === "dispatched") await ledger.abandon(key, previous.attempts.at(-1)!.runId, "obsolete merged PR verification plan");
   const unit = await ledger.triage(key, verdict, details);
-  return askOffLimits(unit, gathered, judgment, repo, ledger);
+  return askApproval(await askOffLimits(unit, ledger), ledger);
 }
 
-async function askOffLimits(unit: Unit, gathered: Gathered, judgment: Judgment, repo: RepoOrchestration, ledger: Ledger) {
-  const { key } = unit;
-  const held = unit.triage.verdict === "blocked" && gathered.change ? offLimitsHeld(gathered, judgment, repo) : [];
-  if (!held.length) return unit;
-  // Parked locally, so the principal's ruling can go through `fleet orchestrate answer` without editing offLimits.
-  const question = offLimitsQuestion(key, held, gathered.change!);
+async function askApproval(unit: Unit, ledger: Ledger) {
+  if (unit.state !== "blocked" || unit.triage.reason !== APPROVAL_REASON) return unit;
+  const question = approvalQuestion(unit.key);
   const ref = questionId(question);
-  return unit.answers?.[ref] || unit.parked?.some(p => p.ref === ref) ? unit : ledger.ask(key, ref, question, undefined, { change: gathered.change!, files: held });
+  return unit.parked?.some(p => p.ref === ref) ? unit : ledger.ask(unit.key, ref, question);
+}
+
+/** The principal's approval of a take held by APPROVAL_REASON, answered after its latest triage. */
+function approval(unit: Unit) {
+  if (unit.state !== "blocked" || unit.triage.reason !== APPROVAL_REASON || unit.parked?.length) return undefined;
+  const answer = unit.answers?.[questionId(approvalQuestion(unit.key))];
+  return answer && answer.at > unit.triage.at && approves(unit.key, answer.quote) ? answer : undefined;
+}
+
+async function askOffLimits(unit: Unit, ledger: Ledger) {
+  const { key, triage: { release } } = unit;
+  if (!release) return unit;
+  // Parked locally, so the principal's ruling can go through `fleet orchestrate answer` without editing offLimits.
+  const question = offLimitsQuestion(key, release.files, release.change);
+  const ref = questionId(question);
+  return unit.answers?.[ref] || unit.parked?.some(p => p.ref === ref) ? unit : ledger.ask(key, ref, question, undefined, release);
 }
 
 type ReconcileOptions = { pending?: Map<string, PendingMove>; onPrEnded?: (unit: Unit) => Promise<void> };
 
 /** Move one non-terminal unit to the state GitHub shows. Returns the change made, if any. */
 async function reconcileUnit(unit: Unit, issue: Issue | undefined, repo: RepoOrchestration, ledger: Ledger, runner: Runner, { pending, onPrEnded }: ReconcileOptions, held: Row[], prReads: Map<string, string>): Promise<ReconcileRow | undefined> {
-  const secondLook = !!repo.secondLook && (!unit.batch || unit.batch.leader === unit.key) && !unit.secondLookJob;
-  const mergedPr = (prUrl: string, commit?: { oid: string }) => ({
-    prUrl, ...(secondLook && { queueSecondLook: { sha: commit?.oid } }),
-  });
+  const secondLook = secondLookLanes(repo).length > 0 && (!unit.batch || unit.batch.leader === unit.key) && !unit.secondLookJob;
+  const prFields = "state,mergedAt,closedAt,mergeCommit,baseRefName";
+  type PrState = { state: string; mergedAt?: string; mergeCommit?: { oid: string }; baseRefName?: string };
+  const mergedPr = async (prUrl: string, pr: PrState) => {
+    const primary = await defaultBranch(repo.repo, runner);
+    const branch = pr.baseRefName || primary;
+    const sha = pr.mergeCommit?.oid?.match(/^[a-f0-9]{40}$/)?.[0];
+    const evidence = { prUrl, ...(secondLook && { queueSecondLook: { sha } }) };
+    // A stacked PR's parent branch may already have been deleted.
+    if (branch !== primary && pr.mergedAt) return evidence;
+    if (!sha) {
+      held.push({ key: unit.key, reason: `Waiting for the merge commit of ${prUrl}` });
+      return;
+    }
+    const git = (...args: string[]) => runner("git", ["-C", repo.clone, ...args]);
+    // Poll already fetched main. GitHub can report MERGED before that fetch includes the commit.
+    try {
+      if (branch !== "main") await git("fetch", "--quiet", "origin", branch);
+      await git("merge-base", "--is-ancestor", sha, `refs/remotes/origin/${branch}`);
+    } catch {
+      held.push({ key: unit.key, reason: `Waiting for merge commit ${sha} on origin/${branch}` });
+      return;
+    }
+    return evidence;
+  };
   const move = async (to: Reconciled, reason: string, extra: Omit<Reconciliation, "reason"> = {}) => {
     // A hold can disappear on the next poll. Keep the dispatch until collection verifies that the worker stopped.
     if (unit.state === "batched" && !unit.batch!.prUrl) {
@@ -276,11 +303,13 @@ async function reconcileUnit(unit: Unit, issue: Issue | undefined, repo: RepoOrc
     const { prUrl } = unit.dependencyPr;
     let reason = adoptedHold;
     if (!reason) {
-      const { state, mergeCommit } = JSON.parse(await runner("gh", ["pr", "view", prUrl, "--json", secondLook ? "state,mergeCommit" : "state"]));
+      const pr: PrState = JSON.parse(await runner("gh", ["pr", "view", prUrl, "--json", prFields]));
+      const { state } = pr;
       if (state === "MERGED" || state === "CLOSED") {
+        const evidence = state === "MERGED" ? await mergedPr(prUrl, pr) : { prUrl };
+        if (!evidence) return;
         if (unit.state !== "dispatched") await onPrEnded?.(unit);
-        return move(state === "MERGED" ? "merged" : "closed", `Dependency PR ${state.toLowerCase()}`,
-          state === "MERGED" ? mergedPr(prUrl, mergeCommit) : { prUrl });
+        return move(state === "MERGED" ? "merged" : "closed", `Dependency PR ${state.toLowerCase()}`, evidence);
       }
       reason = `${prUrl} no longer matches dependencyPrs`;
       held.push({ key: unit.key, reason });
@@ -293,15 +322,18 @@ async function reconcileUnit(unit: Unit, issue: Issue | undefined, repo: RepoOrc
     return;
   }
   const prUrl = unit.batch ? unit.batch.prUrl : unit.dependencyPr?.prUrl ?? unit.attempts.findLast(a => a.prUrl)?.prUrl;
+  const active = unit.state === "dispatched" ? unit.attempts.at(-1) : undefined;
+  let openPr = active?.prDelta?.prUrl;
   if (prUrl && unit.triage.verdict !== "verify" && (unit.state === "pr-open" || unit.state === "batched" || unit.state === "held")) {
-    const args = ["pr", "view", prUrl, "--json", "state,mergedAt,closedAt" + (repo.secondLook ? ",mergeCommit" : "")];
+    const args = ["pr", "view", prUrl, "--json", prFields];
     const output = prReads.get(prUrl) ?? await runner("gh", args);
     prReads.set(prUrl, output);
-    const pr: { state: string; mergedAt?: string; mergeCommit?: { oid: string } } = JSON.parse(output);
+    const pr: PrState = JSON.parse(output);
     // Only the live pass releases builds. The issue may stay open for verification.
-    if ((!unit.batch || unit.batch.leader === unit.key) && (pr.state === "MERGED" || pr.state === "CLOSED")) await onPrEnded?.(unit);
-    if (pr.state === "MERGED") {
-      const merged = mergedPr(prUrl, pr.mergeCommit);
+    const merged = pr.state === "MERGED" ? await mergedPr(prUrl, pr) : undefined;
+    if (pr.state === "MERGED" && !merged) return;
+    if ((!unit.batch || unit.batch.leader === unit.key) && (merged || pr.state === "CLOSED")) await onPrEnded?.(unit);
+    if (merged) {
       if (!issue) {
         const detail = JSON.parse(await runner("gh", ["issue", "view", unit.key.split("#")[1]!, "--repo", repo.repo, "--json", `state,${issueFields}`]));
         if (detail.state === "CLOSED") return move("merged", `PR merged ${pr.mergedAt ?? ""}`.trim(), merged);
@@ -321,11 +353,22 @@ async function reconcileUnit(unit: Unit, issue: Issue | undefined, repo: RepoOrc
       return move("blocked", "PR closed without merge by someone else", { prUrl, attempt: { command: `gh ${args.join(" ")}`, output: output.trim() } });
     }
     if (unit.state === "batched") return;
+    if (pr.state === "OPEN") openPr = prUrl;
   }
   if (!issue) {
+    // Closing an issue during a repair must not retire the PR before it can be reconciled.
+    if (active?.prRepair) return;
     const [, number] = unit.key.split("#");
     const seen: { state: string; stateReason?: string; closedAt?: string } =
       JSON.parse(await runner("gh", ["issue", "view", number!, "--repo", repo.repo, "--json", "state,stateReason,closedAt"]));
+    if (seen.state === "CLOSED" && openPr) {
+      // A recorded queue entry can outlive an ejection. Only current membership permits continued tending.
+      if (await queueMembership(openPr, runner)) return;
+      const reason = `Issue closed while ${openPr} is open, left for the principal`;
+      held.push({ key: unit.key, reason });
+      if (unit.state !== "held" || unit.note?.reason !== reason) return move("held", reason, { prUrl: openPr });
+      return;
+    }
     if (seen.state === "CLOSED") return move("closed", `issue closed${seen.stateReason ? ` (${seen.stateReason.toLowerCase()})` : ""} ${seen.closedAt ?? ""}`.trim());
   }
   const hold = holdOn(issue, repo);
@@ -379,7 +422,8 @@ export async function poll(repo: RepoOrchestration, ledger: Ledger, { runner = d
     const fellBack = unit && fallbackDue(unit, repo) ? unit : undefined;
     const replan = !previous && !asked && !untargeted && !fellBack && !!unit && deployWalkDue(unit) && !holdOn(issue, repo);
     const ruled = unit?.state === "blocked" && !unit.parked?.length && newRuling(unit);
-    if (unit && !legacy && !needsDraft && !previous && !released && !ruled && !fellBack && !asked && !untargeted && !replan) continue;
+    const approved = unit && approval(unit);
+    if (unit && !legacy && !needsDraft && !previous && !released && !ruled && !approved && !fellBack && !asked && !untargeted && !replan) continue;
     // One issue's failed read must not stop the poll; it gets no ledger row, so the next poll triages it again.
     try {
       const search = await searchForTriage(issue, runner, unit);
@@ -413,7 +457,9 @@ export async function poll(repo: RepoOrchestration, ledger: Ledger, { runner = d
         await ledger.confirmLink(previous.key, recorded.url, recorded.tests, previous.state === "blocked" ? undefined : plan);
         continue;
       }
-      const triaged = await recordTriage(issue, repo, ledger, gathered, judge, judgeModel, previous);
+      const triaged = await recordTriage(issue, repo, ledger, gathered,
+        approved ? confirmed(overriding(judge, { verdict: "take", reason: `approved by the principal: "${approved.quote}"` })) : judge,
+        judgeModel, previous);
       report.triaged.push({ key: triaged.key, verdict: triaged.triage.verdict, reason: triaged.triage.reason ?? "" });
     } catch (error) {
       if (error instanceof RateLimited) throw error;
@@ -483,11 +529,11 @@ export async function retriageBlocked(repo: RepoOrchestration, ledger: Ledger, {
         continue;
       }
       const gathered = await gather(issue, repo, runner, search, current.answers, current.notVisible);
-      const { judgment, row } = await judged(issue, repo, gathered, judge, judgeModel);
+      const row = await judged(issue, repo, gathered, judge, judgeModel);
       if (!dryRun) {
         const saved = await ledger.retriage(key, row, unchanged);
         if (!saved) continue;
-        await askOffLimits(saved, gathered, judgment, repo, ledger);
+        await askOffLimits(saved, ledger);
       }
       report.rows.push({ key: unit.key, from: unit.triage.verdict, to: row.verdict, reason: row.reason ?? "" });
     } catch (error) {
@@ -517,9 +563,10 @@ export type DispatchGates = {
   repos: RepoOrchestration[];
   openPrs: OpenPrsFor;
   git?: Git;
+  runDir?: (runId: string) => string;
   runner?: Runner;
   /** A wait for a shared slot must not consume capacity or reserve files for the rest of the pass. */
-  tryDispatch?: (unit: Unit, stackOn?: StackOn, clearOf?: string[]) => Promise<string | undefined>;
+  tryDispatch?: (unit: Unit, stackOn?: StackOn, clearOf?: string[]) => Promise<string | { escalated: true } | undefined>;
 };
 type Held = { key: string; reason: string };
 
@@ -548,22 +595,28 @@ async function refreshQueued(unit: Unit, repo: RepoOrchestration, ledger: Ledger
   return triageIssue(issue, repo, ledger, runner, defaultJudge, undefined, search);
 }
 
-async function combineTakes(leader: Unit, candidates: Unit[], parent: StackOn | undefined, clearOf: string[] | undefined, refresh: (unit: Unit) => Promise<Unit>,
+async function combineTakes(leader: Unit, queue: Unit[], parent: StackOn | undefined, clearOf: string[] | undefined, refresh: (unit: Unit) => Promise<Unit>,
   check: (unit: Unit) => ReturnType<typeof overlapVerdict>) {
   const evidence = leader.triage.evidence!;
   const members = [leader];
+  const earlierFiles = new Set<string>();
   let unit = leader;
   let files = new Set(evidence.files);
-  // A new file can connect an earlier candidate. Never let that file stall a runnable leader.
-  while (candidates.length) {
-    const next = candidates.findIndex(u => u.triage.evidence?.files.some(f => files.has(f)));
-    if (next < 0) break;
-    const member = await refresh(candidates.splice(next, 1)[0]!);
+  for (const queued of queue) {
+    const paths = queued.triage.evidence?.files ?? [];
+    if (!paths.some(file => files.has(file))) {
+      // A later member cannot take a new file from an earlier independent take.
+      for (const path of paths) earlierFiles.add(path);
+      continue;
+    }
+    if (!queued.triage.batchable || carriesRelease(queued) || paths.some(file => earlierFiles.has(file))) continue;
+    const member = await refresh(queued);
     if (member.state !== "triaged" || !member.triage.batchable || !member.triage.evidence || carriesRelease(member)) continue;
     const union = new Set([...files, ...member.triage.evidence.files]);
     if (union.size > MAX_FILES) continue;
-    if (union.size > files.size) {
-      const combined = { ...leader, triage: { ...leader.triage, evidence: { ...evidence, files: [...union] } } };
+    // An earlier patch certifies only the leader's change; a member sharing its files needs the file check.
+    if (union.size > files.size || (members.length === 1 && leader.attempts.length)) {
+      const combined = { ...leader, members: [...members, member], triage: { ...leader.triage, evidence: { ...evidence, files: [...union] } } };
       const result = await check(combined);
       if (!result.go) continue;
       parent = result.stackOn;
@@ -586,6 +639,12 @@ export async function nextDispatches(ledger: Ledger, slots: number, now: number,
   const order = takeOrder(await ledger.list());
   const picked: Unit[] = [], held: Held[] = [], stackOn = new Map<string, StackOn>();
   const selected = new Set<string>(), refreshed = new Map<string, Unit>();
+  const snapshots = new Map<string, ReturnType<OpenPrsFor>>();
+  const openPrs: OpenPrsFor = repo => {
+    const key = repo.repo.toLowerCase();
+    if (!snapshots.has(key)) snapshots.set(key, gates!.openPrs(repo));
+    return snapshots.get(key)!;
+  };
   const refresh = async (unit: Unit, repo: RepoOrchestration) => {
     if (!refreshed.has(unit.key)) refreshed.set(unit.key, await refreshQueued(unit, repo, ledger, gates?.runner));
     return refreshed.get(unit.key)!;
@@ -613,18 +672,26 @@ export async function nextDispatches(ledger: Ledger, slots: number, now: number,
     }
     const check = async (candidate: Unit) => {
       const reserved = await ledger.conflicts(candidate.key, candidate.triage.evidence?.files ?? []);
-      return overlapVerdict(candidate, repo, reserved, gates);
+      return overlapVerdict(candidate, repo, reserved, { ...gates, openPrs });
     };
     const verdict = verify ? { go: true as const, stackOn: undefined, clearOf: undefined } : await check(unit);
     if (!verdict.go) { held.push({ key: unit.key, reason: verdict.reason }); continue; }
+    const leader = unit;
     let parent = verdict.stackOn, clearOf = verdict.clearOf;
     // One commit cannot carry one member's off-limits release for the others, so a released unit builds alone.
-    if (repo.batching && unit.triage.batchable && unit.triage.evidence && !carriesRelease(unit)) {
-      const candidates = order.slice(index + 1).filter(u => u.triage.batchable && !carriesRelease(u) && repoOf(u.key) === repoOf(unit.key) &&
+    if (!verify && repo.batching && unit.triage.batchable && unit.triage.evidence && !carriesRelease(unit)) {
+      const candidates = order.slice(index + 1).filter(u => u.triage.verdict === "take" && repoOf(u.key) === repoOf(unit.key) &&
         !selected.has(u.key) && !heldForPrincipal(u) && !picked.some(p => clash(u, p)));
       ({ unit, parent, clearOf } = await combineTakes(unit, candidates, parent, clearOf, u => refresh(u, repo), check));
     }
-    const wait = await gates.tryDispatch?.(unit, parent, clearOf);
+    let wait = await gates.tryDispatch?.(unit, parent, clearOf);
+    // A wider batch may need more capacity than its leader alone.
+    if (typeof wait === "string" && unit.members) {
+      unit = leader;
+      parent = verdict.stackOn;
+      wait = await gates.tryDispatch?.(leader, parent, verdict.clearOf);
+    }
+    if (wait && typeof wait !== "string") { selected.add(unit.key); continue; }
     if (wait) { held.push({ key: unit.key, reason: wait }); continue; }
     if (parent) stackOn.set(unit.key, parent);
     picked.push(unit);
@@ -646,7 +713,7 @@ export type Place = (input: {
  * run needs, such as `chrome` or `test-host:<machine>`, held in `slotFile` from dispatch until the run stops.
  */
 export type DispatchDeps = {
-  route: Router; place: Place; repos: RepoOrchestration[]; runner?: Runner; openPrs?: OpenPrsFor; git?: Git;
+  route: Router; place: Place; repos: RepoOrchestration[]; runner?: Runner; openPrs?: OpenPrsFor; git?: Git; runDir?: (runId: string) => string;
   slotsFor?: (unit: Unit) => string[] | Promise<string[]>; slotFile?: string;
   project?: (unit: Unit, route: Route) => (() => void) | undefined;
 };
@@ -666,12 +733,12 @@ export async function dispatchReady(ledger: Ledger, slots: number, now: number, 
   if (deps.slotsFor) releaseEnded(await ledger.list(), now, slotFile);
   const placed: Unit[] = [], escalated: Unit[] = [];
   const runner = deps.runner ?? defaultRunner;
-  const tryDispatch = async (unit: Unit, stackOn?: StackOn, clearOf?: string[]): Promise<string | undefined> => {
+  const tryDispatch: NonNullable<DispatchGates["tryDispatch"]> = async (unit, stackOn, clearOf) => {
     const avoid = struckLanes(unit);
     const picked = await deps.route(unit, avoid);
     if (!picked) {
-      escalated.push(await ledger.escalate(unit.key, `no builder lane left${avoid.length ? ` after transport failures on ${avoid.join(", ")}` : ""}`));
-      return;
+      escalated.push(await ledger.escalate(unit.key, `no builder lane left${avoid.length ? ` after transport failures on ${avoid.join(", ")}` : ""}`, true));
+      return { escalated: true };
     }
     const route = avoid.length ? { ...picked, why: `${picked.why}; ${avoid.join(", ")} failed ${TRANSPORT_STRIKES} times on transport` } : picked;
     const charge = deps.project?.(unit, route);
@@ -695,7 +762,7 @@ export async function dispatchReady(ledger: Ledger, slots: number, now: number, 
     }
   };
   const { held, waiting, checkBy } = await nextDispatches(ledger, slots, now, {
-    repos: deps.repos, openPrs: deps.openPrs ?? openPrsVia(runner), runner, git: deps.git, tryDispatch,
+    repos: deps.repos, openPrs: deps.openPrs ?? openPrsVia(runner), runner, git: deps.git, runDir: deps.runDir, tryDispatch,
   });
   return { placed, escalated, held, waiting, checkBy };
 }
@@ -737,7 +804,14 @@ export async function orchestrateCli(args: string[], runner: Runner = defaultRun
         console.error(USAGE);
         return 2;
       }
-      const unit = await ledger.retry(key, reason);
+      const repo = key.split("#")[0]!.toLowerCase();
+      let limit: number | undefined;
+      try {
+        if (existsSync(reposFile())) limit = loadOrchestrate().repos.find(r => r.repo.toLowerCase() === repo)?.mergeGate?.stalledPasses;
+      } catch (error) {
+        console.error(`retry uses the default stall cap: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      const unit = await ledger.retry(key, reason, limit);
       console.log(`${unit.key} -> ${unit.state}: ${reason}`);
       return 0;
     }
@@ -812,7 +886,7 @@ export async function orchestrateCli(args: string[], runner: Runner = defaultRun
         runner, builds: live.workerBuilds(), maxUnits: max === undefined ? undefined : Number(max),
         gates: options => withRunEvidence(ledger, options.runDir, () => live.qualityGates(options)),
         judge: await judgedBy(defaultJudge, runner, config.judgeModel), ...(config.judgeModel && { judgeModel: config.judgeModel }),
-        principal: () => principalLogin(), ...questionCommands(repo, live.memorySearch, undefined, line => commandFailures.push(line)),
+        principal: () => principalLogin(), ...questionCommands(repo, live.memorySearch, repo.advisorTimeoutMs, line => commandFailures.push(line)),
       };
       for (;;) {
         let failed = false, resumeAt = 0;

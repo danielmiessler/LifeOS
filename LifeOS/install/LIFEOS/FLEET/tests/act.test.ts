@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import "./offline";
+import { afterEach, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import { execFile, execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -11,7 +12,7 @@ import { withDecisionSession } from "./policy-tty";
 if (!existsSync(join(import.meta.dir, "../../TOOLS/Paths.ts"))) {
   mock.module("../lib/roster", () => ({ lifeosDir: () => { throw new Error("Expected explicit policy paths"); } }));
 }
-const { act, policyCli } = await import("../lib/act");
+const { act, policyCli, queueMembership } = await import("../lib/act");
 const { decide } = await import("../lib/policy");
 const { recordEvidence, withRunEvidence } = await import("../lib/pr-evidence");
 const { Ledger } = await import("../lib/ledger");
@@ -89,6 +90,8 @@ function fixture() {
   const calls: string[][] = [];
   const writes: string[][] = [];
   const state = {
+    queuedPages: "5\n3\n",
+    mergeableState: "clean",
     local: head, remoteTip: head, pushed: "", lsRemote: [] as (string | null)[], prHead: head, threadUrl: prUrl, baseTip: BASE,
     mergeResult: "true", fail: false, queue: "", queueEntry: "QUEUED", firstComment: "PRRC_1\tchatgpt-codex-connector", open: [] as { number: number; url: string; headRefName: string; headRefOid: string; files: { path: string }[] }[],
   };
@@ -112,13 +115,15 @@ function fixture() {
       if (!state.fail) state.pushed = args.at(-1)!.split(":")[0]!;
     } else if (args[0] === "api") {
       expect(args.slice(0, 3)).toEqual(["api", "--hostname", "github.com"]);
+      if (args[3] === `repos/${repo}/rulesets`) return "[[]]";
+      if (args.at(-1) === ".mergeable_state") return state.mergeableState;
       if (args.at(-1) === ".head.sha") return state.prHead;
       if (args[3] === `repos/${repo}/git/ref/heads/main` || args[3] === `repos/${repo}/git/ref/heads/release`) return state.baseTip;
       if (args.at(-1) === ".object.sha") return state.remoteTip;
       if (args.at(-1) === ".data.node.pullRequest.url") return state.threadUrl;
       if (args.at(-1) === ".base.ref") return "main\n";
       if (args.at(-1) === ".data.repository.mergeQueue.id // empty") return state.queue;
-      if (args.includes("--paginate") && args.at(-1)?.includes("isInMergeQueue")) return "5\n3\n";
+      if (args.includes("--paginate") && args.at(-1)?.includes("isInMergeQueue")) return state.queuedPages;
       if (args.at(-1) === ".data.repository.pullRequest.mergeQueueEntry.state // empty") return state.queueEntry;
       if (args.at(-1) === ".data.node.comments.nodes[0] | [.id, .author.login] | @tsv") return state.firstComment;
     }
@@ -377,6 +382,25 @@ test("open-pr asks when push is ask, even with open-pr on auto (the PR pushes th
   expect(writes).toEqual([]);
 });
 
+test("ISC-96: denying the push inside open-pr blocks direct pushes from another checkout", async () => {
+  writeFileSync(policy, JSON.stringify({ repos: { [repo]: { push: "ask", "open-pr": "auto" } } }));
+  const key = repo + "#7";
+  const ledger = new Ledger(process.env.FLEET_LEDGER!);
+  await ledger.triage(key, "take");
+  const { runner, writes } = fixture();
+  const op = { ...open, unit: key };
+  const result = await act(op, runner);
+  if (result.allow || result.reason !== "ask") throw new Error("Expected a pending push");
+  expect(result.ask.action).toBe("push");
+  withDecisionSession(() => decide(asks, result.ask.id, false));
+  expect(await act(op, runner)).toMatchObject({ allow: false, reason: "refused", key });
+  const direct = { ...push, branch: open.branch, worktree: "another-checkout" };
+  expect((await ledger.get(key))!.refusals?.[fingerprint(direct)]?.action).toBe("push");
+  configure(push, "auto");
+  expect(await act(direct, runner)).toMatchObject({ reason: "refused", key });
+  expect(writes).toEqual([]);
+});
+
 test("open-pr refuses shared refs, wrong SHA suffixes and malformed Fleet names before writing", async () => {
   configure(open, "auto");
   const { runner, writes } = fixture();
@@ -416,8 +440,8 @@ test("merge refreshes the PR head, binds its number and sends GitHub the approve
   await expect(act(merge, runner)).rejects.toThrow("not merged");
   state.mergeResult = "true";
   expect((await act(merge, runner)).allow).toBe(true);
-  // The head is read under the lock, then the base's merge queue: none here, so GitHub merges the approved SHA.
-  expect(calls.slice(-4, -1).map(call => [call[4], call.at(-1)])).toEqual([[`repos/${repo}/pulls/31`, ".head.sha"], [`repos/${repo}/pulls/31`, ".base.ref"], ["graphql", ".data.repository.mergeQueue.id // empty"]]);
+  // The head is read under the lock, then the base's merge queue (none here), then the bypass check, so GitHub merges the approved SHA.
+  expect(calls.slice(-6, -1).map(call => [call[4], call.at(-1)])).toEqual([[`repos/${repo}/pulls/31`, ".head.sha"], [`repos/${repo}/pulls/31`, ".base.ref"], ["graphql", ".data.repository.mergeQueue.id // empty"], [`repos/${repo}/rulesets`, "--slurp"], [`repos/${repo}/pulls/31`, ".mergeable_state"]]);
   expect(writes.at(-1)).toEqual(["gh", "api", "--hostname", "github.com", `repos/${repo}/pulls/31/merge`,
     "-X", "PUT", "-f", `sha=${head}`, "--jq", ".merged"]);
 });
@@ -737,7 +761,17 @@ test("open-pr rechecks open PRs before it pushes; one touching the same files st
     args[3] === `repos/${repo}/git/ref/heads/fleet/lexer-bbbbbbbbbbbb` ? BASE : runner(file, args, cwd))).toMatchObject({ allow: true, output: prUrl });
 });
 
-test("open-pr rechecks each open PR's current head by content: a clean merge on the same file passes, a line conflict stops it", async () => {
+test("open-pr refuses an unreadable PR even when the partial list shows no shared path", async () => {
+  configure(open, "auto");
+  const { runner, state, writes } = fixture();
+  const pr = { number: 40, url: `https://github.com/${repo}/pull/40`, headRefName: "docs", headRefOid: changed,
+    changedFiles: 3001, files: [{ path: "README.md" }] };
+  state.open = [pr];
+  expect(await act(open, runner)).toMatchObject({ allow: false, reason: "overlap", why: expect.stringContaining(pr.url) });
+  expect(writes).toEqual([]);
+});
+
+test("open-pr checks line conflicts and blocks clean batchable overlap only with batching enabled", async () => {
   configure(open, "auto");
   const clone = join(dir, "clone");
   const env = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" };
@@ -763,14 +797,40 @@ test("open-pr rechecks each open PR's current head by content: a clean merge on 
   const reads: Runner = async (file, args, cwd) => {
     if (file !== "git" || !["rev-parse", "merge-tree"].includes(args[0]!) || args.join(" ") === "rev-parse HEAD") return runner(file, args, cwd);
     try { return execFileSync("git", args, { cwd: clone, env, encoding: "utf8", stdio: "pipe" }); }
-    catch (error) { throw Object.assign(new Error("git failed"), { code: (error as { status: number }).status }); }
+    catch (error) {
+      const { status, stdout } = error as { status: number; stdout: string };
+      throw Object.assign(new Error("git failed"), { code: status, stdout });
+    }
   };
   const pr = (number: number, headRefOid: string) => ({ number, url: `https://github.com/${repo}/pull/${number}`, headRefName: `feature/${number}`, headRefOid, files: [{ path: "src/parser.ts" }] });
   const candidateOpen = { ...open, branch: `fleet/parser-${candidate.slice(0, 12)}` };
   state.open = [pr(41, clash)];
   expect(await act(candidateOpen, reads)).toMatchObject({ allow: false, reason: "overlap", why: expect.stringContaining(`${repo}/pull/41 (src/parser.ts)`) });
   state.open = [pr(40, clean)];
+  const ledger = new Ledger(process.env.FLEET_LEDGER!);
+  const unit = `${repo}#42`;
+  for (const [key, file, runId] of [[`${repo}#40`, "src/parser.ts", "parser"], [unit, "src/lexer.ts", "lexer"]] as const) {
+    const files = [file];
+    const evidence = { files, mainRead: { command: "git grep", output: "parser" },
+      prSearch: { command: "gh pr list", output: "none" }, doneCheck: "Handle EOF" };
+    await ledger.triage(key, "take", { batchable: true, evidence });
+    await ledger.dispatch(key, { runId, host: "box", leaseMs: 60_000, files });
+  }
+  await ledger.finish(`${repo}#40`, "parser", { type: "pr-open", prUrl: state.open[0]!.url });
+  // Both issues were marked batchable, but the second build widened beyond its reservation.
+  const batching = (enabled: boolean) => writeFileSync(process.env.FLEET_REPOS!, JSON.stringify({
+    orchestrate: { repos: [{ repo: "example/shop", batching: !enabled }, { repo, clone, batching: enabled }] },
+  }));
+  batching(true);
+  expect(await act({ ...candidateOpen, unit }, reads)).toMatchObject({ allow: false, reason: "overlap" });
   expect(await act(candidateOpen, reads)).toMatchObject({ allow: true, output: prUrl });
+  batching(false);
+  expect(await act({ ...candidateOpen, unit }, reads)).toMatchObject({ allow: true, output: prUrl });
+  const stale: Runner = async (file, args, cwd) => {
+    if (file === "git" && args[0] === "merge-tree") throw Object.assign(new Error("merge conflict"), { code: 1, stdout: `${BASE}\0x.txt\0` });
+    return reads(file, args, cwd);
+  };
+  expect(await act({ ...candidateOpen, unit }, stale)).toMatchObject({ allow: true, output: prUrl });
 });
 
 test("a parked unit's work does not move, and the principal's no at the TTY parks the unit and refuses the action for everyone", async () => {
@@ -799,6 +859,120 @@ test("a parked unit's work does not move, and the principal's no at the TTY park
   expect(writes).toHaveLength(1);
 });
 
+test("default queue depth refuses the ninth entry before reserving a slot", async () => {
+  configure(merge, "auto");
+  const { runner, state, writes } = fixture();
+  state.queue = "MQ_main";
+  let reserved = false;
+  expect(await act(merge, runner, async () => { reserved = true; })).toMatchObject({
+    allow: false, reason: "queue-full", why: "waiting for queue room (8/8)",
+  });
+  expect(reserved).toBe(false);
+  expect(writes).toEqual([]);
+});
+
+function rulesetFixture(pages: { id: number; enforcement: string; current_user_can_bypass?: string }[][]) {
+  const base = fixture();
+  const path = `repos/${repo}/rulesets`;
+  const reads: string[][] = [];
+  const runner: Runner = async (file, args, cwd) => {
+    const endpoint = args[3];
+    if (endpoint === path || endpoint?.startsWith(path + "/")) {
+      reads.push(args.slice(3));
+      if (endpoint === path) return JSON.stringify(pages);
+      return JSON.stringify(pages.flat().find(rule => endpoint === `${path}/${rule.id}`));
+    }
+    return base.runner(file, args, cwd);
+  };
+  return { ...base, runner, reads, path };
+}
+
+const activeRule = { id: 1, enforcement: "active", current_user_can_bypass: "never" };
+
+async function warnings<T>(work: () => Promise<T>): Promise<{ result: T; warned: string[] }> {
+  const warned: string[] = [];
+  const spy = spyOn(console, "error").mockImplementation((line: string) => { warned.push(line); });
+  try { return { result: await work(), warned }; } finally { spy.mockRestore(); }
+}
+
+for (const verdict of ["always", "pull_requests_only", "exempt", undefined]) {
+  test(`a bypass-capable identity (${verdict ?? "unreadable"}) is warned about and a mergeable PR still merges`, async () => {
+    configure(merge, "auto");
+    const { runner, writes, reads, path } = rulesetFixture([
+      [activeRule], [{ id: 2, enforcement: "active", current_user_can_bypass: verdict }],
+    ]);
+    const { result, warned } = await warnings(() => act(merge, runner));
+    expect(result).toMatchObject({ allow: true, output: "merged" });
+    expect(warned).toEqual([expect.stringContaining(verdict ? `can bypass ruleset 2 (${verdict})` : "cannot read whether the merging identity can bypass ruleset 2")]);
+    expect(reads).toEqual(verdict ? [[path, "--paginate", "--slurp"]] : [[path, "--paginate", "--slurp"], [`${path}/2`]]);
+    expect(writes).toHaveLength(1);
+  });
+}
+
+test("a merge GitHub reports blocked would use the bypass, so it stops before reservation or write", async () => {
+  for (const queued of [false, true]) {
+    configure(merge, "auto");
+    const { runner, writes, state } = rulesetFixture([[{ id: 2, enforcement: "active", current_user_can_bypass: "always" }]]);
+    state.mergeableState = "blocked";
+    if (queued) { state.queue = "MQ_main"; state.queuedPages = "2\n"; }
+    let reserved = false;
+    const { result } = await warnings(() => act(merge, runner, async () => { reserved = true; }));
+    expect(result).toMatchObject({ allow: false, reason: "bypass", why: expect.stringContaining("would use the ruleset bypass") });
+    expect(reserved).toBe(false);
+    expect(writes).toEqual([]);
+  }
+});
+
+test("unstable and has_hooks PRs are mergeable without a bypass", async () => {
+  for (const mergeable of ["unstable", "has_hooks"]) {
+    configure(merge, "auto");
+    const { runner, writes, state } = rulesetFixture([[activeRule]]);
+    state.mergeableState = mergeable;
+    expect(await act(merge, runner)).toMatchObject({ allow: true, output: "merged" });
+    expect(writes).toHaveLength(1);
+  }
+});
+
+test("a merge waits while GitHub has not computed mergeability, and never on a dirty or draft PR", async () => {
+  for (const mergeable of ["unknown", "dirty", "draft", "behind", ""]) {
+    configure(merge, "auto");
+    const { runner, writes, state } = rulesetFixture([[activeRule]]);
+    state.mergeableState = mergeable;
+    expect(await act(merge, runner)).toMatchObject({ allow: false, reason: "quality", why: expect.stringContaining(`mergeable_state ${mergeable || "absent"}`) });
+    expect(writes).toEqual([]);
+  }
+});
+
+test("a never verdict, and disabled or evaluate rulesets, merge without a warning", async () => {
+  configure(merge, "auto");
+  const { runner, writes } = rulesetFixture([[
+    { id: 2, enforcement: "disabled", current_user_can_bypass: "always" },
+    { id: 3, enforcement: "evaluate" }, activeRule,
+  ], [{ id: 7, enforcement: "active" }]]);
+  const base = runner;
+  const { result, warned } = await warnings(() => act(merge, async (file, args, cwd) => args[3] === `repos/${repo}/rulesets/7`
+    ? JSON.stringify({ id: 7, enforcement: "active", current_user_can_bypass: "never" }) : base(file, args, cwd)));
+  expect(result).toMatchObject({ allow: true, output: "merged" });
+  expect(warned).toEqual([]);
+  expect(writes).toHaveLength(1);
+});
+
+test("unreadable rulesets are warned about and do not stop a mergeable PR", async () => {
+  const { runner, writes, path } = rulesetFixture([[activeRule]]);
+  for (const response of [undefined, "invalid", "[{}]"]) {
+    configure(merge, "auto");
+    const { result, warned } = await warnings(() => act(merge, async (file, args, cwd) => {
+      if (args[3] !== path) return runner(file, args, cwd);
+      if (response === undefined) throw new Error("HTTP 403");
+      return response;
+    }));
+    expect(result).toMatchObject({ allow: true, output: "merged" });
+    // The same warning is logged once per repo, not on every attempt.
+    expect(warned).toEqual(response === undefined ? [expect.stringContaining("cannot read the repository rulesets")] : []);
+  }
+  expect(writes).toHaveLength(3);
+});
+
 test("queue room counts all pages under the merge lock and never enqueues a replacement head", async () => {
   const { runner, state, writes } = fixture();
   state.queue = "MQ_main";
@@ -817,14 +991,39 @@ test("queue depth leaves a direct merge pinned and skips looking up queue member
   const { runner, calls, writes } = fixture();
   configure(merge, "auto");
   expect(await act({ ...merge, expectedHead: head, queueDepth: 1 }, runner)).toMatchObject({ allow: true, output: "merged" });
-  expect(calls.flat()).not.toContain("--paginate");
+  expect(calls.filter(call => call.includes("--paginate")).map(call => call[4])).toEqual([`repos/${repo}/rulesets`]);
+  expect(calls.flat().some(arg => arg.includes("isInMergeQueue"))).toBe(false);
   expect(writes[0]).toContain("sha=" + head);
+});
+
+test("queue membership distinguishes a confirmed exit from an unreadable response", async () => {
+  for (const [reply, expected] of [["true\n", true], ["false\n", false], ["null", undefined], ["", undefined]] as const) {
+    expect(await queueMembership(prUrl, async (file, args) => {
+      expect(file).toBe("gh");
+      expect(args).toContain("number=31");
+      expect(args.at(-1)).toBe(".data.repository.pullRequest.isInMergeQueue");
+      return reply;
+    })).toBe(expected);
+  }
+});
+
+test("default queue depth refuses the ninth entry before reserving a slot", async () => {
+  configure(merge, "auto");
+  const { runner, state, writes } = fixture();
+  state.queue = "MQ_main";
+  let reserved = false;
+  expect(await act(merge, runner, async () => { reserved = true; })).toMatchObject({
+    allow: false, reason: "queue-full", why: "waiting for queue room (8/8)",
+  });
+  expect(reserved).toBe(false);
+  expect(writes).toEqual([]);
 });
 
 test("merge on a base with a merge queue enqueues the gated head with gh pr merge --match-head-commit, and counts it only once the queue holds it", async () => {
   configure(merge, "auto");
   const { runner, state, writes } = fixture();
   state.queue = "MQ_main";
+  state.queuedPages = "5\n2\n";
   expect(await act(merge, runner)).toMatchObject({ allow: true, output: "queued QUEUED" });
   expect(writes).toEqual([["gh", "pr", "merge", "31", "--repo", repo, "--match-head-commit", head]]);
   // gh can exit 0 without queueing: only the entry read back counts.

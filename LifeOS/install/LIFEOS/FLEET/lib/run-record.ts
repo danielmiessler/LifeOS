@@ -1,4 +1,5 @@
-import { existsSync, fsyncSync, ftruncateSync, readSync, fstatSync, closeSync, readFileSync, readdirSync, renameSync, writeSync } from "node:fs";
+import { constants as FS, existsSync, fsyncSync, ftruncateSync, readSync, fstatSync, closeSync, openSync, readFileSync, readdirSync, renameSync, statSync, writeSync } from "node:fs";
+import { hostname } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { tryKernelLock } from "../../TOOLS/lib/KernelLockHandle";
 import { isRegularFile, openAppendNoFollow, writeFileNoFollow } from "../../TOOLS/lib/NoFollowWrite";
@@ -104,14 +105,30 @@ function runPaths(dir: string, agent: string) {
   return { primary: join(dir, "fleet-run.json"), other, lock: other + ".lock" };
 }
 
+const localHost = () => hostname().split(".")[0]?.toLowerCase() || null;
+
 /** `dead`: the id of a run status found dead, whose record is kept aside as `<record>.stale-<time>` instead of refusing. */
 export function lockRun(dir: string, agent: string, recovery?: Recovery, dead?: string) {
   const { primary, other, lock } = runPaths(dir, agent);
   // Two agents may share a slug, but never an events file.
   const owner = tryKernelLock(lock);
   if (owner.status !== "held") throw new Error(`Fleet coordinator lock ${owner.status} for ${agent}`);
-  ftruncateSync(owner.fd, 0);
-  writeSync(owner.fd, `${process.pid}\n`);
+  const holder = { pid: process.pid, host: localHost(), startedAt: new Date().toISOString() };
+  const writeHolder = (host: string | null) => {
+    const line = `${JSON.stringify({ ...holder, host })}\n`;
+    // The lock itself carries who holds it, so status and a refused relaunch can name the run before a record exists.
+    // The lock descriptor is O_APPEND, which ignores write offsets, so content updates need their own descriptor.
+    const fd = openSync(lock, FS.O_RDWR | FS.O_NOFOLLOW);
+    try {
+      const bytes = Buffer.byteLength(line), size = fstatSync(fd).size;
+      // A reader that probes while we replace the line must still parse JSON: pad over any old tail before truncating.
+      const body = size > bytes ? line + " ".repeat(size - bytes - 1) + "\n" : line;
+      writeSync(fd, Buffer.from(body), 0, Buffer.byteLength(body), 0);
+      ftruncateSync(fd, bytes);
+    } finally { closeSync(fd); }
+  };
+  writeHolder(holder.host);
+  const updateHost = (host: string) => writeHolder(host);
   let shared: ReturnType<typeof tryKernelLock> | undefined;
   const release = () => { if (shared?.status === "held") shared.release(); owner.release(); };
   try {
@@ -121,7 +138,7 @@ export function lockRun(dir: string, agent: string, recovery?: Recovery, dead?: 
       const current = readRun(path);
       if (current.runId !== recovery.record.runId) throw new Error("Fleet run already collected");
       recovery.record = current;
-      return { path, release };
+      return { path, release, updateHost };
     }
     for (const path of [other, primary]) {
       if (!existsSync(path)) continue;
@@ -132,19 +149,38 @@ export function lockRun(dir: string, agent: string, recovery?: Recovery, dead?: 
       throw new Error(`reattach the previous Fleet run for ${agent} before starting another${previous ? ` (fleet reattach ${previous.runId})` : ""}`);
     }
     shared = tryKernelLock(primary + ".lock");
-    return { path: shared.status === "held" && !existsSync(primary) ? primary : other, release };
+    return { path: shared.status === "held" && !existsSync(primary) ? primary : other, release, updateHost };
   } catch (error) { release(); throw error; }
 }
 
-/** The live process holding this agent's run lock in `dir`, with the pid it wrote, or null when no one holds it. Creates nothing. */
-export function runLockHolder(dir: string, agent: string): { pid: number | null } | null {
+export type RunLockOwner = { pid: number | null; host: string | null; startedAt: string | null; approximate?: true };
+
+/** The live process holding this agent's run lock in `dir`, with the pid/host/start it wrote, or null when no one holds it.
+ * Older bare-PID locks report the local host and an approximate start from the lock file mtime. Creates nothing. */
+export function runLockHolder(dir: string, agent: string): RunLockOwner | null {
   const { lock } = runPaths(dir, agent);
   if (!existsSync(lock)) return null;
   const probe = tryKernelLock(lock);
   if (probe.status === "held") probe.release();
   if (probe.status !== "busy") return null;
-  const pid = Number(readFileSync(lock, "utf8").trim());
-  return { pid: Number.isSafeInteger(pid) && pid > 0 ? pid : null };
+  const raw = readFileSync(lock, "utf8").trim();
+  if (raw.startsWith("{")) {
+    try {
+      const owner = JSON.parse(raw) as { pid?: unknown; host?: unknown; startedAt?: unknown };
+      const pid = typeof owner.pid === "number" && Number.isSafeInteger(owner.pid) && owner.pid > 0 ? owner.pid : null;
+      return {
+        pid,
+        host: typeof owner.host === "string" && owner.host ? owner.host : null,
+        startedAt: typeof owner.startedAt === "string" && !Number.isNaN(Date.parse(owner.startedAt)) ? owner.startedAt : null,
+      };
+    } catch { /* fall through to the bare pid older locks wrote */ }
+  }
+  const pid = Number(raw);
+  if (!Number.isSafeInteger(pid) || pid <= 0) return { pid: null, host: null, startedAt: null };
+  // Older locks wrote only a pid; without a checkpoint, the lock file carries the only start witness.
+  let startedAt: string | null = null;
+  try { startedAt = statSync(lock).mtime.toISOString(); } catch { /* gone during the read */ }
+  return { pid, host: localHost(), startedAt, ...(startedAt ? { approximate: true as const } : {}) };
 }
 
 /** A detached unit can outlive its local lock file. Local runs leave only the lock and their output. */

@@ -2,6 +2,12 @@ import { act, type Runner } from "./act";
 import type { Unit } from "./ledger";
 import { evidenceFor } from "./pr-evidence";
 
+export async function defaultBranch(repo: string, runner: Runner) {
+  const branch = (await runner("gh", ["api", `repos/${repo}`, "--jq", ".default_branch"])).trim();
+  if (!branch || branch === "null" || /^-|[:*\s]/.test(branch)) throw new Error("invalid default branch");
+  return branch;
+}
+
 export function lookBrief(unit: Unit, repo: string, branch: string, sha: string) {
   const { prUrl } = unit.secondLookJob!;
   const head = unit.attempts.findLast(a => a.prUrl === prUrl && a.prHead)?.prHead;
@@ -44,12 +50,14 @@ export function lookVerdict(value: unknown) {
 export async function publishFindings(unit: Unit, repo: string, runner: Runner) {
   const { findings, prUrl, sha } = unit.secondLookJob!;
   const waiting: string[] = [];
+  const unfiled: string[] = [];
   for (const [index, finding] of findings!.entries()) {
     // Stable receipts also cover a lost acknowledgement or a partial set of policy approvals.
     const result = await act({ action: "open-issue", repo, threadId: `second-look-${sha}-${index}`,
       title: `Post-merge defect in #${prUrl.split("/").at(-1)} — ${finding.slice(0, 150)}`,
       body: `${finding}\n\nFound during a second look at ${prUrl} (merge commit ${sha}).` }, runner);
-    if (!result.allow) waiting.push(result.reason === "ask" ? `fleet policy decide ${result.ask.id} yes` : result.reason);
+    if (!result.allow && result.reason === "off") unfiled.push(finding);
+    else if (!result.allow) waiting.push(result.reason === "ask" ? `fleet policy decide ${result.ask.id} yes` : result.reason);
   }
-  return waiting;
+  return { waiting, unfiled };
 }

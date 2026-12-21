@@ -27,7 +27,8 @@ export type Gathered = {
   verificationBlock?: string;
   verifyPlan?: VerifyPlan;
   prSearch: Evidence & { refs: PrHit[] };
-  mainRead: Evidence & { files: string[]; named?: string[]; stale?: string };
+  mainRead: Evidence & { files: string[]; named?: string[]; stale?: string; contextOnly?: boolean };
+  namedOffLimits?: string[];
   /** The change this triage judges: the merged PR and its merge commit, or the take's located files. */
   change?: string;
   /** Off-limits paths the principal released for this unit's change alone. */
@@ -161,7 +162,7 @@ export function deployableAreas(paths: string[], tree: Set<string>, files: strin
 
 // Docs, notes, ignore files and generated types echo names from everywhere; they are not where a fix lands.
 const NOISE = /(^|\/)(docs|memory|memory-bank|training|\.github|\.agents)\/|\.(md|mdx|txt)$|(^|\/)\.[\w.-]+ignore$|\.d\.ts$/;
-const LOCKFILE = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|bun\.lockb?|pnpm-lock\.yaml|yarn\.lock)$/;
+export const LOCKFILE = /(^|\/)(package-lock\.json|npm-shrinkwrap\.json|bun\.lockb?|pnpm-lock\.yaml|yarn\.lock)$/;
 const isContextOnly = (file: string, contextOnly: string[] = []) =>
   contextOnly.some(prefix => file === prefix || file.startsWith(prefix + "/"));
 const isDependency = (file: string) => /(^|\/)package\.json$/.test(file) || LOCKFILE.test(file);
@@ -186,8 +187,9 @@ export function locate(keys: string[], hits: string[], contextOnly: string[] = [
   return locateScope(keys, hits, contextOnly).files;
 }
 
+const fileOf = (line: string) => line.slice("origin/main:".length).split(":")[0]!;
+
 function locateScope(keys: string[], hits: string[], contextOnly: string[] = [], area?: string) {
-  const fileOf = (line: string) => line.slice("origin/main:".length).split(":")[0]!;
   const withCode = new Set<string>();
   const fallback = new Set<string>();
   const dependencyGroups: string[][] = [];
@@ -678,31 +680,39 @@ export async function gather(issue: Issue, repo: RepoOrchestration, runner: Runn
   const hitsOnMain = keys.length ? (await quiet(() => runner("git", grepArgs))).split("\n").filter(Boolean)
     .map(line => line.startsWith(`${local}:`) ? `origin/main:${line.slice(local.length + 1)}` : line) : [];
   const paths = ref || stale ? [] : issuePaths(text);
-  let scope = locateScope(keys, hitsOnMain, repo.contextOnly);
+  const mentioned = new Set(paths);
+  // Keep the original lines for evidence, but exclude context before ranking hits or counting apps.
+  const scopeHits = ref || !repo.offLimits?.length ? hitsOnMain : hitsOnMain.filter(line => {
+    const file = fileOf(line);
+    return !NOISE.test(file) || !isOffLimits(file, repo);
+  });
+  let scope = locateScope(keys, scopeHits, repo.contextOnly);
   // A tracked lockfile need not contain any of the issue's search terms.
   const codeAreas = new Set([...paths, ...scope.files].filter(isCode).map(file => areaOf(file)));
   const lockAreas = paths.filter(isDependency).map(file => areaOf(file)).filter(area => codeAreas.has(area));
   const lockDirs = new Set(lockAreas.map(area => area === "(root)" ? "." : area));
   const treeArgs = ["ls-tree", "-r", "-z", "--name-only", local, "--", ...paths, ...lockDirs];
   const dirs = new Set<string>();
+  const namedOffLimits: string[] = [];
   if (paths.length) {
-    const mentioned = new Set(paths);
     for (const file of (await git(...treeArgs)).split("\0")) {
-      if (mentioned.has(file) || LOCKFILE.test(file)) tree.add(file);
       for (let dir = posix.dirname(file); dir !== "."; dir = posix.dirname(dir)) if (mentioned.has(dir)) dirs.add(dir);
+      if (!mentioned.has(file) && !LOCKFILE.test(file)) continue;
+      if (!isOffLimits(file, repo) || !NOISE.test(file)) tree.add(file);
+      else if (mentioned.has(file)) namedOffLimits.push(file);
     }
   }
   // Every named code path or folder in one app: another area's hits, such as a root script echoing a file name, are context.
   const inRepo = paths.filter(path => (tree.has(path) || dirs.has(path)) && !NOISE.test(path) && !isContextOnly(path, repo.contextOnly));
   const namedArea = new Set(inRepo.map(file => areaOf(file)));
   const area = namedArea.size === 1 && !namedArea.has("(root)") ? [...namedArea][0] : undefined;
-  if (area) scope = locateScope(keys, hitsOnMain, repo.contextOnly, area);
+  if (area) scope = locateScope(keys, scopeHits, repo.contextOnly, area);
   const asked = !ref && !stale ? feedbackOf(issue, repo.feedback) : undefined;
-  const handoff = !!asked && scope.files.every(file => !isCode(file) || supportPath(file));
-  const { named, files } = namedScope(paths, tree, scope, hitsOnMain, handoff, repo.contextOnly, [...dirs].filter(dir => !isContextOnly(dir, repo.contextOnly)));
+  const handoff = !!asked && !namedOffLimits.length && scope.files.every(file => !isCode(file) || supportPath(file));
+  const { named, files } = namedScope(paths, tree, scope, scopeHits, handoff, repo.contextOnly, [...dirs].filter(dir => !isContextOnly(dir, repo.contextOnly)));
   if (asked && !named.length) files.sort(sourceFirst);
   if (!change) {
-    change = takeChange(files);
+    change = takeChange([...files, ...namedOffLimits]);
     released = releasedPaths(issueKey(issue), answers, change);
   }
   const feedback = handoff && !named.length
@@ -733,38 +743,54 @@ export async function gather(issue: Issue, repo: RepoOrchestration, runner: Runn
     if (!close.hold && close.need === "local-app" && !Object.values(verifyPlan.targets).some(t => t.localApp))
       close.hold = "No matching local app test and tracked start command";
   }
+  const namedOnMain = [...named, ...namedOffLimits];
   const mainRead = {
     command: [
-      ...named.length ? [`git -C ${shellArg(repo.clone)} ${treeArgs.map(shellArg).join(" ")}`] : [],
+      ...namedOnMain.length ? [`git -C ${shellArg(repo.clone)} ${treeArgs.map(shellArg).join(" ")}`] : [],
       keys.length ? `git ${grepArgs.join(" ")}` : `git -C ${repo.clone} rev-parse origin/main`,
     ].join("\n"),
     output: [
       `origin/main ${local}${stale ? ` (${stale})` : ""}`,
-      named.length ? `Named on origin/main: ${named.join(", ")}. ${hitsOnMain.length} matching line(s) for context`
+      namedOnMain.length ? `Named on origin/main: ${namedOnMain.join(", ")}. ${hitsOnMain.length} matching line(s) for context`
+        : scopeHits.length < hitsOnMain.length ? `${files.length} candidate file(s) from ${hitsOnMain.length} matching line(s) including context`
         : keys.length ? `${hitsOnMain.length} line(s) in ${files.length} file(s) match ${keys.length} key string(s)`
         : ref ? `verification of ${ref.url}` : "the issue names no key string",
       ...hitsOnMain.slice(0, MAX_LINES).map(line => line.slice(0, 200)),
       ...feedback ? [feedback.read] : [],
     ].join("\n"),
     files,
+    ...(!files.length && scopeHits.length < hitsOnMain.length && { contextOnly: true }),
     ...(named.length && { named }),
     ...(stale && { stale }),
   };
   return { keys, doneCheck: doneCheckOf(issue.body), prSearch, mainRead, verificationBlock, verifyPlan, change, ...(released.length > 0 && { released }),
+    ...(namedOffLimits.length && { namedOffLimits }),
     ...(feedback && { feedback: { ...(feedback.area && { area: feedback.area }), files: feedback.files, ...(feedback.text && { text: feedback.text }),
       ...(feedback.ui && { ui: feedback.ui }) } }) };
 }
 
+// Named holds belong to the change and its release, but never create another app to split out.
+function takeTargets(gathered: Gathered, files: string[] = []) {
+  if ((!gathered.namedOffLimits && !gathered.released) || gathered.prSearch.refs[0]) return files;
+  return [...new Set([...files, ...gathered.namedOffLimits ?? [], ...gathered.released ?? []])];
+}
+
 /** Rule-based take candidates may still need a done check before confirmation. */
-export const defaultJudge: Judge = ({ gathered }) => {
+export const defaultJudge: Judge = ({ gathered, repo }) => {
   const { prSearch, mainRead, keys, doneCheck } = gathered;
   const attempt = { command: mainRead.command, output: mainRead.output };
   const ref = prSearch.refs?.[0];
   if (ref) return { verdict: "verify", reason: `merged ${ref.url} refs this issue` };
   if (mainRead.stale) return { verdict: "blocked", reason: `${mainRead.stale}; fetch it before triage`, attempt };
+  const files = takeTargets(gathered, mainRead.files);
+  if (gathered.namedOffLimits) {
+    const off = offLimitsIn(files, repo, gathered.released);
+    if (off.length) return { verdict: "blocked", reason: `touches off-limits paths: ${off.slice(0, 5).join(", ")}`, offLimits: off, attempt };
+  }
   const handoff = gathered.feedback && { handoff: true as const };
-  if (!keys.length && !mainRead.named) return { verdict: "blocked", reason: "the issue names no code string to locate", attempt, ...handoff };
-  if (!mainRead.files.length) {
+  if (!keys.length && !mainRead.named && !gathered.namedOffLimits) return { verdict: "blocked", reason: "the issue names no code string to locate", attempt, ...handoff };
+  if (!files.length) {
+    if (mainRead.contextOnly) return { verdict: "blocked", reason: "no fix location found on origin/main", attempt, ...handoff };
     return { verdict: "blocked", reason: "none of the issue's key strings is on origin/main: it may be fixed already or need a person", attempt, ...handoff };
   }
   if (handoff) return { verdict: "blocked", reason: "only support files match the issue's key strings", attempt, ...handoff };
@@ -776,8 +802,8 @@ export const defaultJudge: Judge = ({ gathered }) => {
   if (byApp.size > 1) {
     return { verdict: "split", reason: `touches ${byApp.size} apps`, parts: [...byApp].map(([app, files]) => `${app}: ${files.join(", ")}`) };
   }
-  return { verdict: "take", reason: `${mainRead.files.length} file(s) on origin/main match the issue`, files: mainRead.files, doneCheck,
-    batchable: mainRead.files.length <= SMALL_TAKE_FILES };
+  return { verdict: "take", reason: `${files.length} file(s) on origin/main match the issue`, files, doneCheck,
+    batchable: files.length <= SMALL_TAKE_FILES };
 };
 
 type Draft = (issue: Issue) => Promise<{ doneCheck: string; comments: string } | { reason: string }>;
@@ -817,10 +843,12 @@ export type Confirm = (input: JudgeInput & { judged: Judgment; draftComments?: s
 /** A path as the ledger records it, so the off-limits check judges the path that is kept. */
 const recorded = (file: string) => posix.normalize(file.replaceAll("\\", "/")).replace(/\/+$/, "");
 
+const isOffLimits = (file: string, repo: RepoOrchestration) =>
+  repo.offLimits?.some(prefix => recorded(file) === prefix || recorded(file).startsWith(`${prefix.replace(/\/+$/, "")}/`));
+
 /** The files of `files` under a path the repo marks off-limits, less the exact files a ruling released for this unit. */
 export const offLimitsIn = (files: string[], repo: RepoOrchestration, released: string[] = []) =>
-  files.filter(file => !released.includes(recorded(file)) &&
-    repo.offLimits?.some(prefix => recorded(file) === prefix || recorded(file).startsWith(`${prefix.replace(/\/+$/, "")}/`)));
+  files.filter(file => !released.includes(recorded(file)) && isOffLimits(file, repo));
 
 const ruledFor = (quote: string, key: string) => RELEASE_GRAMMAR.exec(quote.trim())?.[2]?.toLowerCase() === key.toLowerCase();
 
@@ -863,7 +891,7 @@ export function offLimitsHeld(gathered: Gathered, judgment: Judgment, repo: Repo
   const ref = gathered.prSearch.refs[0];
   if (ref && (judgment.verdict === "verify" || (judgment.verdict === "take" && !judgment.override)))
     return offLimitsIn([...new Set([...ref.tests ?? [], ...ref.touched ?? []])], repo, gathered.released);
-  return judgment.offLimits ?? (judgment.verdict === "take" ? offLimitsIn(judgment.files ?? [], repo, gathered.released) : []);
+  return judgment.offLimits ?? (judgment.verdict === "take" ? offLimitsIn(takeTargets(gathered, judgment.files), repo, gathered.released) : []);
 }
 
 /** A named test need not be in the diff, and a restricted change need not be a test. */
@@ -873,6 +901,15 @@ export function verifyOffLimits(tests: string[], touched: string[] | undefined, 
   if (off.length) return `verification touches off-limits paths: ${off.slice(0, 5).join(", ")}`;
   if (!touched) throw new Error("Cannot check off-limits paths without the linked PR's files");
 }
+
+export const APPROVAL_REASON = "no judge model configured: a person approves this take";
+
+/** The question raised for a take held by APPROVAL_REASON; only the exact reply approves it. */
+export const approvalQuestion = (key: string) =>
+  `${key} is held because no judge model is configured, so a person approves each take. To build it, reply "approve take for ${key}".`;
+
+export const approves = (key: string, quote: string) =>
+  quote.trim().replace(/\.$/, "").toLowerCase() === `approve take for ${key}`.toLowerCase();
 
 /**
  * paths the repo marks off-limits block a take by code; any other take stands only if the model confirms it.
@@ -891,8 +928,10 @@ export function confirmed(judge: Judge, confirm?: Confirm, model?: string, draft
     }
     if (judged.verdict !== "take") return judged;
     const kept = judged.override && { override: judged.override };
-    const off = offLimitsIn(judged.files ?? [], input.repo, input.gathered.released);
+    const files = takeTargets(input.gathered, judged.files);
+    const off = offLimitsIn(files, input.repo, input.gathered.released);
     if (off.length) return { verdict: "blocked", reason: `touches off-limits paths: ${off.slice(0, 5).join(", ")}`, attempt: judged.attempt, offLimits: off, ...kept };
+    if (files !== judged.files) judged = { ...judged, files };
     let draftComments: string | undefined;
     if (!judged.doneCheck?.trim()) {
       if (!draft || !confirm) return { verdict: "blocked", reason: "cannot draft a done check without a configured judge model", ...kept };
@@ -901,7 +940,8 @@ export function confirmed(judge: Judge, confirm?: Confirm, model?: string, draft
       draftComments = result.comments;
       judged = { ...judged, doneCheck: result.doneCheck, doneCheckSource: "drafted" };
     }
-    if (!confirm) return judged;
+    if (!confirm) return judged.override ? judged
+      : { verdict: "blocked", reason: APPROVAL_REASON, attempt: judged.attempt, files: judged.files, doneCheck: judged.doneCheck };
     let read: Awaited<ReturnType<Confirm>>;
     // Fail closed: an unreadable or failed confirmation is not a take.
     try { read = await confirm({ ...input, judged, draftComments }); } catch (error) {
@@ -959,7 +999,7 @@ export function triageRow(issue: Issue, gathered: Gathered, judgment: Judgment, 
   }
   if (judgment.verdict === "verify") return { ...base, verdict: "blocked", reason: "no merged reference to verify", attempt: evidence };
   if (judgment.verdict === "take") {
-    const files = judgment.files ?? [];
+    const files = takeTargets(gathered, judgment.files);
     const missing = [...files.length ? [] : ["files"], ...judgment.doneCheck?.trim() ? [] : ["a done check"]];
     const off = offLimitsIn(files, repo, gathered.released);
     const refused = off.length ? `it touches off-limits paths: ${off.slice(0, 5).join(", ")}`

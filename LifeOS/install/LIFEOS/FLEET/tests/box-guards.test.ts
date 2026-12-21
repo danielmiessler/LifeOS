@@ -259,7 +259,10 @@ describe("a run's folder never outlives its run on the box", () => {
   test.skipIf(!Bun.which("zsh"))("the sweep runs under a zsh login shell with an empty or stale worker folder", () => {
     const empty = box();
     mkdirSync(join(empty.home, "fleet/worker"), { recursive: true });
-    const sweep = (home: string) => Bun.spawnSync(["zsh", "-c", sweepCommand()], { env: { HOME: home, PATH: "/usr/bin:/bin" }, stderr: "pipe" });
+    const sweep = (home: string) => {
+      write(join(home, ".bun/bin/systemctl"), "#!/bin/sh\necho ActiveState=inactive\n", 0o755);
+      return Bun.spawnSync(["zsh", "-c", sweepCommand()], { env: { HOME: home, PATH: `${home}/.bun/bin:/usr/bin:/bin` }, stderr: "pipe" });
+    };
     expect(sweep(empty.home).exitCode).toBe(0);
     const stale = box();
     folder(stale.home, "old", longest + 1);

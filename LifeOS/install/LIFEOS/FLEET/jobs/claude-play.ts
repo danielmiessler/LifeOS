@@ -32,7 +32,7 @@ import { dirname, join, relative } from "node:path";
 import { cachedBrowser, channelMounts, dependencyTrees, packageChannels, type ChannelMount } from "./playwright";
 export { browserGap, environmentFailure, packageConfig } from "./playwright";
 import { startInferenceEndpoint, type InferenceEndpoint } from "./inference-endpoint";
-import { checkSteps, failureScan, fullSteps, narrowSteps, REINSTALL_FILE, scanFailures, scanRan, scriptsAsWritten, withWorkers, workerWaitMs, type CheckLimits, type CheckSpec as Recipe, type Failing } from "./check-recipe";
+import { acceptsCacheArgs, cacheArguments, checkSteps, failureScan, fullSteps, narrowSteps, REINSTALL_FILE, scanFailures, scanRan, scriptsAsWritten, withWorkers, workerWaitMs, type CheckLimits, type CheckSpec as Recipe, type Failing } from "./check-recipe";
 import { agentChecks, readManifest } from "./check-scope";
 import { takeCredential } from "./run-credential";
 
@@ -362,7 +362,7 @@ export function claudeEnv(run: string, token: string, from: NodeJS.ProcessEnv = 
 
 const START = "fleet-check-started-7f3a";
 /** `only`: a rerun of just these test files, as the failed check's output named them. */
-export type CheckSpec = Recipe & { cacheDirs?: { path: string; env: string[] }[]; scripts?: Record<string, unknown>; workers?: number; only?: string[] };
+export type CheckSpec = Recipe & { cacheDirs?: { path: string; env?: string[]; args?: string[] }[]; scripts?: Record<string, unknown>; workers?: number; only?: string[] };
 /** What a base rerun found: the failing files it reran on the base commit and those that failed there too, or why none ran.
  *  `notRun`: the files its output did not show running. `declined`: why the narrowed command was not run at all. */
 export type BaseRerun = { commit: string; files: string[]; outcome: CheckResult["outcome"]; failing: string[]; ms: number; notRun?: string[]; declined?: string } | { skipped: string };
@@ -443,8 +443,9 @@ export async function runChecks(b: Box, prefix: string[], sub: string, checks: C
   const execute = async (c: CheckSpec): Promise<CheckResult> => {
     if (stop()) return blank(c, "error", "the run ended before this check started");
     if (c.caches && !c.cacheDirs) return blank(c, "error", "missing prepared tool cache");
-    const mounts = (c.cacheDirs ?? []).flatMap(({ path, env }) =>
+    const mounts = (c.cacheDirs ?? []).flatMap(({ path, env = [] }) =>
       ["--bind", path, path, ...env.flatMap(key => ["--setenv", key, path])]);
+    const args = cacheArguments(c.cacheDirs ?? []).join(" ");
     // Pinned root and package checks can cover directories missing from the initial manifest scan.
     if (c.scope === "root" || c.package || b.packages?.length) {
       const dirs = new Set([b.work, dir, ...(c.when ?? []).map(pkg => verifyDir(b.work, pkg))]);
@@ -489,18 +490,21 @@ export async function runChecks(b: Box, prefix: string[], sub: string, checks: C
     if (!scripts) return blank(c, "missing", "no readable package.json in " + sub);
     const body = scripts[c.script];
     if (typeof body !== "string" || !body.trim()) return blank(c, "missing", "package.json has no " + c.script + " script, or it is blank");
+    if (args && !acceptsCacheArgs(body))
+      return blank(c, "error", `Invalid cache args for ${c.script}: use a dedicated script with a single command and no trailing comment or separator`);
     // Run the pinned bodies directly. One sandbox keeps all hooks' /tmp shared,
     // while separate shells keep a hook's exit or comment from hiding the test.
+    // Narrowing rejects quoted flags, so a rerun of the failing files runs uncached.
     if (c.only) return rerun(narrowSteps(scripts, checkSteps(scripts, c.script), c.only, c.workers ?? 1), body);
     // A nested call left as written runs the checkout's own script, so it must still be the pinned one.
     if (c.scripts) {
       const checkout = packageScripts(dir) ?? {};
-      const changed = scriptsAsWritten(scripts, c.script).filter(name => checkout[name] !== scripts[name]);
+      const changed = scriptsAsWritten(scripts, c.script, args).filter(name => checkout[name] !== scripts[name]);
       // Running the edited script would let the change redefine its own test, so the unrun check fails rather than passing partially.
       if (changed.length) return { ...blank(c, "fail", `the change edits pinned test script ${changed.join(", ")}: ` +
         "a nested call runs it as written and cannot be expanded from the pinned version, so the check did not run"), ms: Date.now() - t0 };
     }
-    return runSteps(fullSteps(scripts, c.script, c.workers ?? 1), body);
+    return runSteps(fullSteps(scripts, c.script, c.workers ?? 1, args), body);
   };
   const results: CheckResult[] = [];
   for (const c of checks) {

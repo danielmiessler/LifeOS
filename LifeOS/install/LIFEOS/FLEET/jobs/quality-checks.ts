@@ -10,7 +10,7 @@ import type { Missing } from "./playwright";
 
 export type TestCase = { name: string; line: number };
 export type TestFile = { file: string; dir: string; runner: TestRunner; before: boolean; cases: TestCase[] };
-export type TestPlan = { files: TestFile[]; tests: string; source: string };
+export type TestPlan = { files: TestFile[]; tests: string; source: string; sabotage?: true };
 export type Sample = { code: number; outcomes: ReturnType<typeof caseOutcome>[]; tail: string; output?: string };
 export type Pair = { before?: Sample; after: Sample };
 /** The box lacks what a browser test needs. The whole run stops there: it judges nothing about the change. */
@@ -77,9 +77,9 @@ const quote = (arg: string) => "'" + arg.replaceAll("'", "'\\''") + "'";
 /** Start from the build base with only the test edits. Each file runs once per side, even when both gates need it. */
 export async function checkFiles(run: string, plan: TestPlan, supervisor: typeof import("./claude-play"), runner?: CheckRunner): Promise<Pair[] | Prerequisite | null> {
   const realHome = realpathSync(homedir()), work = join(run, "work");
-  const apply = (patch: string) => {
+  const apply = (patch: string, reverse = false) => {
     if (!patch) return;
-    const result = spawnSync("git", ["apply", "--whitespace=nowarn", "-"], { cwd: work, input: patch });
+    const result = spawnSync("git", ["apply", "--whitespace=nowarn", ...(reverse ? ["--reverse"] : []), "-"], { cwd: work, input: patch });
     if (result.status !== 0) throw Error("Could not apply the quality patch to the staged base");
   };
   apply(plan.tests);
@@ -128,13 +128,14 @@ export async function checkFiles(run: string, plan: TestPlan, supervisor: typeof
     return prerequisite ? { prerequisite } : seen;
   };
   const before = new Map<TestFile, Sample>();
+  if (plan.sabotage) apply(plan.source);
   for (const f of plan.files) if (f.before) {
     const seen = await check(f);
     if (!seen) return null;
     if ("prerequisite" in seen) return seen;
     before.set(f, seen);
   }
-  apply(plan.source);
+  apply(plan.source, plan.sabotage);
   const pairs: Pair[] = [];
   for (const f of plan.files) {
     const first = before.get(f);

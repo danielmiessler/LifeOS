@@ -54,8 +54,8 @@ export async function standingRefusal(op: Operation, path = ledgerFile()) {
   if (!existsSync(path)) return null;
   const ledger = new Ledger(path);
   for (const effect of sideEffects(op)) {
-    const found = await ledger.refusal(fingerprint(effect));
-    if (found) return { fingerprint: fingerprint(effect), ...found };
+    const found = await ledger.refusal(fingerprint(effect), effect.action === "push" ? effect : undefined);
+    if (found) return found;
   }
   return null;
 }

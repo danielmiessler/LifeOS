@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { promisify } from "node:util";
-import { commitIn, type Git, mergeWith } from "./gates";
-import { Ledger, ledgerFile, type Unit } from "./ledger";
+import { escalationQuestion, type Git, mergeWith, MONITOR_PR, prHeadIn, questionId } from "./gates";
+import { currentPrUrl, Ledger, ledgerFile, type Unit } from "./ledger";
 import { openPrsVia } from "./open-prs";
 import * as policy from "./policy";
 import { evidenceFor, qualityProblems } from "./pr-evidence";
@@ -33,12 +33,14 @@ export type Operation = (
 export type Reaction = "THUMBS_UP" | "THUMBS_DOWN";
 /** Both the live loop and the final mutation use the same coordinator-owned repo settings. */
 const reviewDefaults = { minReviews: 2, codexLoginPattern: /^chatgpt-codex-connector(?:\[bot\])?$/i.source };
-export function reviewSettings(repo: string) {
+function repoSettings(repo: string) {
   const path = reposFile();
-  const config: { orchestrate?: { repos?: ({ repo: string } & Partial<typeof reviewDefaults>)[] } } =
+  const config: { orchestrate?: { repos?: ({ repo: string; batching?: boolean } & Partial<typeof reviewDefaults>)[] } } =
     existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) : {};
-  const entry = config.orchestrate?.repos?.find(r => r.repo.toLowerCase() === repo.toLowerCase());
-  const { minReviews, codexLoginPattern } = { ...reviewDefaults, ...entry };
+  return config.orchestrate?.repos?.find(r => r.repo.toLowerCase() === repo.toLowerCase());
+}
+export function reviewSettings(repo: string) {
+  const { minReviews, codexLoginPattern } = { ...reviewDefaults, ...repoSettings(repo) };
   if (!Number.isSafeInteger(minReviews) || minReviews < 0) throw new Error("minReviews must be a nonnegative integer");
   if (typeof codexLoginPattern !== "string" || !codexLoginPattern.trim()) throw new Error("Expected a codexLoginPattern");
   return { minReviews, codexLogin: new RegExp(codexLoginPattern, "i") };
@@ -52,14 +54,14 @@ export type Unchecked = { allow: false; reason: "quality"; why: string; reverify
 export type Parked = { allow: false; reason: "parked"; key: string; why: string };
 /** An open PR touches the files this PR would: it is not opened beside it. */
 export type Overlapping = { allow: false; reason: "overlap"; why: string };
-type QueueFull = { allow: false; reason: "queue-full"; why: string };
+type MergeHold = { allow: false; reason: "queue-full" | "bypass"; why: string };
 /** The pushed branch on GitHub, read back with `git ls-remote`, is not at the head Fleet pushed: nothing acts on it. */
 export type Unverified = { allow: false; reason: "unverified"; branch: string; head: string; remote: string | null; why: string };
-export type ActResult = (policy.GateResult | Refused | Unchecked | Parked | Overlapping | QueueFull | Unverified) & { output?: string };
+export type ActResult = (policy.GateResult | Refused | Unchecked | Parked | Overlapping | MergeHold | Unverified) & { output?: string };
 
 /** Ends an operation under its lock without performing it, carrying the result `act` returns. */
 class Stop extends Error {
-  constructor(readonly result: Refused | Unchecked | Parked | Overlapping | QueueFull | Unverified | { allow: true; output: string }) {
+  constructor(readonly result: Refused | Unchecked | Parked | Overlapping | MergeHold | Unverified | { allow: true; output: string }) {
     super(result.allow ? result.output : result.why);
   }
 }
@@ -167,10 +169,48 @@ const dequeueMutation = `mutation($id:ID!) {
   dequeuePullRequest(input:{id:$id}) { mergeQueueEntry { state } }
 }`;
 
+export async function queueMembership(prUrl: string, runner: Runner) {
+  const { repo, number } = pullRequest(prUrl);
+  const [owner, name] = repo.split("/");
+  const queued = await runner("gh", ["api", "--hostname", "github.com", "graphql", "-f", `query=${queueEntryQuery}`,
+    "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${number}`, "--jq", ".data.repository.pullRequest.isInMergeQueue"]);
+  return queued.trim() === "true" ? true : queued.trim() === "false" ? false : undefined;
+}
+
+/**
+ * ISC-83: an identity that can bypass a ruleset is only warned about. What stops is a merge that would use the bypass:
+ * GitHub reports mergeable_state "blocked" even to a bypass actor while the ruleset's own requirements are unmet.
+ */
+const bypassWarned = new Set<string>();
+
+async function checkMergeIdentity(repo: string, api: (...args: string[]) => Promise<string>, endpoint: string) {
+  const warn = (why: string) => bypassWarned.has(`${repo}\0${why}`) ? undefined : bypassWarned.add(`${repo}\0${why}`) && console.error(`warning: ${repo}: ${why}; Fleet merges only when GitHub reports the PR mergeable without a bypass`);
+  try {
+    const pages = JSON.parse(await api(`repos/${repo}/rulesets`, "--paginate", "--slurp"));
+    if (!Array.isArray(pages) || !pages.every(Array.isArray)) throw new Error("unreadable");
+    for (const listed of pages.flat()) {
+      if (listed?.enforcement === "disabled" || listed?.enforcement === "evaluate") continue;
+      // GitHub returns current_user_can_bypass on a single ruleset's endpoint, not on the list.
+      const rule = listed?.current_user_can_bypass === undefined && Number.isSafeInteger(listed?.id)
+        ? JSON.parse(await api(`repos/${repo}/rulesets/${listed.id}`)) : listed;
+      const verdict = rule?.current_user_can_bypass;
+      if (verdict === "never") continue;
+      const label = Number.isSafeInteger(rule?.id) ? `ruleset ${rule.id}` : "a repository ruleset";
+      warn(typeof verdict === "string" && verdict ? `the merging identity can bypass ${label} (${verdict})` : `cannot read whether the merging identity can bypass ${label}`);
+    }
+  } catch {
+    warn("cannot read the repository rulesets");
+  }
+  const state = (await api(endpoint, "--jq", ".mergeable_state")).trim();
+  if (state === "blocked") throw new Stop({ allow: false, reason: "bypass", why: "merging now would use the ruleset bypass: GitHub reports the PR blocked" });
+  if (!["clean", "unstable", "has_hooks"].includes(state))
+    throw new Stop({ allow: false, reason: "quality", why: `waiting for GitHub to report the PR mergeable (mergeable_state ${state || "absent"})` });
+}
+
 export async function act(operation: Operation, runner: Runner = run, reserve?: () => Promise<void>): Promise<ActResult> {
   const op = { ...operation };
   if (op.action === "request-review") op.reviewers = reviewerLogins(op.reviewers);
-  // Fleet posts under the principal's own GitHub account (decided 2026-12-16), so every text it publishes carries the agent header.
+  // Fleet posts under the principal's own GitHub account, so every text it publishes carries the agent header.
   if ("body" in op && typeof op.body === "string" && op.body.trim()) op.body = attribute(op.body);
   const { action } = op;
   const policyPath = policy.policyFile();
@@ -193,7 +233,7 @@ export async function act(operation: Operation, runner: Runner = run, reserve?: 
   const parked = (): Parked | null => {
     if (action === "comment") return null;
     const units = readUnits();
-    const unit = ownUnit(units);
+    let unit = ownUnit(units);
     if (unit?.members) {
       for (const member of units) {
         if (member.state !== "batched" || member.batch?.leader !== unit.key) continue;
@@ -203,6 +243,13 @@ export async function act(operation: Operation, runner: Runner = run, reserve?: 
     }
     if (unit?.triage.verdict === "verify" && (action === "push" || action === "open-pr")) {
       return { allow: false, reason: "parked", key: unit.key, why: "verification is read-only" };
+    }
+    // The monitor question must let the live loop recheck bypass under the merge lock.
+    const stall = unit?.prStall;
+    if (unit && stall?.holdKey === "bypass" && stall.escalation && reserve && op.action === "merge" &&
+        !op.dequeue && op.expectedHead === stall.head && currentPrUrl(unit) === op.prUrl) {
+      const ref = questionId(escalationQuestion(stall.escalation, [MONITOR_PR]));
+      unit = { ...unit, parked: unit.parked?.filter(p => p.kind !== "question" || p.ref !== ref) };
     }
     // A close question can only be settled by its own policy approval, checked again before the write.
     const why = unit && heldForPrincipal(action === "close" ? { ...unit, parked: unit.parked?.filter(p => p.policy !== "close") } : unit);
@@ -224,6 +271,8 @@ export async function act(operation: Operation, runner: Runner = run, reserve?: 
         if (now) throw new Stop(now);
         return typeof subject === "string" ? subject : subject();
       } }, async approvalId => {
+        // Every merge, an approved ask included, stops short of using a ruleset bypass.
+        if (op.action === "merge" && !op.dequeue) await checkMergeIdentity(repo, api, `repos/${repo}/pulls/${pullRequest(op.prUrl).number}`);
         // Reserve one-shot requests under the execution lock, only after policy and head checks pass.
         if (reserve) await reserve();
         output = (await execute(approvalId)).trim();
@@ -232,7 +281,9 @@ export async function act(operation: Operation, runner: Runner = run, reserve?: 
       const unit = !result.allow && result.reason === "ask" && result.ask.state === "denied" ? ownUnit() : undefined;
       if (unit) {
         const why = `permission: the principal denied policy ask ${result.ask.id}`;
-        return { allow: false, reason: "refused", fingerprint: await recordRefusal(new Ledger(ledgerPath), unit.key, op, why), key: unit.key, why };
+        const denied: Operation = gated === "push" && op.action === "open-pr"
+          ? { action: "push", repo: op.repo, branch: op.branch, worktree: op.worktree } : op;
+        return { allow: false, reason: "refused", fingerprint: await recordRefusal(new Ledger(ledgerPath), unit.key, denied, why), key: unit.key, why };
       }
       return output ? { ...result, output } : result;
     } catch (error) {
@@ -255,17 +306,13 @@ export async function act(operation: Operation, runner: Runner = run, reserve?: 
     let body = op.action === "open-pr" ? op.body : "";
     const exits: Git = async (args) => {
       try { return { code: 0, stdout: await git(...args) }; } catch (error) {
-        const code = (error as { code?: unknown }).code;
-        return { code: typeof code === "number" ? code : 128, stdout: "" };
+        const { code, stdout } = error as { code?: unknown; stdout?: unknown };
+        return { code: typeof code === "number" ? code : 128, stdout: typeof stdout === "string" ? stdout : "" };
       }
     };
-    const mergesAt = async (pr: { number: number; headSha: string }) => {
-      let prHead = await commitIn(exits, worktree, pr.headSha);
-      if (!prHead) {
-        await exits(["fetch", "--quiet", "origin", `refs/pull/${pr.number}/head`]);
-        prHead = await commitIn(exits, worktree, pr.headSha);
-      }
-      return prHead ? mergeWith(exits, worktree, head, prHead) : "unchecked";
+    const mergesAt = async (pr: { number: number; headSha: string }, files: Set<string>) => {
+      const prHead = await prHeadIn(exits, worktree, pr, runner);
+      return prHead ? mergeWith(exits, worktree, head, prHead, files) : "unchecked";
     };
     const subject = async () => {
       head = sha(await git("rev-parse", "HEAD"));
@@ -296,15 +343,22 @@ export async function act(operation: Operation, runner: Runner = run, reserve?: 
       const tip = sha(await api(`repos/${repo}/git/ref/heads/${base}`, "--jq", ".object.sha"));
       if (tip !== evidence.base_sha) throw new Stop({ allow: false, reason: "quality", regate: true, why: `${base} on GitHub is at ${tip.slice(0, 12)}, but the quality result judged ${head.slice(0, 12)} against ${evidence.base_sha.slice(0, 12)}; fetch ${base} and run fleet quality again` });
       if (op.action === "push") return `${ref} repair ${op.repair!.prUrl}@${op.repair!.head}`;
-      // A PR opened since this unit was dispatched may now touch the same files. The PR this one stacks on (its base) does not count.
-      // A shared file is no conflict when this head merges cleanly with the PR's current head.
+      // The build may have touched files outside its original reservation.
       const mine = new Set(evidence.files);
+      const units = readUnits();
+      const unit = ownUnit(units);
+      const batching = unit?.triage.batchable && repoSettings(repo)?.batching === true;
+      const batchable = new Set(batching ? units.filter(u => u.triage.batchable).map(currentPrUrl) : []);
       const beside = [];
-      for (const pr of (await openPrsVia(runner)({ repo })).filter((pr) => pr.headRef !== branch && pr.headRef !== op.base && pr.files.some((f) => mine.has(f))))
-        if (await mergesAt(pr) !== "clean") beside.push(pr);
+      for (const pr of await openPrsVia(runner)({ repo })) {
+        if (pr.headRef === branch) continue;
+        if (pr.unreadable) throw new Stop({ allow: false, reason: "overlap", why: `cannot verify changed files for ${pr.url}` });
+        if (!pr.files.some(f => mine.has(f))) continue;
+        if (batchable.has(pr.url) || (pr.headRef !== op.base && await mergesAt(pr, mine) !== "clean")) beside.push(pr);
+      }
       if (beside.length) throw new Stop({ allow: false, reason: "overlap", why: `open ${beside.map((pr) => `${pr.url} (${pr.files.filter((f) => mine.has(f)).join(", ")})`).join("; ")} touches the same files; it waits until that merges or the unit is stacked on it` });
       let description = op.body.trimEnd();
-      const members = ownUnit()?.members;
+      const members = unit?.members;
       if (members) {
         const refs = "Refs " + members.map(({ key }) => key.slice(key.indexOf("#"))).join(", ");
         description = /^Refs #\d+$/m.test(description)
@@ -472,27 +526,25 @@ export async function act(operation: Operation, runner: Runner = run, reserve?: 
       if (op.expectedHead !== undefined && head !== op.expectedHead)
         throw new Stop({ allow: false, reason: "quality", why: "PR head changed, waiting for fresh checks" });
       if (op.dequeue) return `dequeue #${number}@${head}`;
-      if (op.queueDepth !== undefined) {
-        if (!Number.isSafeInteger(op.queueDepth) || op.queueDepth < 1) throw new Error("Invalid queue depth");
-        queue = await hasQueue();
-        if (queue) {
-          const pages = (await api("graphql", "--paginate", "-f", `query=${queuedPrsQuery}`, "-f", `owner=${owner}`, "-f", `name=${name}`,
-            "--jq", "[.data.repository.pullRequests.nodes[] | select(.isInMergeQueue)] | length")).trim().split(/\s+/);
-          if (!pages.every(p => /^\d+$/.test(p))) throw new Error("Incomplete merge queue count");
-          const depth = pages.reduce((sum, p) => sum + Number(p), 0);
-          if (depth >= op.queueDepth) throw new Stop({ allow: false, reason: "queue-full", why: `waiting for queue room (${depth}/${op.queueDepth})` });
-        }
+      const limit = op.queueDepth ?? 8;
+      if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("Invalid queue depth");
+      queue = await hasQueue();
+      if (queue) {
+        const pages = (await api("graphql", "--paginate", "-f", `query=${queuedPrsQuery}`, "-f", `owner=${owner}`, "-f", `name=${name}`,
+          "--jq", "[.data.repository.pullRequests.nodes[] | select(.isInMergeQueue)] | length")).trim().split(/\s+/);
+        if (!pages.every(p => /^\d+$/.test(p))) throw new Error("Incomplete merge queue count");
+        const depth = pages.reduce((sum, p) => sum + Number(p), 0);
+        if (depth >= limit) throw new Stop({ allow: false, reason: "queue-full", why: `waiting for queue room (${depth}/${limit})` });
       }
       return `#${number}@${head}`;
     }, async () => {
       if (op.dequeue) {
         const id = (await api(endpoint, "--jq", ".node_id")).trim();
         await api("graphql", "-f", `query=${dequeueMutation}`, "-f", `id=${id}`);
-        const queued = await api("graphql", "-f", `query=${queueEntryQuery}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${number}`,
-          "--jq", ".data.repository.pullRequest.isInMergeQueue");
-        if (queued.trim() !== "false") throw new Error("PR removal from merge queue was not confirmed");
+        if (await queueMembership(op.prUrl, runner) !== false) throw new Error("PR removal from merge queue was not confirmed");
         return "dequeued";
       }
+      // A queued base never gets a direct merge: that would skip the queue the ruleset requires.
       queue ??= await hasQueue();
       if (!queue) {
         const merged = await api(`${endpoint}/merge`, "-X", "PUT", "-f", `sha=${head}`, "--jq", ".merged");
@@ -559,7 +611,7 @@ function report(result: ActResult, output?: string) {
     console.log(`refused: ${result.key} waits for the principal: ${result.why}`);
     return 3;
   }
-  if (result.reason === "overlap" || result.reason === "queue-full") {
+  if (result.reason === "overlap" || result.reason === "queue-full" || result.reason === "bypass") {
     console.log(`refused: ${result.why}`);
     return 3;
   }

@@ -4,10 +4,11 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { OpenPr } from "../lib/gates";
-import { Ledger, type Unit } from "../lib/ledger";
+import type { Unit } from "../lib/ledger";
 import type { RepoOrchestration } from "../lib/orchestrate-config";
 
 // After ./offline, so its stand-ins for modules this snapshot lacks are in place before dispatch-gates resolves them.
+const { Ledger } = await import("../lib/ledger");
 const { earlierPatch, overlapVerdict } = await import("../lib/dispatch-gates");
 const { nextDispatches } = await import("../lib/orchestrator");
 
@@ -106,6 +107,23 @@ test("an open Fleet PR whose head merges cleanly with the unit's patch holds nei
   expect((await ledger.get("o/r#1"))!.state).toBe("dispatched");
 });
 
+test("a build can reserve a lockfile shared with an adopted PR after the file check", async () => {
+  const c = clone();
+  const pr = { ...c.pr(2, "updates/tools", 3, "update tools"), files: ["tools/package.json", "bun.lock"] };
+  const ledger = new Ledger(join(dir, "ledger.jsonl"));
+  await ledger.adoptDependencyPr("o/r#2", { prUrl: pr.url, branch: pr.headRef, head: pr.headSha, files: pr.files });
+  const files = ["app/package.json", "bun.lock"];
+  const candidate = await ledger.triage("o/r#1", "take", { evidence: { prSearch: { command: "gh pr list", output: "none" },
+    mainRead: { command: "git grep", output: "hit" }, files, doneCheck: "tests pass" } });
+  const reserved = await ledger.conflicts(candidate.key, files);
+  const verdict = await overlapVerdict(candidate, c.repo, reserved, reading([pr]));
+  expect(verdict).toEqual({ go: true, clearOf: [pr.url] });
+  if (!verdict.go) throw new Error(verdict.reason);
+  const run = { runId: "build", host: "builder", files, leaseMs: 60_000 };
+  await expect(ledger.dispatch(candidate.key, run)).rejects.toThrow("File conflict");
+  expect((await ledger.dispatch(candidate.key, { ...run, clearOf: verdict.clearOf })).state).toBe("dispatched");
+});
+
 test("a unit whose change an open PR already carries is skipped, naming that PR", async () => {
   const c = clone();
   const pr = c.pr(7, "fleet/seven", 3, "same change");
@@ -136,6 +154,25 @@ test("an earlier patch main has moved past falls back to the file-overlap check 
   c.moveMain(3, "main moved");
   const human = c.pr(2, "feature/human", 18, "pr two");
   expect(await overlapVerdict(unit(["a.txt"], { patch }), c.repo, [], reading([human]))).toMatchObject({ go: false, reason: expect.stringContaining("#2") });
+});
+
+test("only a standalone patch from the current triage can clear shared files", () => {
+  const c = clone();
+  const take = unit(["a.txt"], { patch: c.patch(18, "candidate") });
+  const attempt = take.attempts[0]!;
+  expect(earlierPatch({ ...take, attemptsAtTriage: 1 })).toBeUndefined();
+  expect(earlierPatch({ ...take, attempts: [{ ...attempt, stackOn: "https://github.com/example/shop/pull/7" }] })).toBeUndefined();
+  expect(earlierPatch({ ...take, attempts: [{ ...attempt, batchKeys: [take.key, "o/r#2"] }] })).toBeUndefined();
+});
+
+test("a member sharing only the leader's files cannot inherit its clean patch verdict", async () => {
+  const c = clone();
+  const take = unit(["a.txt"], { patch: c.patch(18, "candidate") });
+  const pr = c.pr(7, "feature/cart", 3, "different line");
+  const members = [take, { ...take, key: "o/r#2" }];
+  expect(await overlapVerdict(take, c.repo, [], reading([pr]))).toEqual({ go: true });
+  expect(await overlapVerdict({ ...take, members }, c.repo, [], reading([pr])))
+    .toMatchObject({ go: false, reason: expect.stringContaining("#7") });
 });
 
 test("a candidate widened past the files its earlier attempt reserved is not judged by that attempt's patch", () => {

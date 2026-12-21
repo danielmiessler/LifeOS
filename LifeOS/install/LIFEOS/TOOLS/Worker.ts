@@ -49,7 +49,8 @@
  *   bun ~/.claude/LIFEOS/TOOLS/Worker.ts status <run-slug>
  * prints one JSON line {state: "running"|"finished"|"dead"|"none", pid, host, startedAt, lastEventAt, verdict?}. A caller
  * checks it before launching on a slug it may have used. A second launch for the same live worker and slug
- * exits 3 before reading stdin or writing files. A shell redirect
+ * exits 3 before reading stdin or writing files. Older bare-PID locks infer the local host and an approximate
+ * start from the lock file's last-write time unless a run record is present. A shell redirect
  * (`> result.txt`) is opened by the shell before Worker.ts runs, so the refused launch has already truncated that file.
  *
  * Hand-back check (public issue #2747, @IvanLeontev-stack): the caller pipes a wrapper's hand-back to
@@ -484,18 +485,19 @@ export function checkHandback(handback: string, look: RunLook): { ok: boolean; r
 }
 
 export type SlugState = "running" | "finished" | "dead" | "none";
-/** `needs`: the command that collects a run that finished on its box but was never handed back. */
-export type SlugStatus = { state: SlugState; pid: number | null; host: string | null; startedAt: string | null; lastEventAt: string | null; verdict?: string; needs?: string };
+/** `needs`: the command that collects a run that finished on its box but was never handed back. `approximate`: startedAt came from a legacy lock file's mtime. */
+export type SlugStatus = { state: SlugState; pid: number | null; host: string | null; startedAt: string | null; lastEventAt: string | null; verdict?: string; needs?: string; approximate?: true };
 
 /** One agent's run under `slugDir`, from its run lock, run record and result file. Reads only. */
 export async function agentStatus(slugDir: string, agent: string): Promise<SlugStatus> {
   const { agentRun, runLockHolder } = await import("../FLEET/lib/run-record");
   const holder = runLockHolder(slugDir, agent), record = agentRun(slugDir, agent), events = runFiles(slugDir, agent).eventsFile;
   const status = {
-    pid: holder?.pid ?? null, host: record?.host ?? null, startedAt: record ? new Date(record.startMs).toISOString() : null,
+    pid: holder?.pid ?? null, host: record?.host ?? holder?.host ?? null,
+    startedAt: record ? new Date(record.startMs).toISOString() : holder?.startedAt ?? null,
     lastEventAt: existsSync(events) ? statSync(events).mtime.toISOString() : null,
   };
-  if (holder) return { state: "running", ...status };
+  if (holder) return { state: "running", ...status, ...(!record && holder.approximate ? { approximate: true as const } : {}) };
   if (record?.published) return { state: "finished", ...status, verdict: record.published.verdict };
   const look = inspectRun(slugDir, agent, () => false);
   if (look.kind === "result") return { state: "finished", ...status, verdict: String(look.result.verdict) };
@@ -529,7 +531,8 @@ export async function slugStatus(slugDir: string): Promise<SlugStatus> {
 export async function launchRefusal(slugDir: string, worker: string, slug: string): Promise<string | null> {
   const s = await agentStatus(slugDir, worker);
   if (s.state !== "running") return null;
-  return `Worker.ts: ${worker} on ${slug} is already running (pid ${s.pid ?? "unknown"}, host ${s.host ?? "unknown"}, started ${s.startedAt ?? "unknown"}); nothing was started or written. Check \`Worker.ts status ${slug}\` before launching again.`;
+  const started = s.startedAt ? `${s.startedAt}${s.approximate ? " (approximate)" : ""}` : "unknown";
+  return `Worker.ts: ${worker} on ${slug} is already running (pid ${s.pid ?? "unknown"}, host ${s.host ?? "unknown"}, started ${started}); nothing was started or written. Check \`Worker.ts status ${slug}\` before launching again.`;
 }
 
 if (import.meta.main && process.argv[2] === "status") {

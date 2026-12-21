@@ -1611,6 +1611,7 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
         if (record) throw error;
         finish(JSON.stringify({ verdict: "unavailable", reason: `staging on ${picked.host.name} failed: ${error instanceof Error ? error.message : String(error)}` })); return 2;
       }
+      runLock!.updateHost(staged.host.name);
       appendFileNoFollow(paths.eventsFile, `${JSON.stringify({ type: "fleet.worker.placed",
         ...(caps ? { runId: id, caps, caps_source: args.oomRetry ? "oom-retry" : packagePrefix ? `package:${packagePrefix}` : "machine" } : {}),
         host: picked.host.name, why: picked.why, account: account?.slug ?? null, account_held: account?.held ?? null, account_why: account?.why ?? null, sent_files: remote.staged.shipped.length, sent_bytes: remote.staged.bytes, kept_here: remote.staged.stayed, ts: new Date().toISOString() })}\n`);

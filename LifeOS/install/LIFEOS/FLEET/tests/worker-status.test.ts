@@ -1,7 +1,8 @@
 import { afterAll, expect, test } from "bun:test";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
+import { tryKernelLock } from "../../TOOLS/lib/KernelLockHandle";
 
 process.env.FLEET_TEST_OFFLINE = "1";
 await import("./offline");
@@ -13,8 +14,12 @@ mkdirSync(task, { recursive: true });
 const bin = join(root, ".bun/bin");
 mkdirSync(bin, { recursive: true });
 // StartupContext refuses to build an agent card without this doc.
-mkdirSync(join(root, ".claude/LIFEOS/DOCUMENTATION/Agents"), { recursive: true });
-writeFileSync(join(root, ".claude/LIFEOS/DOCUMENTATION/Agents/AgentSystem.md"), "# Agents\n\n## Agent card\n\nA test worker.\n");
+function installAgentCard(home: string) {
+  const docs = join(home, ".claude/LIFEOS/DOCUMENTATION/Agents");
+  mkdirSync(docs, { recursive: true });
+  writeFileSync(join(docs, "AgentSystem.md"), "# Agents\n\n## Agent card\n\nA test worker.\n");
+}
+installAgentCard(root);
 const env = { NODE_ENV: "test", HOME: root, LIFEOS_DIR: install, FLEET_TEST_OFFLINE: "1", PATH: bin + ":/usr/bin:/bin",
   FLEET_ROSTER: join(root, "roster.json") };
 const host = { name: "box1", ssh: "box1" };
@@ -33,13 +38,15 @@ const settings = { agent: "Sol", model: "m", effort: "high", net: "off" as const
 const startMs = Date.parse("2026-12-18T09:30:00.000Z");
 
 const cli = [process.execPath, "--no-install", "--no-env-file", "--preload", join(import.meta.dir, "offline.ts"), join(import.meta.dir, "../../TOOLS/Worker.ts")];
-function worker(args: string[], stdin: string | number = "") {
-  const r = Bun.spawnSync([...cli, ...args], { cwd: task, env, stdin: typeof stdin === "number" ? stdin : Buffer.from(stdin), timeout: 20000 });
+function workerIn(envFor: Record<string, string>, args: string[], stdin: string | number = "") {
+  const r = Bun.spawnSync([...cli, ...args], { cwd: task, env: envFor, stdin: typeof stdin === "number" ? stdin : Buffer.from(stdin), timeout: 20000 });
   return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
 }
 
-function status(slug: string) {
-  const r = worker(["status", slug]);
+function worker(args: string[], stdin: string | number = "") { return workerIn(env, args, stdin); }
+
+function status(slug: string, envFor: Record<string, string> = env) {
+  const r = workerIn(envFor, ["status", slug]);
   expect(r.code, r.err).toBe(0);
   return JSON.parse(r.out);
 }
@@ -87,6 +94,76 @@ test("status reports a live run as running, with the lock holder's pid and the r
     expect(status("going")).toEqual({ state: "running", pid: process.pid, host: "box1", startedAt: "2026-12-18T09:30:00.000Z",
       lastEventAt: statSync(run.events).mtime.toISOString() });
   } finally { run.lock.release(); }
+});
+
+test("the run lock records its holder's pid, host and start, and still reads a bare pid from an older lock", () => {
+  const dir = join(install, "MEMORY", "WORK", "lockowner");
+  mkdirSync(dir, { recursive: true });
+  const lock = records.lockRun(dir, "Sol");
+  try {
+    expect(records.runLockHolder(dir, "Sol")).toEqual({ pid: process.pid, host: expect.any(String), startedAt: expect.any(String) });
+    const before = records.runLockHolder(dir, "Sol")!;
+    lock.updateHost("remote-mac");
+    expect(records.runLockHolder(dir, "Sol")).toEqual({ pid: before.pid, host: "remote-mac", startedAt: before.startedAt });
+    lock.updateHost("b");
+    expect(records.runLockHolder(dir, "Sol")).toEqual({ pid: before.pid, host: "b", startedAt: before.startedAt });
+  } finally { lock.release(); }
+  const raw = join(dir, "fleet-run-sol.json.lock");
+  expect(records.runLockHolder(dir, "Sol")).toBeNull();
+  const held = tryKernelLock(raw);
+  if (held.status !== "held") throw new Error("lock unavailable");
+  try {
+    const written = new Date("2026-12-18T09:30:00.000Z");
+    writeFileSync(raw, `${process.pid}\n`);
+    utimesSync(raw, written, written);
+    expect(records.runLockHolder(dir, "Sol")).toEqual({ pid: process.pid, host: hostname().split(".")[0]!.toLowerCase(), startedAt: written.toISOString(), approximate: true });
+  } finally { held.release(); }
+});
+
+test("a legacy bare-PID lock refuses with local host and approximate start, leaving every run file unchanged", () => {
+  const dir = join(install, "MEMORY", "WORK", "legacy");
+  mkdirSync(dir, { recursive: true });
+  const lock = join(dir, "fleet-run-sol.json.lock"), written = new Date("2026-12-18T09:30:00.000Z");
+  writeFileSync(join(dir, "sol-events.jsonl"), '{"type":"thread.started"}\n');
+  const held = tryKernelLock(lock);
+  if (held.status !== "held") throw new Error("lock unavailable");
+  try {
+    writeFileSync(lock, `${process.pid}\n`);
+    utimesSync(lock, written, written);
+    const before = snapshot(dir);
+    const local = hostname().split(".")[0]!.toLowerCase();
+    expect(status("legacy")).toEqual({ state: "running", pid: process.pid, host: local, startedAt: written.toISOString(), approximate: true,
+      lastEventAt: statSync(join(dir, "sol-events.jsonl")).mtime.toISOString() });
+    const refused = worker(["sol", "--slug", "legacy", "--cwd", task], "second task");
+    expect(refused.code).toBe(3);
+    expect(refused.out).toBe("");
+    expect(refused.err).toContain(`pid ${process.pid}`);
+    expect(refused.err).toContain(`host ${local}`);
+    expect(refused.err).toContain(`started ${written.toISOString()} (approximate)`);
+    expect(snapshot(dir)).toEqual(before);
+  } finally { held.release(); }
+});
+
+test("a checkpoint supplies exact host and start for a running legacy bare-PID lock", () => {
+  const dir = join(install, "MEMORY", "WORK", "legacy-checkpoint");
+  mkdirSync(dir, { recursive: true });
+  const lock = join(dir, "fleet-run-sol.json.lock");
+  const record = records.runRecordFor({ host: { name: "box1", ssh: "box1" }, id: "legacy-run", bytes: 0, shipped: [], stayed: [], runner: "codex" }, settings,
+    { cwd: task, build: true, binding: null, startMs, startCommit: null, eventsStart: 0, localBytes: 0, promptBytes: 4 });
+  records.saveRun(join(dir, "fleet-run.json"), record);
+  const held = tryKernelLock(lock);
+  if (held.status !== "held") throw new Error("lock unavailable");
+  try {
+    const lockWritten = new Date("2026-12-19T12:00:00.000Z");
+    writeFileSync(lock, `${process.pid}\n`);
+    utimesSync(lock, lockWritten, lockWritten);
+    expect(status("legacy-checkpoint")).toEqual({ state: "running", pid: process.pid, host: "box1", startedAt: "2026-12-18T09:30:00.000Z", lastEventAt: null });
+    const refused = worker(["sol", "--slug", "legacy-checkpoint", "--cwd", task], "second task");
+    expect(refused.code).toBe(3);
+    expect(refused.err).toContain("host box1");
+    expect(refused.err).toContain("started 2026-12-18T09:30:00.000Z");
+    expect(refused.err).not.toContain("approximate");
+  } finally { held.release(); }
 });
 
 test("status reports a run with a final verdict as finished, from its record or, once that is cleaned, its result file", () => {
@@ -172,7 +249,17 @@ echo '{"type":"turn.completed"}'`, { mode: 0o700 });
   try {
     for (let i = 0; i < 150 && child.exitCode === null && !existsSync(join(task, "ready")); i++) await Bun.sleep(20);
     expect(existsSync(join(task, "ready")), child.exitCode === null ? "" : await new Response(child.stderr).text()).toBe(true);
-    expect(status("local")).toMatchObject({ state: "running", pid: child.pid });
+    const live = status("local");
+    expect(live).toMatchObject({ state: "running", pid: child.pid });
+    expect(typeof live.host).toBe("string");
+    expect(live.host.length).toBeGreaterThan(0);
+    expect(Date.parse(live.startedAt)).not.toBeNaN();
+    const refused = worker(["sol", "--slug", "local", "--cwd", task], "second task");
+    expect(refused.code).toBe(3);
+    expect(refused.err).toContain("already running");
+    expect(refused.err).toContain(`pid ${child.pid}`);
+    expect(refused.err).toContain(`host ${live.host}`);
+    expect(refused.err).toContain(`started ${live.startedAt}`);
     refusedBeforeStdin("local", dir, []);
     refusedBeforeStdin("local", dir, ["--host", host.name]);
   } finally {
@@ -266,3 +353,48 @@ test("a unit that finished on the box but was never collected reports finished a
   expect(status("uncollected")).toEqual({ state: "finished", pid: null, host: "box1", startedAt: "2026-12-18T09:30:00.000Z",
     lastEventAt: statSync(run.events).mtime.toISOString(), needs: "fleet reattach uncollected-run" });
 });
+
+test("a remote placement updates the held lock's host while keeping its pid and start, with no checkpoint", async () => {
+  const remoteRoot = join(root, "remote-home"), remoteInstall = join(remoteRoot, "LIFEOS");
+  installAgentCard(remoteRoot);
+  const cache = join(remoteRoot, "cache"), accounts = join(remoteRoot, "accounts.json"), localTmp = join(remoteRoot, "tmp");
+  for (const d of [remoteInstall, join(remoteInstall, "MEMORY", "WORK"), join(remoteRoot, "codex-accounts"), cache, localTmp]) mkdirSync(d, { recursive: true });
+  const now = Date.now(), reset = new Date(now + 3_600_000).toISOString();
+  writeFileSync(join(remoteRoot, "roster.json"), JSON.stringify({ machines: [{ name: "remote-mac", ssh: "remote-mac", os: "macos", owned: true, enrolled: new Date(now).toISOString() }] }));
+  writeFileSync(join(remoteRoot, "state.json"), JSON.stringify({ machines: [] }));
+  writeFileSync(join(remoteRoot, "repos.json"), JSON.stringify({ repos: [] }));
+  writeFileSync(join(remoteRoot, "parked.jsonl"), "");
+  writeFileSync(accounts, JSON.stringify({ accounts: [{ host: "remote-mac", lane: "codex", slug: "acct", readAt: new Date(now).toISOString(),
+    fiveHour: { pct: 10, resetsAt: reset }, sevenDay: { pct: 10, resetsAt: reset } }] }));
+  const remoteEnv = { ...env, HOME: remoteRoot, LIFEOS_DIR: remoteInstall, FLEET_REMOTE_ROOT: remoteRoot,
+    FLEET_ROSTER: join(remoteRoot, "roster.json"), FLEET_STATE: join(remoteRoot, "state.json"), FLEET_ACCOUNTS: accounts,
+    FLEET_CODEX_ACCOUNTS: join(remoteRoot, "codex-accounts"), FLEET_PARKED: join(remoteRoot, "parked.jsonl"),
+    FLEET_REPOS: join(remoteRoot, "repos.json"), XDG_CACHE_HOME: cache, TMPDIR: localTmp };
+  const child = Bun.spawn([process.execPath, "--no-install", "--no-env-file", join(import.meta.dir, "remote-run-fixture.ts"), task], {
+    cwd: join(import.meta.dir, ".."), env: remoteEnv, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: 20000 });
+  const runDir = join(remoteInstall, "MEMORY", "WORK", "remote");
+  try {
+    for (let i = 0; i < 150 && child.exitCode === null && !existsSync(join(remoteRoot, "ready")); i++) await Bun.sleep(50);
+    expect(existsSync(join(remoteRoot, "ready")), child.exitCode === null ? "" : await new Response(child.stderr).text()).toBe(true);
+    const before = JSON.parse(readFileSync(join(remoteRoot, "before-lock.json"), "utf8")) as { pid: number; host: string; startedAt: string };
+    const after = JSON.parse(readFileSync(join(runDir, "fleet-run-sol.json.lock"), "utf8")) as { pid: number; host: string; startedAt: string };
+    expect(before.pid).toBe(child.pid);
+    expect(before.host).toBe(hostname().split(".")[0]!.toLowerCase());
+    expect(after).toEqual({ pid: child.pid, host: "remote-mac", startedAt: before.startedAt });
+    expect(existsSync(join(runDir, "fleet-run.json"))).toBe(false);
+    expect(existsSync(join(runDir, "fleet-run-sol.json"))).toBe(false);
+    const live = status("remote", remoteEnv);
+    expect(live).toMatchObject({ state: "running", pid: child.pid, host: "remote-mac", startedAt: before.startedAt });
+    expect(live.approximate).toBeUndefined();
+    const refused = workerIn(remoteEnv, ["sol", "--slug", "remote", "--cwd", task, "--host", "remote-mac"], "second task");
+    expect(refused.code).toBe(3);
+    expect(refused.out).toBe("");
+    expect(refused.err).toContain(`pid ${child.pid}`);
+    expect(refused.err).toContain("host remote-mac");
+    expect(refused.err).toContain(`started ${before.startedAt}`);
+    expect(refused.err).not.toContain("approximate");
+  } finally {
+    child.kill("SIGKILL");
+    await child.exited;
+  }
+}, 25000);

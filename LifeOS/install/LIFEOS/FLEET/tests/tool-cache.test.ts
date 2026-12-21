@@ -14,6 +14,7 @@ import { gcCommand } from "../lib/toolchain";
 
 const origin = "git@forge:group/project.git";
 const cache = { name: "build", env: ["BUILD_STORE"] };
+type TestCache = { name: string; env?: string[]; args?: string[] };
 const gate = { kind: "test", script: "test:cached", scope: "root", when: ["apps/site"],
   timeoutMs: 10000, coldTimeoutMs: 20000, caches: [cache] } as const;
 let home: string, file: string;
@@ -70,12 +71,18 @@ function fixture(key = "a".repeat(16), script = "exit 0", options: { lockfile?: 
 
 test("config preserves gates, cache aliases and both budgets and rejects ambiguous declarations", () => {
   expect(config(gate)).toEqual([gate]);
+  const flagged = { name: "bazel", args: ["--disk_cache={cache}"] };
+  expect(config({ ...gate, caches: [flagged] })).toEqual([{ ...gate, caches: [flagged] }]);
   expect(recipe.executionBudgetMs(config(gate))).toBe(gate.coldTimeoutMs);
   for (const entry of [{ when: [] }, { when: ["../app"] }, { when: ["a", "a"] }, { when: "app" }, { scope: "packages" },
     { package: "apps/site" }, { extra: true }, { coldTimeoutMs: 0 }, { coldTimeoutMs: 7200001 }, { timeoutMs: 7200001 },
     { caches: undefined }, { caches: [] }, { caches: [cache, cache] }, { caches: [cache, { ...cache, name: "two" }] },
     ...[{ name: ".." }, { name: "sub/path" }, { env: ["PATH"] }, { env: [] }, { env: ["X=1"] }, { unknown: true }]
-      .map(fields => ({ caches: [{ ...cache, ...fields }] }))])
+      .map(fields => ({ caches: [{ ...cache, ...fields }] })),
+    ...[[{ name: "flag", args: ["--disk_cache"] }],
+      [{ name: "flag", args: ["--x={cache}\n"] }], [{ name: "flag", args: ["--x={cache}", "--x={cache}"] }],
+      [{ name: "flag" }], [{ name: "flag", env: [], args: [] }]]
+      .map(caches => ({ caches }))])
     expect(() => config({ ...gate, ...entry })).toThrow();
 });
 
@@ -147,7 +154,7 @@ test("the agent sandbox has no check runner cache mounts even with discovered pa
   expect(args.filter(arg => arg.startsWith(join(box.run, "vite") + "/"))).toEqual([]);
 });
 
-async function check(key: string, caches: typeof cache[], command: string, runner: CheckRunner) {
+async function check(key: string, caches: TestCache[], command: string, runner: CheckRunner) {
   const { box, git } = fixture(key, command);
   write(join(box.work, "apps/site/edit"));
   expect(sandboxPrefix(box).join(" ")).not.toContain(join(home, "fleet-cache", key));
@@ -182,6 +189,44 @@ for (const { name, env } of [
   }
   expect(budgets).toEqual([20000, 10000, 20000]);
   expect(output).toEqual(["miss", "hit", "miss"]);
+});
+
+const TOOL_CACHES: { tool: string; cache: TestCache; script: string }[] = [
+  { tool: "turbo", cache: { name: "turbo", env: ["TURBO_CACHE_DIR"] },
+    script: 'd="$TURBO_CACHE_DIR"; if [ -f "$d/hit" ]; then echo replayed; else mkdir -p "$d"; echo run >> "$d/runs"; echo cached > "$d/hit"; echo computed; fi' },
+  { tool: "nx", cache: { name: "nx", env: ["NX_CACHE_DIRECTORY"] },
+    script: 'd="$NX_CACHE_DIRECTORY"; if [ -f "$d/hit" ]; then echo replayed; else mkdir -p "$d"; echo run >> "$d/runs"; echo cached > "$d/hit"; echo computed; fi' },
+  { tool: "gradle", cache: { name: "gradle", env: ["GRADLE_USER_HOME"] },
+    script: 'd="$GRADLE_USER_HOME"; if [ -f "$d/hit" ]; then echo replayed; else mkdir -p "$d"; echo run >> "$d/runs"; echo cached > "$d/hit"; echo computed; fi' },
+  { tool: "bazel", cache: { name: "bazel", args: ["--disk_cache={cache}"] },
+    script: `sh -c '
+  d=""
+  for a in "$@"; do case "$a" in --disk_cache=*) d="\${a#--disk_cache=}";; esac; done
+  [ -n "$d" ] || exit 3
+  if [ -f "$d/hit" ]; then echo replayed; else mkdir -p "$d"; echo run >> "$d/runs"; echo cached > "$d/hit"; echo computed; fi
+' fake_bazel build` },
+];
+
+for (const { tool, cache: spec, script } of TOOL_CACHES) test(`${tool} cache replays work on a second run through the generic cache`, async () => {
+  const key = "c".repeat(16), path = join(home, "fleet-cache", key, spec.name), outputs: string[] = [];
+  for (let run = 0; run < 2; run++) {
+    const result = await check(key, [spec], script, (argv, opts) => {
+      expect(argv.slice(argv.indexOf(path) - 1, argv.indexOf(path) + 2)).toEqual(["--bind", path, path]);
+      const vars: Record<string, string> = {};
+      for (const variable of spec.env ?? []) {
+        const i = argv.indexOf(variable);
+        expect(argv.slice(i - 1, i + 2)).toEqual(["--setenv", variable, path]);
+        vars[variable] = argv[i + 1]!;
+      }
+      for (const arg of spec.args ?? []) expect(argv.join("\n")).toContain(arg.replaceAll("{cache}", () => path));
+      return spawnCheck(argv.slice(argv.indexOf("/bin/sh")), opts, { PATH: "/usr/bin:/bin", ...vars });
+    });
+    expect(result.outcome).toBe("pass");
+    outputs.push(result.tail.trim().split("\n").at(-1)!);
+  }
+  expect(outputs).toEqual(["computed", "replayed"]);
+  expect(readFileSync(join(path, "hit"), "utf8")).toBe("cached\n");
+  expect(readFileSync(join(path, "runs"), "utf8").trim().split("\n")).toEqual(["run"]);
 });
 
 test("any empty cache gets the cold budget and both directories are bound", async () => {
@@ -292,6 +337,9 @@ test("worker brief names the gate and its scope without giving the worker a pers
   expect(text).toContain("bun run lint");
   expect(text).toContain('BUILD_STORE="$TMPDIR/build"');
   expect(text).not.toContain("fleet-cache");
+  const flagged = recipe.checkBrief(config({ ...gate, caches: [{ name: "bazel", args: ["--disk_cache={cache}"] }] }));
+  expect(flagged).toContain(`-- --disk_cache="$TMPDIR/bazel"`);
+  expect(flagged).not.toContain("fleet-cache");
 });
 
 function primeFixture(script = 'echo warm > "$BUILD_STORE/entry"', sized = false, reset = false) {

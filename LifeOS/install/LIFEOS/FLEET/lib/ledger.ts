@@ -1,5 +1,5 @@
-import { appendFileSync, closeSync, fchmodSync, fstatSync, fsyncSync, openSync, readFileSync } from "node:fs";
-import { join, posix } from "node:path";
+import { appendFileSync, closeSync, fchmodSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join, posix } from "node:path";
 import { tryKernelLock } from "../../TOOLS/lib/KernelLockHandle";
 import { lifeosDir } from "./roster";
 import { isRuling, type Ruling, squash } from "./ruling";
@@ -16,8 +16,9 @@ export type Verdict = "take" | "verify" | "skip" | "split" | "blocked";
 export type Outcome =
   | { type: "verification"; proof: Verification; nextRunId?: string }
   | { type: "pr-open"; prUrl: string; prHead?: string; reason?: string; partialChecks?: boolean; babysitLeaseMs?: number; headReruns?: HeadRerun[] }
-  | { type: "failed"; reason: string; prClosed?: boolean; transport?: boolean; escalate?: true; failedChecks?: Evidence[]; headReruns?: HeadRerun[] }
+  | { type: "failed"; reason: string; prClosed?: boolean; transport?: boolean; escalate?: true | "advisor"; failedChecks?: Evidence[]; headReruns?: HeadRerun[] }
   | { type: "parked"; question: string }
+  | { type: "retry-proof"; reason: string }
   | { type: Terminal };
 
 export type Evidence = { command: string; output: string };
@@ -42,6 +43,8 @@ export type Triage = {
   override?: { reason: string; judged: Verdict };
   /** The change judged: a merged PR at its merge commit, or a take's located files. An off-limits release binds to it. */
   change?: string;
+  /** A blocked verdict has no take evidence, so replay needs the scope of its outstanding hold. */
+  release?: ReleaseScope;
   /** The triage code this verdict was judged under. */
   code?: string;
 };
@@ -53,7 +56,7 @@ type Dispatch = { runId: string; host: string; files: string[]; leaseMs: number;
  * `queueChecks` names the repaired checks that failed in a merge queue run.
  */
 /** `mergeIn`: the base branch commit a repair merges into the PR head, and the files that merge conflicts in. */
-export type PrRepair = { prUrl: string; head: string; branch: string; threadIds: string[]; checks: string[]; queueChecks?: string[];
+export type PrRepair = { prUrl: string; head: string; branch: string; threadIds: string[]; checks: string[]; queueChecks?: string[]; signatures?: string[];
   mergeIn?: { tip: string; files: string[] } };
 export type PrDelta = Pick<PrRepair, "prUrl" | "head" | "branch"> & { name: string; reviewed: string[] };
 type RequestedReview = { prUrl: string; head: string; round: number; action: "comment" | "request-review" };
@@ -67,7 +70,7 @@ export type DependencyPr = { prUrl: string; head: string; branch: string; files:
 /** A check that failed in a merge queue run. `notPr` is GitHub's evidence that the PR did not cause it. */
 export type QueueCheck = { name: string; link?: string; id?: number; notPr?: string };
 /** `checks` is set only when GitHub removed the head from the queue and lists the failing checks of that queue run. */
-export type PrQueue = { prUrl: string; head: string; removedFor?: string; checks?: QueueCheck[] };
+export type PrQueue = { prUrl: string; head: string; removedFor?: string; checks?: QueueCheck[]; conflict?: true };
 /** A queue entry Fleet requested, recorded before the request. `rerun` names the queue checks it runs again. */
 export type QueueEntry = { prUrl: string; head: string; queuedAt: number; rerun?: string[] };
 /**
@@ -107,31 +110,30 @@ export type Attempt = Dispatch & {
 
 /** The change and off-limits files a release question asks about. Its answer releases nothing else. */
 export type ReleaseScope = { change: string; files: string[] };
-/**
- * A reason the unit waits for the principal. A refusal needs a permit; a question needs a resume, or a retry retires
- * the question of the run it replaces. `walk`: the question asks whether a walk that could not run may be retried.
- */
+/** A refusal needs a permit. Only a replayed retry from an older ledger retires the replaced run's question. A walk question asks permission to retry a walk that could not run. */
 export type Park = { kind: "refusal" | "question"; ref: string; reason: string; at: number; policy?: "close"; release?: ReleaseScope; walk?: true };
 export type Refusal = { action: string; target?: string; repo?: string; reason: string; at: number; permit?: { at: number; quote: string; source: string } };
 export type Answer = { quote: string; source: string; at: number; release?: ReleaseScope; walk?: true };
 /** A question Fleet closed itself because it no longer applies, with why. */
-export type Withdrawn = { ref: string; question: string; why: string; at: number };
+export type Withdrawn = { ref: string; question: string; why: string; at: number; release?: ReleaseScope };
 export const failBeforeRef = (key: string) => `fail-before:${key}`;
 export const acceptTestRef = (key: string) => `accept-test:${key}`;
 
 export type Note = {
   reason: string; question?: string; prUrl?: string; attempt?: Evidence;
+  advisorEligible?: true;
   /** Only the owner can lift this escalation: their retry or a verified answer. Hold labels and fresh triage keep it. */
   needsOwner?: true;
 };
 export type Reconciliation = Omit<Note, "question"> & { queueSecondLook?: { sha?: string } };
 type LookResult = { verdict: "APPROVE" | "busy" } | { verdict: "failed"; reason?: string } | { verdict: "defects"; findings: string[] };
 type LookRun = { runId: string; lane: string; sha: string };
-type LookJob = { prUrl: string; sha?: string; failures: number; run?: Omit<LookRun, "sha"> & { at: number }; findings?: string[] };
+type LookJob = { prUrl: string; sha?: string; failures: number; run?: Omit<LookRun, "sha"> & { at: number }; findings?: string[]; unfiled?: string[] };
 export type Unit = {
   key: string;
   state: State;
   changedAt: number;
+  lastRetryAt?: number;
   triage: Triage & { at: number };
   retriageFailure?: { at: number; error: string; count: number };
   attempts: Attempt[];
@@ -143,7 +145,7 @@ export type Unit = {
   members?: Pick<Unit, "key" | "triage">[];
   /** A PR can predate its first Fleet run. Keep its reservation independent of repair history. */
   dependencyPr?: DependencyPr;
-  requestedReviews?: RequestedReview[];
+  requestedReviews?: (RequestedReview & { at: number })[];
   prFindings?: FindingAnswer[];
   prQueue?: PrQueue;
   /** The PR's queue entries Fleet requested in the last day, and every one on the PR's latest queued head. */
@@ -156,7 +158,7 @@ export type Unit = {
   /** When a pass first read the PR at `head`. */
   prHeadSeen?: { prUrl: string; head: string; at: number };
   /** `holdKey` names the hold being counted. Evidence such as a base commit or run link can change in `holdReason`. */
-  prStall?: { head: string; passes: number; holds?: number; holdKey?: string; holdReason?: string; escalation?: string };
+  prStall?: { head: string; passes: number; holds?: number; holdKey?: string; holdReason?: string; escalation?: string; waiting?: true };
   /** The PR hold that outlasted the repo's stall limit: held on `head` since `since`, stalled from `at`. `key` is the
    * reason without the times, commit IDs and counters that change while the same hold stands. */
   prStalled?: PrHold & { at: number };
@@ -171,6 +173,9 @@ export type Unit = {
   answers?: Record<string, Answer>;
   /** Advice cannot authorize a proof choice, a resume or a permit. */
   advice?: Record<string, { question: string; decision: string; at: number }>;
+  /** A repeated failure must not spend the same retry decision twice. */
+  continuations?: Record<string, string>;
+  advisorRetryUsed?: true;
   failBeforeWaiver?: Answer;
   deploy?: Deployment & { id: string; at: number };
   /** Keep the original question across note changes, retries and restarts, including pre-upgrade parks. */
@@ -239,8 +244,29 @@ export function ciRepairHeads(unit: Unit, prUrl: string) {
 
 /** The hold a pass of an open PR ended on, at `head` since `since`. */
 export type PrHold = { prUrl: string; head: string; key: string; reason: string; since: number };
+/** Each open PR's current hold in a repo, kept beside the ledger so a waiting pass leaves the ledger alone. */
+export const prHoldsPath = (repo: string, path = ledgerFile()) => join(dirname(path), `pr-holds-${repo.toLowerCase().replace(/[^a-z0-9._-]/g, "-")}.json`);
+
+export function readHolds(path: string): Map<string, PrHold> {
+  try { return new Map(Object.entries(JSON.parse(readFileSync(path, "utf8")) as Record<string, PrHold>)); }
+  catch { return new Map(); }
+}
+
+export function writeHolds(path: string, holds: Map<string, PrHold>) {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(Object.fromEntries(holds), null, 2) + "\n", { mode: 0o600 });
+  renameSync(tmp, path);
+}
+
 /** An open PR whose current hold outlasted the repo's stall limit on its current head. */
 export const stalledPr = (unit: Unit) => unit.state === "pr-open" && unit.prStalled !== undefined;
+
+export const DEFAULT_STALLED_PASSES = 3;
+export function prPlacementHeld(unit: Unit, cap = DEFAULT_STALLED_PASSES) {
+  const stall = unit.prStall;
+  return !!stall && (stall.passes >= cap || !!stall.escalation || !!stall.waiting);
+}
 
 /** Heads Fleet published to repair merge queue failures on this PR. Required CI passing on the PR head does not reset the count. */
 export function queueRepairHeads(unit: Unit, prUrl: string) {
@@ -257,6 +283,7 @@ export function countReviewCycles(unit: Unit, prUrl: string, includeStopped = fa
 type Change =
   | Hold
   | { type: "advice"; ref: string; question: string; decision: string }
+  | { type: "continue"; ref: string; reason: string; choice: "retry" | "skip" | "wait" }
   | { type: "waive-fail-before"; quote: string; source: "issue-comment" | "transcript" }
   | { type: "adopt"; pr: DependencyPr; held?: string }
   | { type: "request-review"; request: RequestedReview }
@@ -268,7 +295,7 @@ type Change =
   | { type: "pr-rerun"; prUrl: string; head: string; checks: string[]; runId?: string }
   | { type: "pr-ci-passed"; prUrl: string; head: string }
   | { type: "pr-head-seen"; prUrl: string; head: string; seenAt: number }
-  | { type: "babysit"; prUrl: string; head: string; limit: number; reason?: string; hold?: boolean; holdKey?: string }
+  | { type: "babysit"; prUrl: string; head: string; limit: number; reason?: string; hold?: boolean; holdKey?: string; monitorRef?: string }
   | { type: "pr-stalled"; hold?: PrHold }
   | ({ type: "triage" } & Triage)
   | { type: "retriage-failed"; error: string }
@@ -287,12 +314,13 @@ type Change =
   | { type: "quality"; runId: string; previous?: string; next: QualityChange }
   | { type: "abandon"; runId: string; reason: string }
   | { type: "finish"; runId: string; outcome: Outcome; verifyFormat?: "digest" | "fail-before" | "assertions" }
-  | { type: "escalate"; reason: string }
-  | { type: "retry"; reason: string }
+  | { type: "escalate"; reason: string; advisorEligible?: true }
+  | { type: "retry"; reason: string; limit?: number }
   | ({ type: "reconcile"; to: Reconciled } & Reconciliation)
   | ({ type: "look-start"; prUrl: string } & LookRun)
   | { type: "look-result"; runId: string; result: LookResult }
-  | { type: "look-published"; runId: string };
+  | { type: "look-published"; runId: string }
+  | { type: "look-unfiled"; runId: string; findings: string[] };
 type Event = Change & { key: string; at: number };
 type Units = Map<string, Unit>;
 const MAX_OUTPUT_BYTES = 4096;
@@ -315,6 +343,11 @@ function checkEvidence(evidence: Evidence, name: string) {
   if (typeof evidence.output !== "string" || Buffer.byteLength(evidence.output) > MAX_OUTPUT_BYTES) {
     throw new Error(`Invalid ${name} output`);
   }
+}
+
+function validRelease(release: ReleaseScope) {
+  return typeof release.change === "string" && !!release.change.trim() && Array.isArray(release.files) &&
+    release.files.length > 0 && release.files.every(file => typeof file === "string" && !!file.trim());
 }
 
 const fileList = (v: unknown) => Array.isArray(v) && v.length <= 100 && v.every(f => typeof f === "string" && f.length > 0 && f.length <= 300);
@@ -435,15 +468,17 @@ function unpark(unit: Unit, ref: string) {
   else delete unit.parked;
 }
 
+function withdrawQuestion(unit: Unit, asked: Park, why: string, at: number) {
+  unpark(unit, asked.ref);
+  unit.withdrawn = [...unit.withdrawn ?? [], { ref: asked.ref, question: asked.reason, why, at, ...(asked.release && { release: asked.release }) }];
+}
+
 const UNTARGETED_WALK = "No deployment target maps to the merged change. A principal-machine walk on a production host confirms the deployment instead.";
 
 /** Close the deploy question rather than leave it waiting on the principal. Its answers stay. */
 function withdrawDeployPrompt(unit: Unit, why: string, at: number) {
   const asked = unit.parked?.find(p => p.ref === unit.deployPrompt?.ref);
-  if (asked) {
-    unpark(unit, asked.ref);
-    unit.withdrawn = [...unit.withdrawn ?? [], { ref: asked.ref, question: asked.reason, why, at }];
-  }
+  if (asked) withdrawQuestion(unit, asked, why, at);
   delete unit.deployPrompt;
 }
 
@@ -492,19 +527,23 @@ function hold(unit: Unit, event: Hold & { at: number }, historical: boolean, rep
     unpark(unit, event.fingerprint);
   } else if (event.type === "ask") {
     if (event.policy && (unit.state !== "verified" || (!historical && unit.triage.evidence?.verifyPlan?.close && !readyToClose(unit)))) throw new Error("Close requires a verified unit");
-    if (event.release && (event.policy || typeof event.release.change !== "string" || !event.release.change.trim() || !Array.isArray(event.release.files) ||
-        !event.release.files.length || event.release.files.some(f => typeof f !== "string" || !f.trim()))) throw new Error("Invalid release question");
+    if (event.release && (event.policy || !validRelease(event.release))) throw new Error("Invalid release question");
     park("question", event.ref, event.reason);
+    if (unit.state === "escalated" && unit.note && !unit.note.needsOwner) unit.note.question = event.reason;
     // Bound even without a hold count, so a plan with nothing to deploy can still withdraw it.
     if (event.reason.startsWith(deploymentSubject(unit)))
       unit.deployPrompt = { ref: event.ref, reason: event.reason };
   } else {
     const asked = unit.parked?.find(p => p.kind === "question" && p.ref === event.ref);
-    if (!asked) throw new Error(`${unit.key} is not waiting on ${event.ref}`);
+    // Older ledgers could accept a release answer after a triage that now withdraws the question.
+    const release = !asked && replay && !unit.answers?.[event.ref]
+      ? unit.withdrawn?.findLast(q => q.ref === event.ref)?.release : asked?.release;
+    if (!asked && !release) throw new Error(`${unit.key} is not waiting on ${event.ref}`);
     required(event.quote, "quote");
     required(event.source, "source");
-    unit.answers = { ...unit.answers, [event.ref]: { quote: event.quote, source: event.source, at, ...(asked.release && { release: asked.release }),
-      ...(asked.walk && { walk: true as const }) } };
+    unit.answers = { ...unit.answers, [event.ref]: { quote: event.quote, source: event.source, at, ...(release && { release }),
+      ...(asked?.walk && { walk: true as const }) } };
+    delete unit.advisorRetryUsed;
     if (unit.note) delete unit.note.needsOwner;
     if (unit.deployHolds && event.ref === unit.deployPrompt?.ref) {
       if (/^(?:retry|try again(?: now)?|check the original build again)[.!]?$/i.test(event.quote.trim())) unit.deployHolds = 0;
@@ -537,6 +576,7 @@ function checkRunId(unit: Unit, runId: string) {
 function apply(units: Units, event: Event, replay = false): Unit {
   const previous = units.get(event.key);
   const unit = applyChange(units, event, replay);
+  if (event.type === "retry" || (event.type === "continue" && event.choice === "retry")) unit.lastRetryAt = event.at;
   if (!previous?.members || !previous.batch || previous.batch.prUrl) return unit;
   if (unit.state === "pr-open") {
     previous.batch.prUrl = currentPrUrl(unit);
@@ -581,7 +621,7 @@ function applyChange(units: Units, event: Event, replay: boolean): Unit {
   if (!Number.isSafeInteger(at)) throw new Error("Invalid event time");
   const unit = units.get(key);
   // Reviews have their own reservation and never reopen a unit or take its file leases.
-  if (event.type === "look-start" || event.type === "look-result" || event.type === "look-published") {
+  if (event.type === "look-start" || event.type === "look-result" || event.type === "look-published" || event.type === "look-unfiled") {
     const job = unit?.secondLookJob;
     if (!unit || !job) throw new Error("No second look queued");
     if (event.type === "look-start") {
@@ -595,8 +635,9 @@ function applyChange(units: Units, event: Event, replay: boolean): Unit {
       return unit;
     }
     if (!job.run || job.run.runId !== event.runId) throw new Error("Second look run changed");
-    if (event.type === "look-published") {
+    if (event.type === "look-published" || event.type === "look-unfiled") {
       if (!job.findings) throw new Error("No pending second look findings");
+      if (event.type === "look-unfiled") job.unfiled = event.findings;
       delete job.findings;
       return unit;
     }
@@ -674,7 +715,16 @@ function applyChange(units: Units, event: Event, replay: boolean): Unit {
       if (!verdicts.includes(override.judged)) throw new Error("Invalid judged verdict");
     }
     if (unit && inFlight(unit)) throw new Error(`${key} is in flight`);
-    if (unit) retireCloseAsk(unit);
+    const { release } = event;
+    if (release && (verdict !== "blocked" || !validRelease(release))) throw new Error("Invalid triage release");
+    if (unit) {
+      retireCloseAsk(unit);
+      for (const asked of unit.parked ?? []) {
+        if (!asked.release) continue;
+        if (release?.change === asked.release.change && asked.release.files.some(file => release.files.includes(file))) continue;
+        withdrawQuestion(unit, asked, "The newer triage no longer touches those off-limits paths for this change.", at);
+      }
+    }
     const close = evidence?.verifyPlan?.close;
     if (unit?.deployPrompt && close?.noDeploy) withdrawDeployPrompt(unit, "The merged change touches no deployed app, so there is no deployment to confirm.", at);
     if (unit?.deployPrompt && noDeployTarget(close)) withdrawDeployPrompt(unit, "No deployment target maps to the merged change, so there is no deployment to confirm. Close manually.", at);
@@ -695,11 +745,13 @@ function applyChange(units: Units, event: Event, replay: boolean): Unit {
       ...(close?.hold && { note: { reason: "Deploy held: " + close.hold },
         ...((close.deploy || close.need === "hosted-walk") && close.need !== "manual" && !noDeployTarget(close) && { deployHolds: 1 + (verifyPr === unit?.triage.verifyPr ? unit?.deployHolds ?? 0 : 0) }) }),
       triage: { verdict, at, reason, attempt, evidence, fixedBy, verifyPr, parts, opened, rank, override, ...(code !== undefined && { code }),
+        ...(release && { release }),
         ...(verdict === "take" && event.batchable === true && { batchable: true }),
         ...((verdict === "take" || verdict === "verify") && typeof event.change === "string" && { change: event.change }) },
       ...(unit?.batch?.prUrl && (unit.batch.prUrl === verifyPr || (verdict === "blocked" && unit.note?.prUrl === unit.batch.prUrl)) && { batch: unit.batch }),
       attempts: unit?.attempts ?? [],
       ...(unit?.requestedReviews && { requestedReviews: unit.requestedReviews }),
+      ...(unit?.lastRetryAt !== undefined && { lastRetryAt: unit.lastRetryAt }),
       ...(unit?.prHeadSeen && { prHeadSeen: unit.prHeadSeen }),
       ...(unit?.prFindings && { prFindings: unit.prFindings }),
       ...(unit?.prEntries && { prEntries: unit.prEntries }),
@@ -713,6 +765,8 @@ function applyChange(units: Units, event: Event, replay: boolean): Unit {
       ...(unit?.answers && { answers: unit.answers }),
       ...(unit?.withdrawn && { withdrawn: unit.withdrawn }),
       ...(unit?.advice && { advice: unit.advice }),
+      ...(unit?.continuations && { continuations: unit.continuations }),
+      ...(unit?.advisorRetryUsed && { advisorRetryUsed: true as const }),
       ...(unit?.failBeforeWaiver && { failBeforeWaiver: unit.failBeforeWaiver }),
       ...(unit?.notVisible && { notVisible: unit.notVisible }),
     };
@@ -742,26 +796,67 @@ function applyChange(units: Units, event: Event, replay: boolean): Unit {
     unit.changedAt = at;
     return unit;
   }
+  if (event.type === "continue") {
+    const { ref, choice, reason } = event;
+    required(ref, "ref");
+    required(reason, "reason");
+    if (!unit.advice?.[ref] && !unit.answers?.[ref]) throw new Error("Missing escalation decision");
+    if (unit.parked?.length || unit.note?.needsOwner) throw new Error("Waiting for the principal");
+    if (choice === "wait") {
+      if (unit.state !== "pr-open" || unit.prStall?.escalation !== reason) throw new Error("PR hold changed");
+      delete unit.prStall.escalation;
+      unit.prStall.waiting = true;
+      unit.changedAt = at;
+      return unit;
+    }
+    if (unit.state !== "escalated" || unit.note?.reason !== reason) throw new Error("Escalation changed");
+    if (unit.continuations?.[ref]) throw new Error("Escalation decision already used");
+    unit.continuations = { ...unit.continuations, [ref]: reason };
+    if (choice === "skip") {
+      if (unit.dependencyPr || currentAttempt(unit)?.prRepair) throw new Error("Cannot skip an open PR");
+      unit.state = "skipped";
+      unit.changedAt = at;
+      return unit;
+    }
+    if (choice !== "retry") throw new Error("Invalid escalation decision");
+    if (!unit.answers?.[ref]) {
+      if (!replay && unit.advisorRetryUsed) throw new Error("Advisor retry already used");
+      unit.advisorRetryUsed = true;
+    }
+  }
   if (event.type === "priority") {
     if (unit.state !== "triaged" || unit.triage.verdict !== "take" || !Number.isSafeInteger(event.rank) || event.rank < 0)
       throw new Error(`Invalid priority for ${key}`);
     unit.triage.rank = event.rank;
     return unit;
   }
-  if (event.type === "retry") {
+  if (event.type === "retry" || event.type === "continue") {
     required(event.reason, "reason");
+    // Earlier retries could reset partial counts. Preserve those decisions when replaying their history.
+    if (event.type === "retry" && unit.state === "pr-open" &&
+        (unit.prStalled || prPlacementHeld(unit, event.limit) || (replay && event.limit === undefined && unit.prStall))) {
+      if (unit.parked?.length || unit.note?.needsOwner) throw new Error("Waiting for the principal");
+      delete unit.prStall;
+      delete unit.prStalled;
+      unit.changedAt = at;
+      return unit;
+    }
     if (inFlight(unit)) throw new Error(`${key} is in flight`);
     if (unit.state !== "escalated" && unit.state !== "parked")
       throw new Error(`${key} is ${unit.state}, expected escalated or parked`);
 
-    // Retire only the stopped run's question. A retry supplies neither an answer nor a permit.
+    // Replay old retries faithfully without letting a new retry bypass a pending question.
     const last = currentAttempt(unit);
+    if (!replay && unit.state === "escalated" && unit.parked?.some(p => p.kind === "question"))
+      throw new Error("Answer the escalation question before retrying");
     if (last?.question) {
       const question = squash(last.question);
       for (const park of unit.parked ?? [])
-        if (park.kind === "question" && !park.policy && park.reason === question) unpark(unit, park.ref);
+        if (park.kind === "question" && !park.policy && park.reason === question) {
+          if (!replay) throw new Error("Answer the parked question before retrying");
+          unpark(unit, park.ref);
+        }
     }
-    // The retry is the owner's clearance of an escalation that waited for them.
     delete unit.note;
     // Reuse the original plan's dispatch or deployment gates without carrying forward stale proof.
     if (unit.triage.verdict === "verify") return apply(units, { ...unit.triage, type: "triage", key, at }, replay);
@@ -780,7 +875,9 @@ function applyChange(units: Units, event: Event, replay: boolean): Unit {
   if (event.type === "pr-queue" || event.type === "pr-enqueue" || event.type === "queue-hold" || event.type === "queue-release" ||
       event.type === "pr-rerun" || event.type === "pr-ci-passed" || event.type === "pr-head-seen" || event.type === "babysit") {
     const { prUrl, head } = event;
-    if (unit.state !== "pr-open" || currentPrUrl(unit) !== prUrl || !/^[a-f0-9]{40}$/.test(head))
+    const queuedRepair = event.type === "pr-queue" && unit.state === "dispatched" && unit.prQueue?.prUrl === prUrl &&
+      unit.attempts.at(-1)?.prRepair?.prUrl === prUrl;
+    if ((!queuedRepair && unit.state !== "pr-open") || currentPrUrl(unit) !== prUrl || !/^[a-f0-9]{40}$/.test(head))
       throw new Error("Expected the unit's current open PR and a valid head");
     const names = (value: unknown, what: string) => {
       if (!Array.isArray(value) || value.some(name => typeof name !== "string" || !name.trim())) throw new Error(`Invalid ${what}`);
@@ -790,7 +887,7 @@ function applyChange(units: Units, event: Event, replay: boolean): Unit {
       const { checks } = event;
       if (checks !== undefined && (!Array.isArray(checks) || checks.some(c => typeof c?.name !== "string" || !c.name.trim())))
         throw new Error("Invalid merge queue checks");
-      unit.prQueue = { prUrl, head, removedFor: event.removedFor, ...(checks && { checks }) };
+      unit.prQueue = { prUrl, head, removedFor: event.removedFor, ...(checks && { checks }), ...(event.conflict && { conflict: true }) };
     } else if (event.type === "pr-enqueue") {
       const { queuedAt, rerun } = event;
       if (!Number.isSafeInteger(queuedAt)) throw new Error("Invalid queue entry time");
@@ -809,10 +906,7 @@ function applyChange(units: Units, event: Event, replay: boolean): Unit {
       const held = unit.prQueueHold?.prUrl === prUrl ? unit.prQueueHold : undefined;
       if (!held) throw new Error(`${unit.key} has no merge queue hold on ${prUrl}`);
       const asked = held.ref ? unit.parked?.find(p => p.kind === "question" && p.ref === held.ref) : undefined;
-      if (asked) {
-        unpark(unit, asked.ref);
-        unit.withdrawn = [...unit.withdrawn ?? [], { ref: asked.ref, question: asked.reason, why: event.why, at }];
-      }
+      if (asked) withdrawQuestion(unit, asked, event.why, at);
       delete unit.prQueueHold;
       // The check passed on the base again, so the head's reruns of it start over.
       const reset = event.reset === undefined ? [] : names(event.reset, "reset checks");
@@ -834,7 +928,9 @@ function applyChange(units: Units, event: Event, replay: boolean): Unit {
       if (!Number.isSafeInteger(event.seenAt)) throw new Error("Invalid head seen time");
       if (unit.prHeadSeen?.prUrl !== prUrl || unit.prHeadSeen.head !== head) unit.prHeadSeen = { prUrl, head, at: event.seenAt };
     } else if (!event.reason) {
-      if (unit.prStall?.head !== head) delete unit.prStall;
+      const asked = unit.parked?.find(p => p.kind === "question" && p.ref === event.monitorRef);
+      if (asked) withdrawQuestion(unit, asked, "The PR stall cleared", at);
+      delete unit.prStall;
     } else {
       if (!Number.isSafeInteger(event.limit) || event.limit < 1) throw new Error("Invalid PR stall limit");
       const prior = unit.prStall?.head === head ? unit.prStall : undefined;
@@ -844,8 +940,10 @@ function applyChange(units: Units, event: Event, replay: boolean): Unit {
         const holds = prior && (prior.holdKey ?? prior.holdReason) === holdKey ? (prior.holds ?? 0) + 1 : 1;
         unit.prStall = { head, passes: prior?.passes ?? 0, holds, ...(event.holdKey && { holdKey }), holdReason: event.reason,
           ...(holds >= event.limit && { escalation: `${prUrl} held for ${holds} passes at ${head.slice(0, 12)}: ${event.reason}` }) };
-      } else if (prior && prior.passes >= event.limit)
+      } else if (prior && prior.passes >= event.limit) {
+        prior.holdReason = event.reason;
         prior.escalation = `${prUrl} stalled for ${prior.passes} passes at ${head.slice(0, 12)}: ${event.reason}`;
+      }
     }
     unit.changedAt = at;
     return unit;
@@ -877,7 +975,7 @@ function applyChange(units: Units, event: Event, replay: boolean): Unit {
     if (round !== (prior[0]?.round ?? countReviewCycles(unit, prUrl) + 1)
         && !(replay && !prior.length && round === countReviewCycles(unit, prUrl, true) + 1))
       throw new Error("Review round changed before request");
-    (unit.requestedReviews ??= []).push(event.request);
+    (unit.requestedReviews ??= []).push({ ...event.request, at });
     unit.changedAt = at;
     return unit;
   }
@@ -1017,6 +1115,7 @@ function applyChange(units: Units, event: Event, replay: boolean): Unit {
     delete unit.deployHolds;
     unit.changedAt = at;
     unit.note = { reason: event.reason, ...((closure || unit.note?.needsOwner) && { needsOwner: true as const }) };
+    if (event.advisorEligible && !unit.note.needsOwner) unit.note.advisorEligible = true;
     return unit;
   }
   if (event.type === "reconcile") {
@@ -1061,7 +1160,7 @@ function applyChange(units: Units, event: Event, replay: boolean): Unit {
       required(pr.branch, "PR branch");
       if (!/^[a-f0-9]{40}$/.test(pr.head)) throw new Error("Invalid PR head");
       if (unit.prStall?.head !== pr.head) delete unit.prStall;
-      if (unit.prStall?.escalation) throw new Error("PR placement waits for a new head");
+      if (unit.prStall?.escalation || unit.prStall?.waiting) throw new Error("PR placement waits for a new head");
       event.files = last.files;
     } else if (unit.state !== "triaged") throw new Error(`${key} cannot be dispatched while ${unit.state}`);
     if (prDelta) {
@@ -1163,7 +1262,7 @@ function applyChange(units: Units, event: Event, replay: boolean): Unit {
       attempt.transport = true;
       attempt.finishedAt = unit.changedAt = at;
       unit.state = "escalated";
-      unit.note = { reason: attempt.reason };
+      unit.note = { reason: attempt.reason, advisorEligible: true };
       return unit;
     } else {
       required(next.host, "quality host");
@@ -1275,8 +1374,13 @@ function applyChange(units: Units, event: Event, replay: boolean): Unit {
     if (outcome.headReruns) attempt.headReruns = outcome.headReruns;
     if (outcome.escalate) {
       unit.state = "escalated";
-      unit.note = { reason: attempt.reason, prUrl: attempt.prRepair?.prUrl };
+      unit.note = { reason: attempt.reason, prUrl: attempt.prRepair?.prUrl, ...(outcome.escalate === "advisor" && { advisorEligible: true as const }) };
     } else unit.state = "triaged";
+  } else if (outcome.type === "retry-proof") {
+    if (unit.state !== "dispatched" || attempt.prRepair || attempt.prDelta) throw new Error("Only a new build can retry proof");
+    required(outcome.reason, "reason");
+    attempt.reason = failureSummary(outcome.reason);
+    unit.state = "triaged";
   } else if (outcome.type === "parked") {
     if (unit.state !== "dispatched") throw new Error("Only a running attempt can park");
     required(outcome.question, "question");
@@ -1308,13 +1412,46 @@ export class Ledger {
 
   private fold(contents: Buffer, report = (line: number, message: string) => this.onCorrupt(`${this.path}:${line}: ${message}`)): Units {
     const units: Units = new Map();
+    const readoptions = new Map<string, { unit: Unit; line: number }>();
+    const unconfirmed = (line: number) => report(line, "skipping corrupt ledger line (unconfirmed re-adopt during a dispatched repair)");
     const decoder = new TextDecoder("utf-8", { fatal: true });
     let start = 0;
     for (let line = 1; start < contents.length; line++) {
       const newline = contents.indexOf(10, start);
       const end = newline === -1 ? contents.length : newline;
+      const row = contents.subarray(start, end);
+      start = end + 1;
       try {
-        const event: Event = JSON.parse(decoder.decode(contents.subarray(start, end)));
+        const event: Event = JSON.parse(decoder.decode(row));
+        // A partial history can omit a repair finish. Only a later poll of the replacement
+        // head after the lease expired confirms the old dispatch is historical.
+        const pending = readoptions.get(event.key);
+        if (pending) {
+          readoptions.delete(event.key);
+          const { unit, line: original } = pending;
+          if (event.type === "babysit" && event.head === unit.dependencyPr!.head &&
+              event.at >= unit.attempts.at(-1)!.leaseUntil) {
+            let restored: Unit;
+            try {
+              restored = apply(new Map([[event.key, unit]]), event, true);
+            } catch (error) {
+              unconfirmed(original);
+              throw error;
+            }
+            units.set(event.key, restored);
+            continue;
+          }
+          unconfirmed(original);
+        }
+        if (event.type === "adopt") {
+          const prior = units.get(event.key);
+          if (prior?.state === "dispatched" && prior.dependencyPr && prior.dependencyPr.head !== event.pr.head &&
+              currentAttempt(prior)?.prRepair) {
+            const historical: Unit = { ...prior, state: "pr-open", attemptsAtTriage: prior.attempts.length };
+            readoptions.set(event.key, { unit: apply(new Map([[event.key, historical]]), event, true), line });
+            continue;
+          }
+        }
         if (event.type === "dispatch") {
           try {
             event.files = normalizeFiles(event.files);
@@ -1328,8 +1465,8 @@ export class Ledger {
       } catch (error) {
         report(line, `skipping corrupt ledger line (${error})`);
       }
-      start = end + 1;
     }
+    for (const { line } of readoptions.values()) unconfirmed(line);
     // Fold the whole history first so later walk, approval and terminal events retain their original meaning.
     for (const unit of units.values()) {
       if (!legacyClose(unit) || terminal(unit.state) || inFlight(unit) || unit.note) continue;
@@ -1397,6 +1534,7 @@ export class Ledger {
           if (conflicts.length) throw new Error(`File conflict with ${conflicts.map(u => u.key).join(", ")}`);
         }
       }
+      const stalled = event.type === "retry" ? units.get(key)?.prStalled : undefined;
       const unit = apply(units, event);
       // Isolate a partial final record left by an interrupted writer without changing it.
       const record = (contents.length > 0 && contents.at(-1) !== 10 ? "\n" : "") + JSON.stringify(event) + "\n";
@@ -1404,6 +1542,15 @@ export class Ledger {
       if (rejected) throw new Error(`Replay would reject this ${event.type} for ${key}: ${rejected}`);
       appendFileSync(fd, record);
       fsyncSync(fd);
+      if (stalled && unit.state === "pr-open") {
+        const path = prHoldsPath(repoOf(key), this.path);
+        const holds = readHolds(path);
+        const hold = holds.get(key);
+        if (hold?.prUrl === stalled.prUrl && hold.head === stalled.head && hold.key === stalled.key) {
+          hold.since = event.at;
+          writeHolds(path, holds);
+        }
+      }
       return unit;
     });
   }
@@ -1421,7 +1568,7 @@ export class Ledger {
     return this.record(key, { type: "pr-finding", answer });
   }
 
-  recordQueue(key: string, prUrl: string, head: string, removedFor?: string, found: Pick<PrQueue, "checks"> = {}) {
+  recordQueue(key: string, prUrl: string, head: string, removedFor?: string, found: Pick<PrQueue, "checks" | "conflict"> = {}) {
     return this.record(key, { type: "pr-queue", prUrl, head, removedFor, ...found });
   }
 
@@ -1451,7 +1598,11 @@ export class Ledger {
     return this.record(key, { type: "pr-head-seen", prUrl, head, seenAt });
   }
 
-  /** A hold counts passes under `holdKey`, which defaults to the reason itself. */
+  clearPrStall(key: string, prUrl: string, head: string, limit: number, monitorRef?: string) {
+    return this.record(key, { type: "babysit", prUrl, head, limit, monitorRef });
+  }
+
+  /** A hold counts passes under `holdKey`, which defaults to the reason itself. No reason clears the stall. */
   babysit(key: string, prUrl: string, head: string, limit: number, reason?: string, hold = false, holdKey?: string) {
     return this.record(key, { type: "babysit", prUrl, head, limit, reason, ...(hold && { hold }), ...(holdKey && { holdKey }) });
   }
@@ -1541,12 +1692,16 @@ export class Ledger {
     return this.record(key, { type: "dispatch", runId, host, files, leaseMs, ...(batchKeys && { batchKeys }), ...(route && { route }), ...(stackOn && { stackOn }), ...(verifySha && { verifySha }), ...(prRepair && { prRepair }), ...(prDelta && { prDelta }), ...(clearOf?.length && { clearOf }) });
   }
 
-  escalate(key: string, reason: string) {
-    return this.record(key, { type: "escalate", reason: failureSummary(reason) });
+  escalate(key: string, reason: string, advisorEligible = false) {
+    return this.record(key, { type: "escalate", reason: failureSummary(reason), ...(advisorEligible && { advisorEligible: true as const }) });
   }
 
-  retry(key: string, reason: string) {
-    return this.record(key, { type: "retry", reason });
+  continueEscalation(key: string, ref: string, reason: string, choice: "retry" | "skip" | "wait") {
+    return this.record(key, { type: "continue", ref, reason, choice });
+  }
+
+  retry(key: string, reason: string, limit?: number) {
+    return this.record(key, { type: "retry", reason, limit });
   }
 
   /** GitHub's view wins: issue closed, PR merged or closed by someone else, or a hold label. */
@@ -1565,6 +1720,10 @@ export class Ledger {
 
   publishedLook(key: string, runId: string) {
     return this.record(key, { type: "look-published", runId });
+  }
+
+  unfiledLook(key: string, runId: string, findings: string[]) {
+    return this.record(key, { type: "look-unfiled", runId, findings });
   }
 
   heartbeat(key: string, runId: string) {
@@ -1627,28 +1786,21 @@ export class Ledger {
     return this.record(key, { type: "waive-fail-before", quote: ruling.quote, source: ruling.source });
   }
 
-  /**
-   * The newest refusal of this action fingerprint in any unit, unless a permit at or after it exists. Reads without the
-   * ledger lock or write access: appends are whole lines, and a torn last line is skipped like any corrupt one.
-   */
-  async refusal(fingerprint: string): Promise<{ key: string; action: string; reason: string; at: number } | null> {
-    let contents: Buffer;
-    try { contents = readFileSync(this.path); } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-      throw error;
+  /** A different caller may omit the restricted diff or add one, but a standing refusal still covers the push. */
+  async refusal(fingerprint: string, push?: { repo: string; branch: string }) {
+    let latest: { key: string; fingerprint: string; action: string; reason: string; at: number } | null = null;
+    for (const unit of this.peek()) {
+      for (const [ref, refusal] of Object.entries(unit.refusals ?? {})) {
+        if (refusal.permit || (latest && refusal.at <= latest.at)) continue;
+        if (ref !== fingerprint && !(push && refusal.action === "push" && refusal.repo?.toLowerCase() === push.repo.toLowerCase()
+          && refusal.target === push.branch)) continue;
+        latest = { key: unit.key, fingerprint: ref, action: refusal.action, reason: refusal.reason, at: refusal.at };
+      }
     }
-    let latest: { key: string; action: string; reason: string; at: number } | null = null;
-    let permitted = -Infinity;
-    for (const unit of this.fold(contents).values()) {
-      const refusal = unit.refusals?.[fingerprint];
-      if (!refusal) continue;
-      if (!latest || refusal.at > latest.at) latest = { key: unit.key, action: refusal.action, reason: refusal.reason, at: refusal.at };
-      if (refusal.permit) permitted = Math.max(permitted, refusal.permit.at);
-    }
-    return latest && permitted < latest.at ? latest : null;
+    return latest;
   }
 
-  /** Every unit, read like `refusal`: no lock and no write access, so a caller that only checks can run read-only. */
+  /** Read without the ledger lock or write access. A torn last line is skipped during replay. */
   peek(): Unit[] {
     let contents: Buffer;
     try { contents = readFileSync(this.path); } catch (error) {

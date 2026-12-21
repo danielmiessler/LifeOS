@@ -20,7 +20,7 @@ const { qualityProblems } = await import("../lib/pr-evidence");
 const { launchWorker } = await import("../lib/live-worker");
 const {
   applyResponses, capacityLeft, changedCases, changedMarkers, failBeforeProof, markerCases, hasTimingTable, lineageOf, parsePatch, parseReview, prBody, qualityCli,
-  reportFileFor, reviewDepth, reviewDiff, reviewerFor, reviewOk, ripgrep, runQuality, simplifyPass, spawnExec,
+  reportFileFor, reviewDepth, reviewDiff, reviewerFor, reviewOk, ripgrep, runQuality, judgeRun, simplifyPass, spawnExec,
   testsUsingMarkers, timeoutRaises, writeQuality, realDeps, launchQuality, lookQuality, runQualityJob, runQualityService,
 } = await import("../lib/quality");
 const { act } = await import("../lib/act");
@@ -72,7 +72,7 @@ function fixtureBox(run: Exec): BoxTests {
     if (base) {
       git(root, "clone", "-q", "--shared", checkout, cwd);
       git(cwd, "checkout", "-q", "--detach", base);
-      writeFileSync(join(root, "full.patch"), plan.tests + plan.source);
+      writeFileSync(join(root, "full.patch"), plan.tests + (plan.sabotage ? "" : plan.source));
       git(cwd, "apply", join(root, "full.patch"));
     } else cpSync(checkout, cwd, { recursive: true, filter: p => !p.endsWith("/.git") });
     const check = async (file: TestFile) => {
@@ -83,16 +83,16 @@ function fixtureBox(run: Exec): BoxTests {
     };
     const results = [];
     for (const file of plan.files) {
-      if (file.before) gitPatch("-R");
+      if (file.before) gitPatch(!plan.sabotage);
       const before = file.before ? await check(file) : undefined;
-      if (file.before) gitPatch();
+      if (file.before) gitPatch(!!plan.sabotage);
       results.push({ before, after: await check(file) });
     }
     return results;
-    function gitPatch(...flags: string[]) {
+    function gitPatch(reverse: boolean) {
       const path = join(root, "source.patch");
       writeFileSync(path, plan.source);
-      git(cwd, "apply", ...flags, path);
+      git(cwd, "apply", ...(reverse ? ["-R"] : []), path);
     }
   };
 }
@@ -323,16 +323,62 @@ describe("simplify pass and fail-before proof", () => {
     expect(readFileSync(join(r.work, "src/add.ts"), "utf8")).toContain("a + b");
   });
 
-  test("a test that passes without the change is not proved; a tests-only patch cannot be", async () => {
+  test("a test that passes without the change is not proved", async () => {
     const r = run({ ...FIX }, { ...FIX, "src/extra.ts": "export const unused = 1;\n", "tests/add.test.ts": SPEC("add(2, 3)") });
     const [p] = await failBeforeProof(parsePatch(r.patch), r.work, fakeDeps());
     expect(p).toMatchObject({ file: "tests/add.test.ts", test: "adds", proved: false, failedBefore: false, passedAfter: true });
     expect(p!.note).toContain("passed without the change");
+  });
 
-    const t = run(FIX, { ...FIX, "tests/add.test.ts": SPEC("add(2, 3)") });
-    const [q] = await failBeforeProof(parsePatch(t.patch), t.work, fakeDeps());
-    expect(q).toMatchObject({ proved: false, failedBefore: null });
-    expect(q!.note).toContain("tests only");
+  const sabotage = hunk("src/add.ts", ["-" + FIX["src/add.ts"].trim(), "+" + BUG["src/add.ts"].trim()]);
+  const proofInput = (patch?: string) => ({
+    builderModel: "sol", repo: "example/shop",
+    repoUrl: "https://github.com/example/shop.git", slug: "add", evidence: JSON.stringify({ sabotage_patch: patch }),
+  });
+  const testOnly = (expr: string, patch?: string) => ({ ...run(FIX, { "tests/add.test.ts": SPEC(expr) }), ...proofInput(patch) });
+
+  test("ISC-119: a new test passing with sabotage or failing after restoration is unproved", async () => {
+    for (const [expr, failedBefore, passedAfter] of [["add(5, 0)", false, true], ["add(3, 3)", true, false]] as const) {
+      const q = await runQuality(testOnly(expr, sabotage), fakeDeps());
+      expect(q.fail_before).toMatchObject([{ test: "adds", sabotage: true, proved: false, failedBefore, passedAfter }]);
+      expect(q.ok).toBe(false);
+      expect(qualityProblems(q)).toEqual([expect.stringContaining("has no fail-before proof")]);
+    }
+  });
+
+  test("ISC-119: a CSS-only sabotage proves a changed case and restores the stylesheet", async () => {
+    const path = "src/theme.css", css = "body { color: navy; }";
+    const patch = hunk(path, ["-" + css, "+body { color: red; }"]);
+    const test = 'import { expect, test } from "bun:test";\ntest("theme", async () => { expect(await Bun.file("src/theme.css").text()).toContain("navy"); });\n';
+    const r = run({ "package.json": "{}", [path]: css + "\n" }, { "tests/theme.test.ts": test });
+    const q = await runQuality({ ...proofInput(patch), ...r }, fakeDeps());
+    expect(q.ok).toBe(true);
+    expect(q.fail_before).toMatchObject([{ test: "theme", sabotage: true, proved: true }]);
+    expect(readFileSync(join(r.work, path), "utf8")).toBe(css + "\n");
+  });
+
+  test("ISC-119: missing, stale or test-editing sabotage asks the builder to retry before tests or paid review", async () => {
+    const testEdit = hunk("tests/add.test.ts", SPEC("add(2, 3)").trim().split("\n").map(l => " " + l).concat("+throw Error();"));
+    const fixture = sabotage.replaceAll("src/add.ts", "fixtures/add.ts");
+    for (const patch of [undefined, sabotage.replace("a + b", "a * b"), testEdit, fixture]) {
+      const input = testOnly("add(2, 3)", patch);
+      put(input.work, { "fixtures/add.ts": FIX["src/add.ts"] });
+      const d = fakeDeps({ boxTests: async () => { throw Error("invalid proof ran"); } });
+      const q = await runQuality(input, d);
+      expect(d.calls).toHaveLength(0);
+      expect(q.fail_before).toMatchObject([{ proved: false, failedBefore: null, passedAfter: null }]);
+      expect(q.retry).toContain('Retry the test-only build with a valid "sabotage_patch"');
+      expect(q.ok).toBe(false);
+      expect(qualityProblems(q)).toEqual([q.retry!]);
+    }
+  });
+
+  test("ISC-119: a file failure without a named changed case cannot prove sabotage", async () => {
+    const input = testOnly("add(2, 3)", sabotage);
+    const dynamic = SPEC("add(2, 3)").replace('"adds"', 'String("adds")');
+    const q = await runQuality({ ...input, ...run(FIX, { "tests/add.test.ts": dynamic }) }, fakeDeps());
+    expect(q.fail_before).toMatchObject([{ proved: false, exitBefore: 1, exitAfter: 0 }]);
+    expect(q.ok).toBe(false);
   });
 
   test("a changed test file counts as well as a new one", async () => {
@@ -352,6 +398,8 @@ describe("raised test timeouts", () => {
       ["vitest", "src/a.test.ts", "  vi.setConfig({ testTimeout: 1000 });", "  vi.setConfig({ testTimeout: 60 * 1000 });", 1000, 60000],
       ["vitest closing arg", "src/a.test.ts", "}, 5000);", "}, 20_000);", 5000, 20000],
       ["bun test", "tests/a.test.ts", "test(\"x\", async () => { await go(); }, 5000);", "test(\"x\", async () => { await go(); }, 60000);", 5000, 60000],
+      ["bun with comment", "tests/a.test.ts", "}, 5000);", "}, 60000); // slow on CI", 5000, 60000],
+      ["jest package config", "package.json", '    "testTimeout": 5000', '    "testTimeout": 90000', 5000, 90000],
       ["bun setDefaultTimeout", "tests/a.test.ts", "setDefaultTimeout(5000);", "setDefaultTimeout(30000);", 5000, 30000],
       ["bunfig", "bunfig.toml", "timeout = 5000", "timeout = 30000", 5000, 30000],
       ["bun cli", "package.json", "    \"test\": \"bun test --timeout 5000\",", "    \"test\": \"bun test --timeout 30000\",", 5000, 30000],
@@ -383,11 +431,42 @@ describe("raised test timeouts", () => {
   const WHY = "+// why: spawns a cold bun runtime that takes 12s to load on CI";
   const flagged = (lines: string[], evidence: string) => timeoutRaises(files(hunk("tests/spawn.test.ts", lines)), { evidence });
 
+  const browserWhy = "+// why: cold browser startup exceeds the previous CI timeout";
+  for (const reporter of [true, false]) {
+    test(`Playwright config counts as a browser runtime with reporter set to ${reporter}`, () => {
+      const file = "playwright.config.ts";
+      const ctx = reporter ? ['   outputDir: "playwright-report",'] : [];
+      const result = raised(file, "  timeout: 30000,", "  timeout: 90000,", [...ctx, browserWhy], TABLE.replace("spawn.test.ts", file));
+      expect(result).toMatchObject([{ spawns: true, allowed: true }]);
+    });
+  }
+
+  test("a spec can navigate in beforeEach and raise test.setTimeout inside the case", () => {
+    const ctx = [' import { test } from "@playwright/test";', ' test.beforeEach(async ({ page }) => { await page.goto("/"); });',
+      ' test("cold start", async ({ page }) => {', browserWhy];
+    const change = ["-  test.setTimeout(30000);", "+  test.setTimeout(90000);", " });"];
+    expect(flagged([...ctx, ...change], TABLE)).toMatchObject([{ spawns: true, allowed: true }]);
+    expect(flagged([...ctx.slice(0, -1), ...change], TABLE)).toMatchObject([{ why: false, allowed: false }]);
+    expect(flagged([...ctx, ...change], "")).toMatchObject([{ timingTable: false, allowed: false }]);
+  });
+
+  test("browser imports and each browser fixture qualify independently, prose does not", () => {
+    for (const [setup, spawns] of [
+      ['import { test } from "@playwright/test";', true], ['import driver from "puppeteer";', true],
+      ['test("loads", async ({ page }) => {});', true], ['test("loads", async ({ context, browser }) => {});', true],
+      ['// import driver from "puppeteer";', false], ['const label = "@playwright/test";', false],
+    ] as const) {
+      const lines = [" " + setup, ' test("cold start", () => {', browserWhy, "-  test.setTimeout(30000);", "+  test.setTimeout(90000);", " });"];
+      expect(flagged(lines, TABLE)).toMatchObject([{ spawns, allowed: spawns }]);
+    }
+  });
+
   test("a raise passes only with a spawn, a one-line why and a before/after timing table", () => {
     const raise = ["-}, 5000);", WHY, "+}, 30000);"];
     expect(flagged([...SPAWN_CTX, ...raise], TABLE)[0]).toMatchObject({ spawns: true, why: true, timingTable: true, allowed: true });
     expect(flagged([...SPAWN_CTX, "-}, 5000);", "+}, 30000);"], TABLE)[0]).toMatchObject({ why: false, allowed: false });
     expect(flagged(["+const x = 1;", ...raise], TABLE)[0]).toMatchObject({ spawns: false, allowed: false });
+    expect(flagged(['+  expect(label).toBe("playwright"); // spawn("bun")', ...raise], TABLE)[0]).toMatchObject({ spawns: false, allowed: false });
     expect(flagged([...SPAWN_CTX, ...raise], "it got faster")[0]).toMatchObject({ timingTable: false, allowed: false });
     expect(flagged([...SPAWN_CTX, "+// raise the timeout", "-}, 5000);", "+}, 30000);"], TABLE)[0]!.why).toBe(false);
     expect(flagged([...SPAWN_CTX, "-}, 5000);", "+}, 30000);", "+// the old limit was too small", "+// why: because"], TABLE)[0]!.why).toBe(false);
@@ -1233,14 +1312,14 @@ describe("quality gates before publication", () => {
     const saved = Object.fromEntries(env.map((k) => [k, process.env[k]]));
     afterAll(() => { for (const k of env) saved[k] === undefined ? delete process.env[k] : (process.env[k] = saved[k]); });
     /** A checkout whose HEAD commits the fix and its test on top of main, and the run folder whose handed-back patch built it. */
-    function built(o: { runPatch?: (checkout: string) => string } = {}) {
+    function built(o: { runPatch?: (checkout: string) => string; testOnly?: boolean } = {}) {
       process.env.FLEET_QUALITY_DIR = temp("fleet-quality-state-");
       const checkout = temp("fleet-checkout-");
       git(checkout, "init", "-q", "-b", "main");
-      put(checkout, BUG);
+      put(checkout, o.testOnly ? { ...FIX, "tests/add.test.ts": spec(["adds", "add(5, 0) === 5"]) } : BUG);
       git(checkout, "add", "-A"); git(checkout, "commit", "-q", "-m", "base");
       git(checkout, "checkout", "-q", "-b", "work");
-      put(checkout, { ...FIX, "tests/add.test.ts": spec(["adds", "add(2, 3) === 5"]) });
+      put(checkout, { ...FIX, "tests/add.test.ts": spec(["adds", o.testOnly ? "add(5, 0) === 5 && add(2, 3) === 5" : "add(2, 3) === 5"]) });
       git(checkout, "add", "-A"); git(checkout, "commit", "-q", "-m", "fix");
       const dir = temp("fleet-run-dir-");
       writeFileSync(join(dir, "sol-result.json"), JSON.stringify({ verdict: "success", model: "gpt-6.2-sol", final_message: "done" }) + "\n");
@@ -1254,6 +1333,70 @@ describe("quality gates before publication", () => {
       console.log = () => {}; console.error = (line: string) => { errors.push(String(line)); };
       try { return await qualityCli([b.dir, "--checkout", b.checkout, "--base", "main", "--repo", "https://github.com/fleet/tools.git"], d); } finally { console.log = log; console.error = err; }
     };
+
+    test("ISC-119: a tightened assertion proves a test-only HEAD without adding sabotage to the PR or review", async () => {
+      const b = built({ testOnly: true });
+      const sabotage_patch = hunk("src/add.ts", ["-" + FIX["src/add.ts"].trim(), "+" + BUG["src/add.ts"].trim()]);
+      put(b.dir, { "sol-result.json": JSON.stringify({ verdict: "success", model: "gpt-6.2-sol", final_message: "Checked addition.\n" + JSON.stringify({ sabotage_patch }) }) });
+      const d = fakeDeps();
+      const original = readFileSync(join(b.dir, "sol-run.patch"), "utf8");
+      expect(await cli(b, d)).toBe(0);
+      const q = quality(b.dir);
+      expect(q.fail_before).toMatchObject([{ test: "adds", sabotage: true, proved: true, exitBefore: 1, exitAfter: 0 }]);
+      expect(q.pr_body).toContain("fails with sabotage");
+      expect(q.pr_body).not.toContain("a - b");
+      expect(d.calls[0]!.input).not.toContain("a - b");
+      expect(readFileSync(join(b.dir, "sol-run.patch"), "utf8")).toBe(original);
+      expect(git(b.checkout, "diff", "--name-only", "main")).toBe("tests/add.test.ts\n");
+      expect(git(b.checkout, "status", "--porcelain")).toBe("");
+      const { evidenceFor } = await import("../lib/pr-evidence");
+      expect(evidenceFor("fleet/tools", "main", b.head)).toMatchObject({ files: ["tests/add.test.ts"], quality: { ok: true, sabotage_patch } });
+    });
+
+    test("ISC-119: a test-only repair reuses the newest lineage patch and rechecks it against HEAD", async () => {
+      const b = built({ testOnly: true });
+      const sabotage_patch = hunk("src/add.ts", ["-" + FIX["src/add.ts"].trim(), "+" + BUG["src/add.ts"].trim()]);
+      const stale = sabotage_patch.replace("a + b", "a * b");
+      const report = (patch?: string) => JSON.stringify({ model: "sol", final_message: JSON.stringify({ sabotage_patch: patch }) });
+      const builtOn = [join(b.dir, "sol-run.patch")];
+      put(b.dir, { "sol-result.json": report(stale) });
+      const repair = (n: number, patch?: string) => {
+        const dir = temp("fleet-repair-");
+        put(b.checkout, { "tests/add.test.ts": spec(["adds", `add(2, ${n}) === ${2 + n}`]) });
+        put(dir, { "sol-result.json": report(patch), "sol-run.patch": git(b.checkout, "diff") });
+        git(b.checkout, "commit", "-qam", "adjust assertion");
+        return dir;
+      };
+      const latest = repair(4, sabotage_patch);
+      builtOn.push(join(latest, "sol-run.patch"), join(repair(5), "sol-run.patch"));
+      const runDir = repair(6);
+      const judge = () => judgeRun({ runDir, checkout: b.checkout, base: "main", repoUrl: "https://github.com/example/shop.git", builtOn }, fakeDeps());
+      const { result } = await judge();
+      expect(result).toMatchObject({ ok: true, sabotage_patch, fail_before: [{ test: "adds", sabotage: true, proved: true }] });
+      put(latest, { "sol-result.json": report(stale) });
+      expect((await judge()).result.retry).toContain("sabotage_patch");
+      put(runDir, { "sol-result.json": report(sabotage_patch) });
+      expect((await judge()).result.ok).toBe(true);
+    });
+
+    test("ISC-119: a generated merge patch can recover proof only from the matching PR head", async () => {
+      const b = built({ testOnly: true });
+      const sabotage_patch = hunk("src/add.ts", ["-" + FIX["src/add.ts"].trim(), "+" + BUG["src/add.ts"].trim()]);
+      put(b.dir, { "sol-result.json": JSON.stringify({ model: "sol", final_message: JSON.stringify({ sabotage_patch }) }) });
+      expect(await cli(b)).toBe(0);
+      const runDir = temp("fleet-merge-");
+      put(b.checkout, { "tests/add.test.ts": spec(["adds", "add(2, 6) === 8"]) });
+      put(runDir, {
+        "merge-run.patch": readFileSync(join(b.dir, "sol-run.patch"), "utf8"),
+        "sol-run.patch": git(b.checkout, "diff"),
+        "sol-result.json": JSON.stringify({ model: "sol", final_message: "Resolved the assertion conflict." }),
+      });
+      git(b.checkout, "commit", "-qam", "resolve");
+      const judge = (priorHead: string) => judgeRun({ runDir, checkout: b.checkout, base: "main", repoUrl: "https://github.com/fleet/tools.git",
+        builtOn: [join(runDir, "merge-run.patch")], priorHead }, fakeDeps());
+      expect((await judge(b.base)).result.retry).toContain("sabotage_patch");
+      expect((await judge(b.head)).result).toMatchObject({ ok: true, sabotage_patch, fail_before: [{ proved: true }] });
+    });
 
     test("the detached parent process reserves the box before spawn and hands back a lineage error", async () => {
       const b = built({ runPatch: () => "" });
@@ -1413,6 +1556,8 @@ describe("edge cases in test attribution", () => {
     expect(opened).toEqual([expect.objectContaining({ line: 2, form: "test.setTimeout", before: null, after: 90_000, allowed: false })]);
     const valueOnly = timeoutRaises(files(hunk("tests/slow.test.ts", [" jest.setTimeout(", "-  5_000", "+  60_000", " );"])), { evidence: "" });
     expect(valueOnly).toEqual([expect.objectContaining({ line: 2, form: "jest.setTimeout", before: 5_000, after: 60_000 })]);
+    const trailing = timeoutRaises(files(hunk("tests/slow.test.ts", ["   },", "-  5_000,", "+  60_000,", " );"])), { evidence: "" });
+    expect(trailing).toMatchObject([{ form: "trailing timeout argument", before: 5_000, after: 60_000, why: false, allowed: false }]);
     expect(timeoutRaises(files(hunk("tests/slow.test.ts", [" jest.setTimeout(", "-  60_000", "+  5_000", " );"])), { evidence: "" })).toEqual([]);
   });
 
@@ -1659,12 +1804,12 @@ jobs:
   });
 });
 
-test("the staged supervisor runs workspace files against test edits first, then the complete patch, using the hoisted binary", async () => {
+for (const sabotage of [false, true]) test(`the staged supervisor runs the changed case before and after, then markers (sabotage: ${sabotage})`, async () => {
   const supervisor = await import("../jobs/claude-play");
   const run = temp("quality-box-"), work = join(run, "work");
   const file = "apps/web/view.test.ts";
   put(work, {
-    "apps/web/view.ts": "export const value = 1;\n",
+    "apps/web/view.ts": `export const value = ${sabotage ? 2 : 1};\n`,
     "apps/web/package.json": '{"devDependencies":{"vitest":"1"}}',
     "apps/web/marker.test.ts": 'test("marker", () => expect(value).toBe(2));',
     "node_modules/.bin/vitest": "#!/bin/sh\nexit 1\n",
@@ -1676,7 +1821,10 @@ test("the staged supervisor runs workspace files against test edits first, then 
       { file: "apps/web/marker.test.ts", dir: "apps/web", runner: "vitest" as const, before: false, cases: [{ name: "marker", line: 1 }] },
     ],
     tests: hunk(file, ['+test("renders", () => expect(value).toBe(2));'], { isNew: true }),
-    source: hunk("apps/web/view.ts", ["-export const value = 1;", "+export const value = 2;"]),
+    ...(sabotage && { sabotage: true as const }),
+    source: hunk("apps/web/view.ts", sabotage
+      ? ["-export const value = 2;", "+export const value = 1;"]
+      : ["-export const value = 1;", "+export const value = 2;"]),
   };
   const phases: string[] = [];
   const results = await checkFiles(run, plan, supervisor, (cmd, { cwd }) => {

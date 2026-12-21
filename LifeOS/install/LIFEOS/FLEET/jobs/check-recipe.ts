@@ -5,20 +5,31 @@ import taskRunner from "./task-runner.json";
 import type { tryKernelLock } from "../../TOOLS/lib/KernelLockHandle";
 
 export type CheckLimits = { workers?: number; budget?: number; repoBudget?: number; capacity?: number };
-export type CheckCache = { name: string; env: string[] };
+/** A named per-repo tool cache. `env` points environment variables at the folder; `args` appends flag templates
+ *  with `{cache}` replaced by the folder, for tools that take the location as a command-line flag. */
+export type CheckCache = { name: string; env?: string[]; args?: string[] };
 export type CheckSpec = { when?: string[]; caches?: CheckCache[]; coldTimeoutMs?: number; kind: "test" | "typecheck" | "lint" | "build"; script: string; timeoutMs: number; scope?: "root"; package?: string };
 export const perPackageChecks = (checks: CheckSpec[]) => !checks.length || checks.some(c => c.package !== undefined);
 export const automaticBudgetMs = 3 * 1_800_000;
 export const workerWaitMs = 1_800_000;
 export const executionBudgetMs = (checks: CheckSpec[]) =>
   checks.reduce((sum, c) => sum + Math.max(c.timeoutMs, c.coldTimeoutMs ?? 0), 0) + (perPackageChecks(checks) ? automaticBudgetMs : 0);
+
+const shellQuote = (value: string) => "'" + value.replace(/'/g, "'\\''") + "'";
+
+/** The check's command-line flags for its bound caches, each `{cache}` template replaced by the cache folder. */
+export function cacheArguments(caches: { path: string; args?: string[] }[]): string[] {
+  return caches.flatMap(({ path, args }) => (args ?? []).map(arg => shellQuote(arg.replaceAll("{cache}", () => path))));
+}
+
 export function checkBrief(checks?: CheckSpec[]) {
   if (!checks?.length) return "";
   const lines = checks.map(c => {
     const where = c.scope === "root" || c.package === "." ? "at the repo root" : c.package ? "in " + c.package : "in each changed package";
     const when = c.when ? " for changes to " + c.when.join(", ") + " or their dependencies" : "";
-    const env = (c.caches ?? []).flatMap(cache => cache.env.map(key => key + '="$TMPDIR/' + cache.name + '" ')).join("");
-    return "- Run `" + env + "bun run " + c.script + "` " + where + when + ".";
+    const env = (c.caches ?? []).flatMap(cache => (cache.env ?? []).map(key => key + '="$TMPDIR/' + cache.name + '" ')).join("");
+    const args = (c.caches ?? []).flatMap(cache => (cache.args ?? []).map(arg => arg.replaceAll("{cache}", '"$TMPDIR/' + cache.name + '"')));
+    return "- Run `" + env + "bun run " + c.script + (args.length ? " -- " + args.join(" ") : "") + "` " + where + when + ".";
   });
   return ["## Fleet checks", ...lines, "", ""].join("\n");
 }
@@ -37,8 +48,11 @@ const taskName = taskRunner.command.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const runner = new RegExp(String.raw`^(?:(?:[\w]+=[^\s;&|]+|cross-env|bunx|npx|exec|env)\s+)*(?:(?:\.\/)?node_modules\/\.bin\/)?(vitest|jest|playwright\s+test|node\s+--test|bun\s+test|${taskName}\s+run)(?=\s|$)`);
 
 /** `args`: what a caller forwarded after `--`, which npm appends to the script itself and not to its hooks. */
+// npm parses `--flags` before `--` as its own config, so flags meant for a nested npm script need the separator.
+const npmScriptCall = /^npm\s+(?:run(?:-script)?\s+[\w:.-]+|test)$/;
 export function checkSteps(scripts: Scripts, script: string, args = "") {
-  return ["pre" + script, script, "post" + script].map(k => k === script && args && typeof scripts[k] === "string" ? scripts[k] + " " + args : scripts[k])
+  return ["pre" + script, script, "post" + script].map(k => k === script && args && typeof scripts[k] === "string"
+    ? scripts[k] + (npmScriptCall.test(scripts[k].trim()) ? " -- " : " ") + args : scripts[k])
     .filter((v): v is string => typeof v === "string" && !!v.trim());
 }
 
@@ -120,6 +134,15 @@ function shellCommands(body: string) {
   return { commands, cuts };
 }
 
+export function acceptsCacheArgs(body: string): boolean {
+  // A trailing comment or separator can swallow the flags even when there is only one command.
+  const script = body.replace(/^[ \t]+/, "");
+  const { commands } = shellCommands(script);
+  // Only a bare npm script call is known to forward flags once `--` is added; other npm forms are refused.
+  if (/(?:^|[\s=])npm(?:\s|$)/.test(script) && !npmScriptCall.test(script.trim())) return false;
+  return commands.length === 1 && commands[0]!.start === 0 && commands[0]!.end === script.length;
+}
+
 const takesValue = new Set(["--config", "-c", "--project", "--environment", "--env", "--root", "--rootDir", "--dir",
   "--mode", "--pool", "--testTimeout", "--hookTimeout", "--testNamePattern", "-t", "--exclude", "--outputFile",
   "--reporter", "--reporters", "--maxWorkers", "--max-workers", "-w", "--minWorkers", "--maxConcurrency", "--shard"]);
@@ -182,8 +205,8 @@ export function narrowSteps(scripts: Scripts, steps: string[], files: string[], 
 }
 
 /** Expands nested script calls, with any arguments npm forwards, from the pinned scripts. A call it cannot safely expand runs as written. */
-export function fullSteps(scripts: Scripts, script: string, workers: number): string[] {
-  return rewriteSteps(scripts, checkSteps(scripts, script), workers).out;
+export function fullSteps(scripts: Scripts, script: string, workers: number, args = ""): string[] {
+  return rewriteSteps(scripts, checkSteps(scripts, script, args), workers).out;
 }
 
 const scriptValueOptions = {
@@ -239,8 +262,8 @@ function recordScript(names: Set<string>, command: string) {
 
 /** The scripts a full run takes from the checkout's own package.json rather than the pin: nested calls it runs as
  *  written, with their hooks, and every script those pinned bodies call in turn. */
-export function scriptsAsWritten(scripts: Scripts, script: string): string[] {
-  const names = rewriteSteps(scripts, checkSteps(scripts, script), 1).written, read = new Set<string>();
+export function scriptsAsWritten(scripts: Scripts, script: string, args = ""): string[] {
+  const names = rewriteSteps(scripts, checkSteps(scripts, script, args), 1).written, read = new Set<string>();
   for (const name of names) for (const key of ["pre" + name, name, "post" + name]) {
     const body = scripts[key];
     read.add(key);

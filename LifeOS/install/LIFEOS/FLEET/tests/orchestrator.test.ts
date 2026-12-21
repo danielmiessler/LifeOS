@@ -8,7 +8,7 @@ import type { Runner } from "../lib/act";
 import type { Ledger as LedgerType, Route } from "../lib/ledger";
 import { parseOrchestrate, type RepoOrchestration } from "../lib/orchestrate-config";
 import type { Place, Router } from "../lib/orchestrator";
-import { areaOf, confirmed, defaultJudge, deployableAreas, gather, type Issue, type Judge, keyStrings, locate, modelDraft, notVisibleFallback, overriding, TRIAGE_CODE, uiPath } from "../lib/triage";
+import { APPROVAL_REASON, approvalQuestion, areaOf, confirmed, defaultJudge, deployableAreas, gather, type Issue, type Judge, keyStrings, locate, modelDraft, notVisibleFallback, overriding, TRIAGE_CODE, uiPath } from "../lib/triage";
 import { modelConfirm } from "../lib/judge-model";
 import type { Git } from "../lib/gates";
 import { checkedProof, type ClosePlan, classify, confirmsDeploy, policyId, type ProofConfig, proofClass, workersFor, writeViolation } from "../lib/close-proof";
@@ -20,12 +20,14 @@ const { openPrsVia } = await import("../lib/dispatch-gates");
 const { digest, digestDue, writeDigest } = await import("../lib/digest");
 const { Ledger } = await import("../lib/ledger");
 const { backoffRunner, RateLimited } = await import("../lib/github-errors");
-const { dispatchReady, nextDispatches, orchestrateCli, PLACE_WITHIN_MS, poll, retriageBlocked, takeOrder } = await import("../lib/orchestrator");
+const { dispatchReady, nextDispatches, openIssues, orchestrateCli, PLACE_WITHIN_MS, poll, retriageBlocked, takeOrder, triageIssue } = await import("../lib/orchestrator");
 const { evidenceFor, recordEvidence, withRunEvidence } = await import("../lib/pr-evidence");
 const { readSlots } = await import("../lib/gates");
 const { laneRouter } = await import("../lib/live");
 
 const SLUG = "owner/name";
+const approve = async () => ({ take: true, reason: "one fix" });
+const NO_JUDGE = APPROVAL_REASON;
 const SHA = "c".repeat(40);
 const DAY = Date.UTC(2026, 11, 15);
 
@@ -38,11 +40,11 @@ class FakeGitHub {
   issues: FakeIssue[] = [];
   closed = new Map<number, { state: string; stateReason?: string; closedAt?: string }>();
   merged: FakePr[] = [];
-  prs = new Map<string, { state: string; headRefOid?: string; mergedAt?: string; mergeCommit?: { oid: string }; closedAt?: string; files?: { path: string }[];
+  prs = new Map<string, { state: string; headRefOid?: string; baseRefName?: string; mergedAt?: string; mergeCommit?: { oid: string }; closedAt?: string; files?: { path: string }[];
     number?: number; url?: string; title?: string; body?: string; headRefName?: string; labels?: { name: string }[]; isCrossRepository?: boolean; changedFiles?: number }>();
   changedPaths: [string, string | null][] = [];
   threads = new Map<number, Thread>();
-  open: { number: number; url: string; headRefName: string; headRefOid: string; files: { path: string }[];
+  open: { number: number; url: string; headRefName: string; headRefOid: string; files: { path: string; changeType?: string }[];
     author?: { login: string }; labels?: { name: string }[]; isCrossRepository?: boolean; changedFiles?: number }[] = [];
   tree: Record<string, string> = {};
   remoteSha = SHA;
@@ -60,14 +62,15 @@ class FakeGitHub {
     if (file === "gh") {
       const [a, b] = args;
       if (a === "issue" && b === "list") {
-        return json(this.issues.map(i => ({
+        return json(this.issues.slice(0, Number(args[args.indexOf("--limit") + 1])).map(i => ({
           number: i.number, title: i.title, body: i.body, labels: (i.labels ?? []).map(name => ({ name })),
           createdAt: i.createdAt ?? "2026-12-01T00:00:00Z", url: `https://github.com/${SLUG}/issues/${i.number}`,
         })));
       }
       if (a === "pr" && b === "list" && args.includes("merged")) return json(this.merged.map(pr => ({ ...pr, mergeCommit: { oid: SHA } })));
       if (a === "pr" && b === "list" && args.includes("open")) return json(this.open.slice(0, Number(args[args.indexOf("--limit") + 1])));
-      if (a === "api" && b === "--paginate" && args[2]?.endsWith("/files")) return this.changedPaths.map(json).join("\n");
+      if (a === "api" && b === "--paginate" && args[2]?.endsWith("/files?per_page=100")) return this.changedPaths.map(json).join("\n");
+      if (a === "api" && b === `repos/${SLUG}` && args.at(-1) === ".default_branch") return "main";
       if (a === "api" && b === `repos/${SLUG}/git/ref/heads/main`) return this.remoteSha + "\n";
       if (a === "pr" && b === "view") return json(this.prs.get(args[2]!) ?? { state: "OPEN", files: [{ path: "logic.ts" }] });
       if (a === "issue" && b === "view") {
@@ -164,7 +167,7 @@ const issue = (number: number, title: string, body: string, extra: Partial<FakeI
 const key = (n: number) => `${SLUG}#${n}`;
 const rows = () => readFileSync(join(dir, "ledger.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
 
-test("second look is opt-in per repo and requires box worktree lanes", () => {
+test("second look accepts both opt-outs per repo and requires box worktree lanes when enabled", () => {
   const settings = (secondLook: unknown) => parseOrchestrate({
     pollIntervalSec: 120, digestAt: "18:00", repos: [
       { repo: SLUG, clone: gh.clone, secondLook }, { repo: "acme/other", clone: gh.clone },
@@ -172,7 +175,8 @@ test("second look is opt-in per repo and requires box worktree lanes", () => {
   }, dir).repos;
   const config = { lanes: ["sonnet", "opus"] };
   expect(settings(config).map(r => r.secondLook)).toEqual([config, undefined]);
-  for (const bad of [null, true, {}, { lanes: [] }, { lanes: "opus" }, { lanes: ["../lane"] }, { lanes: ["local"] }])
+  for (const off of [false, { lanes: [] }]) expect(settings(off).map(r => r.secondLook)).toEqual([off, undefined]);
+  for (const bad of [null, true, {}, { lanes: "opus" }, { lanes: ["../lane"] }, { lanes: ["local"] }])
     expect(() => settings(bad)).toThrow(/secondLook/);
 });
 
@@ -209,6 +213,28 @@ test("buildLanes rejects empty, duplicate, unknown and non-Fleet lanes", () => {
   }, dir).repos;
   for (const bad of [[], ["opus", "opus"], ["unknown"], ["neon"], ["carbon"], ["argon"], ["gemini"], ["Opus"], [" opus"], "opus", null, [1]])
     expect(() => settings(bad)).toThrow(/buildLanes/);
+});
+
+for (const base of ["main", "fleet/parent", "deleted-parent"]) test(`merge confirmation uses the PR base ${base}`, async () => {
+  const url = prUrl(41);
+  await ledger.triage(key(1), "take");
+  await ledger.dispatch(key(1), { runId: "build", host: "box", files: ["cart.ts"], leaseMs: 1000 });
+  await ledger.finish(key(1), "build", { type: "pr-open", prUrl: url });
+  gh.prs.set(url, { state: "MERGED", baseRefName: base, mergeCommit: { oid: SHA },
+    ...(base !== "fleet/parent" && { mergedAt: "2026-01-01T00:00:00Z" }) });
+  gh.closed.set(1, { state: "CLOSED" });
+  const runner: Runner = async (file, args) => {
+    if (file === "git" && args.includes("fetch") && args.at(-1) === "fleet/parent") return "";
+    if (file === "git" && args.includes("merge-base") && args.at(-1) !== "refs/remotes/origin/fleet/parent")
+      throw new Error("commit absent from branch");
+    return gh.runner(file, args);
+  };
+  const report = await poll(repo, ledger, { runner });
+  expect(report.errors).toEqual([]);
+  const unit = (await ledger.get(key(1)))!;
+  expect(unit.state).toBe(base === "main" ? "pr-open" : "merged");
+  expect(unit.secondLookJob?.sha).toBe(base === "main" ? undefined : SHA);
+  expect(gh.calls.some(call => call.startsWith("gh pr view") && call.includes("baseRefName"))).toBe(true);
 });
 
 test("second look queues one owner per merge commit and rejects duplicate or stale reservations", async () => {
@@ -320,7 +346,7 @@ test("match prefix and optional login, dedupe by PR, and reconcile without a bac
   repo.dependencyPrs = { branchPrefixes: ["deps/", "updates/"] };
   expect((await run()).triaged.map(r => r.key)).toEqual([key(84)]);
   gh.open = [];
-  gh.prs.set(first.url, { state: "MERGED" });
+  gh.prs.set(first.url, { state: "MERGED", mergeCommit: { oid: SHA } });
   gh.prs.set(second.url, { state: "CLOSED" });
   await run();
   expect((await ledger.get(key(81)))?.state).toBe("merged");
@@ -433,7 +459,7 @@ test("an adopted PR stays tended through head moves and holds, and its merge ver
   repo.offLimits = [];
   expect((await run()).reconciled).toEqual([{ key: key(5), to: "pr-open", reason: "Adopted PR hold lifted" }]);
   gh.merged = [{ number: 40, url: prUrl(40), title: "Keep the coupon", body: pr.body }];
-  gh.prs.set(prUrl(40), { state: "MERGED", files: [{ path: "apps/web/cart.ts" }] });
+  gh.prs.set(prUrl(40), { state: "MERGED", mergeCommit: { oid: SHA }, files: [{ path: "apps/web/cart.ts" }] });
   await run();
   const unit = (await ledger.get(key(5)))!;
   expect(unit.triage).toMatchObject({ verdict: "verify", verifyPr: prUrl(40) });
@@ -1494,6 +1520,206 @@ test("a new off-limits ruling is applied to the PR it names, ahead of other link
   expect((await ledger.get(key(1)))!.triage).toMatchObject({ verdict: "verify", verifyPr: prUrl(9) });
 });
 
+const scan = ".github/workflows/shop-security-scan.yml";
+const audit = "npm audit --omit=dev --audit-level=high --workspace=apps/shop";
+const lock = "apps/shop/package-lock.json";
+const ci = ".github/workflows/ci.yml";
+
+async function scanIssue(files: Record<string, string>) {
+  repo.offLimits = [".github/workflows", "apps/shop/package.json"];
+  gh.tree = { [scan]: `- run: ${audit}`, ...files };
+  const doneCheck = `\`${audit}\` no longer lists dompurify.`;
+  gh.issues = [issue(1, "`dompurify` is flagged by the shop's security scan", `Done: ${doneCheck}`)];
+  const judge = confirmed(defaultJudge, async () => ({ take: true, reason: "Check the installed dependency" }),
+    "judge", async () => ({ doneCheck, comments: "" }));
+  await poll(repo, ledger, { runner: gh.runner, judge, judgeModel: "judge" });
+  return (await ledger.get(key(1)))!;
+}
+
+test("the audit command in a protected workflow is context for the lockfile fix", async () => {
+  const unit = await scanIssue({ [lock]: '{"packages":{"node_modules/dompurify":{"version":"3.0.0"}}}' });
+  expect(unit.triage.verdict).toBe("take");
+  expect(unit.triage.evidence!.files).toEqual([lock]);
+  expect(unit.triage.evidence!.doneCheck).toBe(`\`${audit}\` no longer lists dompurify.`);
+  expect(unit.triage.evidence!.mainRead.output).toContain(`origin/main:${scan}:1:- run: ${audit}`);
+});
+
+test("a protected manifest hit still asks for its release before a dependency fix", async () => {
+  const unit = await scanIssue({ [lock]: '{"packages":{"node_modules/dompurify":{"version":"3.0.0"}}}',
+    "apps/shop/package.json": '{"dependencies":{"dompurify":"3.0.0"}}' });
+  expect(unit.triage).toMatchObject({ verdict: "blocked", reason: expect.stringContaining("apps/shop/package.json") });
+  expect(unit.parked?.find(p => p.release)?.release?.files).toContain("apps/shop/package.json");
+});
+
+test("with no judge model a take asks the principal, and only the approval reply takes it", async () => {
+  gh.issues = [issue(1, "Crash in `shipQuote`", done)];
+  gh.tree["apps/web/ship.ts"] = "export const shipQuote = () => 0;";
+  const run = () => poll(repo, ledger, { runner: gh.runner, judge: confirmed(defaultJudge) });
+  await run();
+  const held = (await ledger.get(key(1)))!;
+  expect(held.triage).toMatchObject({ verdict: "blocked", reason: APPROVAL_REASON });
+  const asked = held.parked!.find(p => p.reason === approvalQuestion(key(1)))!;
+  expect(asked).toBeDefined();
+  await run();
+  expect((await ledger.get(key(1)))!.parked!.filter(p => p.ref === asked.ref)).toHaveLength(1);
+  const { answerFor } = await import("../lib/ruling");
+  const answer = async (words: string) => {
+    const r = answerFor(asked.ref, words, [{ kind: "transcript", role: "user", text: words }]);
+    if (!r.ok) throw new Error(r.reason);
+    now += 60_000;
+    await ledger.resume(key(1), r.ruling);
+    await run();
+  };
+  await answer("not yet");
+  expect((await ledger.get(key(1)))!.triage.verdict).toBe("blocked");
+  await ledger.ask(key(1), asked.ref, asked.reason);
+  await answer(`approve take for ${key(1)}`);
+  const { triage } = (await ledger.get(key(1)))!;
+  expect(triage).toMatchObject({ verdict: "take", override: { judged: "blocked" } });
+  expect(triage.evidence!.files).toEqual(["apps/web/ship.ts"]);
+});
+
+test("a named protected code file narrows the take to its app once released", async () => {
+  repo.offLimits = ["apps/web/cart.ts"];
+  gh.tree["apps/api/pricing.ts"] = "export const price = applyCoupon(1);";
+  gh.issues = [issue(1, "Coupon ignored in apps/web/cart.ts: `applyCoupon`", done)];
+  const run = () => poll(repo, ledger, { runner: gh.runner, judge: confirmed(defaultJudge, approve) });
+  await run();
+  const held = (await ledger.get(key(1)))!;
+  expect(held.triage).toMatchObject({ verdict: "blocked", reason: "touches off-limits paths: apps/web/cart.ts" });
+  const asked = held.parked!.find(p => p.release)!;
+  const { releaseFor } = await import("../lib/ruling");
+  const words = `allow off-limits ${asked.release!.files.join(", ")} for ${key(1)}`;
+  const ruling = releaseFor(asked.ref, key(1), words, [{ kind: "transcript", role: "user", text: words }]);
+  if (!ruling.ok) throw new Error(ruling.reason);
+  now += 60_000;
+  await ledger.resume(key(1), ruling.ruling);
+  await run();
+  const { triage } = (await ledger.get(key(1)))!;
+  expect(triage.verdict).toBe("take");
+  expect(triage.evidence!.files).toEqual(["apps/web/cart.ts"]);
+});
+
+test("a protected workflow alone gives no fix location or release question", async () => {
+  const unit = await scanIssue({});
+  expect(unit.triage).toMatchObject({ verdict: "blocked", reason: expect.stringContaining("no fix location") });
+  expect(unit.parked?.some(p => p.release) ?? false).toBe(false);
+});
+
+test("a protected cartTotal definition still blocks alongside its caller", async () => {
+  repo.offLimits = ["apps/web/cart.ts"];
+  gh.tree["apps/web/checkout.ts"] += "\nexport const total = cartTotal();";
+  gh.issues = [issue(1, "Coupon ignored in `cartTotal`", done)];
+  await poll(repo, ledger, { runner: gh.runner, judge: confirmed(defaultJudge, approve) });
+  const unit = (await ledger.get(key(1)))!;
+  expect(unit.triage).toMatchObject({ verdict: "blocked", reason: "touches off-limits paths: apps/web/cart.ts" });
+  expect(unit.parked?.[0]?.release?.files).toEqual(["apps/web/cart.ts"]);
+});
+
+for (const files of [[], ["apps/web/cart.ts"]]) {
+  test(`a named protected workflow blocks ${files.length ? "beside app code without a split" : "on its own"}`, async () => {
+    repo.offLimits = [".github/workflows"];
+    gh.tree[ci] = "name: CI";
+    gh.issues = [issue(1, `CI fails in ${ci}.${files.length ? " Fix apps/web/cart.ts." : ""}`, done)];
+    const [report] = await openIssues(SLUG, gh.runner);
+    const gathered = await gather(report!, repo, gh.runner);
+    await poll(repo, ledger, { runner: gh.runner });
+    const unit = (await ledger.get(key(1)))!;
+    expect(unit.triage.verdict).toBe("blocked");
+    expect(unit.parked?.[0]?.release?.files).toEqual([ci]);
+    expect(gathered.mainRead.files).toEqual(files);
+  });
+}
+
+async function triageCart(title: string) {
+  gh.issues = [issue(1, title, done)];
+  const [report] = await openIssues(SLUG, gh.runner);
+  return triageIssue(report!, repo, ledger, gh.runner, confirmed(defaultJudge, approve));
+}
+
+test("a dependency take withdraws the old workflow release and can dispatch", async () => {
+  repo.offLimits = [".github/workflows"];
+  gh.tree[ci] = "name: CI";
+  const blocked = await triageCart(`Fix the scan in ${ci}`);
+  expect(blocked.triage.verdict).toBe("blocked");
+  const asked = blocked.parked![0]!;
+  expect(asked.release?.files).toEqual([ci]);
+
+  now += 60_000;
+  const files = ["package-lock.json", "apps/shop/package.json"];
+  await take(1, files, blocked.triage.opened!);
+  const plan = await nextDispatches(ledger, 1, now);
+  expect(plan.held).toEqual([]);
+  expect(plan.units.map(u => u.key)).toEqual([key(1)]);
+  const unit = (await ledger.get(key(1)))!;
+  expect(unit.parked).toBeUndefined();
+  expect(unit.withdrawn).toEqual([{ ref: asked.ref, question: asked.reason, release: asked.release, at: now,
+    why: expect.stringContaining("newer triage no longer touches") }]);
+});
+
+test("a repeated block keeps the original release question until the change differs", async () => {
+  repo.offLimits = [".github/workflows"];
+  gh.tree[ci] = "name: CI";
+  const title = `Fix the scan in ${ci}`;
+  const first = await triageCart(title);
+  const asked = first.parked![0]!;
+  now += 60_000;
+  const same = await triageCart(title);
+  expect(same.parked).toEqual([asked]);
+  expect(same.withdrawn).toBeUndefined();
+
+  now += 60_000;
+  const changed = await triageCart(`${title} and update apps/web/cart.ts`);
+  expect(changed.parked).toHaveLength(1);
+  expect(changed.parked![0]!.release?.files).toEqual([ci]);
+  expect(changed.parked![0]!.release?.change).not.toBe(asked.release!.change);
+  expect(changed.withdrawn).toMatchObject([{ ref: asked.ref, at: now }]);
+});
+
+test("changing protected targets on the same change withdraws only obsolete releases", async () => {
+  const title = "Coupon ignored in `cartTotal`";
+  repo.offLimits = ["apps/web/cart.ts"];
+  const first = await triageCart(title);
+  const asked = first.parked![0]!;
+  const other = await ledger.ask(key(1), "coupon", "Which coupon wins?");
+  const coupon = other.parked!.find(p => p.ref === "coupon")!;
+
+  now += 60_000;
+  repo.offLimits = ["apps/web/checkout.ts"];
+  const changed = await triageCart(title);
+  expect(changed.parked).toMatchObject([coupon, { release: { change: asked.release!.change, files: repo.offLimits } }]);
+  expect(changed.withdrawn).toMatchObject([{ ref: asked.ref, at: now }]);
+
+  now += 60_000;
+  repo.offLimits = [];
+  const cleared = await triageCart(title);
+  expect(cleared.triage).toMatchObject({ verdict: "take", change: asked.release!.change });
+  expect(cleared.parked).toEqual([coupon]);
+  expect(cleared.withdrawn?.map(w => w.ref)).toEqual([asked.ref, changed.parked![1]!.ref]);
+});
+
+test("a release adds every named protected target alongside the app files", async () => {
+  const notes = "docs/cart.md";
+  repo.offLimits = [".github/workflows", "docs", "apps/web/cart.ts"];
+  gh.tree[ci] = "name: CI";
+  gh.tree[notes] = "Cart totals";
+  gh.issues = [issue(1, `Update ${ci} and ${notes} for \`cartTotal\`.`, done)];
+  const run = () => poll(repo, ledger, { runner: gh.runner, judge: confirmed(defaultJudge, approve) });
+  await run();
+  const asked = (await ledger.get(key(1)))!.parked!.find(p => p.release)!;
+  const { releaseFor } = await import("../lib/ruling");
+  const words = `allow off-limits ${asked.release!.files.join(", ")} for ${key(1)}`;
+  const ruling = releaseFor(asked.ref, key(1), words, [{ kind: "transcript", role: "user", text: words }]);
+  if (!ruling.ok) throw new Error(ruling.reason);
+  now += 60_000;
+  await ledger.resume(key(1), ruling.ruling);
+  await run();
+  const { triage } = (await ledger.get(key(1)))!;
+  expect(triage.verdict).toBe("take");
+  expect(triage.evidence!.files.slice().sort()).toEqual([ci, notes, "apps/web/cart.ts", "apps/web/checkout.ts"].sort());
+  expect(triage.change).toBe(asked.release!.change);
+});
+
 test("a new off-limits ruling on a take with no merged PR triages the issue again and takes it", async () => {
   repo.offLimits = ["apps/web/cart.ts"];
   gh.issues = [issue(42, "Coupon ignored in `cartTotal`", done)];
@@ -1871,11 +2097,11 @@ test("fleet orchestrate retriage prints old and new verdicts, and a dry run reco
   const error = spyOn(console, "error").mockImplementation((line: string) => { err.push(line); });
   try {
     expect(await orchestrateCli(["retriage", "--repo", SLUG, "--max", "1", "--dry-run"], gh.runner)).toBe(0);
-    expect(out).toEqual([`${SLUG}: 1 re-triaged (dry run, nothing recorded)`, `  ${key(1)} blocked -> take: 1 file(s) on origin/main match the issue`]);
+    expect(out).toEqual([`${SLUG}: 1 re-triaged (dry run, nothing recorded)`, `  ${key(1)} blocked -> blocked: ${NO_JUDGE}`]);
     expect(rows().filter(r => r.type === "triage")).toHaveLength(2);
     expect(await orchestrateCli(["retriage", "--repo", SLUG, "--older-than", "3d"], gh.runner)).toBe(0);
-    expect(out.slice(2)).toEqual([`${SLUG}: 2 re-triaged`, ...[1, 2].map(n => `  ${key(n)} blocked -> take: 1 file(s) on origin/main match the issue`)]);
-    expect(rows().filter(r => r.type === "triage").map(r => r.verdict)).toEqual(["blocked", "blocked", "take", "take"]);
+    expect(out.slice(2)).toEqual([`${SLUG}: 2 re-triaged`, ...[1, 2].map(n => `  ${key(n)} blocked -> blocked: ${NO_JUDGE}`)]);
+    expect(rows().filter(r => r.type === "triage").map(r => r.verdict)).toEqual(["blocked", "blocked", "blocked", "blocked"]);
     expect(await orchestrateCli(["retriage", "--repo", SLUG, "--older-than", "5d"], gh.runner)).toBe(0);
     expect(out.at(-1)).toBe(`${SLUG}: 0 re-triaged`);
     for (const args of [[], ["--repo"], ["--repo", SLUG, "--max", "0"], ["--repo", SLUG, "--older-than", "3 days"], ["--repo", SLUG, "--dry"]])
@@ -1922,6 +2148,14 @@ async function take(n: number, files: string[], opened: string, rank = repo.prio
     opened, rank, evidence: { prSearch: { command: "gh pr list", output: "none" }, mainRead: { command: "git grep", output: "hit" }, files, doneCheck: "tests pass" },
   });
 }
+
+test("ISC-87: one issue list read includes the oldest issue beyond the first 500", async () => {
+  gh.issues = Array.from({ length: 501 }, (_, i) => issue(501 - i, "Fix rounding", done));
+  const issues = await openIssues(SLUG, gh.runner);
+  expect(gh.calls.filter(call => call.startsWith("gh issue list"))).toHaveLength(1);
+  expect(issues).toHaveLength(501);
+  expect(issues.at(-1)?.number).toBe(1);
+});
 
 test("take units run by app priority then age; a lower one starts only when every higher one conflicts", async () => {
   await take(1, ["apps/api/orders.ts"], "2026-01-01T00:00:00Z", 1);
@@ -2055,6 +2289,79 @@ test("one placement covers both threads, checks and reservations, then a failed 
   expect((await loaded.get(key(2)))!.triage.evidence!.files).toEqual(["src/cart.ts"]);
 });
 
+test("ISC-87: a batch cannot take a new file from an earlier independent issue", async () => {
+  repo.batching = true;
+  await smallIssues();
+  await take(3, ["src/tax.ts"], "2025-01-01", 0);
+  const result = await nextDispatches(ledger, 2, now, dispatchDeps().deps);
+  expect(result.units.map(u => u.key)).toEqual([key(3), key(2)]);
+  expect(result.units[1]!.members).toBeUndefined();
+  await ledger.priority(key(3), 1);
+  const reordered = await nextDispatches(ledger, 2, now, dispatchDeps().deps);
+  expect(reordered.units.map(u => u.key)).toEqual([key(2), key(3)]);
+  expect(reordered.units[0]!.members).toBeUndefined();
+});
+
+test("ISC-87: when the batch exceeds available capacity, its leader still starts first", async () => {
+  repo.batching = true;
+  await smallIssues();
+  await take(3, ["src/orders.ts"], "2026-02-01", 2);
+  threads(3);
+  const { deps } = dispatchDeps();
+  const result = await dispatchReady(ledger, 1, now, { ...deps, project: unit => unit.members ? undefined : () => {} });
+  expect(result.placed.map(u => u.key)).toEqual([key(2)]);
+  expect(result.placed[0]!.members).toBeUndefined();
+  expect(result.waiting).toBe(2);
+});
+
+test("ISC-87: a leader without a lane leaves the slot and its batch member available", async () => {
+  repo.batching = true;
+  await smallIssues();
+  const { deps } = dispatchDeps({ route: async u => u.key === key(2) ? null : routes.codex! });
+  const result = await dispatchReady(ledger, 1, now, deps);
+  expect(result.escalated.map(u => u.key)).toEqual([key(2)]);
+  expect(result.placed.map(u => u.key)).toEqual([key(1)]);
+  expect(result.waiting).toBe(0);
+});
+
+test("ISC-91: a late batchable take stacks by default and waits only with batching enabled", async () => {
+  await smallIssues();
+  const { deps } = dispatchDeps();
+  await dispatchReady(ledger, 1, now, deps);
+  const url = `https://github.com/${SLUG}/pull/42`;
+  await ledger.finish(key(2), "run-1", { type: "pr-open", prUrl: url });
+  gh.open = [{ number: 42, url, headRefName: "fleet/cart", headRefOid: SHA, files: [{ path: "src/cart.ts" }] }];
+  for (const batching of [undefined, false]) {
+    repo.batching = batching;
+    const plan = await nextDispatches(ledger, 1, now, { ...deps, git: cloneWith(SHA) });
+    expect(plan.stackOn.get(key(1))).toEqual({ prUrl: url, branch: "fleet/cart", sha: SHA });
+  }
+  repo.batching = true;
+  const plan = await nextDispatches(ledger, 1, now, { ...deps, git: cloneWith(SHA) });
+  expect(plan.units).toEqual([]);
+  expect(plan.held).toEqual([{ key: key(1), reason: expect.stringContaining(url) }]);
+  await ledger.reconcile(key(2), "merged", { reason: "merged", prUrl: url });
+  gh.open = [];
+  expect((await nextDispatches(ledger, 1, now, deps)).units.map(u => u.key)).toEqual([key(1)]);
+});
+
+test("ISC-91: a connected batch grows in order up to eight distinct paths", async () => {
+  repo.batching = true;
+  await smallIssues();
+  const evidence = (await ledger.get(key(1)))!.triage.evidence!;
+  let previous = "src/tax.ts";
+  for (let n = 3; n <= 9; n++) {
+    const next = `src/item${n}.ts`;
+    await ledger.triage(key(n), "take", { rank: 2, batchable: true, evidence: { ...evidence, files: [previous, next] } });
+    previous = next;
+  }
+  const plan = await nextDispatches(ledger, 2, now, dispatchDeps().deps);
+  expect(plan.units).toHaveLength(1);
+  expect(plan.units[0]!.members?.map(member => member.key)).toEqual([2, 1, 3, 4, 5, 6, 7, 8].map(key));
+  expect(plan.units[0]!.triage.evidence!.files).toHaveLength(8);
+  expect(plan.waiting).toBe(1);
+});
+
 test("a blocked member cannot stall the leader or bypass its own hold", async () => {
   repo.batching = true;
   await smallIssues();
@@ -2134,7 +2441,7 @@ for (const state of ["MERGED", "CLOSED"]) test(`a ${state} PR reconciles each is
   repo.batching = false;
   expect((await poll(repo, loaded, { runner: gh.runner })).reconciled).toEqual([]);
   expect((await loaded.list()).map(u => u.batch?.prUrl)).toEqual([url, url]);
-  gh.prs.set(url, { state, files: [{ path: "src/cart.ts" }] });
+  gh.prs.set(url, { state, mergeCommit: { oid: SHA }, files: [{ path: "src/cart.ts" }] });
   if (state === "MERGED") {
     gh.issues = gh.issues.slice(0, 1);
     gh.closed.set(2, { state: "CLOSED" });
@@ -2197,7 +2504,7 @@ test("the reconcile line names the new ledger state when a merged PR becomes ver
   await ledger.triage(key(1), "take");
   await ledger.dispatch(key(1), { runId: "r1", host: "box", files: ["cart.ts"], leaseMs: 1000 });
   await ledger.finish(key(1), "r1", { type: "pr-open", prUrl: url });
-  gh.prs.set(url, { state: "MERGED", files: [{ path: "apps/web/cart.ts" }] });
+  gh.prs.set(url, { state: "MERGED", mergeCommit: { oid: SHA }, files: [{ path: "apps/web/cart.ts" }] });
   gh.merged = [{ url, number: 42, title: "Refs #1", body: "Run apps/web/cart.test.ts" }];
   const lines: string[] = [];
   const log = spyOn(console, "log").mockImplementation(line => { lines.push(line); });
@@ -2205,7 +2512,7 @@ test("the reconcile line names the new ledger state when a merged PR becomes ver
   finally { log.mockRestore(); }
   const unit = (await ledger.get(key(1)))!;
   expect(unit.triage.verdict).toBe("verify");
-  expect(unit.secondLookJob).toEqual({ prUrl: url, failures: 0 });
+  expect(unit.secondLookJob).toEqual({ prUrl: url, sha: SHA, failures: 0 });
   expect(lines.find(line => line.includes("reconcile "))).toContain(`${unit.key} -> ${unit.state}:`);
 });
 
@@ -2218,7 +2525,7 @@ test("each poll moves units to match GitHub: closed issue, merged or closed PR, 
   }
   await ledger.finish(key(2), "r2", { type: "pr-open", prUrl: `https://github.com/${SLUG}/pull/22` });
   await ledger.finish(key(3), "r3", { type: "pr-open", prUrl: `https://github.com/${SLUG}/pull/33` });
-  gh.prs.set(`https://github.com/${SLUG}/pull/22`, { state: "MERGED", mergedAt: "2026-12-15T01:00:00Z" });
+  gh.prs.set(`https://github.com/${SLUG}/pull/22`, { state: "MERGED", mergeCommit: { oid: SHA }, mergedAt: "2026-12-15T01:00:00Z" });
   gh.prs.set(`https://github.com/${SLUG}/pull/33`, { state: "CLOSED", closedAt: "2026-12-15T01:00:00Z" });
   gh.issues = gh.issues.filter(i => i.number !== 1 && i.number !== 2);
   gh.closed.set(1, { state: "CLOSED", stateReason: "NOT_PLANNED", closedAt: "2026-12-15T02:00:00Z" });
@@ -2231,7 +2538,7 @@ test("each poll moves units to match GitHub: closed issue, merged or closed PR, 
   expect(report.reconciled.map(r => [r.key, r.to])).toEqual([[key(1), "closed"], [key(2), "merged"], [key(3), "blocked"], [key(4), "held"]]);
   expect((await ledger.get(key(1)))!.note!.reason).toBe("issue closed (not_planned) 2026-12-15T02:00:00Z");
   expect((await ledger.get(key(2)))!).toMatchObject({ state: "merged", note: { prUrl: `https://github.com/${SLUG}/pull/22` } });
-  expect((await ledger.get(key(2)))!.secondLookJob).toBeUndefined();
+  expect((await ledger.get(key(2)))!.secondLookJob).toMatchObject({ sha: SHA, failures: 0 });
   expect((await ledger.get(key(3)))!).toMatchObject({
     state: "blocked", note: { reason: "PR closed without merge by someone else", attempt: { command: expect.stringContaining("gh pr view") } },
   });
@@ -2387,7 +2694,7 @@ test("dry poll from the CLI reads GitHub, writes only the ledger and refuses to 
     err.mockRestore();
   }
   expect(out[0]).toBe(`${SLUG}: 2 open, 2 triaged, 0 reconciled`);
-  expect(out).toContain(`  queue 1. ${key(1)} rank 0 apps/web/cart.ts, apps/web/checkout.ts`);
+  expect(out).toContain(`  triage    ${key(1)} blocked: ${NO_JUDGE}`);
   expect(gh.calls.every(call => /^gh (issue list|issue view|pr list|pr view|api repos\/[\w-]+\/[\w.-]+\/git\/ref\/heads\/main --jq)|^git -C \S+ (rev-parse|grep|ls-tree|show) |^git -C \S+ fetch --quiet origin main$/.test(call))).toBe(true);
   expect(existsSync(join(dir, "ledger.jsonl"))).toBe(true);
   expect(readFileSync(out.at(-1)!, "utf8")).toContain(`- ${key(2)} the issue names no code string to locate`);
@@ -2512,6 +2819,97 @@ const cloneWith = (...has: string[]): Git => async (args) => {
   const rev = args.at(-1)!.replace("^{commit}", "");
   return has.includes(rev) ? { code: 0, stdout: `${rev}\n` } : { code: 1, stdout: "" };
 };
+
+test("ISC-95: each pass reads open PRs once per repo and the next pass sees new conflicts", async () => {
+  await take(1, ["a.txt"], "2026-01-01");
+  await take(2, ["b.txt"], "2026-01-02");
+  const gates = { repos: [repo], openPrs: openPrsVia(gh.runner), git: cloneWith(SHA) };
+  const reads = () => gh.calls.filter(call => call.startsWith("gh pr list"));
+  expect((await nextDispatches(ledger, 2, now, gates)).units.map(u => u.key)).toEqual([key(1), key(2)]);
+  expect(reads()).toHaveLength(1);
+  gh.open = [{ number: 1, url: prUrl(1), headRefName: "docs", headRefOid: SHA, files: [{ path: "a.txt" }] }];
+  expect((await nextDispatches(ledger, 2, now, gates)).units.map(u => u.key)).toEqual([key(2)]);
+  expect(reads()).toHaveLength(2);
+});
+
+test("ISC-95: at most eight PR file reads run together and each requests 100 paths per page", async () => {
+  gh.open = Array.from({ length: 19 }, (_, i) => ({
+    number: i + 1, url: prUrl(i + 1), headRefName: "docs", headRefOid: SHA, files: [], changedFiles: 1,
+  }));
+  for (const pr of gh.open) gh.prs.set(pr.url, { state: "OPEN", headRefOid: SHA });
+  gh.changedPaths = [["README.md", null]];
+  let active = 0, peak = 0;
+  const read = openPrsVia(async (file, args) => {
+    if (args[0] !== "api") return gh.runner(file, args);
+    peak = Math.max(peak, ++active);
+    await Promise.resolve();
+    active--;
+    return gh.runner(file, args);
+  });
+  const prs = await read(repo);
+  expect(peak).toBe(8);
+  expect(gh.calls.filter(c => c.includes("/files?per_page=100"))).toHaveLength(19);
+  expect(prs.map(pr => pr.url)).toEqual(gh.open.map(pr => pr.url));
+  expect(prs.every(pr => pr.files.includes("README.md"))).toBe(true);
+});
+
+test("ISC-95: an oversized PR holds builds in its repo, logs once and leaves the slot for another repo", async () => {
+  await take(1, ["a.txt"], "2026-01-01");
+  await take(2, ["b.txt"], "2026-01-02");
+  const other = { ...repo, repo: "example/tools" };
+  await ledger.triage("example/tools#3", "take", { evidence: (await ledger.get(key(1)))!.triage.evidence });
+  gh.open = [{ number: 8, url: prUrl(8), headRefName: "fleet/large", headRefOid: SHA, files: [{ path: "x.txt" }], changedFiles: 3001 }];
+  const read = openPrsVia(gh.runner);
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    const plan = await nextDispatches(ledger, 1, now, {
+      repos: [repo, other], openPrs: async r => r.repo === SLUG ? read(r) : [], git: cloneWith(SHA),
+    });
+    expect(plan.held.map(h => h.key)).toEqual([key(1), key(2)]);
+    expect(plan.held.every(h => h.reason.includes("#8"))).toBe(true);
+    expect(plan.units.map(u => u.key)).toEqual(["example/tools#3"]);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining(prUrl(8)));
+  } finally { warn.mockRestore(); }
+});
+
+test("ISC-95: an older open PR and the old path of a small rename both reach the gate", async () => {
+  const url = `https://github.com/${SLUG}/pull/1`;
+  gh.open = Array.from({ length: 201 }, (_, i) => ({
+    number: 201 - i, url: `https://github.com/${SLUG}/pull/${201 - i}`, headRefName: "docs", headRefOid: SHA,
+    files: [{ path: "README.md" }], changedFiles: 1,
+  }));
+  gh.open.at(-1)!.files = [{ path: "src/new.ts", changeType: "RENAMED" }];
+  gh.changedPaths = [["src/new.ts", "src/old.ts"]];
+  gh.prs.set(url, { state: "OPEN", headRefOid: SHA });
+  const read = openPrsVia(gh.runner);
+  const prs = await read(repo);
+  expect(prs).toHaveLength(201);
+  expect(prs.at(-1)!.files).toEqual(["src/new.ts", "src/old.ts"]);
+  gh.prs.set(url, { state: "OPEN", headRefOid: sha("b") });
+  const moved = await read(repo);
+  expect(moved.at(-1)).toMatchObject({ url, unreadable: true });
+  expect(moved.filter(pr => !pr.unreadable)).toHaveLength(200);
+  const failed = await openPrsVia(async (file, args) => {
+    if (args[0] === "api") throw new Error("file request failed");
+    return gh.runner(file, args);
+  })(repo);
+  expect(failed.filter(pr => pr.unreadable).map(pr => pr.url)).toEqual([url]);
+});
+
+test("ISC-95: an overlapping file beyond the nested file cap holds the unit and truncated pages fail closed", async () => {
+  const url = `https://github.com/${SLUG}/pull/8`;
+  const files = Array.from({ length: 100 }, (_, i) => ({ path: `src/${i}.ts` }));
+  gh.open = [{ number: 8, url, headRefName: "feature/cart", headRefOid: SHA, files, changedFiles: 101 }];
+  gh.prs.set(url, { state: "OPEN", headRefOid: SHA });
+  gh.changedPaths = files.map(({ path }) => [path, null]);
+  expect(await openPrsVia(gh.runner)(repo)).toMatchObject([{ url, unreadable: true }]);
+  gh.changedPaths.push(["src/cart.ts", null]);
+  await take(1, ["src/cart.ts"], "2026-01-01");
+  const plan = await nextDispatches(ledger, 1, now, { ...dispatchDeps().deps, git: cloneWith(SHA) });
+  expect(plan.units).toEqual([]);
+  expect(plan.held[0]!.reason).toContain("#8");
+});
 
 test("a unit whose files a person's open PR edits waits; one that conflicts with a single open Fleet PR is stacked on it", async () => {
   await take(9, ["apps/web/cart.ts"], "2025-01-01T00:00:00Z", 0);
@@ -2786,7 +3184,7 @@ test("an open issue after Fleet's own merge enters verification instead of disap
   await poll(repo, ledger, { runner: gh.runner });
   await ledger.dispatch(key(1), { runId: "build", host: "box", leaseMs: 100 });
   await ledger.finish(key(1), "build", { type: "pr-open", prUrl: url });
-  gh.prs.set(url, { state: "MERGED", files: [{ path: "apps/web/cart.ts" }, { path: "apps/web/cart.test.ts" }] });
+  gh.prs.set(url, { state: "MERGED", mergeCommit: { oid: SHA }, files: [{ path: "apps/web/cart.ts" }, { path: "apps/web/cart.test.ts" }] });
   gh.merged = [{ number: 90, url, title: "Cart", body: "Refs #1" }];
   await poll(repo, ledger, { runner: gh.runner });
   expect(ledger.peek()[0]).toMatchObject({ state: "triaged", triage: { verdict: "verify", verifyPr: url } });

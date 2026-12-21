@@ -91,7 +91,9 @@ const namespaces = process.platform === "linux" && Bun.which("bwrap") &&
 
 test.skipIf(!namespaces)("bubblewrap launches the bound channel path", () => {
   const { realHome, run, work } = appB({ cft: true });
-  const prefix = supervisor.sandboxPrefix({ os: "linux", realHome, run, work, audit: false, ...supervisor.runExtras(realHome, run) }, true);
+  const box = { os: "linux" as const, realHome, run, work, audit: false, ...supervisor.runExtras(realHome, run) };
+  supervisor.prepareViteMounts(box);
+  const prefix = supervisor.sandboxPrefix(box, true);
   const r = Bun.spawnSync([...prefix, "/opt/google/chrome/chrome"]);
   expect(r.stdout.toString().trim()).toBe("chrome-for-testing");
 });
@@ -110,8 +112,10 @@ test.skipIf(process.platform !== "linux")("the checks-only sandbox binds Playwri
 
 test.skipIf(!namespaces)("bubblewrap launches Playwright's unbranded browser through the registry in the checks-only sandbox", () => {
   const { realHome, run, work } = appB({ cft: true });
-  const prefix = supervisor.sandboxPrefix({ os: "linux", realHome, run, work, audit: false, ...supervisor.runExtras(realHome, run) }, true);
-  const r = Bun.spawnSync([...prefix, "/bin/sh", "-c", '"$PLAYWRIGHT_BROWSERS_PATH"/chromium-1200/chrome-linux64/chrome; : > "$PLAYWRIGHT_BROWSERS_PATH"/x || echo read-only']);
+  const box = { os: "linux" as const, realHome, run, work, audit: false, ...supervisor.runExtras(realHome, run) };
+  supervisor.prepareViteMounts(box);
+  const prefix = supervisor.sandboxPrefix(box, true);
+  const r = Bun.spawnSync([...prefix, "/bin/sh", "-c", '"$PLAYWRIGHT_BROWSERS_PATH"/chromium-1200/chrome-linux64/chrome; (: > "$PLAYWRIGHT_BROWSERS_PATH"/x) 2>/dev/null || echo read-only']);
   expect(r.stdout.toString().trim()).toBe("chrome-for-testing\nread-only");
 });
 

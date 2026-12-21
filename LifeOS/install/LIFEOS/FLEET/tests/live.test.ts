@@ -36,9 +36,9 @@ const { act } = await import("../lib/act");
 const { acquireSlot, questionId, readSlots, releaseSlot, slotsPath } = await import("../lib/gates");
 const { runRecordFor, saveRun } = await import("../lib/run-record");
 const { claimWalk, finishWalk, runWalk, walkQueue } = await import("../lib/walk");
-const { answerPark, judgmentAsked, livePass, livePlace, PR_QUERY, RUN_LEASE_MS, stallKey, waitingOnPrincipal, waiveFailBefore } = await import("../lib/live");
+const { answerPark, judgmentAsked, livePass, livePlace, PR_QUERY, prHoldsPath, RUN_LEASE_MS, stallKey, waitingOnPrincipal, waiveFailBefore } = await import("../lib/live");
 const { orchestrateCli } = await import("../lib/orchestrator");
-const { judgeRun, spawnExec } = await import("../lib/quality");
+const { judgeRun, spawnExec, SABOTAGE_RETRY } = await import("../lib/quality");
 
 // The principal's ruling for the live loop (fleet-policy.sample.json): org/project pushes, opens PRs, answers reviews and
 // comments on its own; merging asks.
@@ -83,6 +83,8 @@ class FakeGitHub {
   loseCreateReplies = 0;
   threads: Thread[] = [];
   reviews = 2;
+  countsOnly = false;
+  openedHead?: string;
   prAuthor = "owner";
   reviewNodes?: { author: { login: string }; commit: { oid: string } | null; body?: string; submittedAt?: string }[];
   prComments: { author: { __typename?: string; login: string }; body: string; url?: string; createdAt?: string }[] = [];
@@ -95,6 +97,7 @@ class FakeGitHub {
   requestedReviews: string[][] = [];
   followUps: { title: string; body: string; url: string }[] = [];
   queued?: number;
+  mergeableState?: string;
   inQueue = false;
   /** The state of the PR's merge queue entry while it is queued. */
   queueEntry = "QUEUED";
@@ -105,11 +108,14 @@ class FakeGitHub {
   queueChecks: Record<string, { name: string; details_url: string; id: number; status: string; conclusion: string | null }[]> = {};
   /** Actions jobs that never got a runner. */
   idleJobs = new Set<string>();
+  lostJobs = new Set<string>();
+  redStatuses = new Set<string>();
   /** Check names red on the base tip, with the run's page. Every other check passed there. */
   baseRed: Record<string, string> = {};
   /** Workflow runs whose failed jobs were rerun, in order. */
   reruns: string[] = [];
   mergeable = "MERGEABLE";
+  mergeStateStatus = "CLEAN";
   /** The PR's head lives in a fork. */
   crossRepository = false;
   changedFiles = [{ filename: "apps/web/cart.ts", status: "modified", patch: PATCH }];
@@ -118,6 +124,7 @@ class FakeGitHub {
   jobLog = "";
   checkHead?: string;
   comments: { author: { login: string }; body: string; url: string }[] = [];
+  otherComments: typeof this.comments = [];
   issues = [ISSUE];
   merged: { number: number; url: string; title: string; body: string }[] = [];
   mergedFiles = [{ path: "cart.ts" }];
@@ -192,7 +199,7 @@ class FakeGitHub {
       if (last === ".title") return `${ISSUE.title}\n`;
       if (last === "comments") {
         if (this.failCommentReads-- > 0) throw new Error("gh: HTTP 502");
-        return json({ comments: this.comments });
+        return json({ comments: args[2] === "43" ? this.otherComments : this.comments });
       }
       return json({ ...ISSUE, url: `https://github.com/${SLUG}/issues/42`, author: { login: "reporter" }, comments: this.comments });
     }
@@ -200,7 +207,8 @@ class FakeGitHub {
       const branch = args[args.indexOf("--head") + 1]!;
       const base = args[args.indexOf("--base") + 1]!;
       if ([...this.prs.values()].some(pr => pr.branch === branch && pr.base === base && pr.state === "OPEN")) throw new Error(`a pull request for branch "${branch}" into branch "${base}" already exists`);
-      this.prs.set(PR_URL, { head: this.pushed.get(branch)!, state: "OPEN", branch, base });
+      this.openedHead = this.pushed.get(branch)!;
+      this.prs.set(PR_URL, { head: this.openedHead, state: "OPEN", branch, base });
       if (this.loseCreateReplies-- > 0) throw new Error("gh: connection reset by peer");
       return `${PR_URL}\n`;
     }
@@ -222,6 +230,11 @@ class FakeGitHub {
         return json({ status: "ahead", files: this.reverted ? [] : this.mergedFiles.map(f => ({ filename: f.path })) });
       const job = /^repos\/[^/]+\/[^/]+\/actions\/jobs\/(\d+)$/.exec(endpoint);
       if (job && last === ".runner_name // empty") return this.idleJobs.has(job[1]!) ? "" : "GitHub Actions 7\n";
+      if (/\/check-runs\/\d+$/.test(endpoint) && last.includes(".output.summary")) return "";
+      const annotations = /\/check-runs\/(\d+)\/annotations\?/.exec(endpoint);
+      if (annotations) return this.lostJobs.has(annotations[1]!) ? "The runner has lost communication with the server." : "";
+      if (endpoint === `repos/${SLUG}/commits/${this.originMain}/status?per_page=100`)
+        return [...this.redStatuses].some(name => last.includes(JSON.stringify(name))) ? "failure\n" : "";
       const named = new RegExp(`^repos/${SLUG}/commits/(\\w+)/check-runs\\?check_name=([^&]+)&filter=latest&per_page=100$`).exec(endpoint);
       if (named) {
         if (named[1] !== this.originMain) return "";
@@ -245,6 +258,8 @@ class FakeGitHub {
       if (endpoint === `repos/${SLUG}/pulls/501/files?per_page=100` && args.includes("--paginate") && args.includes("--slurp"))
         return json([this.changedFiles.slice(0, 100), this.changedFiles.slice(100)]);
       if (endpoint === `repos/${SLUG}/pulls/501` && last === ".base.ref") return this.prs.get(PR_URL)!.base;
+      if (endpoint === `repos/${SLUG}/rulesets`) return "[[]]";
+      if (args.at(-1) === ".mergeable_state") return this.mergeableState ?? "clean";
       if (endpoint === `repos/${SLUG}/pulls/501/requested_reviewers` && args.includes("POST")) {
         this.requestedReviews.push(args.filter(arg => arg.startsWith("reviewers[]=")).map(arg => arg.slice("reviewers[]=".length)));
         return PR_URL;
@@ -272,10 +287,12 @@ class FakeGitHub {
         this.closed++;
         return "closed";
       }
-      if (endpoint === `repos/${SLUG}/issues/42/comments`) {
+      if (endpoint === `repos/${SLUG}/issues/42/comments` || endpoint === `repos/${SLUG}/issues/43/comments`) {
+        const issue = endpoint.split("/").at(-2);
+        const comments = issue === "43" ? this.otherComments : this.comments;
         const body = args.find(x => x.startsWith("body="))!.slice(5);
-        this.comments.push({ author: { login: "fleet-bot" }, body, url: `https://github.com/${SLUG}/issues/42#issuecomment-${this.comments.length + 1}` });
-        return `${this.comments.at(-1)!.url}\n`;
+        comments.push({ author: { login: "fleet-bot" }, body, url: `https://github.com/${SLUG}/issues/${issue}#issuecomment-${comments.length + 1}` });
+        return `${comments.at(-1)!.url}\n`;
       }
       if (endpoint === "graphql") {
         if (last === ".data.repository.mergeQueue.id // empty") return this.queued === undefined ? "" : "MQ_main";
@@ -301,10 +318,12 @@ class FakeGitHub {
           };
           const end = Number(args.find(a => a.startsWith("reviews="))?.slice(8) ?? this.reviewNodes?.length ?? 0);
           const start = Math.max(0, end - 100);
-          return json({ state: pr.state, isInMergeQueue: this.inQueue, mergeQueueEntry: this.inQueue ? { state: this.queueEntry } : null, mergeable: this.mergeable, changedFiles: this.changedFiles.length,
+          return json({ state: pr.state, isInMergeQueue: this.inQueue, mergeQueueEntry: this.inQueue ? { state: this.queueEntry } : null, mergeable: this.mergeable, mergeStateStatus: this.mergeStateStatus, changedFiles: this.changedFiles.length,
             isCrossRepository: this.crossRepository, headRefOid: pr.head, headRefName: pr.branch, baseRefName: pr.base,
             baseRef: { branchProtectionRule: { requiredStatusCheckContexts: this.required } }, author: { login: this.prAuthor },
-            reviews: { totalCount: this.reviewNodes?.length ?? this.reviews, nodes: this.reviewNodes?.slice(start, end),
+            reviews: { totalCount: this.reviewNodes?.length ?? this.reviews, nodes: this.reviewNodes?.slice(start, end)
+              ?? (this.countsOnly ? undefined : Array.from({ length: this.reviews }, (_, i) =>
+                submitted(`reviewer-${i}`, this.queued !== undefined && this.openedHead ? this.openedHead : pr.head))),
               pageInfo: { hasPreviousPage: start > 0, startCursor: String(start) } },
             comments: page(this.prComments.map((c, i) => ({ ...c, id: "IC_" + i })), "comments"),
             commits: { nodes: [{ commit: { oid: this.checkHead ?? pr.head, statusCheckRollup: { contexts: page(this.checks, "checks") } } }] },
@@ -372,7 +391,7 @@ function gatesWith(review: Review | Review[] = { verdict: "pass", findings: [] }
   const reviews: string[][] = [], patches: string[] = [];
   const replies = Array.isArray(review) ? review : [review];
   const gates: Gates = async o => {
-    const judged = await judgeRun({ runDir: o.runDir, checkout: o.checkout, base: o.base, agent: o.lane, repoUrl: o.repoUrl, builtOn: o.builtOn }, {
+    const judged = await judgeRun({ runDir: o.runDir, checkout: o.checkout, base: o.base, agent: o.lane, repoUrl: o.repoUrl, builtOn: o.builtOn, priorHead: o.priorHead }, {
       exec: spawnExec,
       boxTests: async () => { throw new Error("no test should run for this patch"); },
       runWorker: async argv => {
@@ -544,6 +563,77 @@ async function mergeForLook() {
 
 const lookPass = () => livePass(repo, ledger, deps());
 
+for (const off of [false, { lanes: [] }] as const) test(`secondLook ${JSON.stringify(off)} skips new reviews`, async () => {
+  await mergeForLook();
+  repo.secondLook = off === false ? false : { lanes: [] };
+  expect(await lookPass()).toMatchObject({ placed: [], errors: [], held: [] });
+  expect((await ledger.get(KEY))!.state).toBe("merged");
+  expect((await ledger.get(KEY))!.secondLookJob).toBeUndefined();
+  expect(worker.started).toHaveLength(1);
+});
+
+test("disabling second looks after reconciliation leaves a pending job idle", async () => {
+  await mergeForLook();
+  await livePass(repo, ledger, deps({ maxUnits: 0 }));
+  expect((await ledger.get(KEY))!.secondLookJob?.sha).toBe(hub.mergeSha);
+  repo.secondLook = false;
+  expect(await lookPass()).toMatchObject({ placed: [], errors: [], held: [] });
+  expect(worker.started).toHaveLength(1);
+});
+
+test("a manually closed issue holds its open PR for the principal even under automatic merge", async () => {
+  await openForReview();
+  writeFileSync(process.env.FLEET_POLICY!, JSON.stringify({ repos: { [SLUG]: { ...POLICY.repos[SLUG], merge: "auto" } } }));
+  hub.issues = [];
+  hub.issueClosed = true;
+  for (const threads of [[], [{ id: "price", login: CODEX, isResolved: false, body: "HIGH: stale price" }]]) {
+    hub.threads = threads;
+    expect(await lookPass()).toMatchObject({ placed: [], errors: [], held: [{ key: KEY, what: expect.stringContaining("left for the principal") }] });
+    expect(await ledger.get(KEY)).toMatchObject({ state: "held", note: { prUrl: PR_URL } });
+  }
+  expect(worker.started).toHaveLength(1);
+  expect(hub.gh.some(args => args.includes("PUT") || args[1] === "merge")).toBe(false);
+});
+
+test("a stale queue entry cannot keep an abandoned PR active", async () => {
+  const head = await queuedForReview();
+  hub.issues = [];
+  hub.issueClosed = true;
+  queueRemoves([queueJob("build", 80)]);
+  expect(await lookPass()).toMatchObject({ placed: [], errors: [] });
+  expect((await ledger.get(KEY))!.state).toBe("held");
+  expect(enqueued()).toEqual([head]);
+});
+
+test("ISC-79/101: a queued PR stays open until its merge commit is on main and gets a second look by default", async () => {
+  const head = await queuedForReview();
+  hub.issues = [];
+  hub.issueClosed = true;
+  await lookPass();
+  expect((await ledger.get(KEY))!.state).toBe("pr-open");
+  hub.inQueue = false;
+  hub.prs.get(PR_URL)!.state = "MERGED";
+  for (const sha of ["", head]) {
+    hub.mergeSha = sha;
+    const waiting = await lookPass();
+    expect(waiting.poll.reconciled).toEqual([]);
+    expect(waiting.held).toContainEqual({ key: KEY, what: expect.stringContaining("merge commit") });
+    expect((await ledger.get(KEY))!.state).toBe("pr-open");
+    expect((await ledger.get(KEY))!.secondLookJob).toBeUndefined();
+  }
+  await git(["update-ref", "refs/remotes/origin/main", head], repo.clone);
+  const pass = await lookPass();
+  expect(pass.poll.reconciled).toMatchObject([{ key: KEY, to: "merged" }]);
+  expect(pass.placed).toEqual([KEY]);
+  const reviewer = worker.started.at(-1)!;
+  expect(reviewer.lane).not.toBe(worker.started[0]!.lane);
+  expect(reviewer.placement).toMatchObject({ baseBranch: "main", base: head });
+  expect(reviewer.brief).toContain("revert only the non-test change");
+  await worker.finish({ patch: "", final: "APPROVE" });
+  await lookPass();
+  expect(await ledger.get(KEY)).toMatchObject({ state: "merged", secondLookJob: { sha: head }, secondLook: { lane: reviewer.lane, verdict: "APPROVE" } });
+});
+
 test("a live pass triages a stale blocked unit again on its own and places it when it became a take", async () => {
   const blockedAt = now - 4 * 86_400_000, at = now;
   now = blockedAt;
@@ -696,6 +786,21 @@ test("second look defers a busy launch and recovers from a lost worker on a late
   await worker.finish({ patch: "", final: "APPROVE" });
   expect((await lookPass()).errors).toEqual([]);
   expect((await ledger.get(KEY))!.secondLook?.verdict).toBe("APPROVE");
+});
+
+test("second look reports each unfiled defect once across restarts when open-issue is off", async () => {
+  await mergeForLook();
+  writeFileSync(process.env.FLEET_POLICY!, JSON.stringify({ repos: { [SLUG]: { "open-issue": "off" } } }));
+  await lookPass();
+  const findings = ["apps/web/cart.ts:2 Empty carts receive a discount", "cart.test.ts:3 Missing carts pass silently"];
+  await worker.finish({ patch: "", final: findings.join("\n") });
+  expect((await lookPass()).held).toEqual(findings.map(finding => ({ key: KEY, what: `second look defect unfiled (open-issue off): ${finding}` })));
+  ledger = new Ledger(process.env.FLEET_LEDGER!);
+  expect((await ledger.get(KEY))!.secondLookJob?.unfiled).toEqual(findings);
+  expect((await ledger.get(KEY))!.secondLookJob?.findings).toBeUndefined();
+  expect(await lookPass()).toMatchObject({ errors: [], held: [], placed: [] });
+  expect(hub.followUps).toEqual([]);
+  expect(asks()).toEqual([]);
 });
 
 test("second look files each defect through open-issue policy once, even across a restart", async () => {
@@ -1444,6 +1549,7 @@ test("a request waits until the head has gone the repo's wait since Fleet first 
 
 test("a head short of reviews asks nothing more once the review rounds are spent", async () => {
   const { key, head } = await dependencyUpdate();
+  const requestedAt = now;
   repo.mergeGate = { exactHead: true, maxRounds: 1, requestReview: { comment: "@audit check", waitMinutes: 0 } };
   hub.reviewNodes = [submitted("alpha", head)];
   expect((await livePass(repo, ledger, deps())).rows).toContainEqual({ key, what: `requested review round 1 at ${head.slice(0, 12)}` });
@@ -1454,7 +1560,7 @@ test("a head short of reviews asks nothing more once the review rounds are spent
   expect((await livePass(repo, ledger, deps())).rows).toContainEqual(
     { key, what: `waiting for post-PR reviews at ${next.slice(0, 12)}: 1/2 (alpha@${next.slice(0, 12)}), need 1 more` });
   expect(hub.prComments.map(c => c.body)).toEqual([attribute("@audit check")]);
-  expect((await ledger.get(key))?.requestedReviews).toEqual([{ prUrl: PR_URL, head, action: "comment", round: 1 }]);
+  expect((await ledger.get(key))?.requestedReviews).toEqual([{ prUrl: PR_URL, head, action: "comment", round: 1, at: requestedAt }]);
 });
 
 test("stale requests resume only the pending action after approval, even on the final round", async () => {
@@ -1585,6 +1691,39 @@ for (const fault of ["BLOCK", "dirty", "moved", "invalid"]) {
   });
 }
 
+for (const defer of [false, true]) test(`a merge that would use the bypass escalates once at the stall cap and clears when GitHub reports it mergeable (advisor ${defer ? "deferred" : "off"})`, async () => {
+  repo.mergeGate = { stalledPasses: 2 };
+  const { head } = await openForReview();
+  hub.queued = 1;
+  writeFileSync(process.env.FLEET_POLICY!, JSON.stringify({ repos: { [SLUG]: { ...POLICY.repos[SLUG], merge: "auto" } } }));
+  hub.mergeableState = "blocked";
+  const d = deps({
+    ...(defer && { advise: async () => null }),
+    runner: async (file, args, cwd) => args[3] === `repos/${SLUG}/rulesets`
+      ? JSON.stringify([[{ id: 1, enforcement: "active", current_user_can_bypass: "always" }]])
+      : hub.runner(file, args, cwd),
+  });
+  const first = await livePass(repo, ledger, d);
+  expect(first).toMatchObject({ errors: [], escalated: [] });
+  ledger = new Ledger(process.env.FLEET_LEDGER!);
+  expect(await livePass(repo, ledger, d)).toMatchObject({ errors: [], escalated: [KEY] });
+  expect(first.rows[0]!.what).toStartWith("merging now would use the ruleset bypass");
+  expect((await ledger.get(KEY))!.prStall).toMatchObject({ head, holds: 2, escalation: expect.stringContaining("would use the ruleset bypass") });
+  const waiting = waitingOnPrincipal(ledger.peek());
+  if (defer) expect(waiting).toMatchObject([{ reason: expect.stringContaining("would use the ruleset bypass") }]);
+  for (let pass = 0; pass < 2; pass++) {
+    expect(await livePass(repo, ledger, d)).toMatchObject({ errors: [], escalated: [] });
+    expect(waitingOnPrincipal(ledger.peek())).toEqual(waiting);
+  }
+  expect(enqueued()).toEqual([]);
+  expect((await ledger.get(KEY))!.prEntries ?? []).toEqual([]);
+  hub.mergeableState = "clean";
+  expect(await livePass(repo, ledger, d)).toMatchObject({ errors: [], escalated: [] });
+  expect((await ledger.get(KEY))!.prStall).toBeUndefined();
+  expect(waitingOnPrincipal(ledger.peek())).toEqual([]);
+  expect(enqueued()).toEqual([head]);
+});
+
 test("queue depth waits at the limit and passes the exact reviewed head when room returns", async () => {
   repo.mergeGate = { queueDepth: 8, exactHead: true };
   const { head } = await openForReview();
@@ -1613,6 +1752,103 @@ async function queuedForReview() {
   return head;
 }
 
+for (const verdict of ["APPROVE", "invalid"]) test(`zero minimum still requires a fresh delta on reentry: ${verdict}`, async () => {
+  hub.reviews = 0;
+  writeFileSync(process.env.FLEET_REPOS!, JSON.stringify({ orchestrate: { ...orchestration(), repos: [{ ...repo, minReviews: 0 }] } }));
+  const head = await queuedForReview();
+  const next = hub.prs.get(PR_URL)!.head = hub.originMain;
+  expect((await lookPass()).rows[0]!.what).toContain("dequeued");
+  expect(await lookPass()).toMatchObject({ placed: [KEY], errors: [] });
+  expect(worker.started.at(-1)!.brief).toContain(`git diff ${head} ${next}`);
+  expect(enqueued()).toEqual([head]);
+  await worker.finish({ patch: "", final: verdict });
+  expect((await lookPass()).errors).toEqual([]);
+  const { escalated } = await settle();
+  expect(escalated).toEqual(verdict === "APPROVE" ? [] : [KEY]);
+  expect(enqueued()).toEqual(verdict === "APPROVE" ? [head, next] : [head]);
+  expect(worker.started).toHaveLength(2);
+});
+
+test("reentry escalates a Fleet BLOCK once after stalledPasses and stays out of the queue", async () => {
+  const head = await queuedForReview();
+  repo.mergeGate = { stalledPasses: 2 };
+  const next = hub.prs.get(PR_URL)!.head = hub.originMain;
+  await lookPass();
+  expect((await lookPass()).placed).toEqual([KEY]);
+  await worker.finish({ patch: "", final: "BLOCK" });
+  expect(await lookPass()).toMatchObject({ errors: [], escalated: [] });
+  expect(hub.prComments[0]?.body).toContain(`Fleet review at ${next}`);
+  expect((await settle(1)).escalated).toEqual([]);
+  expect((await settle(1)).escalated).toEqual([KEY]);
+  expect((await ledger.get(KEY))!.prStall?.escalation).toContain("Fleet delta review blocked merge");
+  expect((await settle(1)).escalated).toEqual([]);
+  expect(enqueued()).toEqual([head]);
+});
+
+test("reentry escalates immediately without placing a delta when comments are off", async () => {
+  const head = await queuedForReview();
+  writeFileSync(process.env.FLEET_POLICY!, JSON.stringify({ repos: { [SLUG]: { merge: "auto", comment: "off" } } }));
+  hub.prs.get(PR_URL)!.head = hub.originMain;
+  expect((await lookPass()).rows[0]!.what).toContain("dequeued");
+  expect(await lookPass()).toMatchObject({ errors: [], placed: [], escalated: [KEY] });
+  expect((await ledger.get(KEY))!.prStall?.escalation).toContain("comment policy is off");
+  expect((await settle(1)).escalated).toEqual([]);
+  expect(worker.started).toHaveLength(1);
+  expect(enqueued()).toEqual([head]);
+});
+
+for (const maxRounds of [1, 2]) test(`reentry waits after sending a review request before counting holds with maxRounds=${maxRounds}`, async () => {
+  const head = await queuedForReview();
+  ledger = new Ledger(process.env.FLEET_LEDGER!, { now: () => now });
+  repo.mergeGate = { maxRounds, stalledPasses: 2, requestReview: { comment: "@audit check", waitMinutes: 10 } };
+  hub.prs.get(PR_URL)!.head = hub.originMain;
+  expect((await lookPass()).rows[0]!.what).toContain("dequeued");
+  expect((await lookPass()).rows[0]!.what).toContain("waiting for post-PR reviews");
+  now += 10 * 60_000;
+  expect((await lookPass()).rows[0]!.what).toContain("requested review round 1");
+  ledger = new Ledger(process.env.FLEET_LEDGER!, { now: () => now });
+  now += 10 * 60_000 - 1;
+  expect((await settle(3)).escalated).toEqual([]);
+  expect((await ledger.get(KEY))!.prStall?.holds).toBeUndefined();
+  now++;
+  expect((await settle(1)).escalated).toEqual([]);
+  expect((await settle(1)).escalated).toEqual([KEY]);
+  expect(hub.prComments.map(c => c.body)).toEqual([attribute("@audit check")]);
+  expect(enqueued()).toEqual([head]);
+});
+
+test("reentry gives a later reviewer request its own wait and accepts a review during it", async () => {
+  const head = await queuedForReview();
+  ledger = new Ledger(process.env.FLEET_LEDGER!, { now: () => now });
+  repo.mergeGate = { maxRounds: 1, stalledPasses: 1, requestReview: { comment: "@audit check", reviewers: ["alpha"] } };
+  hub.reviewNodes = [submitted("alpha", head), submitted("beta", head)];
+  const next = hub.prs.get(PR_URL)!.head = hub.originMain;
+  await lookPass();
+  await lookPass();
+  now += 30 * 60_000;
+  expect((await lookPass()).rows[0]!.what).toContain("requested review round 1");
+  now += 15 * 60_000;
+  withDecisionSession(() => decide(process.env.FLEET_POLICY_ASKS!, asks()[0].id, true));
+  expect((await lookPass()).errors).toEqual([]);
+  expect(hub.requestedReviews).toEqual([["alpha"]]);
+  now += 15 * 60_000;
+  expect((await settle(1)).escalated).toEqual([]);
+  hub.reviewNodes.push(submitted("alpha", next));
+  expect((await lookPass()).errors).toEqual([]);
+  expect(enqueued()).toEqual([head, next]);
+});
+
+test("reentry escalates when the configured delta lane built the PR", async () => {
+  const head = await queuedForReview();
+  repo.mergeGate = { deltaReview: { name: "Release", lane: worker.started[0]!.lane }, stalledPasses: 2 };
+  hub.prs.get(PR_URL)!.head = hub.originMain;
+  await lookPass();
+  expect((await settle()).escalated).toEqual([KEY]);
+  expect((await ledger.get(KEY))!.prStall?.escalation).toContain("no independent route");
+  expect(enqueued()).toEqual([head]);
+  expect(worker.started).toHaveLength(1);
+});
+
 test("dequeue needs a fresh negative membership read even when the mutation succeeds", async () => {
   const head = await queuedForReview();
   const runner: Runner = async (file, args, cwd) => {
@@ -1638,6 +1874,25 @@ test("an answered advisory sticky finding leaves the PR queued while a blocking 
   hub.prComments = [verdict("scanner", "HIGH: missing fallback")];
   expect((await pass()).rows[0]!.what).toContain("dequeued");
   expect(hub.inQueue).toBe(false);
+});
+
+test("ISC-100: a new blocking thread dequeues the PR while an advisory repair is running", async () => {
+  await queuedForReview();
+  repo.mergeGate = { stickyBots: ["scanner"] };
+  hub.prComments = [verdict("scanner", "LOW: unused argument")];
+  expect((await lookPass()).placed).toEqual([KEY]);
+  expect(hub.inQueue).toBe(true);
+  hub.issues = [];
+  hub.issueClosed = true;
+  hub.threads = [{ id: "price", login: CODEX, isResolved: false, body: "HIGH: stale price" }];
+  expect(await lookPass()).toMatchObject({ errors: [], placed: [] });
+  expect(hub.inQueue).toBe(false);
+  expect(await ledger.get(KEY)).toMatchObject({ state: "dispatched", prQueue: { removedFor: "unresolved blocking thread price" } });
+  await worker.finish({ patch: "", verdict: "unavailable", reason: "worker stopped" });
+  expect((await lookPass()).errors).toEqual([]);
+  expect((await ledger.get(KEY))!.state).toBe("pr-open");
+  expect((await lookPass()).placed).toEqual([]);
+  expect((await ledger.get(KEY))!.state).toBe("held");
 });
 
 test("a resolved blocking thread releases its queue hold on the same head", async () => {
@@ -1675,8 +1930,9 @@ test("a rebuttal releases the hold and prevents another dequeue only at the answ
 
 test("a blocking thread dequeues before repair, then only a reviewed fixed head returns", async () => {
   const head = await queuedForReview();
+  repo.mergeGate = { requestReview: { reviewers: ["alpha"], waitMinutes: 0 } };
+  writeFileSync(process.env.FLEET_POLICY!, JSON.stringify({ repos: { [SLUG]: { ...POLICY.repos[SLUG], merge: "auto", "request-review": "auto" } } }));
   const pass = () => livePass(repo, ledger, deps());
-  repo.mergeGate = { exactHead: true };
   hub.reviewNodes = [submitted("alpha", head), submitted("beta", head)];
   hub.threads.push({ id: "coupon", isResolved: false, login: CODEX, body: "HIGH: missing fallback" });
   const removed = await pass();
@@ -1689,10 +1945,13 @@ test("a blocking thread dequeues before repair, then only a reviewed fixed head 
   expect((await pass()).errors).toEqual([]);
   const next = hub.prs.get(PR_URL)!.head;
   expect(next).not.toBe(head);
-  await pass();
+  expect((await pass()).placed).toEqual([]);
+  expect(hub.requestedReviews).toEqual([["alpha"]]);
   expect(hub.inQueue).toBe(false);
-  hub.reviewNodes = [submitted("alpha", next), submitted("beta", next)];
-  expect((await pass()).errors).toEqual([]);
+  hub.reviewNodes.push(submitted("alpha", next));
+  const reviewed = await pass();
+  expect(reviewed.errors).toEqual([]);
+  expect(reviewed.rows[0]!.what).toContain(`2/2 (alpha@${next.slice(0, 12)}, beta@${head.slice(0, 12)} (earlier review))`);
   expect(hub.inQueue).toBe(true);
   expect(hub.gh.filter(a => a[1] === "merge").map(a => a.at(-1))).toEqual([head, next]);
 });
@@ -1713,8 +1972,40 @@ test("a conflict needs separate merge policy approval and the same head cannot r
   expect((await pass()).rows[0]!.what).toContain("waiting for a new head");
   expect(asks().some(a => a.subject === "#501@" + head)).toBe(false);
   hub.prs.get(PR_URL)!.head = hub.originMain;
-  await pass();
+  expect(await pass()).toMatchObject({ placed: [KEY], errors: [] });
+  expect(worker.started.at(-1)!.readOnly).toBe(true);
+  expect(asks().some(a => a.subject === "#501@" + hub.originMain)).toBe(false);
+  await worker.finish({ patch: "", final: "APPROVE" });
+  expect((await pass()).errors).toEqual([]);
+  expect((await pass()).errors).toEqual([]);
   expect(asks().at(-1).subject).toBe("#501@" + hub.originMain);
+});
+
+test("a reentry delta cannot stay dispatched forever when posting its verdict is off", async () => {
+  const head = await queuedForReview();
+  hub.prs.get(PR_URL)!.head = hub.originMain;
+  await lookPass();
+  expect((await lookPass()).placed).toEqual([KEY]);
+  writeFileSync(process.env.FLEET_POLICY!, JSON.stringify({ repos: { [SLUG]: { merge: "auto", comment: "off" } } }));
+  await worker.finish({ patch: "", final: "APPROVE" });
+  expect((await lookPass()).errors).toEqual([]);
+  expect((await settle()).escalated).toEqual([KEY]);
+  expect((await ledger.get(KEY))!.prStall?.escalation).toContain("delta review comment held: off");
+  expect(enqueued()).toEqual([head]);
+});
+
+test("closing the issue during a delta review holds publication and reentry", async () => {
+  const head = await queuedForReview();
+  hub.prs.get(PR_URL)!.head = hub.originMain;
+  await lookPass();
+  expect((await lookPass()).placed).toEqual([KEY]);
+  hub.issues = [];
+  hub.issueClosed = true;
+  await worker.finish({ patch: "", final: "APPROVE" });
+  expect((await lookPass()).errors).toEqual([]);
+  expect((await ledger.get(KEY))!.state).toBe("held");
+  expect(hub.prComments).toEqual([]);
+  expect(enqueued()).toEqual([head]);
 });
 
 test("a lost dequeue response keeps the hold across a restart", async () => {
@@ -1734,9 +2025,10 @@ test("a lost dequeue response keeps the hold across a restart", async () => {
 });
 
 test("advisory threads after the cap leave a queued head alone, a moved head needs fresh checks", async () => {
-  await queuedForReview();
+  const original = await queuedForReview();
+  hub.reviewNodes = [submitted("alpha", original), submitted("beta", original)];
   const pass = () => livePass(repo, ledger, deps());
-  repo.mergeGate = { maxRounds: 0, blockingSeverity: ["HIGH"] };
+  repo.mergeGate = { maxRounds: 0, blockingSeverity: ["HIGH"], requestReview: { reviewers: ["alpha"] } };
   hub.threads = [{ id: "nit", login: CODEX, isResolved: false, body: "LOW: redundant variable" }];
   await pass();
   expect(hub.inQueue).toBe(true);
@@ -1747,6 +2039,9 @@ test("advisory threads after the cap leave a queued head alone, a moved head nee
   await pass();
   expect(hub.inQueue).toBe(false);
   hub.checks = [{ context: "build", state: "SUCCESS", isRequired: true }];
+  expect((await pass()).rows[0]!.what).toContain("need a fresh review at this head");
+  expect(hub.inQueue).toBe(false);
+  hub.reviewNodes.push(submitted("alpha", hub.originMain));
   expect((await pass()).errors).toEqual([]);
   expect(hub.inQueue).toBe(true);
 });
@@ -1771,6 +2066,7 @@ test("a required check that fails on the queued head dequeues it before its CI r
   expect((await pass()).errors).toEqual([]);
   expect(hub.inQueue).toBe(false);
   hub.checks = [{ isRequired: true, name: "build", status: "COMPLETED", conclusion: "SUCCESS" }];
+  hub.reviewNodes = [submitted("beta", head), ...Array.from({ length: 100 }, () => submitted("alpha", head)), submitted("alpha", next)];
   expect((await pass()).errors).toEqual([]);
   expect(hub.inQueue).toBe(true);
   expect(hub.gh.filter(a => a[1] === "merge").map(a => a.at(-1))).toEqual([head, next]);
@@ -1807,7 +2103,7 @@ test("a pending required check or a resolved thread leaves the queued head alone
   expect(hub.gh.some(a => a.some(arg => arg.includes("dequeuePullRequest")))).toBe(false);
 });
 
-test("a failing queue entry is left for GitHub to remove, then the removal is read and the thread repaired", async () => {
+test("a failing queue entry with a new valid thread is dequeued immediately, even before GitHub drops it", async () => {
   const head = await queuedForReview();
   const pass = () => livePass(repo, ledger, deps());
   hub.queueEntry = "UNMERGEABLE";
@@ -1817,18 +2113,13 @@ test("a failing queue entry is left for GitHub to remove, then the removal is re
   const left = await pass();
   expect(left.errors).toEqual([]);
   expect(left.placed).toEqual([]);
-  expect(left.rows[0]!.what).toBe("merge queue entry is failing, left for GitHub to remove: unresolved blocking thread price");
-  expect(hub.inQueue).toBe(true);
-  expect(hub.gh.some(a => a.some(arg => arg.includes("dequeuePullRequest")))).toBe(false);
-  expect((await ledger.get(KEY))!.prQueue).toEqual({ prUrl: PR_URL, head, removedFor: undefined });
-  hub.checks = [];
-  queueRemoves([queueJob("e2e", 71)]);
-  hub.jobLog = "e2e: checkout total expected 9, got 10";
+  expect(left.rows[0]!.what).toContain("dequeued");
+  expect(hub.inQueue).toBe(false);
+  expect((await ledger.get(KEY))!.prQueue).toEqual({ prUrl: PR_URL, head, removedFor: "unresolved blocking thread price" });
   const repaired = await pass();
   expect(repaired.errors).toEqual([]);
   expect(repaired.placed).toEqual([KEY]);
-  expect((await ledger.get(KEY))!.prQueue?.removedFor).toContain("GitHub removed it from the merge queue");
-  expect((await ledger.get(KEY))!.attempts.at(-1)!.prRepair).toMatchObject({ threadIds: ["price"], checks: ["e2e"] });
+  expect((await ledger.get(KEY))!.attempts.at(-1)!.prRepair).toMatchObject({ threadIds: ["price"], checks: ["build"] });
 });
 
 const queueJob = (name: string, job: number, conclusion: string | null = "failure") =>
@@ -1849,7 +2140,7 @@ function queueRemoves(checks: ReturnType<typeof queueJob>[], reason = "failed_ch
   hub.queueChecks[group] = checks;
 }
 
-test("a merge queue removal for a check the PR broke is recorded and repaired, and only the new head is queued", async () => {
+test("nobody re-reviews after a queue repair, so Fleet obtains one independent delta before reentry", async () => {
   const head = await queuedForReview();
   const pass = () => livePass(repo, ledger, deps());
   queueRemoves([queueJob("e2e", 71), queueJob("lint", 72, "cancelled")]);
@@ -1868,6 +2159,16 @@ test("a merge queue removal for a check the PR broke is recorded and repaired, a
   expect((await pass()).errors).toEqual([]);
   const next = hub.prs.get(PR_URL)!.head;
   expect(next).not.toBe(head);
+  expect(await pass()).toMatchObject({ errors: [], placed: [KEY] });
+  expect(hub.inQueue).toBe(false);
+  const review = worker.started.at(-1)!;
+  expect(review).toMatchObject({ readOnly: true, placement: { base: next } });
+  expect(worker.started.slice(0, -1).some(run => run.lane === review.lane)).toBe(false);
+  expect(review.brief).toContain(`git diff ${head} ${next}`);
+  ledger = new Ledger(process.env.FLEET_LEDGER!);
+  await worker.finish({ patch: "", final: "APPROVE" });
+  expect((await pass()).errors).toEqual([]);
+  expect(hub.prComments[0]?.body).toContain(`Fleet review at ${next}`);
   expect((await pass()).errors).toEqual([]);
   expect(hub.inQueue).toBe(true);
   expect(hub.gh.filter(a => a[1] === "merge").map(a => a.at(-1))).toEqual([head, next]);
@@ -1880,12 +2181,13 @@ test("a merge queue removal for a check the PR broke is recorded and repaired, a
   }
   expect(escalated).toEqual([KEY]);
   expect((await ledger.get(KEY))!.prStall).toMatchObject({ head: next, escalation: expect.stringContaining("merge queue check e2e failed again after a repair") });
-  expect(worker.started).toHaveLength(2);
+  expect(worker.started).toHaveLength(3);
   expect(hub.gh.filter(a => a[1] === "merge")).toHaveLength(2);
 });
 
 test("merge queue repairs that alternate between checks escalate once after three heads, though the PR's own checks pass between them", async () => {
-  await queuedForReview();
+  const head = await queuedForReview();
+  hub.reviewNodes = [submitted("alpha", head), submitted("beta", head)];
   const pass = () => livePass(repo, ledger, deps());
   for (const [i, name] of ["e2e", "lint", "e2e"].entries()) {
     queueRemoves([queueJob(name, 90 + i)]);
@@ -1893,6 +2195,7 @@ test("merge queue repairs that alternate between checks escalate once after thre
     expect((await pass()).placed).toEqual([KEY]);
     await worker.finish({ patch: `diff --git a/apps/web/queue${i}.ts b/apps/web/queue${i}.ts\nnew file mode 100644\n--- /dev/null\n+++ b/apps/web/queue${i}.ts\n@@ -0,0 +1 @@\n+export const queue${i} = true;\n` });
     expect((await pass()).errors).toEqual([]);
+    hub.reviewNodes.push(submitted("alpha", hub.prs.get(PR_URL)!.head));
     expect((await pass()).errors).toEqual([]);
     expect(hub.inQueue).toBe(true);
     expect(ciRepairHeads((await ledger.get(KEY))!, PR_URL)).toBe(0);
@@ -1927,9 +2230,10 @@ async function spendRerun() {
 }
 
 test("a merge queue check that never got a runner gets one fresh queue run, then holds the head and asks once, without a repair", async () => {
+  repo.mergeGate = { queueReruns: 2 };
   const { head, escalated, rows } = await spendRerun();
   expect(escalated).toEqual([]);
-  const reason = `waiting for a new head or the check to pass on main: e2e failed in the merge queue at ${head.slice(0, 12)} after 2 queue entries, 1 of 1 rerun used`;
+  const reason = `waiting for a new head or the check to pass on main: e2e failed in the merge queue at ${head.slice(0, 12)} after 2 queue entries, 1 of 2 reruns used`;
   const unit = (await ledger.get(KEY))!;
   expect(unit.prQueueHold).toMatchObject({ kind: "check", head, checks: ["e2e"], count: 2, reason, base: "main", tip: hub.originMain });
   expect(unit.parked).toEqual([expect.objectContaining({ kind: "question", ref: unit.prQueueHold!.ref })]);
@@ -1949,6 +2253,7 @@ test("a new head lifts a spent rerun budget, withdraws its unanswered question a
   const { ref } = (await ledger.get(KEY))!.prQueueHold!;
   const next = "b".repeat(40);
   hub.prs.get(PR_URL)!.head = next;
+  hub.reviewNodes = [submitted("alpha", head), submitted("beta", next)];
   const moved = await livePass(repo, ledger, deps());
   expect(moved.errors).toEqual([]);
   expect(moved.rows.map(r => r.what)).toContainEqual(expect.stringContaining(`merge queue hold lifted, new head ${next.slice(0, 12)}`));
@@ -1961,20 +2266,23 @@ test("a new head lifts a spent rerun budget, withdraws its unanswered question a
   expect(questionsAsked()).toHaveLength(1);
 });
 
-test("a merge queue check red on main is never rerun: the base is broken, Fleet asks once and queues again once main passes it", async () => {
+test("a merge queue check red on main gets one rerun, then asks once and queues again once main passes it", async () => {
   const head = await queuedForReview();
   hub.baseRed.e2e = `https://github.com/${SLUG}/actions/runs/700/job/701`;
   queueRemoves([queueJob("e2e", 81)]);
+  expect((await livePass(repo, ledger, deps())).errors).toEqual([]);
+  expect(enqueued()).toEqual([head, head]);
+  queueRemoves([queueJob("e2e", 82)]);
   const { escalated, rows } = await settle();
   expect(escalated).toEqual([]);
   const reason = `the base is broken: e2e fails on main at ${hub.originMain.slice(0, 12)} (${hub.baseRed.e2e}); no queueing until main passes it`;
   const held = (await ledger.get(KEY))!;
-  expect(held.prQueueHold).toMatchObject({ kind: "base", head, checks: ["e2e"], count: 1, reason, base: "main", tip: hub.originMain });
+  expect(held.prQueueHold).toMatchObject({ kind: "base", head, checks: ["e2e"], count: 2, reason, base: "main", tip: hub.originMain });
   expect(rows).toContainEqual(expect.stringContaining(reason));
   expect(rows.some(row => row.includes("once more"))).toBe(false);
   expect(questionsAsked()).toHaveLength(1);
   expect(needsUser()).toHaveLength(1);
-  expect(enqueued()).toEqual([head]);
+  expect(enqueued()).toEqual([head, head]);
   expect(worker.started).toHaveLength(1);
   delete hub.baseRed.e2e;
   const green = await livePass(repo, ledger, deps());
@@ -1984,7 +2292,7 @@ test("a merge queue check red on main is never rerun: the base is broken, Fleet 
   expect(unit.prQueueHold).toBeUndefined();
   expect(unit.parked).toBeUndefined();
   expect(unit.withdrawn).toEqual([expect.objectContaining({ ref: held.prQueueHold!.ref, why: "e2e passes on main again" })]);
-  expect(enqueued()).toEqual([head, head]);
+  expect(enqueued()).toEqual([head, head, head]);
   expect(unit.prEntries!.at(-1)).toEqual({ prUrl: PR_URL, head, queuedAt: now, rerun: ["e2e"] });
 });
 
@@ -2048,14 +2356,14 @@ test("a PR's queue entries in a rolling day are capped per repo: the cap holds i
   repo.mergeGate = { queueReruns: 5, queueEntriesPerDay: 3 };
   const head = await queuedForReview();
   const start = now;
-  hub.idleJobs.add("81");
-  for (let i = 0; i < 2; i++) {
+  for (const job of ["81", "82", "83"]) hub.idleJobs.add(job);
+  for (const [i, name] of ["lint", "build"].entries()) {
     now += 60_000;
-    queueRemoves([queueJob("lint", 81, "cancelled")]);
-    expect((await livePass(repo, ledger, deps())).rows.map(r => r.what)).toContainEqual(expect.stringContaining("once more, not the PR's fault: lint"));
+    queueRemoves([queueJob(name, 81 + i, "cancelled")]);
+    expect((await livePass(repo, ledger, deps())).rows.map(r => r.what)).toContainEqual(expect.stringContaining(`once more, not the PR's fault: ${name}`));
   }
   now += 60_000;
-  queueRemoves([queueJob("lint", 81, "cancelled")]);
+  queueRemoves([queueJob("integration", 83, "cancelled")]);
   const { escalated, rows } = await settle();
   expect(escalated).toEqual([]);
   const reason = `merge queue budget spent: 3 queue entries for this PR in 24 hours, the last at ${new Date(start + 2 * 60_000).toISOString()}`;
@@ -2153,6 +2461,80 @@ const enqueued = () => hub.gh.filter(a => a[0] === "pr" && a[1] === "merge").map
 const rerunPolicy = () => writeFileSync(process.env.FLEET_POLICY!, JSON.stringify({ repos: { [SLUG]: { ...POLICY.repos[SLUG], rerun: "auto" } } }));
 const failing = (name: string, run: number, job: number) =>
   ({ isRequired: true, name, status: "COMPLETED", conclusion: "FAILURE", detailsUrl: `https://github.com/${SLUG}/actions/runs/${run}/job/${job}`, databaseId: job });
+
+for (const failure of ["missing runner", "disconnected runner", "runner loss in logs", "base failure"]) {
+  test(`ISC-56: ${failure} reruns once and escalates on the next failure even with a new workflow ID`, async () => {
+    const { head, branch } = await openForReview();
+    rerunPolicy();
+    hub.checks = [failing("build", 6, 99)];
+    if (failure === "missing runner") hub.idleJobs.add("99");
+    if (failure === "disconnected runner") hub.lostJobs.add("99");
+    if (failure === "runner loss in logs") hub.jobLog = "The runner has lost communication with the server.";
+    if (failure === "base failure") hub.baseRed.build = PR_URL;
+    expect((await lookPass()).placed).toEqual([]);
+    expect(hub.reruns).toEqual(["6"]);
+    ledger = new Ledger(process.env.FLEET_LEDGER!);
+    hub.checks = [failing("build", 7, 100)];
+    expect((await lookPass()).escalated).toEqual([KEY]);
+    expect((await lookPass()).escalated).toEqual([]);
+    expect(worker.started).toHaveLength(1);
+    expect(hub.pushed.get(branch)).toBe(head);
+    expect(hub.reruns).toEqual(["6"]);
+  });
+}
+
+test("ISC-56: the same diagnostic under a different job name escalates across a restart", async () => {
+  await openForReview();
+  hub.checks = [failing("build", 6, 99)];
+  const error = "AssertionError: expected the cart total to include the coupon";
+  hub.jobLog = "build\tTest\t2026-01-05T12:00:00Z " + error;
+  expect((await lookPass()).placed).toEqual([KEY]);
+  await worker.finish({ patch: REPAIR });
+  expect((await lookPass()).errors).toEqual([]);
+  ledger = new Ledger(process.env.FLEET_LEDGER!);
+  hub.checks = [failing("integration", 7, 100)];
+  hub.jobLog = "integration\tTest\t2026-01-05T12:05:00Z " + error;
+  expect(await lookPass()).toMatchObject({ escalated: [KEY], placed: [], errors: [] });
+  expect((await lookPass()).escalated).toEqual([]);
+  expect(worker.started).toHaveLength(2);
+});
+
+test("ISC-56: a legacy commit status failing on main never starts a repair", async () => {
+  await openForReview();
+  hub.redStatuses.add("tests");
+  hub.checks = [{ isRequired: true, context: "tests", state: "FAILURE" }];
+  expect((await settle()).escalated).toEqual([KEY]);
+  expect(worker.started).toHaveLength(1);
+});
+
+test("ISC-56: main turning red during the repair prevents a local commit and push", async () => {
+  const { head, branch } = await openForReview();
+  rerunPolicy();
+  hub.checks = [failing("build", 6, 99)];
+  hub.jobLog = "build: cart total expected 9, got 10";
+  expect((await lookPass()).placed).toEqual([KEY]);
+  await worker.finish({ patch: REPAIR });
+  hub.baseRed.build = PR_URL;
+  const { calls, d } = recordingGit();
+  expect((await livePass(repo, ledger, d)).rows[0]!.what).toContain("also fails on main");
+  expect(calls.some(a => a.includes("commit") || a.includes("push"))).toBe(false);
+  expect(hub.pushed.get(branch)).toBe(head);
+  await lookPass();
+  expect(hub.reruns).toEqual(["6"]);
+});
+
+test("ISC-56: a repeated repair failure escalates immediately even beside another repairable failure", async () => {
+  await openForReview();
+  hub.checks = [failing("build", 6, 99)];
+  hub.jobLog = "build: cart total expected 9, got 10";
+  expect((await lookPass()).placed).toEqual([KEY]);
+  await worker.finish({ patch: REPAIR });
+  expect((await lookPass()).errors).toEqual([]);
+  hub.checks = [failing("build", 7, 100), failing("lint", 8, 101)];
+  expect(await lookPass()).toMatchObject({ escalated: [KEY], placed: [], errors: [] });
+  expect((await lookPass()).placed).toEqual([]);
+  expect(worker.started).toHaveLength(2);
+});
 
 for (const second of ["another check the PR did not break", "the same check once it got a runner"] as const) {
   test(`a head GitHub removes again after its one fresh queue run, for ${second}, is held with one question, without another enqueue or a repair`, async () => {
@@ -2360,8 +2742,8 @@ test("a merge queue repair leaves the ordinary CI repair allowance whole", async
   const repair = async (n: number) => {
     expect((await pass()).placed).toEqual([KEY]);
     await worker.finish({ patch: `diff --git a/apps/web/fix${n}.ts b/apps/web/fix${n}.ts\nnew file mode 100644\n--- /dev/null\n+++ b/apps/web/fix${n}.ts\n@@ -0,0 +1 @@\n+export const fix${n} = true;\n` });
-    hub.checks = [];
     expect((await pass()).errors).toEqual([]);
+    hub.checks = [];
   };
   queueRemoves([queueJob("e2e", 90)]);
   hub.jobLog = "e2e: checkout total expected 9, got 10";
@@ -2593,6 +2975,106 @@ test("a skip in any required workflow still holds the gate", async () => {
   expect(asks()).toEqual([]);
 });
 
+test("a monitored dependency PR resumes repair and merge on the same reviewed head when CI recovers", async () => {
+  const { key, head, branch, path } = await dependencyUpdate();
+  await ledger.adoptDependencyPr(key, { prUrl: PR_URL, head, branch, files: [path] });
+  const reason = "required CI completed without running: tests (skipped)";
+  const held = await ledger.babysit(key, PR_URL, head, 1, reason, true, "skipped:tests");
+  await ledger.recordAdvice(key, "monitor", "Keep monitoring?", "yes");
+  await ledger.continueEscalation(key, "monitor", held.prStall!.escalation!, "wait");
+  await ledger.ciPassed(key, PR_URL, head);
+  ledger = new Ledger(process.env.FLEET_LEDGER!);
+  hub.reviewNodes = [submitted("alpha", head), submitted("beta", head)];
+  hub.threads = [{ id: "T", login: CODEX, isResolved: false, body: "Is the new version pinned?" }];
+  hub.checks = [{ context: "tests", isRequired: true, state: "FAILURE" }];
+  expect(await lookPass()).toMatchObject({ errors: [], escalated: [], placed: [] });
+  expect((await ledger.get(key))!.prStall).toMatchObject({ waiting: true, holdReason: reason });
+  hub.checks = [greenJob];
+  const pass = await lookPass();
+  expect(pass.rows[0]!.what).toContain("2/2");
+  expect(pass).toMatchObject({ errors: [], escalated: [], placed: [key] });
+  expect((await ledger.get(key))!.prStall).toBeUndefined();
+  await worker.finish({ patch: answersPatch([{ threadId: "T", action: "rebutted", reply: "The manifest requires version 2." }]),
+    result: { checks_status: "pass" } });
+  expect((await lookPass()).errors).toEqual([]);
+  expect((await lookPass()).errors).toEqual([]);
+  expect(asks()).toMatchObject([{ action: "merge", subject: "#501@" + head }]);
+});
+
+test("a fresh review releases placement on the same head while a missing review keeps the hold", async () => {
+  const { head } = await openForReview();
+  await ledger.babysit(KEY, PR_URL, head, 1, "waiting for fresh review after queue head changed", true);
+  hub.checks = [greenJob];
+  hub.reviews = 1;
+  hub.threads = [{ id: "T", login: CODEX, isResolved: false, body: "Fix the caller." }];
+  expect(await lookPass()).toMatchObject({ placed: [], errors: [], escalated: [] });
+  hub.reviews = 2;
+  expect(await lookPass()).toMatchObject({ placed: [KEY], errors: [], escalated: [] });
+  expect((await ledger.get(KEY))!.prStall).toBeUndefined();
+});
+
+test("retry CLI uses the repo pass limit before the next poll records an escalation", async () => {
+  const { head } = await openForReview();
+  const prRepair = { prUrl: PR_URL, head, branch: "feature", checks: ["tests"], threadIds: [] };
+  await ledger.dispatch(KEY, { runId: "repair", host: "builder", files: [], leaseMs: 100, prRepair });
+  await ledger.finish(KEY, "repair", { type: "pr-open", prUrl: PR_URL, reason: "checkout failed" });
+  const retry = (stalledPasses: number) => {
+    repo.mergeGate = { stalledPasses };
+    writeFileSync(process.env.FLEET_REPOS!, JSON.stringify({ orchestrate: orchestration() }));
+    return orchestrateCli(["retry", KEY, "--reason", "Checkout restored"], hub.runner);
+  };
+  const log = spyOn(console, "log").mockImplementation(() => {});
+  const error = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    expect(await retry(2)).toBe(1);
+    expect(error).toHaveBeenCalledWith(expect.stringContaining(`${KEY} is in flight`));
+    expect(ledger.peek()[0]?.prStall).toEqual({ head, passes: 1 });
+    expect(await retry(1)).toBe(0);
+    expect(ledger.peek()[0]?.prStall).toBeUndefined();
+  } finally {
+    log.mockRestore();
+    error.mockRestore();
+  }
+});
+
+test("retry clears a monitored PR through the CLI and leaves its current gate in force", async () => {
+  const { head } = await openForReview();
+  const held = await ledger.babysit(KEY, PR_URL, head, 1, "required CI failed: tests", true);
+  await ledger.recordAdvice(KEY, "monitor", "Keep monitoring?", "yes");
+  await ledger.continueEscalation(KEY, "monitor", held.prStall!.escalation!, "wait");
+  const log = spyOn(console, "log").mockImplementation(() => {});
+  try {
+    expect(await orchestrateCli(["retry", KEY, "--reason", "Builder restored"], hub.runner)).toBe(0);
+  } finally { log.mockRestore(); }
+  const resumed = (await ledger.get(KEY))!;
+  expect(resumed.state).toBe("pr-open");
+  expect(resumed.prStall).toBeUndefined();
+  hub.checks = [{ context: "tests", isRequired: true, state: "FAILURE" }];
+  expect(await lookPass()).toMatchObject({ placed: [KEY], errors: [] });
+  expect(asks()).toEqual([]);
+  await expect(ledger.retry(KEY, "Builder restored")).rejects.toThrow("in flight");
+});
+
+test("a capped repair keeps its actual hold through restart and releases it when the same head passes", async () => {
+  const { key, head } = await dependencyUpdate();
+  repo.mergeGate = { stalledPasses: 1 };
+  hub.checks = [{ context: "tests", isRequired: true, state: "FAILURE" }];
+  expect((await lookPass()).placed).toEqual([key]);
+  await worker.finish({ patch: "", verdict: "unavailable", reason: "no idle host" });
+  expect((await lookPass()).errors).toEqual([]);
+  expect(await lookPass()).toMatchObject({ escalated: [key], placed: [], errors: [] });
+  ledger = new Ledger(process.env.FLEET_LEDGER!, { now: () => now });
+  now += 2 * HOUR + 1;
+  expect(await lookPass()).toMatchObject({ escalated: [], placed: [], errors: [] });
+  expect((await ledger.get(key))!.prStalled?.reason).toStartWith("required CI failed: tests");
+  hub.checks = [greenJob];
+  expect((await lookPass()).errors).toEqual([]);
+  expect(asks()).toMatchObject([{ action: "merge", subject: "#501@" + head }]);
+  const ready = (await ledger.get(key))!;
+  expect(ready.prStall).toBeUndefined();
+  expect(ready.prStalled).toBeUndefined();
+});
+
 test("three failed repairs escalate once across restarts and a dependency head change releases placement", async () => {
   const { key, head } = await dependencyUpdate();
   const pass = () => livePass(repo, ledger, deps());
@@ -2713,7 +3195,8 @@ const forced = (args: string[]) => args.some(a => a === "-f" || a.startsWith("--
 test("a PR in conflict with its base gets the base merged in by a repair, gated and pushed on top of its head, never rebased or forced", async () => {
   const { head, branch } = await openForReview();
   const tip = await mainMoves("apps/web/cart.ts", CART.replace("applyCoupon(0)", "applyCoupon(2)"));
-  hub.mergeable = "CONFLICTING";
+  hub.mergeable = "UNKNOWN";
+  hub.mergeStateStatus = "DIRTY";
   const { calls, d } = recordingGit();
   const placed = await livePass(repo, ledger, d);
   expect(placed).toMatchObject({ placed: [KEY], escalated: [], errors: [] });
@@ -2744,6 +3227,7 @@ test("a PR in conflict with its base gets the base merged in by a repair, gated 
 
 test("a PR only behind its base, with no conflict, gets no merge, rebase or push", async () => {
   const { head } = await openForReview();
+  hub.mergeStateStatus = "BEHIND";
   await mainMoves("apps/api/orders.ts", "export const orderTotal = () => roundCents(3);\n");
   const { calls, d } = recordingGit();
   const result = await livePass(repo, ledger, d);
@@ -2751,6 +3235,58 @@ test("a PR only behind its base, with no conflict, gets no merge, rebase or push
   expect(worker.started).toHaveLength(1);
   expect(hub.prs.get(PR_URL)!.head).toBe(head);
   expect(calls.some(a => a.includes("merge") || a.includes("rebase") || a.includes("push"))).toBe(false);
+});
+
+for (const reason of ["", "failed_checks"]) test(`ISC-79: missing ${reason ? "group run" : "removal reason"} escalates once on that head`, async () => {
+  repo.mergeGate = { stalledPasses: 2 };
+  const head = await queuedForReview();
+  queueRemoves([], reason);
+  hub.queueRuns = [];
+  expect(await lookPass()).toMatchObject({ placed: [], errors: [], escalated: [] });
+  expect((await ledger.get(KEY))!.prQueue?.removedFor).toBeUndefined();
+  ledger = new Ledger(process.env.FLEET_LEDGER!);
+  expect(await lookPass()).toMatchObject({ placed: [], errors: [], escalated: [KEY] });
+  expect((await ledger.get(KEY))!.prQueue).toMatchObject({ head, removedFor: expect.stringContaining("left for the principal") });
+  expect(await lookPass()).toMatchObject({ placed: [], errors: [], escalated: [] });
+  expect(enqueued()).toEqual([head]);
+  expect(worker.started).toHaveLength(1);
+});
+
+test("ISC-79: a late removal event is retried and starts the right repair when visible", async () => {
+  await queuedForReview();
+  hub.inQueue = false;
+  expect((await lookPass()).rows[0]!.what).toContain("waiting for the merge queue removal reason");
+  expect(hub.inQueue).toBe(false);
+  ledger = new Ledger(process.env.FLEET_LEDGER!);
+  queueRemoves([queueJob("integration", 101)]);
+  hub.jobLog = "Expected the coupon to be applied once";
+  expect(await lookPass()).toMatchObject({ errors: [], placed: [KEY] });
+  expect((await ledger.get(KEY))!.attempts.at(-1)?.prRepair?.queueChecks).toEqual(["integration"]);
+});
+
+test("ISC-79: a conflict ejection starts a merge from the timeline reason in the same pass", async () => {
+  const head = await queuedForReview();
+  const tip = await mainMoves("apps/web/cart.ts", CART.replace("applyCoupon(0)", "applyCoupon(2)"));
+  queueRemoves([], "merge_conflict");
+  hub.mergeable = "UNKNOWN";
+  expect(await lookPass()).toMatchObject({ placed: [KEY], errors: [] });
+  const unit = (await ledger.get(KEY))!;
+  expect(unit.prQueue?.removedFor).toContain("merge_conflict");
+  expect(unit.attempts.at(-1)?.prRepair).toMatchObject({ head, mergeIn: { tip, files: ["apps/web/cart.ts"] } });
+});
+
+test("ISC-79/100: an ejected old head's failed check cannot authorize repairs on its replacement", async () => {
+  const head = await queuedForReview();
+  repo.mergeGate = { requestReview: { reviewers: ["alpha"] } };
+  queueRemoves([queueJob("build", 91)]);
+  const next = hub.prs.get(PR_URL)!.head = hub.originMain;
+  hub.reviewNodes = [submitted("alpha", head), submitted("beta", head)];
+  expect(await lookPass()).toMatchObject({ placed: [], errors: [] });
+  expect((await ledger.get(KEY))!.prQueue).toMatchObject({ head, removedFor: expect.stringContaining("failed_checks") });
+  expect(hub.inQueue).toBe(false);
+  hub.reviewNodes.push(submitted("alpha", next));
+  expect((await lookPass()).errors).toEqual([]);
+  expect(enqueued()).toEqual([head, next]);
 });
 
 test("a merge-in repair that leaves conflict markers stops without a push, and the repair limit escalates saying why", async () => {
@@ -2991,6 +3527,8 @@ test("a hold's key ignores the times, commit IDs and counters inside it, not its
 });
 
 test("one hold on one head past the stall limit is listed as stalled and posted to Vigil once, and the PR is still tended", async () => {
+  repo.mergeGate = { exactHead: false };
+  hub.countsOnly = true;
   const { head } = await openForReview();
   needThreeReviews(1);
   const before = readFileSync(process.env.FLEET_LEDGER!, "utf8");
@@ -3023,6 +3561,89 @@ test("one hold on one head past the stall limit is listed as stalled and posted 
   hub.reviews = 3;
   await holdShown();
   expect(asks()).toMatchObject([{ action: "merge", subject: "#501@" + head }]);
+});
+
+test("retry gives an unchanged PR hold a fresh stall window from the retry", async () => {
+  await openForReview();
+  repo.stalledHours = 0.5;
+  needThreeReviews(1);
+  const reason = await holdShown();
+  expect(reason).toContain("need 2 more");
+  now += HOUR;
+  expect(await holdShown()).toBe(reason);
+  expect((await ledger.get(KEY))?.prStalled?.reason).toBe(reason);
+
+  const retriedAt = now;
+  const clock = spyOn(Date, "now").mockReturnValue(retriedAt);
+  const log = spyOn(console, "log").mockImplementation(() => {});
+  try {
+    expect(await orchestrateCli(["retry", KEY, "--reason", "Review requested again"], hub.runner)).toBe(0);
+  } finally {
+    clock.mockRestore();
+    log.mockRestore();
+  }
+  ledger = new Ledger(process.env.FLEET_LEDGER!, { now: () => now });
+  expect((await ledger.get(KEY))?.prStalled).toBeUndefined();
+  expect(JSON.parse(readFileSync(prHoldsPath(SLUG), "utf8"))[KEY].since).toBe(retriedAt);
+  now += 60_000;
+  expect(await holdShown()).toBe(reason);
+  expect((await ledger.get(KEY))?.prStalled).toBeUndefined();
+  expect(JSON.parse(readFileSync(prHoldsPath(SLUG), "utf8"))[KEY].since).toBe(retriedAt);
+  now = retriedAt + HOUR / 2;
+  await holdShown();
+  expect((await ledger.get(KEY))?.prStalled).toBeUndefined();
+  now++;
+  await holdShown();
+  expect((await ledger.get(KEY))?.prStalled).toMatchObject({ reason, since: retriedAt });
+  expect(vigil).toHaveLength(1);
+});
+
+test("a stale holds file written after retry cannot re-stall an unchanged PR", async () => {
+  await openForReview();
+  repo.stalledHours = 0.5;
+  needThreeReviews(1);
+  const reason = await holdShown();
+  now += HOUR;
+  expect(await holdShown()).toBe(reason);
+  expect((await ledger.get(KEY))?.prStalled?.reason).toBe(reason);
+
+  const path = prHoldsPath(SLUG);
+  const stale = readFileSync(path);
+  const retriedAt = now;
+  await ledger.retry(KEY, "Requested reviews again");
+  writeFileSync(path, stale);
+  ledger = new Ledger(process.env.FLEET_LEDGER!, { now: () => now });
+  now += 60_000;
+  expect(await holdShown()).toBe(reason);
+  expect((await ledger.get(KEY))?.prStalled).toBeUndefined();
+  expect(JSON.parse(readFileSync(path, "utf8"))[KEY].since).toBe(retriedAt);
+
+  now = retriedAt + HOUR / 2 + 1;
+  expect(await holdShown()).toBe(reason);
+  expect((await ledger.get(KEY))?.prStalled).toMatchObject({ reason, since: retriedAt });
+  expect(vigil).toHaveLength(1);
+});
+
+test("a hold first seen after retry gets its full stall window", async () => {
+  await openForReview();
+  repo.stalledHours = 0.5;
+  needThreeReviews(1);
+  await holdShown();
+  now += HOUR;
+  await holdShown();
+  await ledger.retry(KEY, "Requested reviews again");
+
+  now += 60_000;
+  const firstSeen = now;
+  hub.required = ["build"];
+  const reason = await holdShown();
+  expect(reason).toContain("waiting for required CI: build");
+  now += HOUR / 2;
+  expect(await holdShown()).toBe(reason);
+  expect((await ledger.get(KEY))?.prStalled).toBeUndefined();
+  now++;
+  expect(await holdShown()).toBe(reason);
+  expect((await ledger.get(KEY))?.prStalled).toMatchObject({ reason, since: firstSeen });
 });
 
 test("a stall ends when its reason or head changes or the PR merges, and each hold on each head is posted once", async () => {
@@ -3473,7 +4094,18 @@ test("a reply that landed before its thread failed to resolve is not posted agai
   expect(hub.threads[0]!.isResolved).toBe(true);
 });
 
-test("the default gate counts distinct non-authors across commits and shows the reviewed heads", async () => {
+test("the empty merge gate waits for a second current-head review", async () => {
+  repo.mergeGate = {};
+  const { head } = await openForReview();
+  hub.reviewNodes = [submitted("alpha", head), submitted("beta", hub.originMain)];
+  const pass = await livePass(repo, ledger, deps());
+  expect(pass.errors).toEqual([]);
+  expect(pass.rows[0]!.what).toContain(`1/2 (alpha@${head.slice(0, 12)}), need 1 more`);
+  expect(asks()).toEqual([]);
+});
+
+test("ISC-56: exactHead false counts distinct non-authors across commits and shows the reviewed heads", async () => {
+  repo.mergeGate = { exactHead: false };
   const { head } = await openForReview();
   hub.reviewNodes = [submitted("Owner", head), submitted("One", hub.originMain), submitted("ONE", hub.originMain), submitted("Two", head)];
   const pass = await livePass(repo, ledger, deps());
@@ -4465,7 +5097,7 @@ test("end to end: poll → dispatch → patch → gates → push → open-pr →
 
   // Pass 5: no thread left open, so the merge is asked for under policy (merge: ask): one ask record, then it stops.
   now += 60_000;
-  expect((await livePass(repo, ledger, d)).rows).toEqual([{ key: KEY, what: expect.stringMatching(/^merge waits for the principal's yes: fleet policy decide [\w-]+ yes — post-PR reviews at [a-f0-9]{12}: 2\/2 \(names unavailable\)$/) }]);
+  expect((await livePass(repo, ledger, d)).rows).toEqual([{ key: KEY, what: expect.stringMatching(/^merge waits for the principal's yes: fleet policy decide [\w-]+ yes — post-PR reviews at ([a-f0-9]{12}): 2\/2 \(reviewer-0@\1, reviewer-1@\1\)$/) }]);
   const pass5 = hub.gh.splice(0);
   now += 60_000;
   await livePass(repo, ledger, d);
@@ -4473,15 +5105,15 @@ test("end to end: poll → dispatch → patch → gates → push → open-pr →
   expect(asks()).toEqual([expect.objectContaining({ action: "merge", repo: SLUG, subject: `#501@${head}`, state: "pending" })]);
   expect((await ledger.get(KEY))!.state).toBe("pr-open");
 
-  const triageReads = [["issue", "list", "--repo", SLUG, "--state", "open", "--limit", "500", "--json", "number,title,body,labels,createdAt,url"]];
-  const reconcile = ["pr", "view", PR_URL, "--json", "state,mergedAt,closedAt"];
+  const triageReads = [["issue", "list", "--repo", SLUG, "--state", "open", "--limit", "10000", "--json", "number,title,body,labels,createdAt,url"]];
+  const reconcile = ["pr", "view", PR_URL, "--json", "state,mergedAt,closedAt,mergeCommit,baseRefName"];
   const prView = ["api", "graphql", "-f", "query=query", "-f", "owner=org", "-f", "name=project", "-F", "number=501", "--jq", ".data.repository.pullRequest"];
   expect(pass1.map(shown)).toEqual([
     ...triageReads,
     ["pr", "list", "--repo", SLUG, "--state", "merged", "--search", "42 in:title,body", "--json", "number,url,title,body,mergeCommit,labels", "--limit", "30"],
     ["api", `repos/${SLUG}/git/ref/heads/main`, "--jq", ".object.sha"],
     ["pr", "list", "--repo", SLUG, "--state", "merged", "--search", "42 in:title,body", "--json", "number,url,title,body,mergeCommit,labels", "--limit", "30"],
-    ["pr", "list", "--repo", SLUG, "--state", "open", "--limit", "200", "--json", "number,url,headRefName,headRefOid,files"],
+    ["pr", "list", "--repo", SLUG, "--state", "open", "--limit", "200", "--json", "number,url,headRefName,headRefOid,changedFiles,files"],
     ["issue", "view", "42", "--repo", SLUG, "--json", "title,body,url,author,createdAt,comments"],
   ]);
   expect(pass2.map(shown)).toEqual(triageReads);
@@ -4491,7 +5123,7 @@ test("end to end: poll → dispatch → patch → gates → push → open-pr →
     ["api", `repos/${SLUG}`, "--jq", ".default_branch"],
     ["pr", "list", "--repo", SLUG, "--head", branchOf(head), "--base", "main", "--state", "all", "--json", "url,headRefOid,headRefName,baseRefName,isCrossRepository,state"],
     ["api", "--hostname", "github.com", `repos/${SLUG}/git/ref/heads/main`, "--jq", ".object.sha"],
-    ["pr", "list", "--repo", SLUG, "--state", "open", "--limit", "200", "--json", "number,url,headRefName,headRefOid,files"],
+    ["pr", "list", "--repo", SLUG, "--state", "open", "--limit", "200", "--json", "number,url,headRefName,headRefOid,changedFiles,files"],
     ["api", "--hostname", "github.com", `repos/${SLUG}/git/ref/heads/${branchOf(head)}`, "--jq", ".object.sha"],
     ["pr", "create", "--repo", `github.com/${SLUG}`, "--head", branchOf(head), "--base", "main", "--title", ISSUE.title,
       "--body", expect.stringContaining(attribute(`Refs #42\n\nBuilt by Fleet run ${run.slug} on opus, from main at ${hub.originMain.slice(0, 12)}.\n\n## Pre-PR quality gates\n`))],
@@ -4507,7 +5139,9 @@ test("end to end: poll → dispatch → patch → gates → push → open-pr →
     ["api", "--hostname", "github.com", "graphql", "-f", "id=PRRC_PRRT_1", "-f", "content=THUMBS_DOWN", "-f", "query=mutation", "--jq", ".data.addReaction.reaction.content"],
   ]);
   const merge = ["api", "--hostname", "github.com", `repos/${SLUG}/pulls/501`, "--jq", ".head.sha"];
-  expect(pass5.map(shown)).toEqual([...triageReads, reconcile, prView, merge]);
+  expect(pass5.map(shown)).toEqual([...triageReads, reconcile, prView, merge,
+    ["api", "--hostname", "github.com", `repos/${SLUG}/pulls/501`, "--jq", ".base.ref"],
+    ["api", "--hostname", "github.com", "graphql", "-f", "query=query", "-f", `owner=${SLUG.split("/")[0]}`, "-f", `name=${SLUG.split("/")[1]}`, "-f", "branch=main", "--jq", ".data.repository.mergeQueue.id // empty"]]);
   expect(pass6).toEqual(pass5);
   expect(hub.threads[0]!.isResolved).toBe(true);
   expect([...hub.pushed.keys()]).toEqual([branchOf(head)]);
@@ -4544,6 +5178,450 @@ test("an expired lease is reclaimed for a running worker and a finished handback
   expect(done.errors).toEqual([]);
   expect(done.rows).toEqual([{ key: KEY, what: `opened ${PR_URL}` }]);
   expect(worker.started).toHaveLength(1);
+});
+
+test("ISC-119: missing sabotage gets two proof retries, then fails with the reason", async () => {
+  const d = deps({ gates: gatesWith().gates });
+  await livePass(repo, ledger, d);
+  expect(worker.started[0]!.brief).toContain('"sabotage_patch"');
+  const patch = `diff --git a/apps/web/checkout.spec.ts b/apps/web/checkout.spec.ts
+--- a/apps/web/checkout.spec.ts
++++ b/apps/web/checkout.spec.ts
+@@ -1,2 +1,3 @@
+ import { test, expect } from "@playwright/test";
+ test("checkout loads", async ({ page }) => { await page.goto("/checkout"); await expect(page).toHaveTitle("Checkout"); });
++test("cart loads", async ({ page }) => { await page.goto("/cart"); await expect(page).toHaveTitle("Cart"); });
+`;
+  for (let i = 0; i < 2; i++) {
+    await worker.finish({ patch, result: { checks_status: "pass" } });
+    const pass = await livePass(repo, ledger, d);
+    expect(pass.errors).toEqual([]);
+    expect(pass.placed).toEqual([KEY]);
+    expect(worker.started.at(-1)!.brief).toContain('Retry the test-only build with a valid "sabotage_patch"');
+    expect((await ledger.get(KEY))!.attempts[i]!.outcome).toBe("retry-proof");
+    expect(hub.pushed.size).toBe(0);
+  }
+  await worker.finish({ patch, result: { checks_status: "pass" } });
+  expect((await livePass(repo, ledger, d)).errors).toEqual([]);
+  expect((await ledger.get(KEY))!.attempts[2]).toMatchObject({ outcome: "failed", reason: expect.stringContaining(SABOTAGE_RETRY) });
+  await worker.finish({ patch, result: { checks_status: "pass" } });
+  expect((await livePass(repo, ledger, d)).placed).toEqual([]);
+  const unit = (await ledger.get(KEY))!;
+  expect(unit.state).toBe("escalated");
+  const { evidence, opened } = unit.triage;
+  await ledger.triage(KEY, "take", { evidence, opened });
+  await livePass(repo, ledger, d);
+  await worker.finish({ patch, result: { checks_status: "pass" } });
+  expect((await livePass(repo, ledger, d)).placed).toEqual([KEY]);
+  expect((await ledger.get(KEY))!.attempts[4]!.outcome).toBe("retry-proof");
+  expect(hub.pushed.size).toBe(0);
+});
+
+test("a removal-only test edit offers the fail-before waiver after proof retries", async () => {
+  const d = deps({ gates: gatesWith().gates, advise: async () => null });
+  const patch = `diff --git a/apps/web/checkout.spec.ts b/apps/web/checkout.spec.ts
+--- a/apps/web/checkout.spec.ts
++++ b/apps/web/checkout.spec.ts
+@@ -1,2 +1 @@
+ import { test, expect } from "@playwright/test";
+-test("checkout loads", async ({ page }) => { await page.goto("/checkout"); await expect(page).toHaveTitle("Checkout"); });
+`;
+  await livePass(repo, ledger, d);
+  for (let i = 0; i < 4; i++) {
+    await worker.finish({ patch, result: { checks_status: "pass" } });
+    expect((await livePass(repo, ledger, d)).errors).toEqual([]);
+  }
+  const unit = (await ledger.get(KEY))!;
+  expect(unit.attempts.map(a => a.outcome)).toEqual(["retry-proof", "retry-proof", "failed", "failed"]);
+  expect(unit.note?.reason).toContain("has no fail-before proof");
+  expect(unit.note?.question).toContain("c) ask the principal for a fail-before waiver");
+  expect(hub.comments.at(-1)?.body).toContain("c) ask the principal for a fail-before waiver");
+  const example = readFileSync(join(import.meta.dir, "../ORCHESTRATOR.md"), "utf8")
+    .split("#### Fleet escalations")[1]!.split("```text\n")[1]!.split("```")[0]!;
+  expect(unit.note?.question).toBe(example.trim().replace(/\s+/g, " "));
+});
+
+test("ISC-119: a proof retry carries that review's findings into the fresh build brief", async () => {
+  const finding = { id: "R1", severity: "high" as const, file: "tests/cart.test.ts", line: 9, summary: "The cart total ignores discounts" };
+  const d = deps({ gates: async () => ({ ok: false, retry: SABOTAGE_RETRY, problems: [SABOTAGE_RETRY], findings: [finding] }) });
+  await livePass(repo, ledger, d);
+  await worker.finish({ result: { checks_status: "pass" } });
+  expect((await livePass(repo, ledger, d)).placed).toEqual([KEY]);
+  const brief = worker.started.at(-1)!.brief;
+  expect(brief).toContain(SABOTAGE_RETRY);
+  expect(brief).toContain("R1 (high, tests/cart.test.ts:9): The cart total ignores discounts");
+});
+
+async function failGateTwice(d: LiveDeps) {
+  await livePass(repo, ledger, d);
+  await worker.finish();
+  await livePass(repo, ledger, d);
+  await worker.finish();
+  return livePass(repo, ledger, d);
+}
+
+const missingProof: Gates = async () => ({ ok: false, findings: [], problems: ["cart.test.ts has no fail-before proof"] });
+
+test("ISC-120: the advisor chooses a sabotage proof, re-dispatches and cannot grant a waiver", async () => {
+  const calls: string[] = [];
+  const decision = "retry the build with a sabotage proof\nThe advisor chose this from 3 listed options with 91.0% confidence.";
+  const d = deps({ gates: missingProof, advise: async q => { calls.push(q); return { decision }; } });
+  const pass = await failGateTwice(d);
+  expect(pass.errors).toEqual([]);
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toContain("has no fail-before proof");
+  expect(calls[0]).toContain("a) retry the build with a sabotage proof\nb) skip the issue\nc) ask the principal for a fail-before waiver");
+  expect(pass.placed).toEqual([KEY]);
+  expect(pass.escalated).toEqual([]);
+  const replay = new Ledger(process.env.FLEET_LEDGER!);
+  const unit = (await replay.get(KEY))!;
+  expect(unit.advice?.[questionId(calls[0]!)]?.decision).toBe(decision);
+  expect(unit.answers).toBeUndefined();
+  expect(unit.failBeforeWaiver).toBeUndefined();
+  expect(unit.parked).toBeUndefined();
+  expect(worker.started.at(-1)!.brief).toContain("Advisor's call: " + decision);
+  expect(hub.comments.map(c => c.body)).toEqual([expect.stringContaining("**Advisor's call**")]);
+  expect(hub.pushed.size).toBe(0);
+  expect(existsSync(d.questionsPath!)).toBe(false);
+});
+
+test("ISC-120: a deferred waiver question parks once, survives replay and resumes on an issue reply", async () => {
+  let calls = 0;
+  const d = deps({ gates: missingProof, advise: async () => { calls++; return { decision: "ask the principal for a fail-before waiver" }; } });
+  const pass = await failGateTwice(d);
+  expect(pass.errors).toEqual([]);
+  expect(pass.placed).toEqual([]);
+  const [park] = waitingOnPrincipal(await ledger.list());
+  expect(park).toMatchObject({ key: KEY, kind: "question" });
+  await expect(ledger.retry(KEY, "retry from supervisor")).rejects.toThrow("Answer");
+  const replay = new Ledger(process.env.FLEET_LEDGER!);
+  await livePass(repo, replay, d);
+  expect(calls).toBe(1);
+  expect(hub.comments.map(c => c.body)).toEqual([expect.stringContaining("**Needs-user:**")]);
+  expect(JSON.parse(readFileSync(d.questionsPath!, "utf8")).ref).toBe(park!.ref);
+  const reply = "retry the build with a sabotage proof";
+  hub.comments.push({ author: { login: PRINCIPAL }, body: "answer " + park!.ref + ": " + reply, url: PR_URL });
+  expect((await livePass(repo, replay, d)).placed).toEqual([KEY]);
+  const unit = (await replay.get(KEY))!;
+  expect(unit.answers?.[park!.ref]?.quote).toBe(reply);
+  expect(unit.failBeforeWaiver).toBeUndefined();
+  expect(unit.advice).toBeUndefined();
+  expect(worker.started.at(-1)!.brief).toContain("Answer: " + reply);
+});
+
+const listedReplies = {
+  retry: ["a", "A", "A.", "a)", "a.", "A) retry the build, thanks", "a, go ahead", "(a) yes", "a: please",
+    "Retry the build with a sabotage proof!  ", "a\nmore text"],
+  skip: ["(b)", "b, skip it", "B: skip", "skip the issue.", "b\n\nthanks"],
+  unmatched: ["A lot of these runs flake, skip the issue", "A retry won't help. Skip the issue.",
+    "A.ts already passed, skip the issue", "B.ts failed, retry the build", "A.B. already tried this. Skip it.", "a please"],
+};
+
+function listedReply(form: "tagged" | "quoted", ref: string, reply: string) {
+  const prefix = form === "tagged" ? `answer ${ref}: ` : needsUser()[0]!.body.split("\n").map(line => "> " + line).join("\n") + "\n\n";
+  principalSays(prefix + reply);
+}
+
+for (const [choice, replies] of Object.entries(listedReplies)) for (const reply of replies) {
+  const outcome = choice === "retry" ? "continues the build" : choice === "skip" ? "skips the issue" : "matches no option";
+  for (const form of ["tagged", "quoted"] as const) {
+    test(`a listed principal reply ${outcome} (${form}): ${JSON.stringify(reply)}`, async () => {
+      const d = deps({ gates: missingProof, advise: async () => null });
+      await failGateTwice(d);
+      const [park] = waitingOnPrincipal(ledger.peek());
+      expect(hub.comments[0]!.body).toContain("Reply with the option letter");
+      listedReply(form, park!.ref, reply);
+      const pass = await livePass(repo, ledger, d);
+      expect(pass.errors).toEqual([]);
+      expect(pass.placed).toEqual(choice === "retry" ? [KEY] : []);
+      const unit = (await new Ledger(process.env.FLEET_LEDGER!).get(KEY))!;
+      if (choice === "unmatched") {
+        expect(unit.state).toBe("escalated");
+        expect(unit.answers?.[park!.ref]).toBeUndefined();
+        expect(waitingOnPrincipal([unit])).toEqual([park]);
+        expect(hub.comments.at(-1)!.body).toMatch(/matched no option.*reply with the option letter/i);
+      } else {
+        expect(unit.state).toBe(choice === "skip" ? "skipped" : "dispatched");
+        expect(unit.answers?.[park!.ref]?.quote).toBe(reply.trim());
+        expect(unit.parked).toBeUndefined();
+        expect(hub.comments).toHaveLength(2);
+      }
+    });
+  }
+  test(`a listed advisor reply ${outcome}: ${JSON.stringify(reply)}`, async () => {
+    const pass = await failGateTwice(deps({ gates: missingProof, advise: async () => ({ decision: reply }) }));
+    expect(pass.errors).toEqual([]);
+    expect(pass.placed).toEqual(choice === "retry" ? [KEY] : []);
+    const unit = (await ledger.get(KEY))!;
+    expect(unit.answers).toBeUndefined();
+    if (choice === "unmatched") {
+      expect(unit.advice).toBeUndefined();
+      expect(waitingOnPrincipal([unit])).toHaveLength(1);
+      expect(needsUser()).toHaveLength(1);
+    } else {
+      expect(unit.state).toBe(choice === "skip" ? "skipped" : "dispatched");
+      expect(hub.comments[0]!.body).toContain(choice === "skip" ? "> skip the issue" : "> retry the build with a sabotage proof");
+    }
+  });
+}
+
+test("each unmatched listed reply gets one reminder across passes and a later correction wins", async () => {
+  const d = deps({ gates: missingProof, advise: async () => null });
+  await failGateTwice(d);
+  const [park] = waitingOnPrincipal(ledger.peek());
+  const reminders = () => hub.comments.filter(c => /matched no option.*reply with the option letter/i.test(c.body));
+  for (let count = 1; count <= 2; count++) {
+    listedReply("tagged", park!.ref, "a please");
+    for (let i = 0; i < 2; i++) {
+      ledger = new Ledger(process.env.FLEET_LEDGER!, { now: () => now });
+      expect(await livePass(repo, ledger, d)).toMatchObject({ errors: [], placed: [] });
+      expect(reminders()).toHaveLength(count);
+      expect(waitingOnPrincipal(ledger.peek())).toEqual([park]);
+      expect((await ledger.get(KEY))!.answers).toBeUndefined();
+    }
+  }
+  listedReply("quoted", park!.ref, "b\n\nthanks");
+  expect(await livePass(repo, ledger, d)).toMatchObject({ errors: [], placed: [] });
+  const unit = (await ledger.get(KEY))!;
+  expect(unit.state).toBe("skipped");
+  expect(unit.answers?.[park!.ref]?.quote).toBe("b\n\nthanks");
+  expect(unit.parked).toBeUndefined();
+  expect(reminders()).toHaveLength(2);
+  expect(needsUser().filter(c => c.author.login === "fleet-bot")).toHaveLength(1);
+});
+
+test("a historical unmatched listed reply replays without inventing a decision", async () => {
+  const d = deps({ gates: missingProof, advise: async () => null });
+  await failGateTwice(d);
+  const [park] = waitingOnPrincipal(ledger.peek());
+  const path = process.env.FLEET_LEDGER!;
+  appendFileSync(path, JSON.stringify({ type: "resume", key: KEY, at: now, ref: park!.ref, quote: "a please", source: "issue-comment" }) + "\n");
+  const replay = new Ledger(path, { now: () => now, onCorrupt: message => { throw new Error(message); } });
+  expect(await livePass(repo, replay, d)).toMatchObject({ errors: [], placed: [] });
+  const unit = (await replay.get(KEY))!;
+  expect(unit.state).toBe("escalated");
+  expect(unit.answers?.[park!.ref]?.quote).toBe("a please");
+  expect(unit.continuations).toBeUndefined();
+});
+
+test("an unlisted principal reply does not choose a build action", async () => {
+  const d = deps({ gates: missingProof, advise: async () => null });
+  await failGateTwice(d);
+  const [park] = waitingOnPrincipal(ledger.peek());
+  hub.comments.push({ author: { login: PRINCIPAL }, body: "answer " + park!.ref + ": another approach", url: PR_URL });
+  expect((await livePass(repo, ledger, d)).placed).toEqual([]);
+  expect((await ledger.get(KEY))!.state).toBe("escalated");
+  expect(await answerPark(park!.id, "another approach", ledger, d)).toMatchObject({ ok: false, message: expect.stringContaining("option letter") });
+  expect(waitingOnPrincipal(ledger.peek())).toEqual([park]);
+  principalSays("b\n\nthanks");
+  expect((await answerPark(park!.id, "b\n\nthanks", ledger, d)).ok).toBe(true);
+  expect((await livePass(repo, ledger, d)).errors).toEqual([]);
+  expect((await ledger.get(KEY))!.state).toBe("skipped");
+});
+
+test("ISC-120: the listed skip decision leaves the issue alone without publishing", async () => {
+  const pass = await failGateTwice(deps({ gates: missingProof, advise: async () => ({ decision: "skip the issue" }) }));
+  expect(pass.errors).toEqual([]);
+  expect((await ledger.get(KEY))!.state).toBe("skipped");
+  expect(pass.placed).toEqual([]);
+  expect(hub.pushed.size).toBe(0);
+});
+
+test("ISC-120: a 502 reading one escalation leaves its sibling running and retries the advisor after restart", async () => {
+  hub.issues = [ISSUE, ISSUE_43];
+  hub.failCommentReads = 1;
+  const calls: string[] = [];
+  const d = deps({ maxUnits: 2, route: async () => null, advise: async (_, url) => {
+    calls.push(url);
+    return { decision: "skip the issue" };
+  } });
+  const pass = await livePass(repo, ledger, d);
+  expect(pass.errors).toEqual([{ key: KEY, what: "gh: HTTP 502" }]);
+  expect(pass.escalated).toEqual([KEY]);
+  expect(calls).toEqual([`https://github.com/${SLUG}/issues/43`]);
+  expect((await ledger.get(SLUG + "#43"))?.state).toBe("skipped");
+  const replay = new Ledger(process.env.FLEET_LEDGER!, { now: () => now });
+  expect((await replay.get(KEY))?.note).toEqual({ reason: "no builder lane left", advisorEligible: true });
+  expect((await livePass(repo, replay, d)).errors).toEqual([]);
+  expect(calls.at(-1)).toBe(`https://github.com/${SLUG}/issues/42`);
+  expect((await replay.get(KEY))?.state).toBe("skipped");
+});
+
+test("ISC-120: polling leaves an unmarked escalation with the principal", async () => {
+  await livePass(repo, ledger, deps({ maxUnits: 0 }));
+  await ledger.escalate(KEY, "a second push did not verify");
+  const calls: string[] = [];
+  const pass = await livePass(repo, ledger, deps({ advise: async q => { calls.push(q); return null; } }));
+  expect(pass.errors).toEqual([]);
+  expect(calls).toEqual([]);
+  expect((await ledger.get(KEY))?.state).toBe("escalated");
+});
+
+test("ISC-120: a different failure after an advisor retry waits for the principal across restarts", async () => {
+  const calls: string[] = [];
+  const d = deps({ advise: async q => { calls.push(q); return { decision: "retry the build" }; } });
+  await livePass(repo, ledger, d);
+  for (let i = 1; i <= 4; i++) {
+    await worker.finish({ verdict: "failure", reason: `compiler error ${i}` });
+    if (i === 3) ledger = new Ledger(process.env.FLEET_LEDGER!, { now: () => now });
+    expect((await livePass(repo, ledger, d)).errors).toEqual([]);
+  }
+  expect(calls).toHaveLength(2);
+  expect(calls[0]).toContain("compiler error 2");
+  expect(calls[1]).toContain("compiler error 4");
+  expect(calls[1]).not.toContain("retry the build");
+  expect(worker.started).toHaveLength(4);
+  const [park] = waitingOnPrincipal(ledger.peek());
+  expect(park?.key).toBe(KEY);
+  hub.comments.push({ author: { login: PRINCIPAL }, body: `answer ${park!.ref}: a)`, url: PR_URL });
+  expect((await livePass(repo, ledger, d)).errors).toEqual([]);
+  expect((await ledger.get(KEY))?.state).toBe("skipped");
+  expect((await ledger.get(KEY))?.advisorRetryUsed).toBeUndefined();
+});
+
+test("ISC-120: a missing builder lane gets one retry, then a fresh choice without another retry", async () => {
+  const calls: string[] = [];
+  const d = deps({ route: async () => null, advise: async q => { calls.push(q); return { decision: "retry the build" }; } });
+  expect((await livePass(repo, ledger, d)).escalated).toEqual([]);
+  expect((await ledger.get(KEY))?.state).toBe("triaged");
+  const pass = await livePass(repo, ledger, d);
+  expect(pass.errors).toEqual([]);
+  expect(calls).toHaveLength(2);
+  expect(calls[1]).toContain("a) skip the issue");
+  expect(calls[1]).not.toContain("retry the build");
+  expect(pass.escalated).toEqual([KEY]);
+  expect(waitingOnPrincipal(ledger.peek())).toHaveLength(1);
+  const [park] = waitingOnPrincipal(ledger.peek());
+  hub.comments.push({ author: { login: PRINCIPAL }, body: `answer ${park!.ref}: try a different lane`, url: PR_URL });
+  expect((await livePass(repo, ledger, d)).errors).toEqual([]);
+  await expect(ledger.retry(KEY, "retry before the principal chooses")).rejects.toThrow("Answer");
+  listedReply("tagged", park!.ref, "b) ask the principal");
+  expect((await livePass(repo, ledger, d)).errors).toEqual([]);
+  await ledger.retry(KEY, "retry after the principal answered");
+  expect((await livePass(repo, ledger, d)).errors).toEqual([]);
+  expect(calls[2]).toContain("a) retry the build");
+  expect((await ledger.get(KEY))?.state).toBe("triaged");
+  expect((await livePass(repo, ledger, d)).errors).toEqual([]);
+  const [next] = waitingOnPrincipal(ledger.peek());
+  expect(next?.key).toBe(KEY);
+  expect(next?.ref).not.toBe(park!.ref);
+});
+
+test("ISC-120: the advisor can wait out a broken base but cannot enqueue a failing head", async () => {
+  const head = await queuedForReview();
+  hub.baseRed.e2e = "https://github.com/" + SLUG + "/actions/runs/700/job/701";
+  queueRemoves([queueJob("e2e", 81)]);
+  const calls: string[] = [];
+  const d = deps({ advise: async q => { calls.push(q); return { decision: "wait for the merge queue hold to lift" }; } });
+  expect((await livePass(repo, ledger, d)).errors).toEqual([]);
+  expect(enqueued()).toEqual([head, head]);
+  expect(calls).toEqual([]);
+  queueRemoves([queueJob("e2e", 82)]);
+  for (let i = 0; i < 3; i++) expect((await livePass(repo, ledger, d)).errors).toEqual([]);
+  expect(calls).toHaveLength(1);
+  expect(needsUser()).toEqual([]);
+  expect(enqueued()).toEqual([head, head]);
+  const held = (await ledger.get(KEY))!;
+  expect(held.advice?.[held.prQueueHold!.ref!]?.question).toContain("the base is broken");
+  delete hub.baseRed.e2e;
+  expect((await livePass(repo, ledger, d)).errors).toEqual([]);
+  expect(enqueued()).toEqual([head, head, head]);
+});
+
+test("ISC-120: a merge policy ask bypasses the advisor", async () => {
+  const calls: string[] = [];
+  const d = deps({ advise: async q => { calls.push(q); return { decision: "approve" }; } });
+  await openForReview(d);
+  expect((await livePass(repo, ledger, d)).errors).toEqual([]);
+  expect(asks().at(-1)?.action).toBe("merge");
+  expect(calls).toEqual([]);
+});
+
+test("ISC-85, ISC-120: a visibility question bypasses the advisor and another unit runs", async () => {
+  const calls: string[] = [];
+  const d = deps({ advise: async q => { calls.push(q); return { decision: "approve" }; } });
+  await livePass(repo, ledger, d);
+  hub.issues = [ISSUE, ISSUE_43];
+  const question = "Change repository visibility? (a) public (b) private";
+  await worker.finish({ patch: "", final: JSON.stringify({ verdict: "needs-judgment", question }) });
+  const pass = await livePass(repo, ledger, d);
+  expect(pass.errors).toEqual([]);
+  expect(pass.placed).toEqual([SLUG + "#43"]);
+  expect(calls).toEqual([]);
+  expect(waitingOnPrincipal(ledger.peek())).toMatchObject([{ key: KEY, reason: question }]);
+});
+
+test("a separate parked question still blocks a stalled PR when CI recovers", async () => {
+  const { head } = await openForReview();
+  const stalled = await ledger.babysit(KEY, PR_URL, head, 1, "required CI failed: tests", true);
+  const question = "Keep the existing checkout behavior?";
+  const ref = questionId(question);
+  await ledger.ask(KEY, ref, question);
+  hub.checks = [greenJob];
+  expect((await lookPass()).errors).toEqual([]);
+  expect(asks()).toEqual([]);
+  expect((await ledger.get(KEY))!.prStall).toEqual(stalled.prStall);
+  expect(waitingOnPrincipal(ledger.peek())).toMatchObject([{ ref }]);
+});
+
+for (const response of ["defer", "failure"]) test(`a stalled PR resumes after advisor ${response} without a principal reply`, async () => {
+  const { head } = await openForReview();
+  repo.mergeGate = { stalledPasses: 1 };
+  const d = deps({ advise: async () => {
+    if (response === "failure") throw new Error("advisor unavailable");
+    return { decision: "defer" };
+  } });
+  hub.reviews = 0;
+  hub.checks = [{ context: "tests", isRequired: true, state: "FAILURE" }];
+  expect((await livePass(repo, ledger, d)).placed).toEqual([KEY]);
+  await worker.finish({ patch: "", verdict: "unavailable", reason: "no idle host" });
+  expect((await livePass(repo, ledger, d)).errors).toEqual([]);
+  expect(await livePass(repo, ledger, d)).toMatchObject({ escalated: [KEY], errors: [] });
+  const [park] = waitingOnPrincipal(ledger.peek());
+  expect(park?.reason).toContain("keep monitoring this PR");
+  expect(asks()).toEqual([]);
+  hub.reviews = 2;
+  hub.checks = [greenJob];
+  expect((await livePass(repo, ledger, d)).errors).toEqual([]);
+  expect(asks()).toMatchObject([{ action: "merge", subject: "#501@" + head }]);
+  const unit = (await new Ledger(process.env.FLEET_LEDGER!).get(KEY))!;
+  expect(unit.prStall).toBeUndefined();
+  expect(unit.parked).toBeUndefined();
+  expect(unit.withdrawn).toMatchObject([{ ref: park!.ref }]);
+});
+
+for (const defer of [false, true]) test(`ISC-120: a stalled CI gate waits without another repair on the ${defer ? "principal" : "advisor"} decision`, async () => {
+  await openForReview();
+  const calls: string[] = [];
+  const previous = "keep monitoring this PR without another repair on this head";
+  const monitor = "keep monitoring this PR and resume when its hold clears or its head changes";
+  const d = deps({ advise: async q => { calls.push(q); return defer ? null : { decision: monitor }; } });
+  hub.checks = [{ isRequired: true, name: "build", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://github.com/" + SLUG + "/actions/runs/6/job/99", databaseId: 99 }];
+  hub.baseRed.build = "https://github.com/" + SLUG + "/actions/runs/5/job/55";
+  writeFileSync(process.env.FLEET_POLICY!, JSON.stringify({ repos: { [SLUG]: { ...POLICY.repos[SLUG], rerun: "auto" } } }));
+  for (let i = 0; i < 5; i++) {
+    const pass = await livePass(repo, ledger, d);
+    expect(pass.errors).toEqual([]);
+    if (!defer) expect(pass.escalated).toEqual([]);
+  }
+  if (defer) {
+    const [waiting] = waitingOnPrincipal(ledger.peek());
+    expect(waiting!.ref).toBe(questionId(calls[0]!.replace(monitor, previous)));
+    hub.comments.push({ author: { login: PRINCIPAL }, body: "answer " + waiting!.ref + ": " + previous, url: PR_URL });
+    expect((await livePass(repo, ledger, d)).errors).toEqual([]);
+    expect(waitingOnPrincipal(ledger.peek())).toEqual([]);
+  }
+  expect(calls).toHaveLength(1);
+  const unit = (await ledger.get(KEY))!;
+  expect(unit.prStall?.waiting).toBe(true);
+  expect(digest([unit], now)).toContain(`## PRs under monitoring\n- ${KEY} ${PR_URL} resumes when its hold clears or its head changes (at ${unit.prStall!.head.slice(0, 12)})`);
+  expect(calls[0]).toContain(`a) ${monitor}`);
+  expect(await stalledLines()).toBe("- none");
+  now += 2 * HOUR + 1;
+  for (let i = 0; i < 2; i++) expect((await livePass(repo, ledger, d)).errors).toEqual([]);
+  expect(await stalledLines()).toContain(KEY);
+  expect(vigil.filter(e => e.what === "pr-stalled")).toHaveLength(1);
+  expect(hub.reruns).toEqual(["6"]);
 });
 
 test("a patch the gates do not pass is never pushed; the unit is built again, and escalates after two failed builds", async () => {
@@ -4714,7 +5792,7 @@ test("PR repair and merge repair follow the repo builder order", async () => {
   expect(worker.started.at(-1)!.brief).toContain("merge-conflict-1");
 });
 
-test("retry dispatches a parked issue on the next live pass without inventing an answer", async () => {
+test("ISC-85: retry cannot retire a pending question and the next pass reads a verified reply", async () => {
   const pass = () => livePass(repo, ledger, deps());
   await pass();
   await worker.finish({ final: '{"verdict":"needs-judgment","question":"Which version of the API?"}', patch: "" });
@@ -4722,15 +5800,18 @@ test("retry dispatches a parked issue on the next live pass without inventing an
   const parked = (await ledger.get(KEY))!;
   expect(parked.state).toBe("parked");
   expect(waitingOnPrincipal([parked])).toHaveLength(1);
-  await ledger.retry(KEY, "The API version is now pinned");
+  await expect(ledger.retry(KEY, "The API version is now pinned")).rejects.toThrow("Answer");
+  expect((await pass()).placed).toEqual([]);
+  const ref = parked.parked![0]!.ref;
+  hub.comments.push({ author: { login: PRINCIPAL }, body: "answer " + ref + ": Use v2.", url: PR_URL });
   const next = await pass();
   expect(next.errors).toEqual([]);
   expect(next.placed).toEqual([KEY]);
   const unit = (await ledger.get(KEY))!;
   expect(unit.attempts[0]).toEqual(parked.attempts[0]);
-  expect(unit.answers).toBeUndefined();
+  expect(unit.answers?.[ref]?.quote).toBe("Use v2.");
   expect(waitingOnPrincipal([unit])).toEqual([]);
-  expect(hub.comments).toHaveLength(1);
+  expect(hub.comments).toHaveLength(2);
 });
 
 test("a run that asks parks its unit, posts the question once, and resumes only on the principal's verbatim answer", async () => {
@@ -4761,9 +5842,47 @@ test("a run that asks parks its unit, posts the question once, and resumes only 
   expect(worker.started[1]!.brief).toContain("asked: Should a coupon apply to an empty cart?\n  Answer: No, never for an empty cart.");
 });
 
+for (const [kind, advice] of [
+  ["decision", { decision: "ask the principal" }],
+  ["text", "  ASK the Principal?!  "],
+  ["decision with explanation", { decision: "“Ask the principal.”\nThe rules are ambiguous." }],
+] as const) {
+  test(`a worker question parks on an advisor deferral via ${kind}`, async () => {
+    const question = "How should we round the discount?";
+    const d = deps({ advise: async () => advice });
+    await livePass(repo, ledger, d);
+    await worker.finish({ final: JSON.stringify({ verdict: "needs-judgment", question }), patch: "" });
+    const pass = await livePass(repo, ledger, d);
+    expect(pass.errors).toEqual([]);
+    expect(pass.rows).toEqual([{ key: KEY, what: expect.stringContaining("asked the principal: parked") }]);
+    const unit = (await ledger.get(KEY))!;
+    expect(unit.advice).toBeUndefined();
+    expect(waitingOnPrincipal([unit])).toMatchObject([{ kind: "question", reason: question }]);
+    expect(existsSync(join(worker.dir(worker.started[0]!.slug), "answer.json"))).toBe(false);
+    expect((await livePass(repo, ledger, d)).placed).toEqual([]);
+    expect(hub.comments.map(c => c.body)).toEqual([expect.stringContaining(`**Needs-user:** ${question}`)]);
+  });
+}
+
+test("a worker question with a saved advisor deferral still waits for the principal after restart", async () => {
+  const question = "How should we round the discount?";
+  const decision = "Ask the principal.";
+  await livePass(repo, ledger, deps());
+  const run = worker.started[0]!.slug;
+  await ledger.finish(KEY, run, { type: "parked", question });
+  await ledger.recordAdvice(KEY, questionId(question), question, decision);
+  writeFileSync(join(worker.dir(run), "answer.json"), JSON.stringify({ question, answer: decision, via: "advisor" }));
+  const replay = new Ledger(process.env.FLEET_LEDGER!, { now: () => now });
+  const pass = await livePass(repo, replay, deps({ advise: async () => "Round down." }));
+  expect(pass.errors).toEqual([]);
+  expect(pass.placed).toEqual([]);
+  expect(waitingOnPrincipal(await replay.list())).toMatchObject([{ kind: "question", reason: question }]);
+  expect(hub.comments.map(c => c.body)).toEqual([expect.stringContaining(`**Needs-user:** ${question}`)]);
+});
+
 for (const [via, extra, line] of [
-  ["advisor", { askJev: async () => ({ decision: "Reject the coupon." }) }, "Advisor's call: Reject the coupon."],
-  ["askjev", { askJev: async () => "Reject the coupon." }, "Answer: Reject the coupon."],
+  ["advisor", { advise: async () => ({ decision: "Reject the coupon." }) }, "Advisor's call: Reject the coupon."],
+  ["advisor-text", { advise: async () => "Reject the coupon." }, "Answer: Reject the coupon."],
 ] as const) {
   test(`the next brief labels an answer found through ${via} as ${line.split(":")[0]}`, async () => {
     await livePass(repo, ledger, deps());
@@ -4979,6 +6098,19 @@ async function stackParent() {
   hub.open = [{ number: 7, url: `https://github.com/${SLUG}/pull/7`, headRefName: stack, headRefOid: prHead, files: [{ path: "apps/web/cart.ts" }] }];
   return { stack, prHead };
 }
+
+test("ISC-95: live dispatch skips a retry when an open PR carries its worker patch", async () => {
+  await livePass(repo, ledger, deps());
+  await worker.finish({ verdict: "failure", reason: "build failed", patch: PATCH });
+  writeFileSync(join(repo.clone, "apps/web/cart.ts"), CART.replace("applyCoupon(0)", "applyCoupon(1)"));
+  await git(["-C", repo.clone, "commit", "-qam", "Apply coupon"]);
+  const sha = (await git(["-C", repo.clone, "rev-parse", "HEAD"])).trim();
+  hub.open = [{ number: 7, url: `https://github.com/${SLUG}/pull/7`, headRefName: "fix", headRefOid: sha, files: [{ path: "apps/web/cart.ts" }] }];
+  const retry = await livePass(repo, ledger, deps());
+  expect(retry.errors).toEqual([]);
+  expect(retry.placed).toEqual([]);
+  expect(retry.held).toEqual([{ key: KEY, what: `skipped: ${hub.open[0]!.url} already carries this change` }]);
+});
 
 test("a unit whose files one open Fleet PR edits builds on that PR's head and opens its PR against that branch", async () => {
   const { stack, prHead } = await stackParent();
@@ -5548,12 +6680,18 @@ test("a committed change on an off-limits path parks the unit before any push; o
   repo = { ...repo, offLimits: ["apps/api"] };
   await livePass(repo, ledger, deps());
   await worker.finish({ patch: WITH_ORDERS });
-  const held = await livePass(repo, ledger, deps());
+  const calls: string[] = [];
+  const held = await livePass(repo, ledger, deps({ advise: async q => { calls.push(q); return { decision: "retry the build" }; } }));
+  expect(calls).toEqual([]);
   const why = "the change touches off-limits paths: apps/api/orders.ts";
   expect(held.rows).toEqual([{ key: KEY, what: `push waits for the principal: ${why}` }]);
   const head = (await git(["-C", worker.started[0]!.cwd, "rev-parse", "HEAD"])).trim();
   const [waiting] = waitingOnPrincipal(await ledger.list());
   expect(waiting).toMatchObject({ key: KEY, kind: "refusal", reason: why });
+  const other = { repo: SLUG, worktree: repo.clone, branch: branchOf(head) };
+  for (const op of [{ ...other, action: "push" }, { ...other, action: "open-pr", base: "main", title: "Handle orders", body: "Check totals" }] as const) {
+    expect(await act(op, hub.runner)).toMatchObject({ allow: false, reason: "refused", fingerprint: waiting!.ref });
+  }
   now += 60_000;
   expect((await livePass(repo, ledger, deps())).rows).toEqual([{ key: KEY, what: `push waits for the principal: ${why}` }]);
   expect(hub.pushed.size).toBe(0);
@@ -8000,11 +9138,12 @@ test("a rebuttal without a reason leaves that finding open", async () => {
 
 test("post-PR reviews count once per separate reviewer, never the PR author", async () => {
   const { postPrReviewers } = await import("../lib/live");
-  const r = (login: string | null) => ({ author: login ? { login } : null });
-  expect(postPrReviewers({ author: { login: "owner" }, reviews: { totalCount: 11, nodes: Array.from({ length: 11 }, () => r("copilot-pull-request-reviewer")) } })).toBe(1);
-  expect(postPrReviewers({ author: { login: "owner" }, reviews: { totalCount: 3, nodes: [r("chatgpt-codex-connector"), r("Copilot-Pull-Request-Reviewer"), r("copilot-pull-request-reviewer")] } })).toBe(2);
-  expect(postPrReviewers({ author: { login: "Owner" }, reviews: { totalCount: 2, nodes: [r("owner"), r(null)] } })).toBe(0);
-  expect(postPrReviewers({ reviews: { totalCount: 2 } })).toBe(2);
+  const r = (login: string | null) => ({ author: login ? { login } : null, commit: { oid: hub.originMain } });
+  expect(postPrReviewers({ headRefOid: hub.originMain, author: { login: "owner" }, reviews: { totalCount: 11, nodes: Array.from({ length: 11 }, () => r("copilot-pull-request-reviewer")) } })).toBe(1);
+  expect(postPrReviewers({ headRefOid: hub.originMain, author: { login: "owner" }, reviews: { totalCount: 3, nodes: [r("chatgpt-codex-connector"), r("Copilot-Pull-Request-Reviewer"), r("copilot-pull-request-reviewer")] } })).toBe(2);
+  expect(postPrReviewers({ headRefOid: hub.originMain, author: { login: "Owner" }, reviews: { totalCount: 2, nodes: [r("owner"), r(null)] } })).toBe(0);
+  expect(postPrReviewers({ reviews: { totalCount: 2 } })).toBe(0);
+  expect(postPrReviewers({ reviews: { totalCount: 2 } }, { exactHead: false })).toBe(2);
 });
 
 test("a message the principal typed while a turn ran (queued_command attachment) counts; a non-human one doesn't", () => {

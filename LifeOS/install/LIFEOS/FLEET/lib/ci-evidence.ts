@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import type { Runner } from "./act";
@@ -210,6 +211,14 @@ function quietlyPassed(log: string, files: string[]) {
 // `gh run view --log` prints colour codes as the text `^[[36;1m`, not as escape bytes.
 const plainLog = (raw: string) => stripVTControlCharacters(raw).replace(/\^\[\[[0-9;]*[A-Za-z]/g, "");
 
+// A job can move between workflows. Keep only a digest of a specific diagnostic, never the raw log.
+export function failureSignature(tail: string) {
+  const diagnostic = plainLog(tail).split("\n")
+    .map(line => line.replace(/^.*?\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z\s+/, "").trim())
+    .find(line => /\b(?:assertionerror|typeerror|referenceerror|syntaxerror|error TS\d+|FAIL(?:ED)? [\w./-]+\.(?:test|spec)\.)/i.test(line));
+  return diagnostic && createHash("sha256").update(diagnostic).digest("hex");
+}
+
 export async function changedTestsSeen(repo: string, prUrl: string, expected: number, checks: RunLink[], runner: Runner) {
   const number = prUrl.split("/").filter(Boolean).at(-1);
   try {
@@ -240,11 +249,18 @@ export async function changedTestsSeen(repo: string, prUrl: string, expected: nu
 
 const RED = new Set(["failure", "timed_out", "startup_failure"]);
 
-/** An Actions job that never got a runner. Other checks are taken as having run. */
-async function neverRan(repo: string, link: string | undefined, runner: Runner) {
+async function runnerFailure(repo: string, link: string | undefined, runner: Runner, checkId?: number) {
   const job = actionsRun({ detailsUrl: link })?.[2];
-  return Boolean(job) && !(await runner("gh", ["api", `repos/${repo}/actions/jobs/${job}`, "--jq", ".runner_name // empty"])).trim();
+  if (!job) return;
+  if (!(await runner("gh", ["api", `repos/${repo}/actions/jobs/${job}`, "--jq", ".runner_name // empty"])).trim())
+    return `never got a runner (${link})`;
+  // An assigned runner can disappear before it uploads its log.
+  const annotations = await runner("gh", ["api", `repos/${repo}/check-runs/${checkId ?? job}/annotations?per_page=100`, "--paginate",
+    "--jq", '.[] | select(.annotation_level == "failure") | .message']);
+  if (lostRunner(annotations)) return `lost its runner (${link})`;
 }
+
+export const lostRunner = (text: string) => /\brunner (?:has |was )?(?:lost (?:communication|connection)|disconnected|went offline|stopped responding)|\blost (?:communication|connection) (?:with|to) (?:the )?runner\b/i.test(text);
 
 export type BaseRun = { tip: string; state: "red" | "green" | "none"; link?: string };
 
@@ -258,11 +274,16 @@ export async function baseRun(repo: string, base: string, name: string, runner: 
   return { tip, state, ...(run.link && { link: run.link }) };
 }
 
-/** GitHub's evidence that a failing check is not the PR's fault: its job never got a runner, or the same check is red on the base tip. */
-export async function notPrsFault(repo: string, base: string, check: { name: string; link?: string }, runner: Runner) {
-  if (await neverRan(repo, check.link, runner)) return `never got a runner (${check.link})`;
+export async function notPrsFault(repo: string, base: string, check: { name: string; link?: string; context?: string; id?: number }, runner: Runner) {
+  const lost = await runnerFailure(repo, check.link, runner, check.id);
+  if (lost) return lost;
   const run = await baseRun(repo, base, check.name, runner);
-  return run.state === "red" ? `also fails on ${base} at ${run.tip.slice(0, 12)}${run.link ? ` (${run.link})` : ""}` : undefined;
+  if (run.state === "red") return `also fails on ${base} at ${run.tip.slice(0, 12)}${run.link ? ` (${run.link})` : ""}`;
+  if (check.context) {
+    const state = await runner("gh", ["api", `repos/${repo}/commits/${run.tip}/status?per_page=100`, "--paginate",
+      "--jq", `.statuses[] | select(.context == ${JSON.stringify(check.context)}) | .state`]);
+    if (/^(failure|error)$/m.test(state)) return `also fails on ${base} at ${run.tip.slice(0, 12)}`;
+  }
 }
 
 const QUEUE_EVENTS = `query($owner:String!, $name:String!, $number:Int!) {
@@ -283,34 +304,37 @@ export function checkCausedRemoval(reason: string | null | undefined) {
 
 /**
  * Why the PR left its merge queue, and the required checks that failed on the queue's `gh-readonly-queue/<base>/pr-<n>-<sha>` run.
- * Only a removal GitHub attributes to failed checks reads the run. Any other removal lists no checks, so it authorizes nothing.
+ * Only a removal GitHub attributes to failed checks can authorize a CI repair.
  */
 export async function queueRemoval(repo: string, number: string, base: string, runner: Runner, required: ReadonlySet<string>) {
   const [owner, name] = repo.split("/");
   const events: QueueEvent[] = JSON.parse(await runner("gh", ["api", "graphql", "-f", `query=${QUEUE_EVENTS}`, "-f", `owner=${owner}`, "-f", `name=${name}`,
     "-F", `number=${number}`, "--jq", ".data.repository.pullRequest.timelineItems.nodes"]) || "[]");
   const removed = events.at(-1)?.__typename === "RemovedFromMergeQueueEvent" ? events.at(-1) : undefined;
-  if (!checkCausedRemoval(removed?.reason)) {
-    const why = removed?.reason ? `GitHub removed it from the merge queue: ${removed.reason}` : "it left the merge queue without a removal reason";
-    return { removedFor: `${why}, not for a failed check; left for the principal`, checks: [] as QueueCheck[] };
+  if (!removed?.reason) return;
+  const why = `GitHub removed it from the merge queue: ${removed.reason}`;
+  if (!checkCausedRemoval(removed.reason)) {
+    const conflict = /\bconflicts?\b/i.test(removed.reason.replaceAll("_", " "));
+    return { removedFor: conflict ? why : `${why}, not for a failed check; left for the principal`, checks: [] as QueueCheck[], conflict };
   }
   const added = events.findLast(e => e.__typename === "AddedToMergeQueueEvent");
   const since = added ? `&created=${encodeURIComponent(`>=${added.createdAt}`)}` : "";
   // Runs come newest first; the queue ref is named for the base commit the group was built on.
   const sha = (await runner("gh", ["api", `repos/${repo}/actions/runs?event=merge_group&per_page=100${since}`, "--paginate", "--jq",
     `.workflow_runs[] | select(.head_branch | startswith(${JSON.stringify(`gh-readonly-queue/${base}/pr-${number}-`)})) | .head_sha`])).trim().split("\n")[0];
-  const runs: QueueRun[] = sha ? (await runner("gh", ["api", `repos/${repo}/commits/${sha}/check-runs?filter=latest&per_page=100`, "--paginate", "--jq",
+  if (!sha) return;
+  const runs: QueueRun[] = (await runner("gh", ["api", `repos/${repo}/commits/${sha}/check-runs?filter=latest&per_page=100`, "--paginate", "--jq",
     '.check_runs[] | select(.conclusion != "success" and .conclusion != "neutral" and .conclusion != "skipped") | {name, link: .details_url, id, status, conclusion} | @json']))
-    .split("\n").filter(line => line.trim()).map(line => JSON.parse(line)) : [];
+    .split("\n").filter(line => line.trim()).map(line => JSON.parse(line));
   const checks: QueueCheck[] = [];
   for (const run of runs) {
     if (!required.has(run.name)) continue;
     const link = run.link ?? undefined;
     // The queue cancels the rest of a group once one required check fails.
-    if (!(run.status === "completed" && RED.has(run.conclusion ?? "")) && !await neverRan(repo, link, runner)) continue;
-    const notPr = await notPrsFault(repo, base, { name: run.name, link }, runner);
+    const failed = run.status === "completed" && RED.has(run.conclusion ?? "");
+    const notPr = failed ? await notPrsFault(repo, base, { name: run.name, link, id: run.id }, runner) : await runnerFailure(repo, link, runner, run.id);
+    if (!failed && !notPr) continue;
     checks.push({ name: run.name, ...(link && { link }), id: run.id, ...(notPr && { notPr }) });
   }
-  const why = `GitHub removed it from the merge queue: ${removed!.reason}`;
-  return { removedFor: checks.length ? `${why} (${checks.map(c => c.name).join(", ")})` : `${why}, but no required check failed`, checks };
+  return { conflict: false, removedFor: checks.length ? `${why} (${checks.map(c => c.name).join(", ")})` : `${why}, but no required check failed`, checks };
 }

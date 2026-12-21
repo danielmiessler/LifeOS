@@ -249,19 +249,27 @@ function packagePath(value: unknown): value is string {
 
 function checkCaches(value: unknown): CheckCache[] {
   invariant(Array.isArray(value) && value.length > 0, "check caches must be a nonempty list");
-  const names = new Set<string>(), variables = new Set<string>();
+  const names = new Set<string>(), variables = new Set<string>(), flags = new Set<string>();
   return value.map(item => {
-    invariant(item && typeof item === "object" && Object.keys(item).every(k => k === "name" || k === "env"), "Invalid check cache");
-    const { name, env } = item;
+    invariant(item && typeof item === "object" && Object.keys(item).every(k => ["name", "env", "args"].includes(k)), "Invalid check cache");
+    const { name, env, args } = item;
     invariant(typeof name === "string" && /^[A-Za-z0-9][\w.-]{0,63}$/.test(name) && !names.has(name), "Invalid or duplicate cache name");
     names.add(name);
-    invariant(Array.isArray(env) && env.length > 0, "cache env must be a nonempty list");
-    for (const key of env) {
+    invariant(env === undefined || Array.isArray(env), "cache env must be a list");
+    for (const key of env ?? []) {
       invariant(typeof key === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && !variables.has(key) &&
         !/^(?:HOME|PATH|TMPDIR|PWD|SHELL|CI|BUN_OPTIONS|NODE_OPTIONS|LD_.*|DYLD_.*)$/.test(key), "Invalid or duplicate cache variable");
       variables.add(key);
     }
-    return { name, env };
+    invariant(args === undefined || Array.isArray(args), "cache args must be a list");
+    for (const arg of args ?? []) {
+      invariant(typeof arg === "string" && arg.length > 0 && arg.length <= 512 && !/[\0-\x1f\x7f]/.test(arg) && !flags.has(arg),
+        "Invalid or duplicate cache argument");
+      flags.add(arg);
+    }
+    invariant(!args?.length || args.some(arg => arg.includes("{cache}")), "cache arguments must include {cache}");
+    invariant((env?.length ?? 0) + (args?.length ?? 0) > 0, "cache must set env or args");
+    return { name, ...(env?.length ? { env } : {}), ...(args?.length ? { args } : {}) };
   });
 }
 

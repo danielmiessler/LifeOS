@@ -22,7 +22,9 @@ need judgment (see [The supervisor](#the-supervisor)).
      touch and a done check. A merged PR that explicitly links a still-open issue enters verification. An issue spanning several apps is `split`, and one with too many files is
      `blocked`.
    - adopts eligible open dependency PRs when the repo enables `dependencyPrs`.
-   - reconciles every unfinished unit against GitHub. Issue closed → `closed`. PR merged with an open issue → verify the linked merge. A merged PR with a closed issue ends as `merged`. PR closed by
+   - reconciles every unfinished unit against GitHub. Issue closed without an open PR → `closed`.
+     Issue closed with an open PR → `held` for the principal once the PR leaves the queue and any running repair finishes.
+     PR merged with an open issue → verify the linked merge. A merged PR with a closed issue ends as `merged`. PR closed by
      someone else → `blocked`, with the PR read as the attempt. Hold label → `held`. A held issue whose label comes off
      is triaged afresh.
    - prints the build and verification queue by [repo priority and issue age](#dispatch) before batching.
@@ -40,6 +42,12 @@ need judgment (see [The supervisor](#the-supervisor)).
    leaves the issue unresolved. Fleet still blocks a take on an `offLimits` path and requires confirmation
    from the configured `judgeModel`, if any. Set `orchestrate.judgeModel` to a run level for
    `TOOLS/Inference.ts` (`low`, `medium`, `high` or `max`).
+
+   A rule-based take always needs a second opinion before Fleet builds it. With a `judgeModel` set, that model
+   confirms the take. Without one, the take is recorded as `blocked` and Fleet raises a question in
+   `fleet orchestrate questions`. Reply "approve take for owner/name#N" through `fleet orchestrate answer`, and the
+   next poll takes it. Any other reply leaves it blocked. The person running Fleet can also approve it directly with
+   the `take` override above, and the reason records their words.
 
 ## Re-triage stale blocked units
 
@@ -85,7 +93,7 @@ Production files come first. Exact UI labels match regardless of case and take p
 words. A take stands only on the candidate files the model names.
 Without a `judgeModel` the issue is blocked as before. A merged PR that references the issue still goes to verification first.
 
-## Retry an escalated or parked unit
+## Retry an escalated or parked unit or a stalled PR
 
 Once the cause is fixed, run `fleet orchestrate retry owner/name#N --reason "<why>"`.
 Use the issue number for an issue unit or the PR number for an adopted dependency update.
@@ -96,9 +104,17 @@ stays escalated through hold labels and fresh triage. Only this retry or a verif
 For an adopted PR or an interrupted PR repair, it checks the existing PR's current CI and reviews
 before deciding whether to place a repair.
 
-Retry retires the stopped run's question without recording an answer. Other questions and refusals
-still require `fleet orchestrate answer`. Only units in `escalated` or `parked` state can be retried.
-Unknown keys, merged or closed units and work already in flight are refused.
+Answer the stopped run's question or a pending escalation question before retrying.
+A retry cannot clear a refusal. In addition to `escalated` and `parked` units, an operator can retry
+a `pr-open` unit when its repair or delta review count reaches `mergeGate.stalledPasses` (default 3),
+its hold has escalated, it is under monitoring, or it has a recorded `stalledHours` stall.
+A partial pass or hold count alone is ineligible. Fleet refuses open PRs with a pending question or
+owner decision, active runs, unknown keys and terminal units. Retry clears both stall records and
+their counters, keeps the PR open, its files reserved and its attempt history intact, and leaves
+the current gates in force for the next pass. For a timed stall, retry resets the hold's first-seen
+time in the holds file. Each poll measures the hold from the later of its first-seen time and the
+unit's latest retry in the ledger. Even if an overlapping pass writes the old time back, the same
+hold on the same head can stall again only after more than `stalledHours` have passed since retry.
 
 ## Dependency PRs
 
@@ -125,6 +141,7 @@ with the matching paths or label. Fleet checks again on each pass, including dur
 
 Each eligible PR gets one `pr-open` unit keyed by `owner/name#PR-number`. It keeps its URL and repair history
 as the head changes. A merge or closure ends the unit directly. No separate issue is needed.
+If a repair finish is missing, replay accepts a replacement head only when the next event for that unit is a valid `babysit` for that head at or after lease expiry. Otherwise it reports the skipped adoption at its original ledger line.
 The [open PR loop](#from-open-pr-to-merge) applies immediately. For a repair Fleet fetches the PR head,
 checks its SHA and includes the original update in the diff checked by quality. Fix our code to work with the
 new version. Never revert the update or pin the dependency back. Change lockfiles only on the Linux box
@@ -309,6 +326,39 @@ For example, this top-level fragment replaces one package's recipe.
     ]
   },
   "checkWorkers": {"https://github.com/org/project": 2}
+}
+```
+
+Give a check `caches` to keep a persistent tool cache across runs on the same box, outside every
+worktree. Each entry names one folder under `$HOME/fleet-cache/<repo key>/<name>` (mode 0700) and
+selects how the check reaches it:
+
+- `env`: variables each set to that folder, for tools that read the location from the environment
+  (for example `TURBO_CACHE_DIR`, `NX_CACHE_DIRECTORY`, `GRADLE_USER_HOME`).
+- `args`: extra arguments for tools that take a cache flag such as `--disk_cache={cache}`.
+  Fleet replaces each `{cache}` with the folder path and passes each list item as one argument.
+  Use a dedicated script that invokes the tool in a single command. Fleet refuses compound
+  commands, pipelines and trailing comments or separators because the flags could reach the
+  wrong command or be ignored. Put setup and cleanup in the script's pre/post hooks.
+  A script that calls another npm script must be exactly `npm run <name>` or `npm test`; Fleet
+  adds `--` so npm forwards the flags. Other npm forms (options, env prefixes, an existing `--`)
+  are refused. A narrowed rerun of failing files runs without the cache flags.
+
+Every bound cache stays locked for the check's duration, so retention never evicts it mid-run.
+Fleet uses `coldTimeoutMs` when a cache is empty or the check's base or cache configuration
+has changed. The example allows 20 minutes for a warm run and 40 minutes for a cold run.
+`fleet prime` prewarms only checks that declare `caches`.
+
+```json
+{
+  "checks": {
+    "https://github.com/example/shop": [
+      {"kind":"test","script":"test:cached","scope":"root","timeoutMs":1200000,"coldTimeoutMs":2400000,
+       "caches":[{"name":"gradle","env":["GRADLE_USER_HOME"]}]},
+      {"kind":"build","script":"build:bazel","scope":"root","timeoutMs":1200000,"coldTimeoutMs":2400000,
+       "caches":[{"name":"bazel","args":["--disk_cache={cache}"]}]}
+    ]
+  }
 }
 ```
 
@@ -529,7 +579,7 @@ the repo one step and prints what it did, and writes the day's digest once `dige
   already holds a PR for that branch and head, which is recorded instead. Every push is read back from GitHub
   (see [Verified pushes](#verified-pushes)). Open high-severity findings keep the
   checkout for repair. The next run builds on the reviewed commit and gets the findings in its brief. Two failed
-  builds since the latest triage, owner override or retry escalate the unit. The ledger and retry brief limit each failure
+  builds since the latest triage, owner override or retry trigger [an escalation](#fleet-escalations). The ledger and retry brief limit each failure
   reason to 4,096 UTF-8 bytes. Full test output stays beside the run report in `<agent>-quality.log`. A
   push or PR waiting on a policy ask, a park or an open PR keeps the built commit and is tried again each pass.
 - a run whose final message is `{"verdict":"needs-judgment","question":…}` checks for an answer before asking
@@ -544,13 +594,28 @@ on a box first removes each folder there with no live supervisor, no active unit
 for longer than the longest a run may take (six hours). A folder whose unit state cannot be read is kept. Reattach an
 interrupted Linux run within that time, or its folder and any work in it are gone.
 
+Relaunching the same worker on a live slug refuses before it reads the brief or touches the run's files. Refusal is per
+agent on a slug: two different agents can run on the same slug in parallel because each owns its own lock, artifacts and
+events file. The run lock records the holder's pid, host and start time, so `Worker.ts status <slug>` reports `running`,
+`finished`, `dead` or `none` from the lock, run record and result without consulting `ps`. A second launch on the same
+live agent and slug exits 3 and names the running pid, host and start time where known; the run's files under
+`MEMORY/WORK/<slug>` stay unchanged. After a remote worker is placed, the lock's host is updated to the placed machine,
+keeping its pid and start time, so status and refusal name the machine running the worker even before any checkpoint
+exists. Metadata can be missing or approximate: a detached worker, such as a Linux unit that outlives its coordinator,
+is reported running from its record or box unit state with `pid: null`, because it has no local coordinator PID; a
+held lock with missing fields reports those fields as `null` and the refusal says unknown; and a worker with no lock,
+no checkpoint and no result has no known pid, host or start time. A legacy bare-PID local lock reports the local host
+and an approximate start from the lock file's last-write time, marked `approximate: true` and labelled approximate in
+the refusal, unless a checkpoint supplies exact values. A shell redirect on the launch command (`> result.txt`) is
+opened before `Worker.ts` starts, so it can still truncate that command's own output file before the refusal.
+
 ### From open PR to merge
 
 Fleet reads the PR through `gh`, including unresolved threads, submitted reviews and the current head's check
 runs and commit statuses. It waits for pending required checks and reports their names. While review rounds
 remain, any new unresolved thread triggers a repair, even when the reviewer supplied no severity tag.
 Fleet batches all new unresolved threads and failed required checks into one repair in the PR checkout.
-A PR GitHub reports in conflict gets a repair that merges `origin/<base>` into its branch, never a rebase or force-push, with each conflicting file as a finding the worker resolves; only a merge that passes Fleet's checks and quality is pushed on top of the head, a failed one escalates like any repair, and a PR that is only behind its base is left as it is.
+A PR GitHub reports as `DIRTY` or `CONFLICTING` gets a repair that merges `origin/<base>` into its branch, never a rebase or force-push, with each conflicting file as a finding the worker resolves; only a merge that passes Fleet's checks and quality is pushed on top of the head, a failed one escalates like any repair, and a PR that is only `BEHIND` gets no branch update.
 Fleet's checks always run on the resolved merge, even when the worker changed nothing, and judge the PR's whole change against the clean base branch commit that was merged in: they read the check recipes from that commit, never from the conflicted merge, and a test failing on the resolved merge and passing on that commit fails the repair.
 A resolution that leaves any line of conflict markers (`<<<<<<<`, `|||||||`, a bare `=======` or `>>>>>>>`, of any marker size) in a file it changed is not pushed.
 If no builder or slot is free, the PR waits. The brief includes the unit's answers, owner rulings and notes,
@@ -575,8 +640,11 @@ The ledger reserves thread IDs and failed check names by PR and head before laun
 open and consume no build or transport strikes. A repeated pass cannot place the same repair again. An unanswered
 thread also stays listed on the commit that repair published. It holds the PR, and the hold escalates after
 `stalledPasses` passes on that head. New findings can start another repair.
-A check that fails again on the head its own repair published gets no second repair. Fleet holds the PR with
-`required CI <name> failed again after a repair` and escalates once after `stalledPasses` passes.
+A required check that fails again on the head its repair published escalates immediately, once per head.
+Fleet recognizes the check by name even when Actions assigns a different job ID. It also compares
+a digest of the first recognizable assertion, compiler error or failed test in the log tail across
+jobs. This catches a repeated diagnostic under a different job name. A repeat blocks another
+repair even when a different check also failed.
 A repair that needs a fresh checkout of the PR head can fail before launch: the fetch fails, the fetched head is
 not the PR head, or the head has no merge base with the target branch. Fleet holds the PR with
 `PR checkout failed:` and the reason, counts those holds together on that head, and escalates once after
@@ -585,23 +653,33 @@ not the PR head, or the head has no merge base with the target branch. Fleet hol
 #### Red checks that are not the PR's fault
 
 Before repairing a failed required check, Fleet asks GitHub whether the PR caused it. The check is not the
-PR's fault when its Actions job never got a runner, or when the latest completed run of the same check on
-the base branch's tip also failed. Check names come from GitHub. Fleet never pushes a repair for such a check.
-Instead it reruns the failed jobs of that workflow run once per head through the Actions API, under the
+PR's fault when its Actions job never got a runner, GitHub reports a runner disconnect, or the same
+check or commit status also failed on the base branch's tip. Fleet checks again before committing
+and pushing the repair. If the PR check is no longer failing or Fleet finds a base failure
+or runner outage, Fleet stops the repair.
+
+For base failures and runner outages, Fleet reruns failed jobs once per head through the Actions API, under the
 `rerun` policy action. Like every action, an unconfigured `rerun` is `off`. Set `"rerun": "auto"` or
 `"rerun": "ask"` in the repo's Fleet policy to allow it. Fleet records the rerun in the ledger before sending
 it, so a lost response cannot rerun the head twice. The rerun covers every failed job in the run, so Fleet
 first groups the head's failures by workflow run. It never reruns a run that also holds a check that failed
-again after a repair. That check escalates as described above. If the check fails again on that head, or rerun is off,
-or the check has no Actions run, Fleet holds the PR with the check name and the evidence, such as
+again after a repair. A second failure after a rerun escalates immediately, even under a new run ID for the same check.
+If reruns are off or the check has no Actions run, Fleet holds the PR with the check name and the evidence, such as
 `also fails on main at <sha12> (<run url>)` or `never got a runner (<job url>)`, and escalates once
 after `stalledPasses` passes.
+
+**Known limit with reruns enabled.** When an infrastructure or base failure shares a workflow run
+with a failure caused by the PR, rerunning failed jobs restarts both checks. Fleet can start a
+repair in the same pass. If the PR's check is pending when Fleet checks again, Fleet stops the
+repair. A later failure in that run can then escalate as a repeat before any repair reaches the PR.
+This limit applies only when the `rerun` policy permits a rerun.
 
 Each repo entry in `fleet-repos.json` under `orchestrate.repos` accepts these optional settings.
 
 - `minReviews` is a nonnegative integer, default 2. By default, approvals, change requests and submitted
-  comment reviews count once per distinct reviewer other than the PR author, including reviews of earlier
-  commits. Fleet's pre-PR quality review does not count.
+  comment reviews on the current head count once per distinct reviewer other than the PR author.
+  After a queued head changes, at least one eligible review must cover the new head.
+  Earlier reviews from other identities still count toward the minimum. Fleet's pre-PR quality review does not count.
 - `codexLoginPattern` is a case-insensitive regular expression for the first comment author's GitHub login.
   It defaults to the Codex connector login with or without the bot suffix. Anchor custom patterns with
   `^` and `$` to match the whole login.
@@ -639,7 +717,10 @@ Each repo entry in `fleet-repos.json` under `orchestrate.repos` accepts these op
 ```
 
 `reviewers` limits submitted reviews to the listed GitHub logins. An empty list allows only verdicts.
-`exactHead` requires a submitted review's full commit ID to match the PR head. The row shows the current
+`exactHead` defaults to `true`. On initial entry a submitted review needs a full commit ID matching
+the PR head. Set `"exactHead": false` to count reviews on earlier commits too. Configuring
+`deltaReview` still requires current coverage.
+On queue reentry one fresh review is required and earlier reviews can cover the rest. The row shows the current
 head, the count against `minReviews`, each counted name and reviewed commit, and any shortfall with the
 configured names that haven't counted. The threshold determines how many of those names are needed.
 
@@ -724,10 +805,18 @@ merge. Fleet never sends a review-thread reply to a review body or an issue comm
 
 `stalledPasses` is a positive integer and defaults to 3. Each repair or delta review that finishes
 without moving the PR head counts once. Waiting for capacity, a worker, CI, review or a
-conflict fix spends no passes. When the budget runs out and the head is still stuck, Fleet
+conflict fix leaves that count unchanged. For some holds, including a `BLOCK` on queue reentry,
+Fleet counts polls separately against the same limit. When either count reaches the limit and the head is still stuck, Fleet
 reports one escalation with the reason and includes it in the digest. The PR stays open with
-its files reserved. Fleet keeps checking the gate but places no more workers until the head
-changes. The counter and escalation survive restarts.
+its files reserved. The counter and escalation survive restarts. Fleet keeps checking the
+underlying hold and records its reason even while monitoring. As long as the hold stands,
+Fleet places no more workers. A new head clears the stall. The same head can also resume
+when the hold lifts, for example when required checks pass or the missing reviews arrive.
+Fleet then evaluates any remaining work and the normal merge gates in the same pass.
+If the advisor defers or fails, Fleet asks the principal about monitoring and keeps checking the
+PR. When the stall clears, Fleet withdraws that question if it is still open. Other unanswered
+questions continue to block the PR.
+When another repair is needed, checkout or cross-repository push failures, conflicts with an already merged base, missing changed-test logs, blocking findings, unanswered threads, unpublished replies, oversized follow-up batches, queue removals and failed merge queue checks can still require a new head, a merge or an operator retry.
 
 A PR can also wait on one hold for hours without spending passes: CI green but changed tests not seen
 in logs, waiting for reviews, a delta review already placed. Each pass ends on a hold, the last row it
@@ -743,7 +832,7 @@ again.
 
 #### Fresh reviews and round limits
 
-With `exactHead` or `deltaReview`, a push can leave all eligible reviews on older commits.
+By default a push can leave all eligible reviews on older commits.
 If the PR still needs reviews, is not in the merge queue and has rounds left, `requestReview`
 asks for a fresh round on that head, including after an updater rebase or a Fleet repair, whether
 the head has no reviews yet or some. Reviewers that reviewed or gave a counted verdict at the head
@@ -762,6 +851,11 @@ Fleet reports `requested review round N at <head12>`. It records each action onc
 full head SHA, after approval and just before sending. Both actions share one round. A pending
 approval can resume on a later pass without repeating the other action. A failed or unconfirmed
 send keeps its reservation so a lost response cannot cause a duplicate request.
+
+On queue reentry, Fleet gives reviewers another `requestReview.waitMinutes` to respond after
+sending the request. If the two actions go out on different passes, the wait starts with the
+later action. Only polls after that wait count toward `stalledPasses`, even on the last round.
+A qualifying review can let the PR reenter the queue as soon as it arrives.
 
 Omit `maxRounds` for unlimited review rounds. With a nonnegative
 limit, fresh requests and repairs with review threads share one budget across pushes and restarts.
@@ -822,34 +916,68 @@ records its route on the unit. An approval counts once under `name` and covers o
 in the run's reservation. A block holds that head. Fleet reads these labels automatically. When
 using an additional `verdicts` pattern for the same verdict, give it the same name to count it once.
 
-`queueDepth` is a positive integer. For a queued base, Fleet counts the repository's queued open PRs
+`queueDepth` is a positive integer and defaults to 8. For a queued base, Fleet counts the repository's queued open PRs
 across all pages under the merge lock. At the limit, the row says `waiting for queue room` and the next
-pass checks again. Omit the setting for unlimited enqueueing. Direct merges bypass the queue count.
+pass checks again. Direct merges bypass the queue count.
 
 `queueReruns` is a nonnegative integer, default 1: how many times Fleet queues one head again after GitHub
 removed it for a check that is not the PR's fault. The count covers all of the head's checks.
+An individual check gets at most one rerun even when the head has a larger allowance.
 `queueEntriesPerDay` is a positive integer, default 6: how many times Fleet queues one PR in any 24 hours,
 whatever the cause. Fleet records each entry in the ledger before it asks act to queue, so a lost reply
 still counts. See [Merge queue holds](#merge-queue-holds).
 
 Fleet asks act to merge only with no unresolved blocking threads, successful required CI on the current head and
 enough reviews. Act rechecks the head before requesting permission. With `merge: ask` the loop waits for
-`fleet policy decide <id> yes`. With `auto` it merges directly or enqueues the pinned head with
+`fleet policy decide <id> yes`. Before every merge, an approved one included, Fleet reads the
+repository's active rulesets. An acting account that can bypass one (`current_user_can_bypass` other than
+`"never"`), or rulesets it cannot read, only log a warning: a bypass-capable account is not a reason to stop.
+Fleet never uses the bypass itself. It merges only when GitHub reports the PR `clean`, `unstable` or
+`has_hooks`. GitHub reports `blocked` even to a bypass actor while the ruleset's own requirements are unmet,
+so a `blocked` PR holds, and any other state waits. Fleet never passes `--admin` or `--auto`.
+If the hold persists on the same head for `stalledPasses` polls, Fleet escalates it once. When the check passes, Fleet merges directly
+or enqueues the pinned head with
 `gh pr merge <n> --match-head-commit <sha>` and verifies the queue entry.
 
-Fleet records the queued head. An unanswered blocking thread, an unanswered blocking finding,
-a merge conflict or a different head
+Fleet records the queued head. A failing required check, an unanswered blocking thread,
+an unanswered blocking finding, a merge conflict or a different head
 triggers removal through the same `merge` policy. With `ask`, the separate subject
 `dequeue #<number>@<sha>` needs its own approval. Fleet records the reason in the ledger
 before sending the removal and verifies queue membership afterward. A resolved or rebutted
-thread releases its hold on the same head, and so does a fixed finding or a published rebuttal. A conflict requires a new commit before re-entry. If only the head moved, that new
-commit is eligible on the next pass.
-Fleet checks the full gate and queue depth again before enqueueing.
+thread releases its hold on the same head, and so does a fixed finding or a published rebuttal. A conflict requires a new commit before re-entry.
+Whenever a queued head changes, Fleet requires one fresh review at the new head even if the
+usual minimum is zero. Earlier eligible reviews from distinct other reviewers count toward the
+remaining minimum. A fresh review by a returning reviewer counts that identity once.
+Fleet uses the configured `requestReview` or `deltaReview` path. When both are absent and a
+fresh review is missing, Fleet places its own read-only delta review under the name `Fleet`.
+It compares the new head with the previously queued head and earlier reviewed commits. It tries
+`sol`, `sonnet` and `opus` under the same independence, retry and comment rules as a configured
+delta review. Only an approval counts.
+
+Before starting a reentry delta review, Fleet checks the repo's `comment` policy. If it is
+`off`, Fleet skips the worker and escalates immediately. A `BLOCK` keeps that head out of the
+queue and escalates once after `stalledPasses` polls. The same threshold applies when no
+independent route is available, the review fails or publication is disabled during the run.
+Fleet checks CI, threads, reviews and queue depth again before enqueueing. It requests removal
+even if GitHub already marks the entry unmergeable.
+Fleet keeps checking for new blockers while a queued PR has an advisory repair in progress.
+
+An accepted merge request or a queue entry leaves the PR open in the ledger. If someone closes
+the linked issue while the PR is open, Fleet holds the PR for the principal. It continues tending
+a PR still in GitHub's queue and lets a running repair finish. Once both exceptions end, the hold
+applies on the next poll. An earlier enqueue request alone grants no exception.
+When GitHub reports `MERGED`, Fleet checks that the fetched base branch named by `baseRefName`
+contains the merge commit. For a non-default base, such as a stacked PR's parent branch,
+GitHub's `mergedAt` also confirms the merge even if the parent branch is gone. On the default
+branch, missing or unreachable commits hold reconciliation until a later poll confirms them.
 
 ### Post-merge second look
 
-Add `secondLook` to an individual entry in `orchestrate.repos` to enable independent review.
-Omitting it switches the feature off.
+Second looks are on by default.
+To disable them for a repo, set `"secondLook": false` or `"secondLook": { "lanes": [] }`.
+Both settings prevent new reservations and launches, including launches of previously queued jobs.
+Fleet still collects a running worker. With the default settings Fleet tries `opus`, `sonnet`, `astra` and
+`sol` in that order. Set `secondLook` on a repo in `orchestrate.repos` to restrict or reorder the lanes.
 
 ```json
 {
@@ -876,22 +1004,29 @@ and checks that the tests pass again.
 
 The unit keeps its reconciled state. Its `secondLookJob` tracks the PR, pinned SHA,
 run and retry count across restarts. Busy boxes defer placement without spending
-a retry. A failed run, timeout, changed checkout or invalid reply gets one retry
-on a later pass. The unit records `secondLook` with `at`, `lane` and a `verdict` of
-`APPROVE`, `defects` or `unavailable` after two failures.
+a retry. A failed run, timeout, changed checkout or invalid reply gets up to two retries
+on later passes. The unit records `secondLook` with `at`, `lane` and a `verdict` of
+`APPROVE`, `defects` or `unavailable` after three failures.
 
 Each defect must identify a `file:line`, trigger and impact. Fleet requests one
 follow-up issue per defect linking the merged PR and commit through the repo's
 `open-issue` policy. The default is `ask`. The pass reports pending policy decisions.
 Approvals and publication retries reuse the recorded findings and issue receipts
-without launching the review again.
+without launching the review again. With `open-issue` set to `off`, Fleet reports each unfiled
+defect once, saves it in `secondLookJob.unfiled` and stops retrying publication across restarts.
+
+### Merge queue removals
 
 When a head Fleet queued is out of the queue, the PR is still open, and Fleet didn't remove it,
 Fleet reads why before doing anything else. It takes the reason from the PR timeline's latest
-`RemovedFromMergeQueueEvent`. It takes the failing checks from the check runs on the queue's
+`RemovedFromMergeQueueEvent`. If the event or its merge group has yet to appear, Fleet checks again
+on the next poll and keeps that head out of the queue. If the reason remains unreadable or a
+failed-checks removal has no Actions merge group run for `stalledPasses` polls on that head,
+Fleet records the removal, leaves the head for the principal and escalates once.
+It reads failing checks on the queue's
 `gh-readonly-queue/<base>/pr-<number>-<sha>` commit. A cancelled or unfinished check counts only
-when it never got a runner, because the queue cancels the rest of a group once one check fails. Fleet records the reason and those checks as `removedFor` on the ledger's queue
-entry. That head never goes back into the queue on its own:
+when the job lacked or lost a runner, because the queue cancels the rest of a group once one check fails. Fleet records the reason and those checks as `removedFor` on the ledger's queue
+entry. An ejected head's check failures never authorize a repair of a replacement head.
 
 - A check the PR broke goes through the normal repair path in the PR checkout, with the queue run's
   job log in the brief. Only the repaired head is queued again, once its gate passes.
@@ -899,9 +1034,10 @@ entry. That head never goes back into the queue on its own:
   head under the `merge` policy, up to `queueReruns`. That run is the rerun. Fleet records the check on
   the queue entry before enqueueing. Once the reruns are spent, any later removal of that head holds it.
   Fleet never repairs it. See [Merge queue holds](#merge-queue-holds).
-- A check that fails on the base branch's latest run is not rerun. See [Merge queue holds](#merge-queue-holds).
-- A removal with no failing check, such as a person taking the PR out, holds the head until a new
-  commit arrives and escalates once after `stalledPasses` passes.
+- A check red on the base gets the same queue rerun. If it fails again while the base is red,
+  Fleet holds the queue and asks the principal about the broken base.
+- A conflict removal starts the merge repair on the same pass, even while mergeability is unknown.
+- A manual removal holds the head until a new commit arrives and escalates once after `stalledPasses` passes.
 
 The same check failing again on the head its queue repair published escalates, without a second repair.
 If someone puts the held head back in the queue, Fleet leaves it there.
@@ -912,7 +1048,7 @@ Fleet keeps a PR out of the merge queue in three cases. Each hold shows on the p
 under `Held out of the merge queue`, with the queue entries behind it.
 
 - The base is broken. A required check that GitHub removed the head for also fails on the base
-  branch's latest run. Fleet records `the base is broken: <check>` and doesn't queue the PR until
+  branch's latest run, and the check has no retry left. Fleet records `the base is broken: <check>` and doesn't queue the PR until
   the base branch's run of that check is green. Before queueing any other PR in the repo that requires
   that check, Fleet reads the base branch again. While it's still red, that PR is held the same way.
 - The head's reruns are spent. The row says `waiting for a new head or the check to pass on <base>`.
@@ -920,8 +1056,9 @@ under `Held out of the merge queue`, with the queue entries behind it.
 - The PR reached `queueEntriesPerDay` entries in 24 hours. The hold lifts once fewer entries fall in
   the last 24 hours.
 
-Each hold asks the principal one question through the normal question path. A broken base asks once
-for all the PRs it holds. When a hold lifts, an unanswered question is withdrawn and appears under
+Each hold goes through the question path. A configured advisor can choose to wait for the hold to lift.
+The principal gets one question if the advisor defers or fails, or if none is configured. A broken base
+asks once for all the PRs it holds. When a hold lifts, an unanswered question is withdrawn and appears under
 `Questions closed by Fleet`. When the base branch passes the check again, the head's reruns start over.
 
 ## Questions and refusals
@@ -941,7 +1078,7 @@ Shell expansion is disabled.
 }
 ```
 
-Both commands read one newline-terminated JSON object from stdin.
+Both commands read one newline-terminated JSON object from stdin. This is the memory search input.
 
 ```json
 {"question":"Keep the old import format?","repo":"org/project","issueUrl":"https://github.com/org/project/issues/7"}
@@ -959,14 +1096,52 @@ Fleet skips malformed lines and uses the first quote that `verifyRuling` finds i
 own words. The returned `source` is descriptive only. If the command fails or no quote verifies,
 Fleet continues without a memory answer. Omit `memorySearch` to keep the local retriever.
 
-Only judgment questions reach `advisor`. Print the decision as plain text, such as
+`advisor` is optional. Set `advisorTimeoutMs` on the same repo entry to give **each** advisor a
+positive whole number of milliseconds (1 to 2147483647, default 40000). Memory search keeps its
+own 10-second limit. Fleet includes the effective limit as `timeoutMs` only on advisor stdin.
+
+```json
+{"question":"Keep the old import format?","repo":"org/project","issueUrl":"https://github.com/org/project/issues/7","timeoutMs":40000}
+```
+
+Any command that reads the question JSON and prints a plain-text decision
+can serve as an advisor. Only judgment questions reach it. For example, a command might print
 `Keep the old format and warn on import.` Fleet quotes it on the issue as **Advisor's call** through
 the normal comment policy, records it in the unit's `advice`, and carries it into the next brief as
 `Advisor's call: …`, never as `Answer: …`, which is reserved for the principal's ruling and for
 answers found in memory. Advice cannot grant approval or resolve a question already waiting for the principal.
+Requests to merge a PR, push to a branch, deploy to production, publish a package, make a repository
+public or grant permission stay with the principal. Questions about a merge conflict or wording for
+a permission error can still go to the advisor.
 
-Each command must exit successfully within 10 seconds. Fleet limits stdout and stderr to 256 KiB
-each. If the advisor is absent, fails, times out, prints no decision, or cannot post under the
+#### Advisor failover
+
+For failover, give `advisor` a list of commands in the order to try. This example uses your own
+decision command first and Claude second. Replace `<LIFEOS>` with the absolute path to your LifeOS directory.
+Fleet passes arguments literally, so `$HOME` and `~` will not expand in a command.
+
+```json
+{
+  "advisorTimeoutMs": 120000,
+  "advisor": [
+    ["review-question", "--format", "text"],
+    ["bun", "<LIFEOS>/FLEET/jobs/advisor-inference.ts", "--level", "high"]
+  ]
+}
+```
+
+Fleet sends the same JSON to each advisor in turn. A launch error, non-zero exit, timeout or
+blank stdout advances to the next command. The first successful nonblank decision ends the chain.
+Worker judgment questions without listed choices accept free-text advice. When Fleet lists
+choices, the advisor must select one of them. An off-list answer goes to the principal.
+In either case, `ask the principal` or `defer` on the first line counts as a deferral, ignoring
+case and punctuation. Fleet asks the principal without recording an answer or consulting later
+advisors. Third-party advisors should exit non-zero or print nothing if they cannot choose.
+Each command runs at most once with a fresh timeout. Two advisors can take up to 20 seconds
+by default or four minutes with the setting above. Fleet stops the command's process group at
+the deadline and limits stdout and stderr to 256 KiB each.
+
+If no advisor is configured, all advisors fall through, or Fleet cannot post the decision under the
 comment policy, Fleet records the question locally, attempts the usual **Needs-user** comment,
 and parks the unit for the principal. A command that fails (not found, non-zero exit, timeout)
 adds one line to that pass's output naming the command, the issue and the reason, with the first
@@ -976,7 +1151,80 @@ line the command wrote to stderr:
   command   advisor command failed for https://github.com/org/project/issues/7: review-question --format text: exit 1: config file unreadable
 ```
 
-A command that exits 0 with no output is not a failure: it means no match or no decision.
+A command that exits 0 with blank output reports no match or no decision. Fleet logs no failure for it.
+
+#### Fleet escalations
+
+With `advisor` configured, Fleet checks prior rulings and verified memory before asking for a choice
+on a failed build, exhausted builder lanes, a lost or repeatedly invalidated quality run, or a stalled
+PR. Without the command, build and PR stalls retain their usual escalation reports.
+If a GitHub read fails before a build escalation gets a decision or question, Fleet retries that
+unit on the next poll. Other units continue in the same pass. Policy and owner decisions stay
+outside this retry path.
+
+For example, a removal-only test change without a waiver can exhaust its proof retries.
+
+```text
+2 builds failed; the last: The test-only build has no fail-before proof after 2 retries. Retry the test-only build with a valid "sabotage_patch" in the final JSON line. Supply a minimal git diff that applies to existing source and breaks the behavior under test. How should Fleet proceed?
+a) retry the build with a sabotage proof
+b) skip the issue
+c) ask the principal for a fail-before waiver
+```
+
+An advisor can return the option letter or the exact option text on the first line. Fleet ignores
+later lines when matching the choice. A retry resets the build budget and carries the decision
+into the next brief. An advisor can choose one retry per unit until the principal answers.
+Even if the next failure looks different, Fleet omits the retry option and sends an unlisted
+retry request to the principal.
+Skipping stops work on the unit and leaves the issue open. Fleet can monitor an open PR and resume
+when its hold clears or its head changes. The digest lists these PRs under "PRs under monitoring".
+The `stalledHours` clock, stall notice, queue holds and all required checks still apply.
+
+Issue comments summarize the escalation by category and show the question reference and choices.
+The full reason stays in the local ledger and, for questions sent to the principal, in
+`questions.jsonl`. A quoted reply to the public summary works with the same reference.
+
+Choosing to ask the principal, returning `defer`, or returning an unlisted choice sends the question
+to the principal. Only the principal's verified words can grant a waiver through
+`fleet orchestrate waive example/shop#7 fail-before "<the principal's words>"`.
+For a waiver, record the principal's answer to the parked question, run the waiver command with
+those words, then retry the unit. The waiver applies only to removal-only test changes.
+Merge approvals, repository visibility, secrets, refused actions and owner-only closure decisions
+stay with the principal.
+
+#### Claude as the advisor
+
+The adapter defaults to `--level medium`. Fleet's default `advisorTimeoutMs` of `40000` gives
+Claude 32 seconds for a decision. To use Claude alone at the `high` level,
+configure a single command as shown below. No other decision service is required.
+
+```json
+{
+  "advisorTimeoutMs": 120000,
+  "advisor": ["bun", "<LIFEOS>/FLEET/jobs/advisor-inference.ts", "--level", "high"]
+}
+```
+
+The command calls LifeOS's `TOOLS/Inference.ts` with the Anthropic vendor. These suggested
+budgets are based on Inference's default timeouts at each level.
+
+| `--level` | Repo `advisorTimeoutMs` | Inference time per attempt |
+| --- | ---: | ---: |
+| `low` | 20000 | 16 s |
+| `medium` (default) | 40000 | 32 s |
+| `high` | 120000 | 96 s |
+| `max` | 300000 | 120 s each for two attempts |
+
+The adapter reserves 20% of the command budget (at least two seconds) for process startup,
+model-slot waits and shutdown. At `max` it splits the rest evenly with a possible retry at a
+lower level. The minimum is 2001 ms, or 2002 ms for `max`. A busy host can spend the entire
+budget waiting for a slot.
+
+The adapter strips joiners from inline choices. For example, `(a) Keep both, or (b) Remove both?`
+offers `Keep both` and `Remove both`. Claude must return one listed option verbatim
+on the first line and may add one line of explanation. The command returns a listed
+`ask the principal` choice only if Claude selects it. With no options, an unlisted answer,
+an inference error or a timeout, it prints nothing and exits non-zero so failover can continue.
 
 #### Overruling an advisor's call
 
@@ -993,6 +1241,16 @@ To stop the advisor from deciding a repo's questions, remove `advisor` from its 
 
 ### Answering a parked question
 
+Fleet writes one line per unit and question in `questions.jsonl` and posts one **Needs-user**
+comment under the repo's comment policy. Questions share one lock file per unit so other units
+can continue while the advisor runs. Reply on the issue by quoting the
+question or starting with `answer <ref>:`. The live loop checks for replies on later passes.
+For a listed escalation, put the option letter alone on the first line of your answer or follow it
+with punctuation, as in `a.`, `b, skip it` or `A) retry the build, thanks`. You can explain on later lines.
+Fleet also accepts the full option text, ignoring case and trailing punctuation or whitespace.
+If a reply matches no option, Fleet asks once for that reply and keeps the question open.
+Send a new reply with the letter to answer it. A reply already on the issue serves as the verbatim record.
+
 `fleet orchestrate questions` lists every unit waiting for the principal: questions a run asked (id: the question's
 12-character ref) and actions a permission check, classifier or the principal refused (id: the first 12 characters
 of the action's fingerprint). It also lists close asks by decision ID. Report those to the principal as described
@@ -1007,8 +1265,20 @@ Fleet checks the last 2,000 lines of each of the 20 newest session files modifie
 Only the principal's own words count. Agent comments, tool output, reminders and pasted blocks cannot supply
 an answer. Fleet quotes a terminal answer on the issue before resuming the unit. Approval of a refused action
 must name the action, its repo and its target and say yes. Anything else leaves the unit parked.
+A refused push blocks every checkout and worker targeting that branch in that repo, including a push
+inside `open-pr`. Omitting the off-limits file list cannot bypass the refusal. A permit for restricted
+changes still covers only the files and diff the principal approved.
 
 ### Releasing an off-limits hold for one unit
+
+For a take, triage keeps unnamed `offLimits` matches in workflows, docs, notes and ignore files as context.
+Protected code and dependency files still need a release. If no fix location remains, triage reports that and asks no release question. A code match
+still counts even when another file calls the same function.
+
+An issue that names a tracked `offLimits` file needs a release even if it also names an app file.
+For example, a report about `.github/workflows/ci.yml` and `apps/shop/cart.ts` in `example/shop` asks about
+the protected workflow without splitting the issue across apps. The workflow alone also needs a release.
+Once released, every approved target joins the take's other files.
 
 When triage blocks a take or a verification because its change touches `offLimits` paths, Fleet also parks a
 question on that unit. The question lists every held file and the exact reply that releases them:
@@ -1016,6 +1286,10 @@ question on that unit. The question lists every held file and the exact reply th
 ```
 allow off-limits src/auth/session.ts, src/auth/token.ts for owner/name#N
 ```
+
+When a newer triage records a different change, needs no release or no longer holds any of the listed files,
+Fleet withdraws the question and records why in the ledger. The question stays open while the same change
+is still blocked on at least one listed file. Withdrawal grants no permission and leaves earlier answers intact.
 
 Record the principal's reply with `fleet orchestrate answer <id> "<their words>"`. The reply is verified like any
 other answer, and more strictly: it must name this exact unit (`#2` is not `#20`), the principal's whole message must
@@ -1048,20 +1322,26 @@ For example, these fields put urgent issues first and allow small fixes to share
 Paths are repository-relative Bun globs. A plain directory name still covers everything beneath it.
 Use `label:` for an exact, case-insensitive label name. Unmatched takes come last. Within each
 group the oldest issue goes first. Omitting the list or setting it to `[]` keeps the usual oldest-first
-order. Each poll updates queued takes when labels or priorities change. A conflict with a running
-unit, an earlier pick or an open PR that cannot be stacked leaves the slot for the next eligible unit.
+order. Each poll requests up to 10,000 open issues in one `gh issue list` call and refreshes queued
+takes when labels or priorities change. A conflict with a running unit, an earlier pick or an open
+PR that cannot be stacked leaves the slot for the next eligible unit. So does an escalation when
+the unit has exhausted its builder lanes.
 
 `batching` defaults to `false`. When enabled, the first eligible take leads one run for
 batchable takes in the same repo that share an expected file. The default judge marks takes with
 one or two files as batchable. The group can grow through shared files up to eight distinct paths.
-Each additional file must clear the same conflict checks. A blocked addition leaves the leader
-free to start. Verifications and unmarked takes stay separate.
+Each additional file must clear the same conflict checks. A later member cannot reserve a new
+file ahead of an earlier independent take. If the wider batch cannot fit, Fleet tries the leader
+alone before moving down the queue. Verifications and unmarked takes stay separate.
 
 The worker gets every issue thread and done check. The leader reserves the full file list and owns
 the run and PR. The other rows show `batched` and link to the leader and run ID. The PR lists all
 members together, for example `Refs #42, #57`. After a merge, each closed issue becomes `merged`
 and each open issue follows its own verification path. Closing the PR without merging blocks
 each member with the PR evidence. Turning batching off leaves existing runs and PRs linked.
+With batching enabled, a batchable take waits while another batchable take has an open PR
+on the same file. Fleet checks the actual changed files again before opening the PR. With batching
+disabled, both checks use the usual overlap and stacking rules.
 
 `dispatchReady` in `lib/orchestrator.ts` takes the units `nextDispatches` picks, at most one per free slot. A
 unit waiting for files or a shared resource leaves capacity for the next eligible unit.
@@ -1083,15 +1363,33 @@ Before a unit is placed, `lib/dispatch-gates.ts` holds it back when any of these
 - an open PR already carries its change: the unit is skipped, and the reason names that PR's URL;
 - a one-at-a-time slot it needs, such as `chrome`, is held by another unit's run.
 
-Overlap is decided by content when the unit has one. If an earlier attempt of the unit handed back a patch
-(`<lane>-run.patch` in that run's folder), and that attempt reserved every file the unit now expects, the patch is
-applied to `origin/main` in a scratch index. Then `git merge-tree` checks it against the live head of every open PR
-that shares a file. A clean merge is no conflict, even on the same file. A merge equal to the PR's head means that
-PR already carries the change. A unit with no such patch keeps the file check: any open PR that edits one of its
-expected files conflicts. A unit falls back to that check when `origin/main` has moved so that its patch no longer
-applies, or when batching widened it past the files its patch covers.
+Each dispatch pass reads the open PRs once per repo and reuses that list for every candidate and
+batch. Fleet checks up to eight PRs at a time. For renames and truncated file lists, it requests
+100 files per page, includes both paths of renames and verifies the head again. If a list is
+incomplete or the head changes, Fleet logs the PR and treats it as overlapping every file in
+that repo until a fresh read succeeds. Verifications and other repos can still use the slot.
+Fleet reads the PRs again before publication and holds the push if it cannot verify the files.
 
-A unit that conflicts with exactly one open Fleet PR is stacked on that PR's head.
+Without a patch, Fleet checks the expected files. A shared path counts as a conflict unless
+it is a lockfile that Fleet can regenerate during merge repair. This exception covers
+`package-lock.json`, `npm-shrinkwrap.json`, `bun.lock`, `bun.lockb`, `yarn.lock` and
+`pnpm-lock.yaml` in any directory. When only lockfiles overlap, the check also clears the
+open PR's file reservation for this build. With a patch, lockfiles count like any other file.
+
+For a retry, Fleet applies the earlier worker patch (`<lane>-run.patch`) to `origin/main` in a scratch
+index and uses `git merge-tree` against every open PR head. Only conflicts on paths in the patch
+or the expected files count. A stale PR's conflict with main on an unrelated path leaves the
+retry free to build. Fleet fetches a missing head by pull ref
+and holds the unit if it cannot verify the listed SHA. A clean merge can clear a shared file when
+the patch covers it. A merge equal to the PR head skips a fully covered change. Expected files
+missing from the patch still get the file check. Fleet also uses the file check when the earlier
+attempt did not reserve every expected file, the patch no longer applies or a batch adds an issue.
+Only standalone builds from the current triage supply patches. Stacked builds and PR repairs
+depend on a different base, and a previous batch patch can include other issues.
+
+A single conflicting Fleet PR can serve as the base of a stack unless batching is enabled and
+both takes are batchable.
+Other conflicts wait for the PRs to merge.
 
 Set `slots` on a repo in `orchestrate.repos` to reserve named resources for every build in that repo. The default is
 `[]`. For example, `"slots": ["test-host:mini"]` lets one build at a time use that host across repos. Live dispatch reserves `chrome` for supervised hosted walks.
@@ -1108,18 +1406,44 @@ publication, the live loop keeps the checkout and retries quality on the next pa
 builder is the run in `<run-dir>`: its handed-back patch (`<agent>-run.patch`, written when the run was collected) on
 that base must be exactly HEAD, or nothing is recorded. The result is recorded for that repo, base SHA and head SHA.
 `fleet policy open-pr ... --unit owner/name#N` refuses (exit 3) unless that record exists, GitHub's `<base>` is still
-at the recorded SHA, no other open PR touches the same files (the PR it stacks on aside), the unit is not parked, and
+at the recorded SHA, the actual change clears the open PR overlap check against current heads,
+the unit is not parked, and
 every one of these holds:
 - Each high-severity finding has a rebuttal with a note or has been resolved on re-review. Medium and low
   findings appear in the PR body as advisory feedback.
 - When tests change, at least one changed case fails before and passes after, and all judged cases pass after
   the change. Cases passing both ways are regression guards. File-level results alone cannot prove a case.
   Fail-before is not applicable to tests without an ancestor `package.json` in the checkout.
-- Every timeout increase has an explanation.
+- Split or speed up a timing-out test. Fleet allows a timeout increase only for a test that starts a process
+  or runtime. Fleet counts a browser as a runtime for the whole file when the path contains `playwright`
+  (case-insensitive), the file imports `@playwright/test` or `puppeteer`, or a test takes a `page` or
+  `browser` fixture. Browser setup may run in a shared hook. Add a one-line `// why: ...` explanation next
+  to the raise and include a Markdown table in the build report naming the test or file with measured
+  before and after times and units. JSON cannot carry that comment, so a timeout increase in
+  `package.json`, including Jest's `testTimeout`, always fails this gate.
 - No added line lets the tests pass without running them: a skipped, deferred or focused case (`.skip`, `.skipIf`,
   `.todo`, `.fixme`, `.only`, `xit`, `xtest`, `xdescribe`, pytest `skip` or `xfail`), `--passWithNoTests` or
   `passWithNoTests: true`, or a test command followed by `|| true`. The refusal names each file and line.
 - Every marker test ran, and its report shows each case that uses the marker ran and passed.
+
+When the entire PR changes only tests, the build brief asks for a `sabotage_patch` string in the report's
+final JSON line. Capture a minimal Git diff against the base that breaks the behavior being checked. Include
+the final newline in the string and restore the source before handing back the tests. Keep the diff out of
+the checkout and the PR. The diff can edit any existing non-test text file, including CSS, SQL, templates
+and configuration. Test assets such as fixtures and mocks are excluded. If a repair omits the patch,
+Fleet searches the reports that built the change, newest first. If a merge repair has only a generated
+diff, Fleet can recover the patch from the quality evidence for that PR's previous head. It checks that
+the selected patch still applies before paying for a new review. A missing or invalid patch skips that
+review, so the retry carries no new review findings. On a new build the first two missing
+or invalid patches since triage trigger fresh builds with instructions and any blocking review findings.
+Each further rejection counts as a failed build with the reason recorded. An open PR keeps its normal
+repair limits.
+
+Fleet applies the sabotage only on the disposable box after the test edits, runs the changed tests,
+reverses the sabotage and runs them again. At least one named changed case must fail with sabotage
+and pass with the source restored. The quality JSON records the diff in `sabotage_patch` for inspection.
+Fleet does not run the base version of the case against the sabotage. An older assertion in a modified
+case could therefore account for the failure.
 
 Markers come from every source file the diff changes, UI or server. A role string the diff renames in server code,
 such as `user.role === "reviewer"`, `roles: ["reviewer"]` or `hasRole("reviewer")`, selects every test that quotes it.
@@ -1182,7 +1506,7 @@ Fleet never edits a PR's title or body; act has no such action. A correction goe
 Run `fleet orchestrate digest` each poll. It writes nothing until the configured `digestAt` time, then writes that
 day's digest under `MEMORY/STATE/fleet/digests/`, from the ledger alone. The digest lists units merged in the last
 day, parked units with their question, blocked units with what was tried, queued walks the walker released as not
-visible with the walker's reason, escalated units, units stalled on one PR hold with the hold and its
+visible with the walker's reason, escalated units, PRs under monitoring, units stalled on one PR hold with the hold and its
 age (see [Stalled PRs](#stalled-prs)), and once per area each deployable area no deployment target maps to, as
 `deployable area <area> has no production host configured` with its units. Read it and
 answer the parked questions. `--force` writes it now.
@@ -1199,6 +1523,11 @@ itself it only polls: nothing calls it.
   unit ceiling and per-host readings. The supervisor forwards `--max-units` only when supplied. A pass that fails, crashes or cannot
   start is logged, and the next pass runs on time. Passes are `pollIntervalSec` apart, or `--interval` seconds (60 to
   300, like `pollIntervalSec`).
+- At startup the supervisor fingerprints `Fleet.ts` and the TypeScript files under `lib/` and `jobs/`. It checks again
+  when the next pass is due, after the child exits, judgment finishes and the usual interval elapses. If the code
+  changed, it logs the reason and uses Bun's `process.execve` to restart with the same arguments, environment, PID
+  and output streams. The fresh supervisor reads the saved state and runs the due pass immediately. If the restart
+  fails, the current supervisor logs the error, runs that pass and tries again at the next interval.
 - One supervisor per repo on a machine. It holds a kernel lock on `supervise-<owner>-<name>.lock` beside the ledger, and
   a second one for the same repo exits 1 before its first pass. Each repo has its own lock.
 - The health file `supervise-<owner>-<name>.health.json` beside the ledger is rewritten after every pass. It holds `pid`,
@@ -1233,8 +1562,8 @@ unit:
 - `retry` (transient: network, capacity, a race the next pass clears) runs `fleet orchestrate retry <key> --reason
   "supervisor judged transient: <reason>"` through the same code path, at most once per unit per hour, even across a
   restart. A retry verdict inside that hour is kept with the time it may run and judged again then. The supervisor logs
-  each retry with its exit code. The command keeps its own checks, so only escalated or parked units are requeued. A
-  unit still in flight is refused and logged, and a repo-level error is never retried. A unit gets two retries whose
+  each retry with its exit code. The supervisor leaves stalled open PRs to the PR loop and manual retry.
+  A live run is refused and logged, and a repo-level error is never retried. A unit gets two retries whose
   command succeeded; the next retry verdict goes to the digest once instead. The count resets only on progress: a new
   PR head, or a state such as `verified` or `merged`. The `pr-open` a retry itself restores on the same head is not
   progress. A unit whose row waits for the owner or the principal is never retried.

@@ -20,21 +20,21 @@
  * Every GitHub read and write goes through the one injected runner, and every write through act.ts and its policy.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { attribute, isAttributed } from "../../TOOLS/AgentComment";
 import { writeFileNoFollow } from "../../TOOLS/lib/NoFollowWrite";
 import { tryKernelLock } from "../../TOOLS/lib/KernelLockHandle";
 import { act, reviewSettings, type ActResult, type Operation, type Runner, type Unverified } from "./act";
 import { agentRuleFiles, type Brief, buildBrief } from "./brief";
-import { actionsRun, baseRun, type BaseRun, changedTestsSeen, notPrsFault, queueRemoval } from "./ci-evidence";
+import { actionsRun, baseRun, type BaseRun, changedTestsSeen, failureSignature, lostRunner, notPrsFault, queueRemoval } from "./ci-evidence";
 import { giveBack, heldForPrincipal, releaseEnded, takeSlots } from "./dispatch-gates";
-import { askPrincipal, answerQuestion, approveRefusal, type IssueComment, type QuestionDeps, questionId, slotsPath } from "./gates";
+import { MONITOR_PR, advisorDeferred, askEscalation, escalationQuestion, askPrincipal, answerQuestion, approveRefusal, type IssueComment, type QuestionDeps, questionId, slotsPath } from "./gates";
 import { judgeInfer, type Infer } from "./judge-model";
-import { blockingDelta, builderLanes, ciRepairHeads, currentPrUrl, independentReviewer, type DependencyPr, type Evidence, type HeadRerun, failBeforeRef, failureSummary, keyedByPr, queueRepairHeads, repairedOn, countReviewCycles, type FindingAnswer, type Ledger, type PrDelta, type PrRepair, type QueueCheck, type Route, type Unit, acceptTestRef, notVisibleWalk, ledgerFile, type PrHold, DAY_MS, type QueueHold } from "./ledger";
+import { DEFAULT_STALLED_PASSES, prPlacementHeld, blockingDelta, builderLanes, ciRepairHeads, currentPrUrl, independentReviewer, type DependencyPr, type Evidence, type HeadRerun, failBeforeRef, failureSummary, keyedByPr, queueRepairHeads, repairedOn, countReviewCycles, type FindingAnswer, type Ledger, type PrDelta, type PrRepair, type QueueCheck, type Route, type Unit, acceptTestRef, notVisibleWalk, type PrHold, DAY_MS, type QueueHold, prHoldsPath, readHolds, writeHolds } from "./ledger";
 import { type Builds, launchFile } from "./live-worker";
 import { laneIdentity, laneLab, lanePlacement } from "./lane-placement";
-import { DEFAULT_BUILD_LANES, RETRIAGE, VERIFY_LANES, WORKTREE_LANES, type DeltaReview, type DeltaRoute, type MergeGate, type RepoOrchestration } from "./orchestrate-config";
+import { DEFAULT_BUILD_LANES, RETRIAGE, secondLookLanes, VERIFY_LANES, WORKTREE_LANES, type DeltaReview, type DeltaRoute, type MergeGate, type RepoOrchestration } from "./orchestrate-config";
 import { openPrsVia } from "./open-prs";
 import { RUN_SIZE, type PlacementOptions, type WorkerOptions } from "./placement";
 import { unitCeiling, type UnitCeiling } from "./unit-ceiling";
@@ -44,14 +44,14 @@ import { changedPackageScripts, failedOutput, failingNamed, failingOnBase, flaky
 import { evidenceFor } from "./pr-evidence";
 import { BASE_MOVES, baseLag, mergeInto, rebaseOnto, STALE_AFTER } from "./fresh-base";
 import { rereadPush, unverifiedPush } from "./push-hold";
-import { launchQuality, lookQuality, type GateVerdict, type Gates } from "./quality";
+import { launchQuality, lookQuality, SABOTAGE_RETRY, type GateVerdict, type Gates } from "./quality";
 import { runPatchFor } from "./quality-commits";
 import { fingerprint, recordRefusal } from "./refusal";
 import { cloneOrigin, packageSizing, repoChecks, repoKey } from "./repo";
 import { loadRoster } from "./roster";
 import { answerFor } from "./ruling";
 import { readRun } from "./run-record";
-import { lookBrief, lookVerdict, publishFindings, waitingForBox } from "./second-look";
+import { defaultBranch, lookBrief, lookVerdict, publishFindings, waitingForBox } from "./second-look";
 import { transcriptSources } from "./transcript";
 import { failBeforeClass, type Judge, offLimitsIn, releasedPaths } from "./triage";
 import type { Sink } from "./sink";
@@ -97,6 +97,7 @@ export { WORKTREE_LANES };
 export type Placement = { key: string; runId: string; lane: string; worktree: string; base: string; baseBranch: string; clone: string; launchedAt: number; start: string; builtOn?: string[]; packageDir?: string; merge?: string };
 
 export type ReviewFinding = GateVerdict["findings"][number];
+const formatFinding = (f: ReviewFinding) => `- ${f.id} (${f.severity}${f.file ? `, ${f.file}${f.line ? `:${f.line}` : ""}` : ""}): ${f.summary}`;
 /** Follow-up issues one PR may open in a pass. A larger batch is held for the principal. */
 const FILING_LIMIT = 5;
 /** Heads in a row Fleet may publish to repair required CI before it escalates instead. */
@@ -124,7 +125,7 @@ export type LiveDeps = {
   /** The principal's GitHub login, read only when a question or a ruling needs it. */
   principal: () => string;
   searchMemory?: QuestionDeps["searchMemory"];
-  askJev?: QuestionDeps["askJev"];
+  advise?: QuestionDeps["advise"];
   questionsPath?: string;
   /** Optional upper bound on the units running in this repo. */
   maxUnits?: number;
@@ -170,12 +171,13 @@ export function judgmentAsked(finalMessage: unknown): string | null {
 
 const placementFile = (runDir: string) => join(runDir, "orchestrator.json");
 const repairFile = (runDir: string) => join(runDir, "repair.json");
-/** An answer found for a run's question without the principal (memory, AskJev), kept beside the run for the next brief. */
+/** An answer found for a run's question without the principal (memory, the advisor), kept beside the run for the next brief. */
 const answerFile = (runDir: string) => join(runDir, "answer.json");
 function readAnswer(runDir: string): { answer: string; via?: string } | null {
   let j: { answer?: unknown; via?: unknown };
   try { j = JSON.parse(readFileSync(answerFile(runDir), "utf8")); } catch { return null; }
   if (typeof j?.answer !== "string") return null;
+  if ((j.via === "advisor" || j.via === "advisor-text") && advisorDeferred(j.answer)) return null;
   return { answer: j.answer, ...(typeof j.via === "string" && { via: j.via }) };
 }
 
@@ -341,16 +343,46 @@ async function comments(runner: Runner, args: string[]): Promise<IssueComment[]>
 }
 const issueComments = (runner: Runner, key: string) => comments(runner, ["issue", "view", numberOf(key), "--repo", key.split("#")[0]!]);
 
-function questionDeps(key: string, ledger: Ledger, d: Pick<LiveDeps, "runner" | "principal" | "searchMemory" | "askJev" | "questionsPath">): QuestionDeps {
+function questionDeps(key: string, ledger: Ledger, d: Pick<LiveDeps, "runner" | "principal" | "searchMemory" | "advise" | "questionsPath">): QuestionDeps {
   return {
     ledger, issueUrl: issueUrl(key), principal: d.principal(),
     readComments: () => issueComments(d.runner, key),
     readSources: async () => transcriptSources(),
     searchMemory: d.searchMemory ?? (async () => null),
-    ...(d.askJev && { askJev: d.askJev }),
+    ...(d.advise && { advise: d.advise }),
     post: op => act(op, d.runner),
     ...(d.questionsPath && { questionsPath: d.questionsPath }),
   };
+}
+
+// Publication and owner-only gates never enter this path.
+async function resolveEscalation(unit: Unit, ledger: Ledger, d: LiveDeps, row: (key: string, what: string) => void) {
+  const reason = unit.note?.reason;
+  const question = unit.note?.question;
+  if (!reason || unit.note?.needsOwner || heldForPrincipal(unit) || (!question && (!unit.note?.advisorEligible || !d.advise))) return false;
+  const failBefore = /fail[- ]before/i.test(reason);
+  const retry = failBefore ? "retry the build with a sabotage proof" : "retry the build";
+  // A reply resets the retry budget, but its option letters still refer to the original question.
+  const repeatPrefix = "The suggested retry failed again. ";
+  const repeated = question ? question.startsWith(repeatPrefix) : unit.advisorRetryUsed;
+  const options = repeated ? [] : [retry];
+  if (!unit.dependencyPr && !unit.attempts.at(-1)?.prRepair) options.push("skip the issue");
+  let prompt = repeated ? repeatPrefix + reason : reason;
+  if (!options.length) {
+    if (!question) await askPrincipal(unit.key, prompt + " How should the PR repair proceed?", {}, questionDeps(unit.key, ledger, d));
+    return false;
+  }
+  const defer = failBefore ? "ask the principal for a fail-before waiver" : undefined;
+  // A new retry cycle needs a fresh reference even if the failure text is unchanged.
+  const previous = Object.keys(unit.continuations ?? {}).length;
+  if (previous && (!question || questionId(question) !== questionId(escalationQuestion(prompt, options, defer))))
+    prompt += ` (previous decisions: ${previous})`;
+  if (question && questionId(question) !== questionId(escalationQuestion(prompt, options, defer))) return false;
+  const { ref, choice } = await askEscalation(unit.key, prompt, options, questionDeps(unit.key, ledger, d), defer);
+  if (!choice || unit.continuations?.[ref]) return false;
+  await ledger.continueEscalation(unit.key, ref, reason, choice === retry ? "retry" : "skip");
+  row(unit.key, `Fleet decision: ${choice}`);
+  return true;
 }
 
 function buildRequest(repo: RepoOrchestration, unit: Unit, repairHead?: string, sizes?: ReturnType<typeof packageSizing>):
@@ -439,7 +471,14 @@ export function livePlace(repo: RepoOrchestration, d: Pick<LiveDeps, "runner" | 
       }
       return a.reason ? [`- ${a.runId}${lane}: ${a.outcome ?? "ended"}: ${failureSummary(a.reason)}`] : [];
     });
-    const findings = previous?.findings.map(f => `- ${f.id} (${f.severity}${f.file ? `, ${f.file}${f.line ? `:${f.line}` : ""}` : ""}): ${f.summary}`) ?? [];
+    for (const [ref, reason] of Object.entries(unit.continuations ?? {})) {
+      const call = unit.advice?.[ref], ruling = unit.answers?.[ref];
+      if (call || ruling) {
+        advised ||= !ruling;
+        earlier.push(`- Fleet escalation: ${reason}\n  ${answerLine(ruling?.quote, call ? { via: "advisor", answer: call.decision } : null)}`);
+      }
+    }
+    const findings = previous?.findings.map(formatFinding) ?? [];
     const context = repair && previous
       ? `This checkout holds ${previous.runId}'s change, committed as ${repair.head.slice(0, 12)}, which the cross-lineage review read. Any code changes will be reviewed again.`
       : "The base changed. Rebuild the change from this fresh checkout and address the earlier review findings.";
@@ -596,7 +635,20 @@ export async function livePass(repo: RepoOrchestration, ledger: Ledger, deps: Li
         holds.delete(unit.key);
         if (unit.prStalled) await ledger.stallPr(unit.key);
       }
-      if (unit.state === "dispatched") {
+      if (unit.state === "escalated" && unit.note?.question) {
+        const ref = questionId(unit.note.question);
+        if (!unit.answers?.[ref]) await askPrincipal(unit.key, unit.note.question, {}, questionDeps(unit.key, ledger, d));
+        const current = (await ledger.get(unit.key))!;
+        if (current.answers?.[ref]) await resolveEscalation(current, ledger, d, row);
+      } else if (unit.state === "escalated" && unit.note?.advisorEligible && d.advise) {
+        await resolveEscalation(unit, ledger, d, row);
+      } else if (unit.state === "dispatched") {
+        // An advisory repair can run while the PR is queued. A new blocker must still pull it out.
+        const queued = unit.prQueue;
+        if (!move && queued && !queued.removedFor && queued.prUrl === unit.attempts.at(-1)?.prRepair?.prUrl) {
+          const view = await readPr(queued.prUrl, d.runner, repo.mergeGate);
+          if (view.state === "OPEN") await babysitPr(unit, repo, ledger, d, report, row, queued.prUrl, view);
+        }
         await collect(unit, repo, ledger, d, now(), report, row, move);
         if (move && (await ledger.get(unit.key))?.state === move.to)
           report.poll.reconciled.push({ key: unit.key, to: move.to, reason: move.reason });
@@ -605,8 +657,15 @@ export async function livePass(repo: RepoOrchestration, ledger: Ledger, deps: Li
         if (unit.deployHolds >= DEPLOY_HOLD_LIMIT) await askDeploy(unit, repo, ledger, d, row);
         else if (!unit.triage.evidence?.verifyPlan?.close?.hold) await proposeClose(unit, repo, ledger, d, row);
       } else if (unit.state === "verified" || unit.state === "awaiting-deploy" || unit.state === "walk-queued") await proposeClose(unit, repo, ledger, d, row);
-      else if (unit.state === "parked" && !unit.parked?.length) await resume(unit, ledger, d, row);
-      else if (unit.state === "pr-open") await tendPr(unit, repo, ledger, d, report, row, holds);
+      else if (unit.state === "parked" && !unit.parked?.some(p => p.kind === "refusal")) {
+        if (unit.parked?.length) {
+          const question = unit.attempts.at(-1)?.question;
+          if (!question || !unit.parked.some(p => p.ref === questionId(question))) continue;
+          await askPrincipal(unit.key, question, {}, questionDeps(unit.key, ledger, d));
+          const current = (await ledger.get(unit.key))!;
+          if (!current.parked?.length) await resume(current, ledger, d, row);
+        } else await resume(unit, ledger, d, row);
+      } else if (unit.state === "pr-open") await tendPr(unit, repo, ledger, d, report, row, holds);
     } catch (error) {
       report.errors.push({ key: unit.key, what: message(error) });
     }
@@ -628,7 +687,7 @@ export async function livePass(repo: RepoOrchestration, ledger: Ledger, deps: Li
       const parents = new Set(units.filter(u => u.state === "triaged").map(u => u.attempts.at(-1)?.stackOn));
       const placed = await dispatchReady(ledger, slots, now(), {
         route: d.route ?? ((unit, avoid) => laneRouter(unit.triage.verdict === "verify" ? VERIFY_LANES : repo.buildLanes)(unit, avoid)),
-        place: livePlace(repo, d), repos: [repo], runner: d.runner,
+        place: livePlace(repo, d), repos: [repo], runner: d.runner, runDir: id => d.builds.dir(id),
         openPrs: async target => {
           const prs = await openPrsVia(d.runner)(target);
           // The overlap gate holds unseen commits, so an advanced parent must reach the clone before that gate.
@@ -642,13 +701,20 @@ export async function livePass(repo: RepoOrchestration, ledger: Ledger, deps: Li
       });
       report.placed.push(...placed.placed.map(u => u.key));
       report.held.push(...placed.held.map(h => ({ key: h.key, what: h.reason })));
-      report.escalated.push(...placed.escalated.map(u => u.key));
+      for (const unit of placed.escalated) {
+        try {
+          if (await resolveEscalation(unit, ledger, d, row)) continue;
+        } catch (error) {
+          report.errors.push({ key: unit.key, what: message(error) });
+        }
+        report.escalated.push(unit.key);
+      }
     }
   } catch (error) {
     report.errors.push({ key: repo.repo, what: `dispatch: ${message(error)}` });
   }
   if (backedOff()) return report;
-  if (repo.secondLook) await secondLooks(repo, await mine(), ledger, d, report);
+  await secondLooks(repo, await mine(), ledger, d, report);
   if (backedOff()) return report;
   for (const unit of await mine()) {
     const question = openWalkQuestion(unit);
@@ -678,6 +744,7 @@ export async function livePass(repo: RepoOrchestration, ledger: Ledger, deps: Li
 }
 
 async function secondLooks(repo: RepoOrchestration, units: Unit[], ledger: Ledger, d: LiveDeps, report: PassReport) {
+  const lanes = secondLookLanes(repo);
   let room = (d.maxUnits ?? Infinity) - activeRuns(units, repo.repo, report.ceiling).size;
   for (const unit of units) {
     const job = unit.secondLookJob;
@@ -686,9 +753,9 @@ async function secondLooks(repo: RepoOrchestration, units: Unit[], ledger: Ledge
     try {
       let updated = unit;
       if (!job.run) {
-        if (room <= 0) continue;
+        if (!lanes.length || room <= 0) continue;
         const builders = builderLanes(unit, job.prUrl);
-        const lane = repo.secondLook!.lanes.find(name => independentReviewer(builders, name));
+        const lane = lanes.find(name => independentReviewer(builders, name));
         const placement = lane ? lanePlacement(lane) : {};
         const charge = placement.runner === "codex" ? report.ceiling.project(placement) : report.ceiling.project();
         if (!charge) continue;
@@ -698,8 +765,7 @@ async function secondLooks(repo: RepoOrchestration, units: Unit[], ledger: Ledge
         }
         const sha = job.sha ?? JSON.parse(await d.runner("gh", ["pr", "view", job.prUrl, "--json", "mergeCommit"])).mergeCommit?.oid;
         if (typeof sha !== "string" || !/^[a-f0-9]{40}$/.test(sha)) throw new Error("missing merge commit");
-        const baseBranch = (await d.runner("gh", ["api", `repos/${repo.repo}`, "--jq", ".default_branch"])).trim();
-        if (!baseBranch || baseBranch === "null" || /[:*\s]/.test(baseBranch)) throw new Error("invalid default branch");
+        const baseBranch = await defaultBranch(repo.repo, d.runner);
         let reserved: string | undefined;
         try {
           await livePlace(repo, d, 0, { head: sha, baseBranch, merged: true })({
@@ -721,9 +787,12 @@ async function secondLooks(repo: RepoOrchestration, units: Unit[], ledger: Ledge
       } else if (!unit.secondLook) {
         updated = await collectLook(unit, repo, ledger, d, report);
       }
-      if (updated.secondLookJob?.findings) {
-        const waiting = await publishFindings(updated, repo.repo, d.runner);
-        if (waiting.length) report.held.push({ key, what: `second look open-issue waits: ${waiting.join(", ")}` });
+      if (lanes.length && updated.secondLookJob?.findings) {
+        const { waiting, unfiled } = await publishFindings(updated, repo.repo, d.runner);
+        if (unfiled.length) {
+          await ledger.unfiledLook(key, updated.secondLookJob.run!.runId, unfiled);
+          for (const finding of unfiled) report.held.push({ key, what: `second look defect unfiled (open-issue off): ${finding}` });
+        } else if (waiting.length) report.held.push({ key, what: `second look open-issue waits: ${waiting.join(", ")}` });
         else await ledger.publishedLook(key, updated.secondLookJob.run!.runId);
       }
     } catch (error) {
@@ -1096,7 +1165,8 @@ async function collect(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d: L
       row(unit.key, reason ? `delta review stopped: ${reason}` : `posted ${delta.name} review at ${delta.head}`);
     };
     if (look.kind === "gone") return finish(look.why);
-    const config = repo.mergeGate?.deltaReview;
+    const reentry = reentryBase(unit, delta.prUrl, delta.head);
+    const config = deltaSettings(repo.mergeGate, reentry);
     const route = config && deltaRoute(config, unit, delta.prUrl, delta.head);
     if (!placed || placed.key !== unit.key || placed.runId !== attempt.runId || placed.base !== delta.head ||
         placed.clone !== repo.clone || placed.worktree !== expectedTree || placed.lane !== attempt.route?.lane ||
@@ -1119,6 +1189,7 @@ async function collect(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d: L
     const posted = await act({ action: "comment", issueUrl: delta.prUrl, expectedHead: delta.head, body, unit: unit.key }, d.runner);
     if (posted.allow) return finish();
     if (posted.reason === "quality") return finish(posted.why);
+    if (reentry && posted.reason !== "ask") return finish(`delta review comment held: ${posted.reason}`);
     await ledger.heartbeat(unit.key, attempt.runId);
     return row(unit.key, `delta review comment waits: ${posted.reason === "ask" ? `fleet policy decide ${posted.ask.id} yes` : posted.reason}`);
   }
@@ -1175,7 +1246,7 @@ async function collect(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d: L
   if (!placed) throw new Error(`no placement record in ${runDir}`);
   if (pr && (placed.key !== unit.key || placed.runId !== attempt.runId || placed.base !== pr.head ||
       placed.clone !== repo.clone || placed.lane !== attempt.route?.lane)) throw new Error("PR repair placement mismatch");
-  const fail = async (reason: string, o: { transport?: boolean; repair?: Repair; checks?: Evidence[]; headReruns?: HeadRerun[] } = {}) => {
+  const fail = async (reason: string, o: { policy?: boolean; transport?: boolean; repair?: Repair; checks?: Evidence[]; headReruns?: HeadRerun[] } = {}) => {
     if (pr) return stopRepair(reason);
     if (o.repair) writeFileSync(repairFile(runDir), JSON.stringify(o.repair) + "\n", { mode: 0o600 });
     reason = failureSummary(reason);
@@ -1185,7 +1256,8 @@ async function collect(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d: L
     const escalate = !o.transport && !killedForMemory(reason) && strikes >= BUILD_STRIKES;
     if (escalate || !o.repair) await removeCheckout();
     if (escalate) {
-      await ledger.escalate(unit.key, `${strikes} builds failed; the last: ${reason}`);
+      const stopped = await ledger.escalate(unit.key, `${strikes} builds failed; the last: ${reason}`, !o.policy);
+      if (!o.policy && await resolveEscalation(stopped, ledger, d, row)) return;
       return row(unit.key, `escalated after ${strikes} failed builds: ${reason}`);
     }
     row(unit.key, `failed: ${reason}; it is placed again${o.repair ? ", in the kept checkout, to repair the review's findings" : ""}`);
@@ -1196,8 +1268,9 @@ async function collect(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d: L
     const oom = killedForMemory(reason);
     if (result.stagingFailed === true || (oom && priorRuns(unit, pr?.head).some(a => killedForMemory(a.reason)))) {
       const why = oom ? `Second OOM: ${reason}` : reason;
-      await ledger.finish(unit.key, attempt.runId, { type: "failed", reason: why, escalate: true });
+      const stopped = await ledger.finish(unit.key, attempt.runId, { type: "failed", reason: why, escalate: "advisor" });
       await removeCheckout();
+      if (await resolveEscalation(stopped, ledger, d, row)) return;
       return row(unit.key, `escalated: ${why}`);
     }
     return fail(reason, { transport: !oom && result.verdict === "unavailable" });
@@ -1237,7 +1310,22 @@ async function collect(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d: L
   const title = pr ? `Repair ${pr.prUrl}` : (await d.runner("gh", ["issue", "view", numberOf(unit.key), "--repo", repo.repo, "--json", "title", "--jq", ".title"])).trim();
   let head = (await git("rev-parse", "HEAD")).trim();
   if (pr && !hasPatch && head !== (placed.merge ?? pr.head)) return fail("PR checkout changed without a repair patch");
+  // A base failure or runner outage can surface while the worker or a policy approval is pending.
+  const ciGuard = async (repair: PrRepair, view: Awaited<ReturnType<typeof readPr>>) => {
+    if (view.state !== "OPEN" || view.headRefOid !== repair.head || view.baseRefName !== placed.baseBranch) return "PR changed during repair";
+    for (const name of repair.checks) {
+      const group = repair.queueChecks?.includes(name) && unit.prQueue?.checks?.find(c => c.name === name);
+      const check = group ? queueFailure(group) : view.checks.find(c => c.isRequired && checkName(c) === name && checkFailed(c));
+      if (!check) return `required CI failure no longer present: ${name}`;
+      const why = await ciCause(repo.repo, placed.baseBranch, check, d.runner);
+      if (why) return `${name} ${why}`;
+    }
+  };
   if (hasPatch && head === (placed.merge ?? placed.base)) {
+    if (pr?.checks.length) {
+      const why = await ciGuard(pr, await readPr(pr.prUrl, d.runner));
+      if (why) return stopRepair(why);
+    }
     // The commit is the handed-back patch on the base, exactly, so the gates can name this run as its builder.
     // A merge-in repair amends its merge instead, so the PR head stays the first parent.
     await git("apply", "--cached", "--whitespace=nowarn", "--", patch);
@@ -1306,7 +1394,8 @@ async function collect(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d: L
     if (status.kind === "gone") {
       if (quality.retried) {
         const reason = `quality run ${quality.runId} on ${quality.host} lost after retry: ${status.why}`;
-        await ledger.quality(unit.key, attempt.runId, quality.runId, { escalate: reason });
+        const stopped = await ledger.quality(unit.key, attempt.runId, quality.runId, { escalate: reason });
+        if (await resolveEscalation(stopped, ledger, d, row)) return;
         return row(unit.key, `escalated: ${reason}`);
       }
       replace = quality;
@@ -1316,7 +1405,8 @@ async function collect(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d: L
         baseMoves = (quality.baseMoves ?? 0) + 1;
         if (baseMoves > BASE_MOVES) {
           const reason = `${placed.baseBranch} moved under ${baseMoves} quality runs in a row, last to ${baseSha.slice(0, 12)}; the checkout is kept`;
-          await ledger.quality(unit.key, attempt.runId, quality.runId, { escalate: reason });
+          const stopped = await ledger.quality(unit.key, attempt.runId, quality.runId, { escalate: reason });
+          if (await resolveEscalation(stopped, ledger, d, row)) return;
           report.escalated.push(unit.key);
           return row(unit.key, `escalated: ${reason}`);
         }
@@ -1336,7 +1426,7 @@ async function collect(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d: L
     try {
       const started = await d.gates({
         runDir, checkout: placed.worktree, base: placed.baseBranch, lane: placed.lane, repoUrl: `https://github.com/${owner}/${name}.git`,
-        ...(placed.builtOn && { builtOn: placed.builtOn }), avoid: replace?.host,
+        ...(placed.builtOn && { builtOn: placed.builtOn }), ...(pr && { priorHead: pr.head }), avoid: replace?.host,
         reserve: async run => {
           reserving = true;
           await ledger.quality(unit.key, attempt.runId, replace?.runId, { ...run, head, baseSha, ...(baseMoves > 0 && { baseMoves }) });
@@ -1356,6 +1446,15 @@ async function collect(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d: L
       await ledger.heartbeat(unit.key, attempt.runId);
       return row(unit.key, `quality stopped: ${gated.prerequisite}. Retrying this checkout on another box on the next pass.`);
     }
+    if (gated.retry === SABOTAGE_RETRY) {
+      const reason = [gated.retry, ...gated.findings.map(formatFinding)].join("\n");
+      if (pr) return stopRepair(reason);
+      const retries = unit.attempts.slice(unit.attemptsAtTriage).filter(a => a.outcome === "retry-proof").length;
+      if (retries >= 2) return fail(`The test-only build has no fail-before proof after ${retries} retries. ${reason}`);
+      await ledger.finish(unit.key, attempt.runId, { type: "retry-proof", reason });
+      await removeCheckout();
+      return row(unit.key, gated.retry);
+    }
     if (gated.retry) {
       await ledger.heartbeat(unit.key, attempt.runId);
       return row(unit.key, `quality parked: ${gated.retry}. Retrying this checkout on the next pass.`);
@@ -1371,9 +1470,9 @@ async function collect(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d: L
       await ledger.heartbeat(unit.key, attempt.runId);
       return row(unit.key, `${action}: ${r.why}. Retrying quality on the next pass.`);
     }
-    if (r.reason === "quality") return fail(`${action}: ${r.why}`);
+    if (r.reason === "quality") return fail(`${action}: ${r.why}`, { policy: true });
     if (r.reason === "off") {
-      await fail(`${action} is off for ${repo.repo}`);
+      await fail(`${action} is off for ${repo.repo}`, { policy: true });
       if ((await ledger.get(unit.key))!.state === "triaged") await ledger.escalate(unit.key, `${action} is off for ${repo.repo} in the Fleet policy`);
       return;
     }
@@ -1392,6 +1491,10 @@ async function collect(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d: L
         (view.headRefOid !== pr.head && view.headRefOid !== head)) return fail("PR changed during repair");
     // A policy wait or a lost push acknowledgement can bring us back here after the ref advanced.
     if (view.headRefOid !== head) {
+      if (pr.checks.length) {
+        const why = await ciGuard(pr, view);
+        if (why) return stopRepair(why);
+      }
       const pushed = await act({ ...push, repair: { prUrl: pr.prUrl, head: pr.head, base: placed.baseBranch } }, d.runner);
       if (!pushed.allow && pushed.reason === "unverified") return unverified(pushed);
       if (!pushed.allow) return waiting("push", pushed);
@@ -1453,6 +1556,19 @@ const routeName = (route: DeltaRoute) => "model" in route ? route.model : route.
 const deltaLabel = (name: string, head: string, via?: string) => `${name} review at ${head}${via ? ` (via ${via})` : ""}\n\n`;
 const transientReview = (why: string) => /\b429\b|rate.?limit|too many requests|timed? ?out|ECONNRESET|overloaded/i.test(why);
 
+const fleetDelta: DeltaReview = { name: "Fleet", lane: "sol", fallbacks: [{ lane: "sonnet" }, { lane: "opus" }] };
+
+function reentryBase(unit: Unit, prUrl: string, head: string) {
+  const queue = unit.prQueue;
+  if (queue?.prUrl === prUrl && queue.head !== head) return queue.head;
+  const last = unit.prEntries?.findLast(entry => entry.prUrl === prUrl);
+  return last?.head !== head ? last?.head : undefined;
+}
+
+function deltaSettings(gate: MergeGate | undefined, reentry: string | undefined) {
+  return gate?.deltaReview ?? (reentry && !gate?.requestReview ? fleetDelta : undefined);
+}
+
 function independentDeltaRoutes(config: DeltaReview, unit: Unit, prUrl: string): DeltaRoute[] {
   const builders = builderLanes(unit, prUrl);
   const builderIds = new Set<string>();
@@ -1513,6 +1629,7 @@ function deltaVerdict(value: unknown): "APPROVE" | "BLOCK" | undefined {
 // GraphQL gives bot logins without the "[bot]" suffix that REST and settings use; compare both forms as one.
 const reviewerKey = (login: string) => login.toLowerCase().replace(/\[bot\]$/, "");
 function reviewTally(pr: ReviewEvidence, gate: MergeGate = {}) {
+  const exactHead = gate.exactHead !== false || !!gate.deltaReview;
   const head = pr.headRefOid?.toLowerCase();
   const author = pr.author?.login && reviewerKey(pr.author.login);
   const allowed = gate.reviewers && new Set(gate.reviewers.map(reviewerKey));
@@ -1531,7 +1648,7 @@ function reviewTally(pr: ReviewEvidence, gate: MergeGate = {}) {
     const oid = review.commit?.oid?.toLowerCase();
     if (key && key !== author && oid && oid === head) participate(key, review.submittedAt);
     if (!login || !key || key === author || (allowed && !allowed.has(key))) continue;
-    if ((gate.exactHead || gate.deltaReview) && (!oid || oid !== head)) {
+    if (exactHead && (!oid || oid !== head)) {
       if (oid && /^[a-f0-9]{40}$/.test(oid)) prior.set(key, { login, oid });
       continue;
     }
@@ -1568,7 +1685,7 @@ function reviewTally(pr: ReviewEvidence, gate: MergeGate = {}) {
   const missing = new Map(candidates.map(name => [reviewerKey(name), name]));
   for (const key of counted.keys()) missing.delete(key);
   // Only the legacy, unfiltered gate can use a view with no review identities.
-  const raw = !pr.reviews.nodes && !allowed && !gate.exactHead && !gate.deltaReview && !verdicts.length;
+  const raw = !pr.reviews.nodes && !allowed && !exactHead && !verdicts.length;
   return { count: raw ? pr.reviews.totalCount : counted.size, names: [...counted.values()], missing: [...missing.values()], prior, delta,
     reviewed: [...reviewed], lastAt };
 }
@@ -1579,7 +1696,7 @@ export function postPrReviewers(pr: ReviewEvidence, gate?: MergeGate): number {
 
 export const PR_QUERY = `query($owner:String!, $name:String!, $number:Int!, $threads:String, $checks:String, $reviews:String, $comments:String) {
   repository(owner:$owner, name:$name) { pullRequest(number:$number) {
-    state isInMergeQueue mergeQueueEntry { state } mergeable changedFiles isCrossRepository headRefOid headRefName baseRefName author { login }
+    state isInMergeQueue mergeable mergeStateStatus changedFiles isCrossRepository headRefOid headRefName baseRefName author { login }
     baseRef { branchProtectionRule { requiredStatusCheckContexts } }
     reviews(last:100, before:$reviews, states:[APPROVED, CHANGES_REQUESTED, COMMENTED]) {
       totalCount pageInfo { hasPreviousPage startCursor }
@@ -1712,7 +1829,8 @@ type Check = { isRequired: boolean; name?: string; status?: string; conclusion?:
 type PrView = {
   changedFiles: number;
   mergeable: "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
-  state: string; isInMergeQueue: boolean; mergeQueueEntry?: { state: string } | null; isCrossRepository: boolean; headRefOid: string; headRefName: string; baseRefName: string;
+  mergeStateStatus?: string;
+  state: string; isInMergeQueue: boolean; isCrossRepository: boolean; headRefOid: string; headRefName: string; baseRefName: string;
   baseRef: { branchProtectionRule: { requiredStatusCheckContexts: string[] | null } | null } | null;
   author?: { login: string } | null;
   reviews: { totalCount: number; nodes?: { author: { login: string } | null; commit?: { oid: string } | null; body?: string; submittedAt?: string | null }[];
@@ -1735,9 +1853,6 @@ async function readPr(prUrl: string, runner: Runner, gate?: MergeGate) {
   const reviews: NonNullable<PrView["reviews"]["nodes"]> = [], verdictComments: Pick<PrComment, "body" | "createdAt">[] = [];
   /** Finding IDs answered by an attributed comment, with the comment's URL. */
   const answeredIn = new Map<string, string>();
-  // Every review body is read for findings. Only customized review eligibility counts reviews beyond the last 100.
-  const pageReviews = gate?.reviewers !== undefined || gate?.exactHead || gate?.verdicts?.length || gate?.deltaReview;
-  let latest: typeof reviews | undefined;
   let reviewsBefore: string | undefined, commentsAfter: string | undefined;
   let threadsAfter: string | undefined, checksAfter: string | undefined, head: string | undefined;
   for (;;) {
@@ -1756,7 +1871,6 @@ async function readPr(prUrl: string, runner: Runner, gate?: MergeGate) {
     }
     if (!head || checksAfter) checks.push(...contexts?.nodes ?? []);
     if (!head || reviewsBefore) reviews.push(...pr.reviews.nodes ?? []);
-    if (!head) latest = [...reviews];
     if (!head || commentsAfter) for (const comment of pr.comments?.nodes ?? []) {
       verdictComments.push({ body: comment.body, createdAt: comment.createdAt });
       if (isAttributed(comment.body)) for (const [, id] of comment.body.matchAll(/<!-- fleet-finding:([\w-]+) -->/g)) answeredIn.set(id!, comment.url ?? "");
@@ -1775,7 +1889,7 @@ async function readPr(prUrl: string, runner: Runner, gate?: MergeGate) {
     const previous = pr.reviews.pageInfo;
     reviewsBefore = advance(reviewsBefore, previous?.hasPreviousPage, previous?.startCursor);
     if (!threadsAfter && !checksAfter && !reviewsBefore && !commentsAfter) {
-      if (pr.reviews.nodes) pr.reviews.nodes = pageReviews ? reviews : latest;
+      if (pr.reviews.nodes) pr.reviews.nodes = reviews;
       for (const review of reviews) scan(review.author?.login, review.body, "PR review");
       return { ...pr, open: [...open, ...findings.values()], checks, verdictComments, answeredIn };
     }
@@ -1877,6 +1991,15 @@ const checkFailed = (c: Check) => {
   return !!state && state !== "PENDING" && state !== "EXPECTED" && !checkPassed(state);
 };
 
+const queueFailure = (c: QueueCheck): Check => ({ isRequired: true, name: c.name, status: "COMPLETED", conclusion: "FAILURE",
+  detailsUrl: c.link, databaseId: c.id });
+
+async function ciCause(repo: string, base: string, check: Check, runner: Runner) {
+  if (lostRunner(check.description ?? "")) return "lost its runner";
+  return notPrsFault(repo, base, { name: checkName(check), link: check.detailsUrl ?? check.targetUrl, context: check.context, id: check.databaseId }, runner);
+}
+
+type Failure = Awaited<ReturnType<typeof failureTail>>;
 async function failureTail(repo: string, check: Check, runner: Runner) {
   const link = check.detailsUrl ?? check.targetUrl ?? "";
   const run = actionsRun(check);
@@ -1938,7 +2061,7 @@ For each deferral, use deferred with a reply beginning "Deferred to a follow-up 
 }
 
 async function placePrRepair(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d: LiveDeps, report: PassReport,
-  pr: PrView, threads: ReviewThread[], failures: Check[], queueChecks: string[]) {
+  pr: PrView, threads: ReviewThread[], logs: Failure[], queueChecks: string[]) {
   const prUrl = currentPrUrl(unit)!, head = pr.headRefOid;
   const units = await ledger.list();
   const route = await (d.route ?? laneRouter(repo.buildLanes))(unit, struckLanes(unit));
@@ -1949,10 +2072,11 @@ async function placePrRepair(unit: Unit, repo: RepoOrchestration, ledger: Ledger
   const dependency = unit.dependencyPr && !unit.dependencyPr.principal;
   const repair = dependency ? { head, baseBranch: pr.baseRefName, prUrl } : await fleetCheckout(unit, repo, d, pr, prUrl);
   if ("hold" in repair) return repair;
-  const prRepair: PrRepair = { prUrl, head, branch: pr.headRefName, threadIds: threads.map(t => t.id), checks: failures.map(checkName),
+  const signatures = logs.flatMap(log => failureSignature(log.tail) ?? []);
+  const prRepair: PrRepair = { prUrl, head, branch: pr.headRefName, threadIds: threads.map(t => t.id), checks: logs.map(log => log.name),
+    ...(signatures.length && { signatures }),
     ...(queueChecks.length && { queueChecks }) };
   const brief = keyedByPr(unit) ? await adoptedBrief(repo, unit.dependencyPr!, d.runner) : await buildBrief(unit, [repo], d.runner);
-  const logs = await Promise.all(failures.map(c => failureTail(repo.repo, c, d.runner)));
   const notes = { answers: unit.answers, refusals: unit.refusals, note: unit.note, override: unit.triage.override, reason: unit.triage.reason };
   const round = repo.mergeGate?.maxRounds === undefined ? undefined : countReviewCycles(unit, prUrl) + 1;
   brief.text += `
@@ -2034,12 +2158,11 @@ Resolve every conflict and remove every conflict marker.` : "The merge was clean
 }
 
 async function placeDelta(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d: LiveDeps, report: PassReport,
-  pr: PrView, prUrl: string, reviewed: string[]) {
-  const config = repo.mergeGate!.deltaReview!;
+  pr: PrView, prUrl: string, reviewed: string[], config: DeltaReview) {
   const route = deltaRoute(config, unit, prUrl, pr.headRefOid);
-  if (!route) return independentDeltaRoutes(config, unit, prUrl).length
+  if (!route) return { hold: independentDeltaRoutes(config, unit, prUrl).length
     ? "delta review routes exhausted for this head"
-    : "delta review has no independent route for this PR's builders";
+    : "delta review has no independent route for this PR's builders" };
   const units = await ledger.list();
   const local = localDelta(routeName(route), "model" in route ? route.model : undefined);
   const charge = local ? undefined : report.ceiling.project();
@@ -2113,35 +2236,23 @@ async function tendPr(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d: Li
   const prUrl = currentPrUrl(unit)!;
   const pr = await readPr(prUrl, d.runner, repo.mergeGate);
   if (pr.state !== "OPEN") {
-    if (pr.state === "MERGED" || pr.state === "CLOSED") await releaseCheckouts(repo, unit, d, report);
+    if (pr.state === "CLOSED") await releaseCheckouts(repo, unit, d, report);
     return watchHold(unit, repo, ledger, d, holds, prUrl, pr.headRefOid);
   }
   // The pass holds the PR on the last row it shows.
   let hold: string | undefined;
   await babysitPr(unit, repo, ledger, d, report, (key, what) => { hold = what; row(key, what); }, prUrl, pr);
+  if (d.advise) unit = (await ledger.get(unit.key))!;
   await watchHold(unit, repo, ledger, d, holds, prUrl, pr.headRefOid, hold);
 }
+
+export { prHoldsPath };
 
 /** A hold's reason without the times, commit IDs and counters that change while the same hold stands. */
 export const stallKey = (reason: string) => reason.replace(/\s+/g, " ").trim()
   .replace(/\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?/g, "<time>")
   .replace(/\b(?=[0-9a-f]*\d)[0-9a-f]{7,40}\b/gi, "<sha>")
   .replace(/\d+/g, "N");
-
-/** Each open PR's current hold in a repo, kept beside the ledger so a waiting pass leaves the ledger alone. */
-export const prHoldsPath = (repo: string) => join(dirname(ledgerFile()), `pr-holds-${repo.toLowerCase().replace(/[^a-z0-9._-]/g, "-")}.json`);
-
-function readHolds(path: string): Map<string, PrHold> {
-  try { return new Map(Object.entries(JSON.parse(readFileSync(path, "utf8")) as Record<string, PrHold>)); }
-  catch { return new Map(); }
-}
-
-function writeHolds(path: string, holds: Map<string, PrHold>) {
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(Object.fromEntries(holds), null, 2) + "\n", { mode: 0o600 });
-  renameSync(tmp, path);
-}
 
 /**
  * Tracks the hold a PR pass ended on. Once the same hold has stood on the same head for longer than the repo's
@@ -2156,6 +2267,8 @@ async function watchHold(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d:
   let hold: PrHold | undefined;
   if (reason !== undefined) {
     hold = prior?.prUrl === prUrl && prior.head === head && prior.key === key ? { ...prior, reason } : { prUrl, head, key: key!, reason, since: now };
+    // A pass that read the holds file before retry can write it back after the reset.
+    if (unit.lastRetryAt !== undefined) hold.since = Math.max(hold.since, unit.lastRetryAt);
     holds.set(unit.key, hold);
   } else holds.delete(unit.key);
   const stall = unit.prStalled;
@@ -2180,8 +2293,6 @@ async function babysitPr(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d:
   const head = pr.headRefOid;
   const { rounds, exhausted, blocks } = reviewBudget(unit, prUrl, gate);
   const now = (d.now ?? Date.now)();
-  if (gate?.requestReview && (unit.prHeadSeen?.prUrl !== prUrl || unit.prHeadSeen.head !== head))
-    unit = await ledger.seeHead(unit.key, prUrl, head, now);
   // Only a confirmed answer settles a finding. A filed one opens again once the repo's settings make it block.
   const confirmed = new Map(unit.prFindings?.filter(f => f.prUrl === prUrl && !f.pending).map(f => [f.id, f.disposition]));
   const open = pr.open.filter(t => !confirmed.has(t.id) || (confirmed.get(t.id) === "filed" && blocks(t)));
@@ -2196,7 +2307,8 @@ async function babysitPr(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d:
     return thread.severity === undefined ? !!response : response?.action === "fixed";
   };
   let queue = unit.prQueue?.prUrl === prUrl ? unit.prQueue : undefined;
-  const conflict = pr.mergeable === "CONFLICTING";
+  const conflict = pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY";
+  const reentry = reentryBase(unit, prUrl, head);
   const threadHold = "unresolved blocking thread ", checkHold = "required CI failed on the PR head: ";
   const heldId = queue?.removedFor?.startsWith(threadHold) ? queue.removedFor.slice(threadHold.length) : undefined;
   const needsDequeue = (t: ReviewThread) => blocks(t) && !settled(t);
@@ -2205,9 +2317,13 @@ async function babysitPr(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d:
   // A released hold leaves the head out of the queue, so only an enqueue or a queue read records it as queued.
   if (heldId && queue?.head === head && !open.some(t => t.id === heldId && needsDequeue(t))) queue = undefined;
   if (queue?.removedFor?.startsWith(checkHold) && queue.head === head && !required.some(checkFailed)) queue = undefined;
-  if (queue && !queue.removedFor && queue.head === head && !pr.isInMergeQueue) {
+  let awaitingRemoval = false;
+  if (queue && !queue.removedFor && !pr.isInMergeQueue) {
     const removal = await queueRemoval(repo.repo, /\/pull\/(\d+)/.exec(prUrl)![1]!, pr.baseRefName, d.runner, requiredNames);
-    queue = (await ledger.recordQueue(unit.key, prUrl, head, removal.removedFor, { checks: removal.checks })).prQueue;
+    // Membership can change before the timeline or the merge group appears. Keep the reservation for a retry.
+    if (!removal) awaitingRemoval = queue.head === head;
+    else queue = (await ledger.recordQueue(unit.key, prUrl, queue.head, removal.removedFor,
+      { checks: removal.checks, ...(removal.conflict && { conflict: true }) })).prQueue;
   }
   if (pr.isInMergeQueue) {
     // Someone queued the head again after GitHub removed it. Only Fleet's own holds take it back out.
@@ -2218,11 +2334,6 @@ async function babysitPr(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d:
     const reason = conflict ? "merge conflict" : blocking ? threadHold + blocking.id : red ? checkHold + checkName(red)
       : queuedHead !== head ? `head moved from ${queuedHead.slice(0, 12)} to ${head.slice(0, 12)}`
       : queue?.removedFor;
-    if (reason && pr.mergeQueueEntry?.state === "UNMERGEABLE") {
-      // GitHub drops a failing entry itself. The next pass reads that removal like any other.
-      if (!queue) await ledger.recordQueue(unit.key, prUrl, head);
-      return row(unit.key, `merge queue entry is failing, left for GitHub to remove: ${reason}`);
-    }
     if (reason) {
       // Reserve the hold under the policy lock so a lost mutation response cannot requeue an unfixed head.
       const removed = await act({ action: "merge", dequeue: true, prUrl, unit: unit.key, expectedHead: head }, d.runner, async () => {
@@ -2234,6 +2345,9 @@ async function babysitPr(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d:
     }
     if (!queue) await ledger.recordQueue(unit.key, prUrl, head);
   }
+  if (unit.state === "dispatched") return;
+  if (gate?.requestReview && (unit.prHeadSeen?.prUrl !== prUrl || unit.prHeadSeen.head !== head))
+    unit = await ledger.seeHead(unit.key, prUrl, head, now);
   if (unit.dependencyPr && (pr.isCrossRepository || unit.dependencyPr.head !== pr.headRefOid || unit.dependencyPr.branch !== pr.headRefName))
     return row(unit.key, "Adopted PR changed since polling, waiting for a fresh file list");
   const perDay = gate?.queueEntriesPerDay ?? 6, maxReruns = gate?.queueReruns ?? 1;
@@ -2246,41 +2360,89 @@ async function babysitPr(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d:
     unit = await ledger.releaseQueue(unit.key, prUrl, head, lifted.why, lifted.reset);
     queueHold = undefined;
   }
-  const hold = heldForPrincipal(unit);
+  const monitor = [MONITOR_PR];
+  const monitorRef = unit.prStall?.escalation && questionId(escalationQuestion(unit.prStall.escalation, monitor));
+  const blockingParks = () => unit.parked?.filter(p => p.kind !== "question" || p.ref !== monitorRef);
+  const pendingQuestion = blockingParks()?.find(p => p.kind === "question" && !p.release && !p.policy && p.ref === questionId(p.reason));
+  if (pendingQuestion && !unit.parked?.some(p => p.kind === "refusal")) {
+    await askPrincipal(unit.key, pendingQuestion.reason, {}, questionDeps(unit.key, ledger, d));
+    unit = (await ledger.get(unit.key))!;
+  }
+  const hold = heldForPrincipal({ ...unit, parked: blockingParks() });
   if (hold) return row(unit.key, hold);
   const onHead = () => (unit.prEntries ?? []).filter(e => e.prUrl === prUrl && e.head === head);
   // Reruns count across the head's checks, so checks that fail in turn cannot each send it back.
   const queueReruns = () => onHead().filter(e => e.rerun?.length).length;
-  const { minReviews } = reviewSettings(repo.repo);
-  const tally = reviewTally(pr, gate);
-  const { prior, delta } = tally;
+  const minReviews = Math.max(reentry ? 1 : 0, reviewSettings(repo.repo).minReviews);
   const previous = blockingDelta(unit, prUrl, pr.headRefOid);
+  const config = deltaSettings(gate, reentry);
+  // A matching comment alone cannot stand in for Fleet's own completed review.
+  const completed = previous?.outcome === "pr-open" && !previous.reason && previous.prDelta?.name === config?.name;
+  const tally = reviewTally(pr, reentry ? { ...gate, exactHead: true, deltaReview: completed ? config : gate?.deltaReview } : gate);
+  const { prior, delta } = tally;
   // An approved delta covers just the commits named in the read-only reservation.
-  const covered = delta === "APPROVE" && previous?.outcome === "pr-open" && !previous.reason && previous.prDelta?.name === gate?.deltaReview?.name
-    ? previous.prDelta?.reviewed : undefined;
-  const carried = [...prior.values()].filter(r => covered?.includes(r.oid));
+  const covered = delta === "APPROVE" && completed ? previous.prDelta?.reviewed : undefined;
+  const carried = [...prior.values()].filter(r => reentry || covered?.includes(r.oid));
   const count = tally.count + carried.length;
-  const names = [...tally.names, ...carried.map(r => `${r.login}@${r.oid.slice(0, 12)} (delta reviewed)`)];
+  const names = [...tally.names, ...carried.map(r => `${r.login}@${r.oid.slice(0, 12)} (${covered?.includes(r.oid) ? "delta reviewed" : "earlier review"})`)];
   const missing = tally.missing.filter(name => !carried.some(r => reviewerKey(r.login) === reviewerKey(name)));
-  const needed = minReviews - count;
+  const needsFresh = reentry && tally.count === 0;
+  const needed = Math.max(needsFresh ? 1 : 0, minReviews - count);
   const summary = `post-PR reviews at ${pr.headRefOid.slice(0, 12)}: ${count}/${minReviews} (${names.join(", ") || (count ? "names unavailable" : "none")})`
-    + (needed > 0 ? `, need ${needed} more${missing.length ? `, missing: ${missing.join(", ")}` : ""}` : "");
+    + (needsFresh ? ", need a fresh review at this head" : needed > 0 ? `, need ${needed} more${missing.length ? `, missing: ${missing.join(", ")}` : ""}` : "");
   const status = (what: string) => row(unit.key, `${what} — ${summary}`);
   // An escalation names the hold already shown, so it is reported beside that hold instead of replacing it.
   const escalation = (what: string) => report.rows.push({ key: unit.key, what: `${what} — ${summary}` });
-  const cap = gate?.stalledPasses ?? 3;
-  if (unit.prStall && unit.prStall.head !== head) unit = await ledger.babysit(unit.key, prUrl, head, cap);
-  const escalateIfStalled = async (reason: string) => {
-    if (!unit.prStall || unit.prStall.passes < cap || unit.prStall.escalation) return;
-    const updated = await ledger.babysit(unit.key, prUrl, head, cap, reason);
-    if (updated.prStall?.escalation) {
-      report.escalated.push(unit.key);
-      escalation(updated.prStall.escalation);
+  const cap = gate?.stalledPasses ?? DEFAULT_STALLED_PASSES;
+  const pending = [...requiredNames].filter(n => !required.some(c => checkName(c) === n));
+  const removal = queue?.checks && queue.head === head ? queue : undefined;
+  const ciGreen = required.length > 0 && !pending.length && !removal?.checks?.length && required.every(c => checkPassed(checkState(c)));
+  const placementHeld = () => prPlacementHeld(unit, cap);
+  const clearStall = async () => { unit = await ledger.clearPrStall(unit.key, prUrl, head, cap, monitorRef); };
+  // A different repair can be ready before the merge gate. A recorded CI pass
+  // can predate a later failure, so check the old blocker against this poll.
+  const stallLifted = () => {
+    const reason = unit.prStall?.holdReason;
+    if (reason) {
+      if (reason.startsWith("required CI ")) return ciGreen;
+      if (reason.startsWith("unresolved thread ")) return !open.some(t => reason === `unresolved thread ${t.id}`);
+      if (reason.startsWith("merge conflict with ")) return !conflict && !queue?.conflict;
+      return /delta review|fresh review|review coverage/.test(reason) && !needed && delta !== "BLOCK";
     }
+    // At the pass limit the last run may have finished before any escalation was recorded.
+    const last = unit.attempts.at(-1);
+    if (last?.prDelta) return !needed && delta !== "BLOCK";
+    const repair = last?.prRepair;
+    return repair && (!repair.mergeIn || (!conflict && !queue?.conflict)) &&
+      (!repair.checks.length || ciGreen) && !open.some(t => repair.threadIds.includes(t.id));
+  };
+  if (unit.prStall && (unit.prStall.head !== head || (placementHeld() && stallLifted()))) await clearStall();
+  if (unit.prStall?.escalation && monitorRef && (unit.answers?.[monitorRef] || unit.parked?.some(p => p.ref === monitorRef))) {
+    const reason = unit.prStall.escalation;
+    const decision = await askEscalation(unit.key, reason, monitor, questionDeps(unit.key, ledger, d));
+    if (decision.choice) unit = await ledger.continueEscalation(unit.key, monitorRef, reason, "wait");
+  }
+  const reportStall = async (updated: Unit) => {
+    const reason = updated.prStall?.escalation;
+    if (!reason) return;
+    const policy = /^(?:unpublished:|rerun-off:|follow-up batch)/.test(updated.prStall?.holdKey ?? "");
+    if (d.advise && !policy && !heldForPrincipal(updated)) {
+      const { ref, choice } = await askEscalation(unit.key, reason, monitor, questionDeps(unit.key, ledger, d));
+      if (choice) {
+        await ledger.continueEscalation(unit.key, ref, reason, "wait");
+        return escalation(choice);
+      }
+    }
+    report.escalated.push(unit.key);
+    escalation(reason);
+  };
+  const escalateIfStalled = async (reason: string) => {
+    if (!unit.prStall || unit.prStall.passes < cap || unit.prStall.escalation || unit.prStall.waiting) return;
+    await reportStall(await ledger.babysit(unit.key, prUrl, head, cap, reason));
   };
   const attempt = async (reason: string, place: () => Promise<string | { hold: string; key?: string }>) => {
-    if ((unit.prStall?.passes ?? 0) >= cap || unit.prStall?.escalation) {
-      status("PR placement waits for a new head");
+    if (placementHeld()) {
+      status(unit.prStall?.holdReason ?? reason);
       return escalateIfStalled(reason);
     }
     const placed = await place();
@@ -2290,22 +2452,26 @@ async function babysitPr(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d:
   // Nothing places a worker for these holds, so they escalate once on their own count.
   const holdOrEscalate = async (what: string, show = true, key?: string, limit = cap) => {
     if (show) status(what);
-    if (unit.prStall?.head === head && unit.prStall.escalation) return;
+    if (unit.prStall?.head === head && (unit.prStall.escalation || unit.prStall.waiting)) return;
     const updated = await ledger.babysit(unit.key, prUrl, head, limit, what, true, key);
-    if (updated.prStall?.escalation) { report.escalated.push(unit.key); escalation(updated.prStall.escalation); }
+    await reportStall(updated);
   };
   /** Holds the PR out of the merge queue, and asks the principal once about it unless `ask` is false. */
   const holdQueue = async (kind: QueueHold["kind"], checks: string[], reason: string, count: number, run?: BaseRun, ask = true) => {
+    const options = ["wait for the merge queue hold to lift"];
+    const question = (held: QueueHold) => d.advise ? escalationQuestion(`Merge queue hold on ${held.prUrl}: ${held.reason}`, options)
+      : queueQuestion(repo.repo, held);
     if (!queueHold || queueHold.kind !== kind || !sameChecks(queueHold.checks, checks) || (kind === "check" && queueHold.head !== head)) {
       const placed: QueueHold = { prUrl, head, kind, checks, count, reason, ...(run && { base: pr.baseRefName, tip: run.tip }) };
-      if (ask) placed.ref = questionId(queueQuestion(repo.repo, placed));
+      if (ask) placed.ref = questionId(question(placed));
       unit = await ledger.holdQueue(unit.key, placed);
       queueHold = placed;
     }
     const ref = queueHold.ref;
-    if (ref && !unit.answers?.[ref] && !unit.parked?.some(p => p.ref === ref)) {
-      const asked = await askPrincipal(unit.key, queueQuestion(repo.repo, queueHold), {}, questionDeps(unit.key, ledger, d));
-      status(`asked the principal about the merge queue hold: ${asked.status}`);
+    if (ref && !unit.answers?.[ref] && !unit.advice?.[ref] && !unit.parked?.some(p => p.ref === ref)) {
+      const prompt = question(queueHold);
+      const asked = await askPrincipal(unit.key, prompt, d.advise ? { judgment: true, options } : {}, questionDeps(unit.key, ledger, d));
+      status(asked.status === "answered" ? asked.answer : `asked the principal about the merge queue hold: ${asked.status}`);
     }
   };
   /** Base holds other PRs in this repo placed, for checks this PR requires too. The first PR to find a broken base asks. */
@@ -2314,7 +2480,7 @@ async function babysitPr(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d:
       .map(u => u.prQueueHold).filter(h => h?.kind === "base" && h.base === pr.baseRefName) as QueueHold[];
     return { checks: [...new Set(holds.flatMap(h => h.checks))].filter(name => requiredNames.has(name)), asked: new Set(holds.filter(h => h.ref).flatMap(h => h.checks)) };
   };
-  if (conflict) {
+  if (conflict || (queue?.head === head && queue.conflict)) {
     const last = unit.attempts.findLast(a => a.prRepair?.prUrl === prUrl && a.prRepair.head === head && a.prRepair.mergeIn);
     const files = last?.prRepair?.mergeIn?.files ?? [];
     const why = `merge conflict with ${pr.baseRefName}${files.length ? ` in ${files.join(", ")}` : ""}${last?.reason ? `; the last merge repair stopped: ${last.reason}` : ""}`;
@@ -2333,20 +2499,35 @@ async function babysitPr(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d:
     return isFinding(t) && !!response && !(response.action === "deferred" && blocks(t));
   };
   const threads = exhausted ? [] : open.filter(t => !done.threads.has(t.id) && !answerable(t));
-  const pending = [...requiredNames].filter(n => !required.some(c => checkName(c) === n));
-  const failed: Check[] = [];
+  const failed: Failure[] = [];
   const reruns: { check: Check; why: string }[] = [];
   const rerunHere = unit.prRerun?.prUrl === prUrl && unit.prRerun.head === head ? unit.prRerun : undefined;
-  // One rerun per Actions run on a head. Records without run IDs name the rerun checks instead.
+  // A fresh workflow ID does not buy another retry for the same check on this head.
   const rerunBefore = (check: Check) => {
     const run = actionsRun(check)?.[1];
-    return rerunHere?.runs ? run !== undefined && rerunHere.runs.includes(run) : !!rerunHere?.checks.includes(checkName(check));
+    return rerunHere?.checks.includes(checkName(check)) || (run && rerunHere?.runs?.includes(run));
   };
   let blocked = false;
   let stalledReason: string | undefined, stalledKey: string | undefined;
   const stall = (reason: string, key?: string) => { stalledReason = reason; stalledKey = key; status(reason); };
   /** Actions runs holding a check that failed again after its repair. A rerun of the run would repeat that check. */
   const repairedRuns = new Map<string, string>();
+  let repeated: string | undefined;
+  const repeat = (reason: string) => { repeated ??= reason; status(reason); };
+  const priorSignatures = unit.attempts.findLast(a => !a.reason && a.prHead === head && a.prRepair?.prUrl === prUrl &&
+    a.prRepair.head !== head)?.prRepair?.signatures;
+  const diagnose = async (check: Check) => {
+    const why = await ciCause(repo.repo, pr.baseRefName, check, d.runner);
+    if (why) return why;
+    const log = await failureTail(repo.repo, check, d.runner);
+    if (lostRunner(log.tail)) return "lost its runner";
+    const signature = failureSignature(log.tail);
+    if (signature && priorSignatures?.includes(signature)) {
+      repeat(`required CI ${log.name} repeated a failure after a repair`);
+      const run = actionsRun(check)?.[1];
+      if (run) repairedRuns.set(run, log.name);
+    } else failed.push(log);
+  };
   // Earlier repairs and retries of this head decide before any fresh diagnosis of the failure.
   for (const check of required) {
     const name = checkName(check);
@@ -2354,22 +2535,20 @@ async function babysitPr(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d:
     if (checkPassed(state)) continue;
     blocked = true;
     if (!state || state === "PENDING" || state === "EXPECTED") pending.push(name);
-    else if (done.checks.has(name)) stall(`required CI failed: ${name} (repair already placed)`);
+    else if (done.checks.has(name)) repeat(`required CI failed: ${name} (repair already placed)`);
     else if (repairedInto(name)) {
-      stall(`required CI ${name} failed again after a repair`);
+      repeat(`required CI ${name} failed again after a repair`);
       const run = actionsRun(check)?.[1];
       if (run && !repairedRuns.has(run)) repairedRuns.set(run, name);
-    } else if (rerunBefore(check)) stall(`required CI ${name} failed again after a rerun`, `rerun:${name}`);
+    } else if (rerunBefore(check)) repeat(`required CI ${name} failed again after a rerun`);
     else {
-      const why = await notPrsFault(repo.repo, pr.baseRefName, { name, link: check.detailsUrl ?? check.targetUrl }, d.runner);
+      const why = await diagnose(check);
       if (why) reruns.push({ check, why });
-      else failed.push(check);
     }
   }
-  const removal = queue?.checks && queue.head === head ? queue : undefined;
   let ciRepairs = ciRepairHeads(unit, prUrl);
   // Only required CI passing on a head ends a run of CI repairs. A head with no required check results has not passed.
-  if (ciRepairs && required.length && !blocked && !pending.length && !removal?.checks?.length) {
+  if (ciRepairs && ciGreen) {
     await ledger.ciPassed(unit.key, prUrl, head);
     ciRepairs = 0;
   }
@@ -2377,17 +2556,20 @@ async function babysitPr(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d:
   const broken: string[] = [], spent: string[] = [];
   let baseNow: BaseRun | undefined;
   for (const c of removal?.checks ?? []) {
-    if (done.checks.has(c.name)) stall(`merge queue check ${c.name} failed (repair already placed)`);
-    else if (repairedInto(c.name)) stall(`merge queue check ${c.name} failed again after a repair`);
-    else if (c.notPr || queueReruns()) {
-      // A base that is red now is no flake to rerun, whatever the removal's evidence said. A rerun head is never repaired.
-      const run = await baseRun(repo.repo, pr.baseRefName, c.name, d.runner);
-      baseNow = run.state === "red" || !baseNow ? run : baseNow;
-      if (run.state === "red") broken.push(c.name);
-      else if (queueReruns() >= maxReruns || !c.notPr) spent.push(c.name);
-      else requeue.push(c);
-    } else if (!failed.some(f => checkName(f) === c.name))
-      failed.push({ isRequired: true, name: c.name, status: "COMPLETED", conclusion: "FAILURE", ...(c.link && { detailsUrl: c.link }), ...(c.id && { databaseId: c.id }) });
+    if (done.checks.has(c.name)) repeat(`merge queue check ${c.name} failed (repair already placed)`);
+    else if (repairedInto(c.name)) repeat(`merge queue check ${c.name} failed again after a repair`);
+    else {
+      if (failed.some(f => f.name === c.name) || reruns.some(r => checkName(r.check) === c.name)) continue;
+      const why = c.notPr ?? (queueReruns() ? undefined : await diagnose(queueFailure(c)));
+      const retried = onHead().some(e => e.rerun?.includes(c.name));
+      if (why && !retried && queueReruns() < maxReruns) requeue.push({ ...c, notPr: why });
+      else if (why || queueReruns()) {
+        const run = await baseRun(repo.repo, pr.baseRefName, c.name, d.runner);
+        baseNow = run.state === "red" || !baseNow ? run : baseNow;
+        if (run.state === "red") broken.push(c.name);
+        else spent.push(c.name);
+      }
+    }
   }
   if (broken.length) {
     const { asked } = await brokenElsewhere();
@@ -2429,18 +2611,14 @@ async function babysitPr(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d:
     return holdOrEscalate(`${filings.length} follow-up issues held, over ${FILING_LIMIT} per pass: ${listed}${filings.length > 10 ? `; and ${filings.length - 10} more` : ""}`,
       true, "follow-up batch", 1);
   }
-  const queueChecks = failed.map(checkName).filter(name => removal?.checks?.some(c => c.name === name));
+  const queueChecks = failed.filter(f => removal?.checks?.some(c => c.name === f.name && (c.link ?? "") === f.link)).map(f => f.name);
   const queueRepairs = queueRepairHeads(unit, prUrl);
   if (queueChecks.length && queueRepairs >= CI_REPAIR_HEADS) {
     return holdOrEscalate(`merge queue check failed: ${queueChecks.join(", ")} after ${queueRepairs} merge queue repair heads`, true, "queue-repairs", 1);
   }
   if (failed.length && ciRepairs >= CI_REPAIR_HEADS) {
-    return holdOrEscalate(`required CI failed: ${failed.map(checkName).join(", ")} after ${ciRepairs} CI repair heads in a row without passing required CI`,
+    return holdOrEscalate(`required CI failed: ${failed.map(f => f.name).join(", ")} after ${ciRepairs} CI repair heads in a row without passing required CI`,
       true, "ci-repairs", 1);
-  }
-  if (threads.length || failed.length) {
-    const reason = threads.length ? `unresolved thread ${threads[0]!.id}` : `required CI failed: ${checkName(failed[0]!)}`;
-    return attempt(reason, () => placePrRepair(unit, repo, ledger, d, report, pr, threads, failed, queueChecks));
   }
   const runs = new Map<string, typeof reruns>();
   for (const r of reruns) {
@@ -2448,13 +2626,11 @@ async function babysitPr(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d:
     if (run) runs.set(run, [...runs.get(run) ?? [], r]);
     else stall(`required CI ${checkName(r.check)} is not the PR's fault, ${r.why}, and has no Actions run to rerun`, `no-run:${checkName(r.check)}`);
   }
-  let vetoed: string | undefined;
   for (const [runId, checks] of runs) {
     const names = checks.map(r => checkName(r.check)), why = checks.map(r => `${checkName(r.check)} ${r.why}`).join("; ");
-    const repeated = repairedRuns.get(runId);
-    if (repeated) {
-      vetoed = `required CI ${repeated} failed again after a repair`;
-      status(`no rerun of run ${runId} for ${names.join(", ")}: it would repeat ${repeated}, which failed again after a repair`);
+    const repaired = repairedRuns.get(runId);
+    if (repaired) {
+      status(`no rerun of run ${runId} for ${names.join(", ")}: it would repeat ${repaired}, which failed again after a repair`);
       continue;
     }
     // Reserve the rerun under the policy lock so a lost response cannot rerun the same head twice.
@@ -2465,8 +2641,11 @@ async function babysitPr(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d:
     else if (result.reason === "off") stall(`required CI is not the PR's fault and rerun is off for this repo: ${why}`, `rerun-off:${names.join(",")}`);
     else status(`rerun of ${names.join(", ")} waits: ${result.reason === "ask" ? `fleet policy decide ${result.ask.id} yes` : result.why}`);
   }
-  // The repaired check, not a later hold, decides the escalation of a vetoed run.
-  if (vetoed) { stalledReason = vetoed; stalledKey = undefined; }
+  if (repeated) return holdOrEscalate(repeated, false, "repeated-ci", 1);
+  if (threads.length || failed.length) {
+    const reason = threads.length ? `unresolved thread ${threads[0]!.id}` : `required CI failed: ${failed[0]!.name}`;
+    return attempt(reason, () => placePrRepair(unit, repo, ledger, d, report, pr, threads, failed, queueChecks));
+  }
   // A reserved thread may lack a usable answer. Only the round limit permits an automatic deferral.
   for (const t of open) {
     if (answeredNow.has(t.id)) continue;
@@ -2498,6 +2677,15 @@ async function babysitPr(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d:
   }
   if (stalledReason) return holdOrEscalate(stalledReason, false, stalledKey);
   if (queueHold) return status(queueHold.reason);
+  if (awaitingRemoval) {
+    const key = "queue-removal";
+    const priorHolds = unit.prStall?.holdKey === key ? unit.prStall.holds ?? 0 : 0;
+    const waiting = "waiting for the merge queue removal reason or group run";
+    if (priorHolds + 1 < cap) return holdOrEscalate(waiting, true, key);
+    const reason = "merge queue removal reason or group run unavailable, left for the principal";
+    await ledger.recordQueue(unit.key, prUrl, head, reason, { checks: [] });
+    return holdOrEscalate(reason, true, key);
+  }
   // GitHub's removal of this head stands until a new head, whatever else is still running.
   if (removal && !requeue.length) return holdOrEscalate(`waiting for a new head after dequeue: ${removal.removedFor}`, true, "dequeued");
   if (pending.length) return;
@@ -2506,29 +2694,50 @@ async function babysitPr(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d:
   if (required.length && gate?.verifyChangedTests !== false && !await changedTestsSeen(repo.repo, prUrl, pr.changedFiles, required, d.runner)) {
     return holdOrEscalate("CI green but changed tests not seen in logs");
   }
-  if (gate?.deltaReview && delta === "BLOCK") return status(`${gate.deltaReview.name} delta review blocked merge`);
+  if (config && delta === "BLOCK") {
+    const reason = `${config.name} delta review blocked merge`;
+    return reentry ? holdOrEscalate(reason) : status(reason);
+  }
   if (needed > 0 && gate?.requestReview && !pr.isInMergeQueue && !previous) {
-    const started = unit.requestedReviews?.find(r => r.prUrl === prUrl && r.head === pr.headRefOid);
+    const started = unit.requestedReviews?.findLast(r => r.prUrl === prUrl && r.head === head);
     // The last round may still have an independently gated action waiting for approval.
     if (!exhausted || started) {
       // A round starts once this head has gone the repo's wait without a new review or counted verdict.
-      const quiet = Math.max(unit.prHeadSeen!.at, tally.lastAt ?? -Infinity) + (gate.requestReview.waitMinutes ?? 30) * 60_000;
+      const wait = (gate.requestReview.waitMinutes ?? 30) * 60_000;
+      const quiet = Math.max(unit.prHeadSeen!.at, tally.lastAt ?? -Infinity) + wait;
       if (!started && now < quiet) return row(unit.key, `waiting for ${summary}`);
       const reviewers = gate.requestReview.reviewers?.filter(name => !tally.reviewed.includes(reviewerKey(name)));
       const sent = await requestReview(unit, prUrl, pr.headRefOid, { ...gate.requestReview, reviewers }, started?.round ?? rounds + 1,
         ledger, d.runner, what => row(unit.key, what));
       if (sent) return;
-      if (!exhausted) return row(unit.key, `waiting for ${summary}`);
+      // Independently approved actions can go out on different passes. Give the last one the full wait.
+      if (reentry && started && now < started.at + wait) return row(unit.key, `waiting for ${summary}`);
+      if (!exhausted) return reentry ? holdOrEscalate("waiting for fresh review after queue head changed") : row(unit.key, `waiting for ${summary}`);
     }
   }
-  if (needed > 0 && gate?.deltaReview && !pr.isInMergeQueue && !delta && prior.size) {
-    if (previous) return status(`delta review already placed for this head: ${previous.reason ?? "waiting for verdict comment"}`);
+  if (needed > 0 && config && !pr.isInMergeQueue && !delta && (prior.size || reentry)) {
+    if (previous) {
+      const reason = `delta review already placed for this head: ${previous.reason ?? "waiting for verdict comment"}`;
+      return reentry ? holdOrEscalate(reason) : status(reason);
+    }
+    if (reentry) {
+      if (modeFor(loadPolicy(policyFile()), repo.repo, "comment") === "off")
+        return holdOrEscalate(`cannot publish ${config.name} delta review because comment policy is off`, true, undefined, 1);
+      // Even a repo with no review minimum has the previously queued head as a comparison point.
+      const reviewed = new Set([...prior.values()].map(r => r.oid));
+      reviewed.add(reentry);
+      return attempt("fresh review required after queue head changed", () => placeDelta(unit, repo, ledger, d, report, pr, prUrl, [...reviewed], config));
+    }
     const eligible = [...prior.values()].filter(({ oid }) => exhausted ||
       unit.attempts.some(a => a.prRepair?.prUrl === prUrl && a.prRepair.head === oid && a.prHead === pr.headRefOid && !a.reason));
     if (eligible.length >= needed)
-      return attempt("delta review still required", () => placeDelta(unit, repo, ledger, d, report, pr, prUrl, [...new Set(eligible.map(r => r.oid))]));
+      return attempt("delta review still required", () => placeDelta(unit, repo, ledger, d, report, pr, prUrl, [...new Set(eligible.map(r => r.oid))], config));
   }
+  if (needed > 0 && reentry) return holdOrEscalate("insufficient review coverage after queue head changed");
   if (needed > 0) return row(unit.key, `waiting for ${summary}`);
+  // Only the merge attempt can tell us whether a bypass hold has lifted.
+  const bypassHold = unit.prStall?.holdKey === "bypass";
+  if (placementHeld() && !bypassHold) await clearStall();
   if (pr.isInMergeQueue) return status(`${prUrl} is in the merge queue`);
   const entries = today();
   if (entries >= perDay) {
@@ -2551,11 +2760,15 @@ async function babysitPr(unit: Unit, repo: RepoOrchestration, ledger: Ledger, d:
   const rerun = requeue.length ? requeue.map(c => c.name) : undefined;
   if (rerun) status(`queueing ${head.slice(0, 12)} once more, not the PR's fault: ${requeue.map(c => `${c.name} ${c.notPr}`).join("; ")}`);
   // Every entry is counted before it is requested, so a lost response still spends budget.
-  const merged = await act({ action: "merge", prUrl, unit: unit.key, expectedHead: pr.headRefOid, queueDepth: gate?.queueDepth }, d.runner,
-    async () => { await ledger.recordEnqueue(unit.key, prUrl, head, now, rerun); });
+  const merged = await act({ action: "merge", prUrl, unit: unit.key, expectedHead: pr.headRefOid, queueDepth: gate?.queueDepth }, d.runner, async () => {
+    if (bypassHold) await clearStall();
+    await ledger.recordEnqueue(unit.key, prUrl, head, now, rerun);
+  });
+  if (!merged.allow && merged.reason === "bypass") return holdOrEscalate(merged.why, true, "bypass");
+  if (!merged.allow && bypassHold) await clearStall();
   if (merged.allow) {
     if (merged.output?.startsWith("queued ")) await ledger.recordQueue(unit.key, prUrl, head);
-    return status(`${merged.output ?? "merged"}: ${prUrl}`);
+    return status(`${merged.output?.startsWith("queued ") ? merged.output : "merge requested, waiting for the commit on the default branch"}: ${prUrl}`);
   }
   if (merged.reason === "queue-full") return status(merged.why);
   status(merged.reason === "ask" ? `merge waits for the principal's yes: fleet policy decide ${merged.ask.id} yes`

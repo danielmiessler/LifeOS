@@ -1,6 +1,8 @@
 import "./offline";
 import { expect, test } from "bun:test";
-import { confirmed, defaultJudge, feedbackOf, modelDraft, newRuling, offLimitsQuestion, releasedPaths, takeChange, triageRow, uiPath, uiText, verifyChange, type JudgeInput } from "../lib/triage";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { confirmed, defaultJudge, overriding, feedbackOf, modelDraft, newRuling, offLimitsQuestion, releasedPaths, takeChange, triageRow, uiPath, uiText, verifyChange, type JudgeInput } from "../lib/triage";
 import { modelConfirm } from "../lib/judge-model";
 import type { Unit } from "../lib/ledger";
 
@@ -74,7 +76,7 @@ test("a ruling releases only the files it names, only for its own unit, and only
   const repo = { ...input.repo, offLimits: ["auth"] };
   const files = ["auth/session.ts", "auth/token.ts"];
   const gathered = { ...input.gathered, doneCheck: check, mainRead: { ...input.gathered.mainRead, files } };
-  const judge = confirmed(defaultJudge);
+  const judge = confirmed(defaultJudge, async () => ({ take: true, reason: "one fix" }));
   expect(await judge({ ...input, repo, gathered })).toMatchObject({ verdict: "blocked", offLimits: files });
   const change = takeChange(files);
   expect(offLimitsQuestion(key, files, change)).toContain(`"allow off-limits auth/session.ts, auth/token.ts for ${key}"`);
@@ -241,4 +243,12 @@ test("the judge model reads the UI text that led the candidates, or else the are
   expect(prompts[0]).not.toContain("Other UI files");
   expect(prompts[1]).toContain("Other UI files in that area on origin/main: apps/web/src/components/StickyBar.tsx");
   expect(prompts[1]).toContain("chosen only from the candidate files and other UI files listed");
+});
+
+test("with no judge model a rule take waits for a person, and a person's override takes it", async () => {
+  const gathered = { ...input.gathered, doneCheck: check };
+  const unjudged = await confirmed(defaultJudge)({ ...input, gathered });
+  expect(unjudged).toMatchObject({ verdict: "blocked", reason: expect.stringContaining("a person approves this take") });
+  const approved = await confirmed(overriding(defaultJudge, { verdict: "take", reason: "the principal: build it", files: ["cart.ts"], doneCheck: check }))({ ...input, gathered });
+  expect(approved).toMatchObject({ verdict: "take", files: ["cart.ts"], override: { reason: "the principal: build it" } });
 });

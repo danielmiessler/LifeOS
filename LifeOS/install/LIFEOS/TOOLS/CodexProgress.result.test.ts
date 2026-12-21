@@ -15,6 +15,7 @@ async function runFixture(mode: string, root: string, resumeId?: string) {
     invariant(ok: boolean, message: string) { if (!ok) throw new InvariantViolation(message); },
   }));
   mock.module("./Paths", () => ({ getClaudeDir: () => root, lifeosPath: (...parts: string[]) => join(root, ...parts) }));
+  mock.module("./StartupContext", () => ({ withAgentCard: (prompt: string) => prompt }));
   mock.module("./models", () => ({ CROSS_VENDOR: { astra: "claude" } }));
   mock.module("./Env", () => ({ parseEnv: unused }));
   mock.module("../PULSE/endpoint", () => ({ PULSE_BASE: "https://pulse.invalid" }));

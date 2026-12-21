@@ -5,6 +5,7 @@ import { isAbsolute } from "node:path";
 import { invariant } from "../../TOOLS/Invariant";
 import { WORKERS } from "../../TOOLS/lib/WorkerLanes";
 import { expandPathFrom } from "../../TOOLS/Paths";
+import { advisorTimeoutMs } from "./advisor-input";
 import { checkedProof, type ProofConfig } from "./close-proof";
 import { reposFile } from "./repo";
 
@@ -44,7 +45,8 @@ export const SECOND_LOOK_LANES = ["opus", "sonnet", "astra", "sol"] as const;
 export type RepoOrchestration = {
   repo: string; proof?: ProofConfig; clone: string; priority: string[]; batching?: boolean; hold: string[]; slots: string[];
   rulesFile?: string; offLimits?: string[]; contextOnly?: string[]; dependencyPrs?: DependencyPrs; mergeGate?: MergeGate;
-  advisor?: string[]; memorySearch?: string[]; secondLook?: { lanes: string[] }; buildLanes?: string[]; retriage?: Retriage; feedback?: Feedback; areas?: string[];
+  advisor?: string[] | string[][]; advisorTimeoutMs?: number; memorySearch?: string[];
+  secondLook?: false | { lanes: string[] }; buildLanes?: string[]; retriage?: Retriage; feedback?: Feedback; areas?: string[];
   /** Hours one hold may stand on one PR head before the unit is reported stalled. */
   stalledHours?: number;
 };
@@ -63,16 +65,29 @@ function strings(value: unknown, label: string): string[] {
 }
 
 function command(value: unknown, label: string): string[] {
-  invariant(Array.isArray(value) && value.length && value.every(arg => typeof arg === "string" && !arg.includes("\0")) &&
-    value[0].trim(), `${label} needs an argv array starting with an executable`);
+  invariant(Array.isArray(value) && typeof value[0] === "string" && value[0].trim(),
+    `${label} needs a non-empty argv array starting with an executable`);
+  value.forEach((arg, i) => invariant(typeof arg === "string" && !arg.includes("\0"),
+    `${label}[${i}] must be a string without NUL characters`));
   return value;
 }
 
-function secondLook(value: unknown, label: string) {
+function advisorCommands(value: unknown, label: string): string[] | string[][] {
+  if (Array.isArray(value) && Array.isArray(value[0]))
+    return value.map((argv, i) => command(argv, `${label}[${i}]`));
+  return command(value, label);
+}
+
+export function secondLookLanes(repo: RepoOrchestration): readonly string[] {
+  return repo.secondLook === false ? [] : repo.secondLook?.lanes ?? SECOND_LOOK_LANES;
+}
+
+function secondLook(value: unknown, label: string): RepoOrchestration["secondLook"] {
+  if (value === false) return false;
   invariant(value && typeof value === "object" && "lanes" in value, `${label} needs lanes`);
   const lanes = strings(value.lanes, `${label} lanes`);
-  invariant(lanes.length > 0 && lanes.every(lane => SECOND_LOOK_LANES.some(name => name === lane)),
-    `${label} needs one or more box worktree lanes (${SECOND_LOOK_LANES.join(", ")})`);
+  invariant(lanes.every(lane => SECOND_LOOK_LANES.some(name => name === lane)),
+    `${label} accepts only box worktree lanes (${SECOND_LOOK_LANES.join(", ")})`);
   return { lanes };
 }
 
@@ -268,7 +283,8 @@ export function parseOrchestrate(block: unknown, home: string): OrchestrateConfi
       invariant(slots.every(name => SLOT_NAME.test(name)), `${at} slots must be lowercase slot names`);
       return {
         repo: entry.repo,
-        ...(entry.advisor !== undefined && { advisor: command(entry.advisor, `${at} advisor`) }),
+        ...(entry.advisor !== undefined && { advisor: advisorCommands(entry.advisor, `${at} advisor`) }),
+        ...(entry.advisorTimeoutMs !== undefined && { advisorTimeoutMs: advisorTimeoutMs(entry.advisorTimeoutMs, `${at} advisorTimeoutMs`) }),
         ...(entry.memorySearch !== undefined && { memorySearch: command(entry.memorySearch, `${at} memorySearch`) }),
         ...(entry.secondLook !== undefined && { secondLook: secondLook(entry.secondLook, `${at} secondLook`) }),
         ...(entry.buildLanes !== undefined && { buildLanes: buildLanes(entry.buildLanes, `${at} buildLanes`) }),

@@ -161,7 +161,7 @@ export function releaseFor(ref: string, key: string, quote: string, sources: Rul
 }
 
 /** The principal's verified answer to question `ref`, as a resume token; or why there is none. */
-export function answerFor(ref: string, quote: string, sources: RulingSource[], principal?: string): { ok: true; ruling: Ruling } | { ok: false; reason: string } {
+export function answerFor(ref: string, quote: string, sources: RulingSource[], principal?: string, preserveLines = false): { ok: true; ruling: Ruling } | { ok: false; reason: string } {
   const v = verifyRuling(quote, sources, principal);
-  return v.verified ? { ok: true, ruling: mint({ kind: "answer", ref, quote: squash(quote), source: v.source }) } : { ok: false, reason: v.reason };
+  return v.verified ? { ok: true, ruling: mint({ kind: "answer", ref, quote: preserveLines ? quote.trim() : squash(quote), source: v.source }) } : { ok: false, reason: v.reason };
 }

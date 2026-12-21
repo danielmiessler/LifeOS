@@ -259,6 +259,9 @@ test("a check's tool caches under node_modules are writable per run; every other
       expect(readdirSync(source)).toEqual([]);
     }
     expect(args.filter((a) => a.startsWith(modules)).filter((a) => !/\/node_modules(\/\.(vite-temp|vite|vitest|vitest-cache|tmp|cache))?$/.test(a))).toEqual([]);
+  }
+  // Both prefixes share one run's caches, so every empty-cache check runs before either sandbox writes.
+  for (const args of [prefix, checkPrefix(prefix, appA)]) {
     if (namespaces) {
       const result = Bun.spawnSync([...args, "/bin/sh", "-c",
         'echo built > "$1/.tmp/tsconfig.test.tsbuildinfo" && touch "$1/.cache/c" "$1/.vite/v" "$1/.vitest/t" "$1/.vitest-cache/m" && ! touch "$1/typescript.js" && ! touch "$1/new.js"', "sh", modules]);

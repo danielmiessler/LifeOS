@@ -5,6 +5,7 @@
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import type { Runner } from "./act";
 import { acquireSlot, checkOverlap, type Git, LONGEST_SLOT_MS, readSlots, releaseSlot, type Slot } from "./gates";
 import { currentPrUrl, type Unit } from "./ledger";
 import { workerBuilds } from "./live-worker";
@@ -25,7 +26,9 @@ const samePr = (a: string | undefined, b: string | undefined) => a !== undefined
  */
 export function earlierPatch(unit: Unit, runDir: (runId: string) => string = workerBuilds().dir): string | undefined {
   const files = unit.triage.evidence?.files ?? [];
-  for (const attempt of [...unit.attempts].reverse()) {
+  for (const attempt of unit.attempts.slice(unit.attemptsAtTriage).reverse()) {
+    // A repair or a stack is relative to another head, and a batch covers other issues.
+    if (attempt.stackOn || attempt.prRepair || attempt.prDelta || attempt.batchKeys || attempt.verifySha) return undefined;
     const lane = attempt.route?.lane;
     if (!lane) continue;
     let patch: string;
@@ -39,17 +42,21 @@ export function earlierPatch(unit: Unit, runDir: (runId: string) => string = wor
 /**
  * Overlap for one unit, against every open PR read live. A unit with a patch from an earlier attempt is judged by content:
  * `git merge-tree` against each PR head, so a clean merge is no hold and a PR that already carries the change skips the
- * unit. Without one, or when main has moved so the patch no longer applies, a shared file is the conflict. `reserved` are
+ * unit. Without an applicable patch, a shared non-lockfile is the conflict. `reserved` are
  * the ledger's in-flight units that already hold one of its files; the unit passes them by stacking on the one open
- * Fleet PR it conflicts with, or when their open PRs merge cleanly with its patch. `clearOf` names those PRs for the
+ * Fleet PR it conflicts with, or when the overlap gate clears their PRs. `clearOf` names those PRs for the
  * ledger's reservation.
  */
-export async function overlapVerdict(unit: Unit, repo: RepoOrchestration, reserved: Unit[], o: { openPrs: OpenPrsFor; git?: Git; runDir?: (runId: string) => string }): Promise<{ go: true; stackOn?: StackOn; clearOf?: string[] } | { go: false; reason: string }> {
+export async function overlapVerdict(unit: Unit, repo: RepoOrchestration, reserved: Unit[], o: { openPrs: OpenPrsFor; git?: Git; runner?: Runner; runDir?: (runId: string) => string }): Promise<{ go: true; stackOn?: StackOn; clearOf?: string[] } | { go: false; reason: string }> {
   const running = reserved.filter((u) => u.state !== "pr-open");
   if (running.length) return { go: false, reason: `a run in flight holds its files: ${running.map((u) => u.key).join(", ")}` };
+  // A later poll cannot add an issue to an already published batch.
+  const published = repo.batching && unit.triage.batchable && reserved.find(u => u.triage.batchable);
+  if (published) return { go: false, reason: `batchable work waits for ${currentPrUrl(published) ?? published.key} to merge` };
   const files = unit.triage.evidence?.files ?? [];
-  const gate = { repoDir: repo.clone, base: "origin/main", openPrs: () => o.openPrs(repo), git: o.git };
-  const patch = earlierPatch(unit, o.runDir);
+  const gate = { repoDir: repo.clone, base: "origin/main", openPrs: () => o.openPrs(repo), git: o.git, runner: o.runner };
+  // A leader's patch describes only its own issue, not a joining batch member's change.
+  const patch = unit.members ? undefined : earlierPatch(unit, o.runDir);
   const overlap = patch === undefined ? await checkOverlap({ files }, gate)
     : await checkOverlap({ files, patch }, gate).catch((error: Error) => {
       if (!/does not apply/.test(error.message)) throw error;

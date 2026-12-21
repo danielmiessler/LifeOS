@@ -268,7 +268,7 @@ async function withCaches(run: string, home: string, git: Git, c: CheckSpec, exe
   const release: (() => void)[] = [], cacheDirs: NonNullable<CheckSpec["cacheDirs"]> = [];
   let cold = false;
   try {
-    for (const { name, env } of c.caches) {
+    for (const { name, env, args } of c.caches) {
       if (!/^[A-Za-z0-9][\w.-]{0,63}$/.test(name)) throw Error("Invalid tool cache path");
       // Keep the lock and base outside the writable mount. Checks share it, eviction needs it exclusively.
       const meta = join(repo, "." + name);
@@ -280,7 +280,7 @@ async function withCaches(run: string, home: string, git: Git, c: CheckSpec, exe
       if (lock.status !== "held") throw Error("Cannot lock tool cache " + name);
       release.push(lock.release);
       const path = directory(join(repo, name));
-      cacheDirs.push({ path, env });
+      cacheDirs.push({ path, env, args });
       const dir = opendirSync(path);
       try { cold ||= dir.readSync() === null || baseFile(repo, "." + name + ".base") !== inputs; }
       finally { dir.closeSync(); }

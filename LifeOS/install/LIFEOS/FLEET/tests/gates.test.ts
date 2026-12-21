@@ -1,7 +1,7 @@
 import "./offline";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ActResult, Operation, Runner } from "../lib/act";
 
@@ -115,6 +115,7 @@ function scratch() {
   git(root, "config", "user.email", "t@localhost");
   writeFileSync(join(root, "a.txt"), numbered(20).join("\n") + "\n");
   writeFileSync(join(root, "b.txt"), "b\n");
+  writeFileSync(join(root, "x.txt"), "x\n");
   git(root, "add", ".");
   git(root, "commit", "-q", "-m", "base");
   const edit = (branch: string, changes: Record<string, string>) => {
@@ -130,8 +131,8 @@ function scratch() {
     git(root, "checkout", "-q", "main");
     return sha;
   };
-  const pr = (number: number, branch: string, changes: Record<string, string>, files = Object.keys(changes)): OpenPr =>
-    ({ number, url: `https://github.com/o/r/pull/${number}`, headRef: branch, headSha: edit(branch, changes), files });
+  const pr = (number: number, branch: string, changes: Record<string, string>): OpenPr =>
+    ({ number, url: `https://github.com/o/r/pull/${number}`, headRef: branch, headSha: edit(branch, changes), files: Object.keys(changes) });
   const patch = (branch: string, changes: Record<string, string>) => { edit(branch, changes); return git(root, "diff", "--binary", "main", branch) + "\n"; };
   return { root, pr, patch, git: (...a: string[]) => git(root, ...a) };
 }
@@ -190,6 +191,85 @@ test("a PR sharing no file never conflicts; expected files alone count a shared 
   expect(await checkOverlap({ files: ["a.txt"], patch }, { repoDir: r.root, base: "main", openPrs: reader([other]) })).toEqual({ decision: "build", clean: [other] });
   expect(await checkOverlap({ files: ["a.txt"] }, { repoDir: r.root, base: "main", openPrs: reader([other]) })).toEqual({ decision: "build" });
   expect(await checkOverlap({ files: ["./b.txt"] }, { repoDir: r.root, base: "main", openPrs: reader([other]) })).toMatchObject({ decision: "stack", pr: { number: 1 } });
+});
+
+test("without a patch only shared non-lockfiles can conflict", async () => {
+  const r = scratch();
+  const pr = r.pr(1, "updates/tools", { "a.txt": "3=updated" });
+  const locks = ["package-lock.json", "npm-shrinkwrap.json", "bun.lock", "bun.lockb", "yarn.lock", "pnpm-lock.yaml"];
+  const files = locks.flatMap(name => [name, `packages/tools/${name}`]);
+  const update = { ...pr, files: [...files, "a.txt"] };
+  const gate = { repoDir: r.root, base: "main", openPrs: reader([update]) };
+  expect(await checkOverlap({ files: [...files, "b.txt"] }, gate)).toEqual({ decision: "build", clean: [update] });
+  expect(await checkOverlap({ files: [...files, "./a.txt"] }, gate)).toMatchObject({ decision: "hold", prs: [{ number: 1 }] });
+});
+
+test("a lockfile conflict in a real patch still holds the build", async () => {
+  const r = scratch();
+  writeFileSync(join(r.root, "bun.lock"), "base\n");
+  r.git("add", "bun.lock");
+  r.git("commit", "-qm", "Track lockfile");
+  const pr = r.pr(1, "updates/tools", { "bun.lock": "1=tools" });
+  const patch = r.patch("candidate", { "bun.lock": "1=app" });
+  expect(await checkOverlap({ files: ["bun.lock"], patch }, { repoDir: r.root, base: "main", openPrs: reader([pr]) }))
+    .toMatchObject({ decision: "hold", prs: [{ number: 1 }] });
+});
+
+test("ISC-95: a retry ignores a stale PR's conflict with main but holds or stacks on its own conflict", async () => {
+  const r = scratch();
+  const stale = r.pr(1, "fleet/stale", { "x.txt": "1=other" });
+  const same = r.pr(2, "feature/a", { "x.txt": "1=other", "a.txt": "3=changed a" });
+  writeFileSync(join(r.root, "x.txt"), "main\n");
+  r.git("commit", "-qam", "advance main");
+  const patch = r.patch("cand", { "a.txt": "3=candidate" });
+  const check = (pr: OpenPr, files = ["a.txt"]) => checkOverlap({ files, patch },
+    { repoDir: r.root, base: "main", openPrs: reader([pr]) });
+  expect(await check(stale)).toMatchObject({ decision: "build" });
+  expect(await check(same)).toMatchObject({ decision: "hold", prs: [same] });
+  expect(await check({ ...same, headRef: "fleet/a" }, ["b.txt"])).toMatchObject({ decision: "stack", base: same.headSha });
+});
+
+test("a clean shared file clears a PR that conflicts with main only outside the candidate", async () => {
+  const r = scratch();
+  const pr = r.pr(1, "feature/a", { "a.txt": "3=other", "x.txt": "1=other" });
+  writeFileSync(join(r.root, "x.txt"), "main\n");
+  r.git("commit", "-qam", "advance main");
+  const patch = r.patch("cand", { "a.txt": "18=candidate" });
+  expect(await checkOverlap({ files: ["a.txt"], patch }, { repoDir: r.root, base: "main", openPrs: reader([pr]) }))
+    .toEqual({ decision: "build", clean: [pr] });
+});
+
+test("ISC-95: a patch cannot clear an expected file it did not edit", async () => {
+  const r = scratch();
+  const other = r.pr(2, "feature/b", { "b.txt": "1=changed b" });
+  const patch = r.patch("cand", { "a.txt": "3=candidate" });
+  const result = await checkOverlap({ files: ["a.txt", "b.txt"], patch },
+    { repoDir: r.root, base: "main", openPrs: reader([other]) });
+  expect(result).toMatchObject({ decision: "hold", prs: [other] });
+});
+
+test("ISC-95: fetch a missing pull ref and merge against the listed commit only", async () => {
+  const r = scratch();
+  const patch = r.patch("cand", { "a.txt": "3=candidate" });
+  const remote = join(dir, "remote");
+  r.git("clone", "-q", r.root, remote);
+  const git = (...args: string[]) => r.git("-C", remote, ...args);
+  writeFileSync(join(remote, "a.txt"), readFileSync(join(remote, "a.txt"), "utf8").replace("line 3", "remote change"));
+  git("-c", "user.name=Fleet", "-c", "user.email=fleet@google.com", "commit", "-qam", "Remote edit");
+  const headSha = git("rev-parse", "HEAD");
+  git("update-ref", "refs/pull/9/head", headSha);
+  r.git("remote", "add", "origin", remote);
+  const pr = { number: 9, url: "https://github.com/example/shop/pull/9", headRef: "feature/cart", headSha, files: ["a.txt"] };
+  const runner: Runner = async (_file, args, cwd) => {
+    expect(cwd).toBe(r.root);
+    return r.git(...args);
+  };
+  const options = { repoDir: r.root, base: "main", openPrs: reader([pr]), runner };
+  const candidate = { files: ["a.txt"], patch };
+  expect(await checkOverlap(candidate, options)).toMatchObject({ decision: "hold", reason: expect.stringContaining("same lines") });
+  expect(r.git("rev-parse", "FETCH_HEAD")).toBe(headSha);
+  pr.headSha = "f".repeat(40);
+  expect(await checkOverlap(candidate, options)).toMatchObject({ decision: "hold", reason: expect.stringContaining("not in this clone") });
 });
 
 test("a PR head this clone lacks cannot be checked, so the unit is held; an unappliable patch is an error", async () => {
@@ -268,6 +348,8 @@ function fakeRunner() {
     if (args.at(-1) === ".head.sha") return head;
     if (args.at(-1) === ".base.ref") return "main\n";
     if (args.at(-1) === ".data.repository.mergeQueue.id // empty") return "";
+    if (args[3] === `repos/${repo}/rulesets`) return "[[]]";
+    if (args.at(-1) === ".mergeable_state") return "clean";
     if (args.includes("PUT")) return "true";
     return "https://github.com/fleet/tools/issues/5#issuecomment-1\n";
   };
@@ -329,6 +411,18 @@ test("a parked unit cannot be dispatched, and a refusal of the action holds for 
   expect(await act(merge, fake.runner)).toMatchObject({ reason: "refused" });
 });
 
+test("ISC-96: an earlier permit cannot lift another unit's fresh refusal in the same clock tick", async () => {
+  policyAuto();
+  await triaged(KEY, OTHER);
+  const fp = await parkRefusal(ledger, KEY, merge, { source: "permission", reason: "approval required" });
+  const yes = "Yes, merge tools#31.";
+  expect(await approveRefusal(ledger, fp, yes, [{ kind: "isa", text: yes }])).toMatchObject({ approved: true });
+  await parkRefusal(ledger, OTHER, merge, { source: "classifier", reason: "blocked again" });
+  const fake = fakeRunner();
+  expect(await act(merge, fake.runner)).toMatchObject({ reason: "refused", key: OTHER });
+  expect(fake.calls).toEqual([]);
+});
+
 test("lifting a refusal still passes policy: an ask-mode merge keeps waiting for the TTY decision", async () => {
   writeFileSync(process.env.FLEET_POLICY!, JSON.stringify({ default: { merge: "ask" }, repos: {} }));
   await triaged(KEY);
@@ -358,16 +452,16 @@ test("the refusal check reads a missing ledger without creating it", async () =>
 const issueUrl = "https://github.com/fleet/tools/issues/5";
 const question = "Should the parser accept a trailing comma?";
 
-function world(o: { allow?: boolean; memory?: { quote: string; answer: string } | null; jev?: string | null } = {}) {
+function world(o: { allow?: boolean; memory?: { quote: string; answer: string } | null; advice?: string | null } = {}) {
   const comments: Comment[] = [{ author: "reporter", body: "Parser rejects `[1,]`.", url: `${issueUrl}#c0` }];
   const posts: Operation[] = [];
-  const seen = { jev: 0, memory: 0, parkedAtPost: [] as boolean[] };
+  const seen = { advice: 0, memory: 0, parkedAtPost: [] as boolean[] };
   const deps = {
     ledger, issueUrl, principal: "The-Principal",
     readComments: async () => [...comments],
     readSources: async (): Promise<Source[]> => transcript,
     searchMemory: async () => { seen.memory++; return o.memory ?? null; },
-    askJev: async () => { seen.jev++; return o.jev ?? null; },
+    advise: async () => { seen.advice++; return o.advice ?? null; },
     post: async (op: Operation): Promise<ActResult> => {
       posts.push(op);
       seen.parkedAtPost.push(Boolean((await ledger.get(KEY))?.parked?.length));
@@ -462,7 +556,7 @@ test("a paraphrased or unquotable answer never resumes the unit", async () => {
   await expect(ledger.resume(KEY, { kind: "answer", ref: (await ledger.get(KEY))!.parked![0].ref, quote: "no trailing commas, ever.", source: "transcript" })).rejects.toThrow("verified answer");
 });
 
-test("memory, then AskJev for a judgment call, answer before anything is posted or parked", async () => {
+test("memory, then the advisor for a judgment call, answer before anything is posted or parked", async () => {
   await triaged(KEY);
   const w = world({ memory: { quote: "Trailing commas are fine.", answer: "allow" } });
   w.transcript.push({ kind: "transcript", role: "user", text: "Trailing commas are fine." });
@@ -470,13 +564,13 @@ test("memory, then AskJev for a judgment call, answer before anything is posted 
   expect(w.posts).toEqual([]);
   expect((await ledger.get(KEY))?.parked).toBeUndefined();
 
-  const hearsay = world({ memory: { quote: "He likes trailing commas.", answer: "allow" }, jev: "allow" });
+  const hearsay = world({ memory: { quote: "He likes trailing commas.", answer: "allow" }, advice: "allow" });
   expect(await askPrincipal(KEY, question, {}, hearsay.deps)).toMatchObject({ status: "parked", posted: true });
-  expect(hearsay.seen.jev).toBe(0);
+  expect(hearsay.seen.advice).toBe(0);
 
   await ledger.triage(OTHER, "take");
-  const judged = world({ jev: "prefer allow" });
-  expect(await askPrincipal(OTHER, question, { judgment: true }, judged.deps)).toEqual({ status: "answered", via: "askjev", answer: "prefer allow" });
+  const judged = world({ advice: "prefer allow" });
+  expect(await askPrincipal(OTHER, question, { judgment: true }, judged.deps)).toEqual({ status: "answered", via: "advisor-text", answer: "prefer allow" });
   expect(judged.posts).toEqual([]);
   expect(judged.seen.memory).toBe(1);
 });
@@ -558,6 +652,91 @@ test("only a reply to the question resumes it; the principal's next unrelated co
   principalSays(w, `answer ${questionId(question)}: no, reject them`);
   expect(await answerQuestion(KEY, question, {}, w.deps)).toEqual({ status: "resumed", quote: "no, reject them" });
   expect((await ledger.get(KEY))?.parked).toBeUndefined();
+});
+
+test("ISC-85: a tagged prior ruling answers a new question even if its original marker is gone", async () => {
+  await triaged(KEY);
+  const w = world({ advice: "allow" });
+  principalSays(w, "answer " + questionId(question) + ": reject trailing commas");
+  expect(await askPrincipal(KEY, question, { judgment: true }, w.deps)).toEqual({ status: "resumed", quote: "reject trailing commas" });
+  expect(w.posts).toEqual([]);
+  expect(w.seen.advice).toBe(0);
+  expect(questionLines()).toEqual([]);
+});
+
+test("ISC-120: escalation comments omit hosts and output, and the full local question still accepts a quoted reply", async () => {
+  await triaged(KEY, OTHER);
+  const reason = `quality run quality-42 on box-17 lost after retry: google.com ${"diagnostic ".repeat(300)}end`;
+  const options = ["retry the build", "skip the issue"];
+  const w = world();
+  const { ref } = await gates.askEscalation(KEY, reason, options, w.deps);
+  const local = JSON.parse(questionLines()[0]!);
+  expect(local.question).toContain(reason);
+  expect(local.ref).toBe(ref);
+  const visible = w.comments.at(-1)!.body;
+  expect(visible).toContain("Quality checks could not finish");
+  expect(visible).toContain("a) retry the build");
+  expect(visible).not.toMatch(/box-17|google\.com|diagnostic/);
+  expect(visible.length).toBeLessThan(400);
+  const quote = visible.split("\n\n")[0]!.split("\n").map(line => "> " + line).join("\n");
+  principalSays(w, quote + "\n\nskip the issue");
+  expect(await askPrincipal(KEY, local.question, {}, w.deps)).toEqual({ status: "resumed", quote: "skip the issue" });
+
+  const advisor = world({ advice: "retry the build\nFailure on box-17" });
+  expect((await gates.askEscalation(OTHER, reason, options, advisor.deps)).choice).toBe(options[0]);
+  const body = advisor.comments.at(-1)!.body;
+  expect(body).toContain("**Advisor's call**");
+  expect(body).not.toMatch(/box-17|google\.com|diagnostic/);
+  expect(body.length).toBeLessThan(400);
+});
+
+test("ISC-85: worker questions about action terminology can reach the advisor and reuse one lock per unit", async () => {
+  await triaged(KEY);
+  const w = world({ advice: "use the shorter label" });
+  for (const text of ["Which label fits a merge conflict?", "Should the push notification mention deploy status?",
+    "Which permission error should the parser return?", "Should we merge duplicate cart rows?"]) {
+    expect(await askPrincipal(KEY, text, { judgment: true }, w.deps)).toMatchObject({ status: "answered", via: "advisor-text" });
+  }
+  expect(w.seen.advice).toBe(4);
+  expect(readdirSync(dir).filter(name => name.startsWith("questions.jsonl.") && name.endsWith(".lock"))).toHaveLength(1);
+});
+
+for (const action of ["merge the PR", "push to main", "deploy to production", "make the repo public", "grant permission", "publish the package"]) {
+  test(`ISC-85: a request to ${action} stays with the principal`, async () => {
+    await triaged(KEY);
+    const w = world({ advice: "yes" });
+    expect(await askPrincipal(KEY, `Is it safe to ${action}?`, { judgment: true }, w.deps)).toMatchObject({ status: "parked" });
+    expect(w.seen.advice).toBe(0);
+  });
+}
+
+test("ISC-85: one advisor command in progress does not block another unit's question", async () => {
+  await triaged(KEY, OTHER);
+  const first = world(), second = world();
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const pending = askPrincipal(KEY, question, { judgment: true }, { ...first.deps, advise: async () => {
+    entered.resolve();
+    await release.promise;
+    return null;
+  } });
+  await entered.promise;
+  try {
+    expect(await askPrincipal(OTHER, question, {}, second.deps)).toMatchObject({ status: "parked" });
+  } finally {
+    release.resolve();
+    await pending;
+  }
+  expect(questionLines()).toHaveLength(2);
+});
+
+test("ISC-96: a recorded classifier refusal bypasses both memory and the advisor", async () => {
+  await triaged(KEY);
+  await parkRefusal(ledger, KEY, merge, { source: "classifier", reason: "approval required" });
+  const w = world({ advice: "approve" });
+  expect(await askPrincipal(KEY, question, { judgment: true }, w.deps)).toMatchObject({ status: "held" });
+  expect(w.seen).toMatchObject({ memory: 0, advice: 0 });
+  expect(w.posts).toEqual([]);
+  expect((await ledger.get(KEY))?.parked).toMatchObject([{ kind: "refusal" }]);
 });
 
 test("two callers asking at once post the question once", async () => {

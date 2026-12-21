@@ -1,6 +1,6 @@
 import "./offline";
-import { afterEach, beforeEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tryKernelLock } from "../../TOOLS/lib/KernelLockHandle";
 import type { FleetEvent } from "../lib/sink";
@@ -8,7 +8,8 @@ import type { Ask, Escalation, PassResult, SuperviseOptions } from "../lib/super
 
 // Loaded after ./offline, so its stand-ins for the files this snapshot omits are in place first.
 const { Ledger } = await import("../lib/ledger");
-const { escalationPath, ledgerEscalations, ledgerStalls, operatorEscalate, operatorRetry, supervise, superviseCli, supervisorPaths, topRungAsk } = await import("../lib/supervise");
+const { escalationPath, fleetFingerprint, fleetPass, ledgerEscalations, ledgerStalls, operatorEscalate, operatorRetry,
+  supervise, superviseCli, supervisorPaths, topRungAsk } = await import("../lib/supervise");
 
 const REPO = "acme/shop";
 const HOUR = 60 * 60_000;
@@ -39,6 +40,8 @@ async function run(passes: (PassResult | Error)[], over: Partial<SuperviseOption
   };
   const options: SuperviseOptions = {
     repo: REPO, intervalSec: 90, paths: supervisorPaths(REPO, join(dir, "ledger.jsonl")),
+    fingerprint: () => "stable",
+    restart: () => { throw new Error("unexpected restart"); },
     runPass: async () => {
       const result = passes[n++]!;
       out.passes = n;
@@ -76,6 +79,135 @@ test("passes run with no cap at the interval, each logged with its rc and durati
   expect(r.logs.some(l => l.endsWith("pass 1 rc 1 in 2.0s, 0 stalled"))).toBe(true);
   expect(r.logs.some(l => l.endsWith("pass 2 rc 1 in 2.0s, 0 stalled"))).toBe(true);
   expect(r.logs.some(l => l.endsWith("pass 6 rc 0 in 2.0s, 0 stalled"))).toBe(true);
+});
+
+test("a change during the interval restarts once when the next pass is due", async () => {
+  let version = "first", restarts = 0;
+  const waits: number[] = [];
+  const r = await run([clean(), clean()], {
+    fingerprint: () => version,
+    restart: () => { restarts++; },
+    sleep: async ms => {
+      waits.push(ms);
+      version = "second";
+      if (waits.length > 1) signal("SIGTERM");
+    },
+  });
+  expect(restarts).toBe(1);
+  expect(waits).toEqual([90_000]);
+  expect(r.passes).toBe(1);
+  expect(r.rc).toBe(0);
+  expect(r.logs.some(l => l.includes("restarting") && l.includes("code changed"))).toBe(true);
+});
+
+test("unchanged code is checked at startup and before each later pass without restarting", async () => {
+  let reads = 0, restarts = 0;
+  const r = await run([clean(), clean(), clean()], {
+    fingerprint: () => { reads++; return "same"; },
+    restart: () => { restarts++; },
+  });
+  expect(reads).toBe(3);
+  expect(restarts).toBe(0);
+  expect(r.passes).toBe(3);
+});
+
+test("a change during a pass waits for exit, judgment and the interval before restarting", async () => {
+  let version = "first", waits = 0;
+  const events: string[] = [];
+  await run([], {
+    fingerprint: () => { events.push("check"); return version; },
+    runPass: async () => {
+      events.push("running");
+      version = "second";
+      await Bun.sleep(1);
+      events.push("exited");
+      return errorPass(`${REPO}#1`);
+    },
+    ask: async () => { events.push("judged"); return verdicts(); },
+    sleep: async () => { events.push("interval"); if (++waits > 1) signal("SIGTERM"); },
+    restart: () => { events.push("restart"); },
+  });
+  expect(events).toEqual(["check", "running", "exited", "judged", "interval", "check", "restart"]);
+});
+
+test("even a broken output stream cannot finish the pass before the child exits", async () => {
+  const events: string[] = [];
+  const child = {
+    stdout: new ReadableStream({ start(controller) { controller.error(new Error("stream failed")); } }),
+    stderr: new ReadableStream({ start(controller) { controller.close(); } }),
+    exited: Bun.sleep(1).then(() => { events.push("exited"); return 0; }),
+  };
+  const spawn = spyOn(Bun, "spawn").mockReturnValue(child as Bun.Subprocess);
+  try {
+    await fleetPass(REPO)(new AbortController().signal).catch(error => events.push(error.message));
+    await child.exited;
+    expect(events).toEqual(["exited", "stream failed"]);
+  } finally { spawn.mockRestore(); }
+});
+
+test("failed restart logs the error, runs the due pass and tries again next interval", async () => {
+  let reads = 0, attempts = 0;
+  const r = await run([clean(), clean(), clean()], {
+    fingerprint: () => reads++ ? "second" : "first",
+    restart: () => { if (++attempts === 1) throw new Error("exec failed"); },
+  });
+  expect(attempts).toBe(2);
+  expect(r.logs.some(l => l.includes("restart failed") && l.includes("exec failed"))).toBe(true);
+  expect(r.passes).toBe(2);
+  expect(r.sleeps).toEqual([90_000, 90_000]);
+});
+
+test("an unreadable startup fingerprint keeps polling and refreshes once readable", async () => {
+  let reads = 0, restarts = 0;
+  const r = await run([clean(), clean()], {
+    fingerprint: () => { if (!reads++) throw new Error("scan failed"); return "current"; },
+    restart: () => { restarts++; },
+  });
+  expect(r.logs.some(l => l.includes("scan failed"))).toBe(true);
+  expect(r.passes).toBe(1);
+  expect(restarts).toBe(1);
+});
+
+test("Fleet fingerprints the entry point and nested TypeScript in lib and jobs only", () => {
+  mkdirSync(join(dir, "lib"));
+  mkdirSync(join(dir, "jobs", "nested"), { recursive: true });
+  const files = ["Fleet.ts", "lib/ledger.ts", "jobs/nested/task.ts"];
+  for (const path of files) writeFileSync(join(dir, path), "export const n = 1;");
+  const original = fleetFingerprint(dir);
+  writeFileSync(join(dir, "jobs", "notes.md"), "notes");
+  writeFileSync(join(dir, "other.ts"), "export const n = 2;");
+  expect(fleetFingerprint(dir)).toBe(original);
+  for (const path of files) {
+    writeFileSync(join(dir, path), "export const n = 2;");
+    expect(fleetFingerprint(dir)).not.toBe(original);
+    writeFileSync(join(dir, path), "export const n = 1;");
+  }
+  expect(fleetFingerprint(dir)).toBe(original);
+  rmSync(join(dir, "lib/ledger.ts"));
+  expect(fleetFingerprint(dir)).not.toBe(original);
+});
+
+test("real re-exec keeps the pid, arguments, environment and output and allows the new process to lock", () => {
+  const entry = join(dir, "entry.ts");
+  writeFileSync(entry, `
+    import "../offline";
+    import { tryKernelLock } from "../../../TOOLS/lib/KernelLockHandle";
+    import { existsSync } from "node:fs";
+    const { restartSupervisor } = await import("../../lib/supervise");
+    const path = import.meta.dir + "/repo.lock";
+    const first = !existsSync(path);
+    console.log(JSON.stringify([process.pid, ...process.argv.slice(2), process.env.SAMPLE, tryKernelLock(path).status]));
+    console.error(first ? "before" : "after");
+    if (first) restartSupervisor();
+  `);
+  const args = ["orchestrate", "supervise", "--repo", REPO];
+  const result = Bun.spawnSync([process.execPath, "--no-install", "--no-env-file", entry, ...args], {
+    env: { SAMPLE: "kept", HOME: dir }, timeout: 5000,
+  });
+  expect(result.exitCode).toBe(0);
+  const row = JSON.stringify([result.pid, ...args, "kept", "held"]);
+  expect(result.stdout.toString().trim().split("\n")).toEqual([row, row]);
+  expect(result.stderr.toString()).toContain("before\nafter");
 });
 
 test("unit ceiling and box readings appear in the supervisor pass log", async () => {
@@ -226,6 +358,16 @@ test("a retry verdict never lifts an escalation or hold that waits for the owner
     "the escalation needs the owner", "a refused action waits for the principal's permit",
     "the run is parked on a question for the principal", "a question waits for the principal",
   ]);
+});
+
+test("a supervisor retry verdict cannot reset an open PR's stall budget", async () => {
+  const key = `${REPO}#5`;
+  const result = await run([errorPass(key)], {
+    reply: verdicts({ unit: key, verdict: "retry", reason: "capacity" }),
+    ledgerRows: () => ({ [key]: { key, state: "pr-open", prStall: { head: "a".repeat(40), passes: 3, waiting: true } } }),
+  });
+  expect(result.retries).toEqual([]);
+  expect(result.logs.some(line => line.includes("the PR loop is monitoring the hold"))).toBe(true);
 });
 
 test("an unchanged persistent error is judged once, and again only when its text or the unit's ledger state changes", async () => {

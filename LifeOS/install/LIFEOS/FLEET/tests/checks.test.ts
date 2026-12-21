@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { scriptsAsWritten } from "../jobs/check-recipe";
+import { acceptsCacheArgs, checkSteps, scriptsAsWritten } from "../jobs/check-recipe";
 import { cancelCheck, checkPrefix, runChecks, spawnCheck, type CheckSpec } from "../jobs/claude-play";
 import { repoChecks } from "../lib/repo";
 import { checksStatus, fleetChecks } from "./worker-run";
@@ -95,6 +95,49 @@ describe("Fleet runs the checks itself", () => {
     expect(result).toMatchObject({ outcome: "fail", exit: null, tail: expect.stringContaining("the change edits pinned test script test:unit") });
     expect(scriptsAsWritten(scripts, "test")).toEqual(["pretest:unit", "test:unit", "posttest:unit"]);
   });
+
+  test("cache args cannot let a nested call run an edited script from the checkout", async () => {
+    const { w, pkg } = work();
+    const scripts = { test: "npm run inner", inner: "vitest run" };
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ scripts: { ...scripts, inner: "exit 0" } }));
+    const cacheDirs = [{ path: join(w, "cache"), args: ["--cache={cache}"] }];
+    const [result] = await runChecks(box(w), PREFIX, "packages/p", [{ ...spec("test", "test"), scripts, cacheDirs }], {}, () => {
+      throw new Error("launched an edited script");
+    });
+    expect(result).toMatchObject({ outcome: "fail", exit: null, tail: expect.stringContaining("the change edits pinned test script inner") });
+  });
+
+  test("cache flags for a nested npm script go after the separator so npm forwards them", () => {
+    expect(checkSteps({ test: "npm run inner", inner: "bazel build" }, "test", "'--disk_cache=/c'")).toEqual(["npm run inner -- '--disk_cache=/c'"]);
+    expect(checkSteps({ test: "npm test" }, "test", "'--x'")).toEqual(["npm test -- '--x'"]);
+    for (const body of ["npm run --silent inner", "CI=1 npm test", "env CI=1 npm test", "cross-env CI=1 npm run inner",
+      'NODE_OPTIONS="--a --b" npm test', "npm run inner -- --watch=false"]) expect(acceptsCacheArgs(body)).toBe(false);
+    expect(acceptsCacheArgs("npm run inner")).toBe(true);
+    expect(checkSteps({ test: "pnpm run inner" }, "test", "'--x'")).toEqual(["pnpm run inner '--x'"]);
+    expect(checkSteps({ test: "bazel build" }, "test", "'--x'")).toEqual(["bazel build '--x'"]);
+  });
+
+  test("cache flags arrive as literal arguments even with quotes, spaces and replacement patterns in the path", async () => {
+    const { w, pkg } = work();
+    const path = join(w, "tool's cache $& $$ $'");
+    const scripts = { test: "printf '%s\\n' 'a && b # literal'" };
+    writeFileSync(join(pkg, "package.json"), JSON.stringify({ scripts }));
+    const cacheDirs = [{ path, args: ["--cache={cache}", "--dir", "{cache}/{cache}"] }];
+    const [result] = await runChecks(box(w), PREFIX, "packages/p", [{ ...spec("test", "test"), scripts, cacheDirs }], {},
+      (cmd, options) => spawnCheck(cmd.slice(cmd.indexOf("/bin/sh")), options));
+    expect(result).toMatchObject({ outcome: "pass", tail: `a && b # literal\n--cache=${path}\n--dir\n${path}/${path}\n` });
+  });
+
+  test.each(["build && publish", "build | tee log", "build # cached", "build;", "build\n"])(
+    "cache flags require a dedicated invocation and prevent launch in %s", async command => {
+      const { w } = work();
+      const scripts = { test: command };
+      const cacheDirs = [{ path: join(w, "cache"), args: ["--cache={cache}"] }];
+      const [result] = await runChecks(box(w), PREFIX, "packages/p", [{ ...spec("test", "test"), scripts, cacheDirs }], {}, () => {
+        throw new Error("launched a script that cannot receive cache flags");
+      });
+      expect(result).toMatchObject({ outcome: "error", exit: null, tail: expect.stringContaining("Invalid cache args for test: use a dedicated script") });
+    });
 
   test.each([
     "npm run --loglevel warn test:unit",
