@@ -34,6 +34,7 @@ import { judgeInfer, type Infer } from "./judge-model";
 import { DEFAULT_STALLED_PASSES, prPlacementHeld, blockingDelta, builderLanes, ciRepairHeads, currentPrUrl, independentReviewer, type DependencyPr, type Evidence, type HeadRerun, failBeforeRef, failureSummary, keyedByPr, queueRepairHeads, repairedOn, countReviewCycles, type FindingAnswer, type Ledger, type PrDelta, type PrRepair, type QueueCheck, type Route, type Unit, acceptTestRef, notVisibleWalk, type PrHold, DAY_MS, type QueueHold, prHoldsPath, readHolds, writeHolds } from "./ledger";
 import { type Builds, launchFile } from "./live-worker";
 import { laneIdentity, laneLab, lanePlacement } from "./lane-placement";
+import { VENDOR_IDS } from "../jobs/codex-vendor";
 import { DEFAULT_BUILD_LANES, RETRIAGE, secondLookLanes, VERIFY_LANES, WORKTREE_LANES, type DeltaReview, type DeltaRoute, type MergeGate, type RepoOrchestration } from "./orchestrate-config";
 import { openPrsVia } from "./open-prs";
 import { RUN_SIZE, type PlacementOptions, type WorkerOptions } from "./placement";
@@ -565,7 +566,7 @@ export async function livePass(repo: RepoOrchestration, ledger: Ledger, deps: Li
   const initial = await mine();
   const active = activeRuns(initial, repo.repo);
   let sizes: ReturnType<typeof packageSizing> | undefined;
-  const request = (unit: Unit, lane?: string): Pick<WorkerOptions, "size" | "packageCaps" | "runner" | "morph"> & { host?: string } => {
+  const request = (unit: Unit, lane?: string): Pick<WorkerOptions, "size" | "packageCaps" | "runner" | "keyed"> & { host?: string } => {
     const evidence = unit.triage.evidence;
     const identity = lanePlacement(unit.triage.verdict === "verify" ? (VERIFY_LANES.some(name => name === lane) ? lane : VERIFY_LANES[0]) : lane);
     if (unit.triage.verdict === "take") {
@@ -1579,10 +1580,10 @@ function independentDeltaRoutes(config: DeltaReview, unit: Unit, prUrl: string):
     const id = laneIdentity(builder);
     if (id) builderIds.add(id);
   }
-  const morphBuilt = [...builders].some(builder => laneLab(builder) === "morph");
+  const vendorLabs = new Set([...builders].map(builder => laneLab(builder)).filter(lab => VENDOR_IDS.some(id => id === lab)));
   return [config, ...(config.fallbacks ?? [])].filter(route => {
-    if ("model" in route) return !morphBuilt;
-    if (morphBuilt && laneLab(route.lane) === "morph") return false;
+    if ("model" in route) return vendorLabs.size === 0;
+    if (vendorLabs.has(laneLab(route.lane))) return false;
     const id = laneIdentity(route.lane);
     return id ? !builderIds.has(id) : !builderLanesRaw.has(route.lane.toLowerCase());
   });

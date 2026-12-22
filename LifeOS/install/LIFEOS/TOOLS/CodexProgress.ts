@@ -64,10 +64,9 @@ import { randomBytes } from "node:crypto";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import process from "node:process";
 import { CROSS_VENDOR } from "./models";
-import { morphKey } from "./MorphUsage";
+import { parseEnv } from "./Env";
 import { checkBrief, executionBudgetMs, perPackageChecks, workerWaitMs, type CheckSpec } from "../FLEET/jobs/check-recipe";
-import { isMorphModel, morphCodexConfig } from "../FLEET/jobs/morph";
-export { isMorphModel };
+import { VENDOR_IDS, vendorCodexConfig, vendorKeyName, vendorName, vendorOf, type VendorId } from "../FLEET/jobs/codex-vendor";
 import { PULSE_BASE } from "../PULSE/endpoint";
 import { observeRun, appendRun, summarize, type CodexRun } from "./CodexObserved";
 import { WRAP_UP_PROMPT, wrapUpPlan, closingLimitMs, answerIsPartial, limitReason, stoppedReason } from "./lib/WrapUp";
@@ -241,7 +240,9 @@ export function stampBinding(line: string, binding: RunBinding | null, brokerRow
 /** The commit trailer that attributes a codex-built diff to the model that built it. Read by the Velocity collector; the DA carries it into any commit that lands this work. */
 const MORPH_MAKERS: Array<[RegExp, string, string]> = [[/^morph-ds/, "DeepSeek", "deepseek.com"], [/^morph-kimi/, "Kimi", "moonshot.ai"]];
 export const coAuthorTrailer = (model: string) => {
-  if (!isMorphModel(model)) return `Co-Authored-By: ${model} <noreply@openai.com>`;
+  const vendor = vendorOf(model);
+  if (vendor === "subq") return "Co-Authored-By: SubQ Savant <noreply@subq.ai>";
+  if (!vendor) return `Co-Authored-By: ${model} <noreply@openai.com>`;
   const maker = MORPH_MAKERS.find(([re]) => re.test(model));
   return maker ? `Co-Authored-By: ${maker[1]} <noreply@${maker[2]}>` : `Co-Authored-By: ${model.replace(/^morph-/, "")} <noreply@users.noreply.github.com>`;
 };
@@ -316,7 +317,8 @@ export function parseArgs(argv: string[]): Args {
   }
   if (!/^[A-Za-z0-9._-]+$/.test(args.slug) || args.slug === "." || args.slug === "..") throw new Error("--slug must contain only letters, numbers, dot, underscore, or hyphen");
   if (seen.has("--lane") && seen.has("--model")) throw new Error("--lane and --model are mutually exclusive");
-  if (args.runner === "claude" && args.model && isMorphModel(args.model)) throw new Error("Morph models require the Codex runner");
+  const vendor = args.runner === "claude" && args.model ? vendorOf(args.model) : undefined;
+  if (vendor) throw new Error(`${vendorName(vendor)} models require the Codex runner`);
   return args as Args;
 }
 export function parkedArgv(a: Args): string[] {
@@ -337,7 +339,7 @@ export function parkedArgv(a: Args): string[] {
 
 export function placementOptions(args: Args) {
   return { item: `${args.slug}/${args.agent.toLowerCase()}`, runner: args.runner ?? ("codex" as const),
-    pid: process.pid, morph: isMorphModel(args.model), linuxOnly: Boolean(args.worktree || args.broker?.length),
+    pid: process.pid, keyed: vendorOf(args.model) !== undefined, linuxOnly: Boolean(args.worktree || args.broker?.length),
     worktree: Boolean(args.worktree) };
 }
 
@@ -850,22 +852,18 @@ export const WORKER_WEB_SEARCH = ["-c", 'web_search="cached"'] as const;
  * they put about 4,400 characters of plugin suggestions in every worker's prompt, and each is a reach the run's task
  * never asked for. `view_image` stays (an audit reads screenshots) and so does `code_mode_host`, which web search runs through.
  */
-/**
- * Morph Ultra models (`morph-*`) run on Morph's own Responses endpoint with MORPH_API_KEY,
- * not on the OpenAI codex account. Codex logs "model metadata not found" for morph ids (no catalog entry) and runs on
- * fallback metadata, so the window is set explicitly: 1M per morphllm.com/api/models/json. Auto-compact at 400k.
- */
-export const MORPH_CODEX_CONFIG = morphCodexConfig();
-/** MORPH_API_KEY from the environment, else from the install's `.env`. Null when neither has it. */
-export function morphApiKey(env: NodeJS.ProcessEnv = process.env): string | null {
-  return morphKey(env, env.CLAUDE_CONFIG_DIR ?? join(homeDir(), ".claude"));
+/** The vendor's API key from the environment, else from the install's `.env`. Null when neither has it. */
+export function vendorApiKey(id: VendorId, env: NodeJS.ProcessEnv = process.env): string | null {
+  const name = vendorKeyName(id);
+  if (env[name]) return env[name]!;
+  try { return parseEnv(readFileSync(join(env.CLAUDE_CONFIG_DIR ?? join(homeDir(), ".claude"), ".env"), "utf8"))[name] || null; } catch { return null; }
 }
-/** The codex child env gets MORPH_API_KEY only for a morph model: codexSpawnEnv's allowlist drops it otherwise, and codex cannot reach Morph without it. */
-export function withMorphKey(env: Record<string, string>, model: string, base: NodeJS.ProcessEnv = process.env): Record<string, string> {
-  if (!isMorphModel(model)) return env;
-  const key = morphApiKey(base);
-  return key ? { ...env, MORPH_API_KEY: key } : env;
+/** The codex child env gets a vendor key only for that vendor's model: codexSpawnEnv's allowlist drops it otherwise. */
+export function withVendorKey(env: Record<string, string>, model: string, base: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const id = vendorOf(model), key = id && vendorApiKey(id, base);
+  return key ? { ...env, [vendorKeyName(id)]: key } : env;
 }
+const vendorArgs = (model: string): readonly string[] => { const id = vendorOf(model); return id ? vendorCodexConfig(id) : []; };
 export const WORKER_FEATURES_OFF = ["apps", "plugins", "remote_plugin", "browser_use", "browser_use_external", "in_app_browser", "computer_use", "image_generation", "multi_agent", "multi_agent_v2"] as const;
 const WORKER_FEATURE_ARGS = WORKER_FEATURES_OFF.flatMap((f) => ["-c", `features.${f}=false`]);
 /** The `codex exec` argv for one run in `workDir`, which must already be resolved by resolveWorkDir. */
@@ -875,7 +873,7 @@ export function codexArgv(codexPath: string, args: Pick<Args, "model" | "effort"
   // No `--sandbox` and no `--add-dir`: the profile made for this run is its whole reach, the extra writable folders included.
   // `checked` is the request profileRefusal just passed (ISC-14): the run starts on those very arguments.
   const permission = checked ?? permissionArgs({ sandbox: args.sandbox, home, runTmp, workDir, writeDirs: extraWritableDirs(workDir, args.sandbox), net: args.net, codexHome });
-  return [codexPath, "exec", "--model", args.model, "-c", `model_reasoning_effort=${args.effort}`, ...HEADLESS_POLICY, ...WORKER_WEB_SEARCH, ...WORKER_FEATURE_ARGS, ...(isMorphModel(args.model) ? MORPH_CODEX_CONFIG : []), ...permission, ...(args.outputSchema ? ["--output-schema", args.outputSchema] : []), "--strict-config", "--skip-git-repo-check", "--cd", workDir, "--json", "-o", finalFile, "-"];
+  return [codexPath, "exec", "--model", args.model, "-c", `model_reasoning_effort=${args.effort}`, ...HEADLESS_POLICY, ...WORKER_WEB_SEARCH, ...WORKER_FEATURE_ARGS, ...vendorArgs(args.model), ...permission, ...(args.outputSchema ? ["--output-schema", args.outputSchema] : []), "--strict-config", "--skip-git-repo-check", "--cd", workDir, "--json", "-o", finalFile, "-"];
 }
 /**
  * The `codex exec resume` argv for a run's closing turn (Agents ISA ISC-156, ISC-1010): the same thread and model,
@@ -891,7 +889,7 @@ export function codexResumeArgv(codexPath: string, args: Pick<Args, "model" | "s
   invariant(isAbsolute(workDir) && realpathSync(workDir) === workDir && statSync(workDir).isDirectory(), `codex work dir must be a resolved absolute directory, got ${workDir}`);
   // `checked` is the request the launch check just passed (ISC-1009); the closing turn starts on those very arguments.
   const permission = checked ?? permissionArgs({ sandbox: args.sandbox, home, runTmp, workDir, writeDirs: extraWritableDirs(workDir, args.sandbox), net: args.net, codexHome });
-  return [codexPath, "exec", "resume", threadId, "--model", args.model, "-c", `model_reasoning_effort=${CLOSING_EFFORT}`, ...HEADLESS_POLICY, ...WORKER_WEB_SEARCH, ...WORKER_FEATURE_ARGS, ...(isMorphModel(args.model) ? MORPH_CODEX_CONFIG : []), ...permission, "--strict-config", "--skip-git-repo-check", "--json", "-o", finalFile, "-"];
+  return [codexPath, "exec", "resume", threadId, "--model", args.model, "-c", `model_reasoning_effort=${CLOSING_EFFORT}`, ...HEADLESS_POLICY, ...WORKER_WEB_SEARCH, ...WORKER_FEATURE_ARGS, ...vendorArgs(args.model), ...permission, "--strict-config", "--skip-git-repo-check", "--json", "-o", finalFile, "-"];
 }
 
 /** What a run added to its events file: the file from `fromByte` on. A slug's events file is appended to by every run on it, so an earlier run's thread or error must never be read as this one's. */
@@ -938,7 +936,7 @@ export function failureReason(o: { verdict: string; timeoutMs: number; partial: 
 async function wrapUpCodex(codexPath: string, args: Args, threadId: string, paths: Paths, workDir: string, codexHome: string | null, runTmp: string, limitFor: () => number, state: RunState): Promise<boolean> {
   const note = (o: Record<string, unknown>): void => appendFileNoFollow(paths.eventsFile, `${JSON.stringify({ ...o, ts: new Date().toISOString() })}\n`);
   // ISC-1009 holds for this start too: the request is checked in force, and the closing turn runs on those very arguments.
-  const home = homeDir(), env = withMorphKey(codexSpawnEnv(process.env, codexHome, runTmp), args.model), writable = extraWritableDirs(workDir, args.sandbox);
+  const home = homeDir(), env = withVendorKey(codexSpawnEnv(process.env, codexHome, runTmp), args.model), writable = extraWritableDirs(workDir, args.sandbox);
   const permission = permissionArgs({ sandbox: args.sandbox, home, runTmp, workDir, writeDirs: writable, net: args.net, codexHome });
   let unsafe: string | null;
   try { unsafe = profileRefusal(codexPath, permission, env, { cwd: workDir, ...profileCanaries({ sandbox: args.sandbox, home, workDir, writable: [runTmp, ...writable], codexHome }) }); }
@@ -984,7 +982,7 @@ function spawnCodex(codexPath: string, args: Args, finalFile: string, prompt: st
   const argv = codexArgv(codexPath, args, finalFile, workDir, homeDir(), runTmp, codexHome, checked);
   // No `--ephemeral` (ISC-53, 2026-09-09): the scratch home keeps codex's session log so the model this run actually
   // ran on can be read back by thread id after exit (CodexObserved.ts).
-  const env = withMorphKey(codexSpawnEnv(process.env, codexHome, runTmp), args.model);
+  const env = withVendorKey(codexSpawnEnv(process.env, codexHome, runTmp), args.model);
   const child = spawn(argv[0], argv.slice(1), { stdio: ["pipe", "pipe", "pipe"], detached: true, env });
   child.stdin.end(prompt);
   return child;
@@ -1381,21 +1379,22 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
     }
     const home = homeDir(), codexPath = fleet ? "codex" : preflightCodex(home);
     if (!codexPath) { finish('{"verdict":"unavailable","reason":"codex CLI not found (looked in ~/.bun/bin, ~/.local/bin, /opt/homebrew/bin, /usr/local/bin and on PATH)"}'); return 2; }
-    const morph = isMorphModel(args.model);
-    const morphSecret = morph ? morphApiKey()?.trim() : undefined;
-    if (morph && !saved && !morphSecret) { finish('{"verdict":"unavailable","reason":"MORPH_API_KEY not in the environment or the install .env"}'); return 2; }
+    const vendor = vendorOf(args.model), morph = vendor === "morph";
+    const vendorSecret = vendor ? vendorApiKey(vendor)?.trim() : undefined;
+    if (vendor && !saved && !vendorSecret) { finish(JSON.stringify({ verdict: "unavailable", reason: `${vendorKeyName(vendor)} not in the environment or the install .env` })); return 2; }
     const briefFile = runLock.path + ".brief";
     if (saved?.staging && !isRegularFile(briefFile)) throw new Error("missing staging brief");
     const asked = saved?.staging ? readFileSync(briefFile, "utf8") : saved ? "" : await readPrompt(args.prompt);
     if (saved?.staging && Buffer.byteLength(asked) !== saved.promptBytes) throw new Error("incomplete staging brief");
     if (!saved && asked.length === 0) throw new Error("no prompt provided; pass --prompt or pipe stdin data");
     const prompt = saved ? asked : withAgentCard(asked, { remote: Boolean(args.host) });
-    if (!saved && args.host && (fleet?.textHoldsSecret(Buffer.from(asked)) || (morphSecret && asked.includes(morphSecret)))) {
+    if (!saved && args.host && (fleet?.textHoldsSecret(Buffer.from(asked)) || VENDOR_IDS.some(id => { const key = vendorApiKey(id)?.trim(); return key && asked.includes(key); }))) {
       finish(JSON.stringify({ verdict: "refused", reason: "credential-shaped brief refused" })); return 2;
     }
     const fleetRunId = saved?.runId ?? `${args.slug}-${args.agent.toLowerCase()}-${process.pid}-${crypto.randomUUID().slice(0, 8)}`.slice(-120); // two coordinators can share a pid
-    // Morph uses the same park/resume queue, but its allowance belongs to the broker.
-    const poolLane = fleet && !saved && picked?.ok ? (morph ? "morph" : args.runner ?? "codex") : null;
+    // Morph uses the same park/resume queue, but its allowance belongs to the broker. SubQ bills prepaid credit and
+    // publishes no allowance to read, so its runs take no pool account.
+    const poolLane = fleet && !saved && picked?.ok && vendor !== "subq" ? (morph ? "morph" : args.runner ?? "codex") : null;
     // held: whether the account's sign-in is the Mac's (FLEET/lib/credentials.ts) or the box's own.
     let account: { lane: import("../FLEET/lib/accounts").PoolLane; slug: string; why: string; held: "mac" | "box" } | null = null;
     if (saved && morph) {
@@ -1426,7 +1425,7 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
       let refreshFailed = false;
       if (poolLane === "morph") {
         // Local runs also spend this allowance. Refresh it alone before dispatch.
-        const reading = await C.readMorphAccount(morphSecret!);
+        const reading = await C.readMorphAccount(vendorSecret!);
         pool = A.updateAccounts(st => A.mergeReadings(st, where, [reading], Date.now(), "morph"));
       } else if (A.needsRefresh(pool, where, poolLane)) {
         const r = await C.readPool(where).catch(() => null);
@@ -1478,8 +1477,8 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
     const mcp = claudeMcp(servers, source?.base ?? startCommit, !!(caps || source || (picked?.ok && picked.host.linux)));
     async function connectBroker(box: import("../FLEET/lib/worker").WorkerHost, runId: string) {
       // A Mac-held Codex run gets one too, with no provider: its supervisor asks it for the login (/codex-login).
-      if (!fleet || (!args.broker?.length && !macCodex && !morph && !mcp.routes.length)) return;
-      if (morph && !morphSecret) throw new Error("the Mac has no Morph key for this run");
+      if (!fleet || (!args.broker?.length && !macCodex && !vendor && !mcp.routes.length)) return;
+      if (vendor && !vendorSecret) throw new Error(`the Coordinator has no ${vendorName(vendor)} key for this run`);
       const host = box.name;
       // Staging can outlast the agent budget. Only supervisors staged before
       // rotating ports need the original fixed port and coordinator deadline.
@@ -1498,10 +1497,10 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
       const { startBroker } = await import("../FLEET/lib/broker");
       const { priceFor } = await import("./Overage");
       const { append: replayAppend } = await import("../REPLAY/index");
-      const providers = (morph ? ["morph"] : args.broker ?? []) as import("../FLEET/lib/broker").ProviderId[];
+      const providers = (vendor ? [vendor] : args.broker ?? []) as import("../FLEET/lib/broker").ProviderId[];
       const cfGatewayKey = providers.some(p => p === "cf-gateway" || p === "cf-ai-run")
         ? process.env.FLEET_CF_GATEWAY_KEY_NAME?.trim() : undefined;
-      const keys: Record<string, string | undefined> = morph ? { MORPH_API_KEY: morphSecret }
+      const keys: Record<string, string | undefined> = vendor ? { [vendorKeyName(vendor)]: vendorSecret }
         : (await import("./lib/EnvKeys")).envKeys([
           ...(providers.length || macCodex ? ["GEMINI_API_KEY", "GOOGLE_API_KEY", "CF_API_TOKEN", "OPENAI_API_KEY_OPTIN", "ANTHROPIC_API_KEY_LIFEOS", "CF_ACCOUNT_ID"] : []),
           ...(cfGatewayKey ? [cfGatewayKey] : []),
@@ -1574,7 +1573,7 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
       const build = await remoteBuildSpec({ host: picked.host, git, id }, {
         verifyVite: g && args.verifyVite?.length ? { packageDir: g.sub, dirs: args.verifyVite } : undefined,
         model: args.model, effort: args.effort, sandbox: args.sandbox, net: args.net, title: `${args.agent} · ${args.slug}`,
-        ...(!morph && account ? { account: account.slug, ...(account.held === "mac" ? { accountHeld: "mac" as const } : {}) } : {}),
+        ...(!vendor && account ? { account: account.slug, ...(account.held === "mac" ? { accountHeld: "mac" as const } : {}) } : {}),
         ...(credential ? { credential } : {}),
       }, args.timeoutMs);
       let staged: import("../FLEET/lib/worker").Staged;
@@ -1603,7 +1602,7 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
             console.error(`CodexProgress: ${note}`);
             appendFileNoFollow(paths.eventsFile, JSON.stringify({ type: "fleet.worker.toolchain", runId: id, note, ts: new Date().toISOString() }) + "\n");
           },
-          unit: !!caps, verify: !!args.verifyVite, verifyReverse: args.verifyReverse, stagingOwner: record?.stagingOwner, host: picked.host, id, cwd: workDir.dir, prompt: mcp.brief + checkBrief(build.checks) + prompt, runner: args.runner ?? "codex", git, account: account?.slug, macHeld: account?.held === "mac" });
+          unit: !!caps, verify: !!args.verifyVite, verifyReverse: args.verifyReverse, stagingOwner: record?.stagingOwner, host: picked.host, id, cwd: workDir.dir, prompt: mcp.brief + checkBrief(build.checks) + prompt, runner: args.runner ?? "codex", git, account: account?.slug, macHeld: !!vendor || account?.held === "mac" });
         remote = { staged, sessionsHome: join(codexHomesRoot(), `${args.agent.toLowerCase()}-${picked.host.name}`) };
         const f = fleet, s = staged;
         if (!caps) pendingRemoteCleanup = () => f.cleanup({ host: s.host, id: s.id });
@@ -1641,7 +1640,7 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
     } else if (saved) {
       clearStale(briefFile);
       log = records.eventLog(paths.eventsFile, runLock!.path, saved);
-      if ((saved.settings.broker?.length || macCodex || morph || (saved.brokerPort && mcp.routes.length)) && !saved.streamEnded) {
+      if ((saved.settings.broker?.length || macCodex || vendor || (saved.brokerPort && mcp.routes.length)) && !saved.streamEnded) {
         if (saved.brokerPort) await connectBroker({ name: saved.host, ssh: saved.ssh }, saved.runId);
         else console.error("CodexProgress: this older run has no recorded broker port, following without a broker");
       }
@@ -1762,7 +1761,7 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
             delete record.brokerExpiresAt;
             await connectBroker(host, id);
           }
-          if ((record.settings.broker?.length || morph) && !activeBroker) throw new Error("cannot relaunch without a Fleet broker");
+          if ((record.settings.broker?.length || vendor) && !activeBroker) throw new Error("cannot relaunch without a Fleet broker");
           const retry = unitArgv(id, { model: args.model, effort: args.effort, sandbox: args.sandbox, agentMs: args.timeoutMs },
             checkBudgetMs(record.checks), record.caps);
           record.relaunched = true;
@@ -1794,9 +1793,9 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
       await stopBroker();
       const events = eventsSince(paths.eventsFile, eventsStart);
       if (!remoteFault && events.includes(`{"type":"fleet.agent.timeout","run":${JSON.stringify(remote.staged.id)}}`)) state.timedOut = true;
-      const limitOutput = !remoteFault && account && launched ? { events, stderrTail, resultDir: slugDir } : undefined;
+      const limitOutput = !remoteFault && (account || vendor) && launched ? { events, stderrTail, resultDir: slugDir, noAccount: !account } : undefined;
       try {
-        if (saved && limitOutput && (await import("../FLEET/lib/accounts")).limitHit(stderrTail, events, saved.staged.runner)) {
+        if (saved && account && limitOutput && (await import("../FLEET/lib/accounts")).limitHit(stderrTail, events, saved.staged.runner)) {
           parkEntry.prompt = await fleet.recoverBrief(remote.staged.host, remote.staged.id, saved.promptBytes);
         }
         if (record?.collected) {

@@ -190,6 +190,18 @@ test("a missing deadline blocks dispatch and a later request can recover", async
   expect(upstream).toHaveBeenCalledTimes(1);
 });
 
+test("a request already in flight is cancelled at the grant's deadline", async () => {
+  let signal: AbortSignal | undefined;
+  const hang = (async (_url: string, init: RequestInit) => {
+    signal = init.signal!;
+    await new Promise((_, reject) => signal!.addEventListener("abort", () => reject(signal!.reason)));
+  }) as unknown as typeof fetch;
+  const { request } = fixture({ expiresAt: Date.now() + 150, fetchImpl: hang });
+  const reply = await Promise.race([request(), Bun.sleep(2_000)]);
+  expect(signal!.aborted).toBe(true);
+  expect((reply as Response).status).toBe(502);
+});
+
 test("grant that expires during upload is refused", async () => {
   const now = Date.now();
   const { request, refused } = fixture({ expiresAt: now + 1000 });

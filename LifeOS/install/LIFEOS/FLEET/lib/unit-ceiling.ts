@@ -2,7 +2,7 @@ import { liveLeases, readLeases } from "./leases";
 import { pendingReservations, reservationFor, workerSnapshot, freeRamGb, pickWorkerHost, type PlacedRun, type WorkerOptions } from "./placement";
 import type { RunSize } from "./run-caps";
 
-type Projection = Pick<WorkerOptions, "size" | "packageCaps" | "runner" | "morph">;
+type Projection = Pick<WorkerOptions, "size" | "packageCaps" | "runner" | "keyed">;
 
 type BoxRoom = {
   host: string;
@@ -33,7 +33,7 @@ export function unitCeiling(active: ReadonlySet<string>, maxUnits?: number, opti
   const { config, byName } = snapshot;
   const at = new Date(nowMs).toISOString();
   const pick = (host: string, placed: PlacedRun[], request: WorkerOptions) =>
-    pickWorkerHost(host, { ...request, nowMs, runner: request.runner ?? "claude", morph: request.morph ?? false, linuxOnly: true, worktree: true, placed }, snapshot);
+    pickWorkerHost(host, { ...request, nowMs, runner: request.runner ?? "claude", keyed: request.keyed ?? false, linuxOnly: true, worktree: true, placed }, snapshot);
   // A Worker can start after the next dispatch decision. Charge its projected lease as soon as the ledger commits.
   const placed: PlacedRun[] = [...leases];
   const skipped = new Map(options.skipped);

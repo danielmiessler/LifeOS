@@ -2,7 +2,7 @@
  * The orchestrator's deterministic core. A top-rung agent session (ORCHESTRATOR.md)
  * calls these each poll: it pulls open issues from GitHub, triages each new one into the ledger, reconciles every
  * non-terminal unit against GitHub, orders take units by the repo's app priority then age, and hands runs to Fleet.
- * It only ever polls: no webhook, no listener, no socket of its own. GitHub, BuildRoute and placement are injected.
+ * It only ever polls: no webhook, no listener, no socket of its own. GitHub, the lane router and placement are injected.
  * Dry mode reads GitHub and writes only the ledger and the digest; the live loop (live.ts) places runs, and every GitHub
  * write goes through act.ts, never from here.
  */
@@ -701,7 +701,7 @@ export async function nextDispatches(ledger: Ledger, slots: number, now: number,
   return { units: picked, waiting, held, stackOn, ...(waiting && { checkBy: now + PLACE_WITHIN_MS }) };
 }
 
-/** BuildRoute behind an injected runner: the lane and tier for a unit, never one of `avoid`; null when none is left. */
+/** Picks the lane and tier for a unit, never one of `avoid`; null when none is left. */
 export type Router = (unit: Unit, avoid: string[]) => Promise<Route | null>;
 /** `stackOn`: build from that PR's head and open the PR against its branch. */
 export type Place = (input: {
@@ -718,10 +718,14 @@ export type DispatchDeps = {
   project?: (unit: Unit, route: Route) => (() => void) | undefined;
 };
 
-/** Lanes this unit has already failed on TRANSPORT_STRIKES times with a transport error. */
+/** Lanes this unit, or any member of its batch, has already failed on TRANSPORT_STRIKES times with a transport error. */
 export function struckLanes(unit: Unit): string[] {
+  return [...new Set([unit, ...unit.members ?? []].flatMap(ownStruckLanes))];
+}
+
+function ownStruckLanes(unit: Partial<Pick<Unit, "attempts" | "attemptsAtTriage">>): string[] {
   const strikes = new Map<string, number>();
-  for (const a of unit.attempts.slice(unit.attemptsAtTriage)) {
+  for (const a of (unit.attempts ?? []).slice(unit.attemptsAtTriage)) {
     if (a.transport && a.route) strikes.set(a.route.lane, (strikes.get(a.route.lane) ?? 0) + 1);
   }
   return [...strikes].filter(([, n]) => n >= TRANSPORT_STRIKES).map(([lane]) => lane);
@@ -737,6 +741,8 @@ export async function dispatchReady(ledger: Ledger, slots: number, now: number, 
     const avoid = struckLanes(unit);
     const picked = await deps.route(unit, avoid);
     if (!picked) {
+      // The leader may still have a lane by itself; nextDispatches tries it alone after a wait.
+      if (unit.members) return "waits for a lane its whole batch can use";
       escalated.push(await ledger.escalate(unit.key, `no builder lane left${avoid.length ? ` after transport failures on ${avoid.join(", ")}` : ""}`, true));
       return { escalated: true };
     }

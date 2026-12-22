@@ -10,7 +10,7 @@
  *
  * CodexProgress.ts calls this when it is given --host; Worker.ts passes --host through. The private trees never leave.
  */
-import { limitHit, signInPath } from "./accounts";
+import { limitHit, rateLimitedTurn, signInPath } from "./accounts";
 import { createHash } from "node:crypto";
 import { reverseSetup } from "./verify";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -344,7 +344,7 @@ mkdir "$d/.staging-${owner}"` : 'mkdir "$d"';
     if (claude) await stageClaudeSupervisor(o.host, o.id, t);
     else {
       must(await pipe(t, o.host, `d=${d}; cat > "$d/playwright.ts"`, readFileSync(PLAYWRIGHT_FILE)), "writing browser discovery");
-      for (const file of ["morph.ts", "inference-endpoint.ts"]) {
+      for (const file of ["codex-vendor.ts", "inference-endpoint.ts"]) {
         must(await pipe(t, o.host, `d=${d}; cat > "$d/${file}"`, readFileSync(join(import.meta.dir, "..", "jobs", file))), `writing ${file}`);
       }
       if (o.git) {
@@ -559,7 +559,7 @@ async function copyTranscript(staged: CollectSource, transport: Transport, event
  * log lands in `sessionsHome` so the model it ran on can be read. Throws with the reason on a failed step.
  * Only the coordinator knows when it has durably published the result and recovered any outstanding login.
  */
-export async function collect(o: { staged: CollectSource; cwd: string; build: boolean; events?: string; loginExpiredDir?: string; partialDir?: string; limitOutput?: { events: string; stderrTail: string; resultDir: string }; sessionsHome: string; transport?: Transport }): Promise<Collected> {
+export async function collect(o: { staged: CollectSource; cwd: string; build: boolean; events?: string; loginExpiredDir?: string; partialDir?: string; limitOutput?: { events: string; stderrTail: string; resultDir: string; noAccount?: boolean }; sessionsHome: string; transport?: Transport }): Promise<Collected> {
   invariant(RUN_ID.test(o.staged.id), `worker run id must be a short safe label, got ${o.staged.id}`);
   const t = o.transport ?? sshTransport, d = remoteDir(o.staged.id), host = o.staged.host;
   const fin = await pipe(t, host, `d=${d}; [ -d "$d" ] || exit 44; if [ -f "$d/final.txt" ]; then cat "$d/final.txt"; fi`);
@@ -573,7 +573,7 @@ export async function collect(o: { staged: CollectSource; cwd: string; build: bo
   const agentTimedOut = outcome === "timeout", signal = outcome.startsWith("SIG") ? outcome : undefined;
   // An expired login, a quota hit or a stopped agent leaves recoverable work: it is saved beside the result, never applied.
   const archive = o.loginExpiredDir ? { resultDir: o.loginExpiredDir, reason: "login-expired" }
-    : !agentTimedOut && !signal && o.limitOutput && limitHit(o.limitOutput.stderrTail, o.limitOutput.events, o.staged.runner)
+    : !agentTimedOut && !signal && o.limitOutput && (limitHit(o.limitOutput.stderrTail, o.limitOutput.events, o.staged.runner) || (o.limitOutput.noAccount && rateLimitedTurn(o.limitOutput.events)))
       ? { resultDir: o.limitOutput.resultDir, reason: "limited" }
       : (agentTimedOut || signal) && o.partialDir ? { resultDir: o.partialDir, reason: agentTimedOut ? "timeout" : "stopped" } : null;
   const retrieve = archive || (o.build && !agentTimedOut && !signal);

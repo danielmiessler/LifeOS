@@ -1,9 +1,9 @@
 import { WORKERS } from "../../TOOLS/lib/WorkerLanes";
 import { CROSS_VENDOR } from "../../TOOLS/models";
-import { isMorphModel } from "../jobs/morph";
+import { vendorOf } from "../jobs/codex-vendor";
 import type { WorkerRunner } from "./placement";
 
-export type LanePlacement = { runner?: WorkerRunner; morph?: boolean };
+export type LanePlacement = { runner?: WorkerRunner; keyed?: boolean };
 
 function workerFor(lane?: string) {
   if (!lane) return undefined;
@@ -25,19 +25,24 @@ function workerFor(lane?: string) {
   if (claude) return Object.values(WORKERS).find(worker => worker.lane.toLowerCase() === claude[1]);
   const openai = /(?:^|[-/])(astra|sol|terra|luna)(?:-|$)/.exec(model);
   if (openai) return Object.values(WORKERS).find(worker => worker.lane.toLowerCase() === openai[1]);
-  if (isMorphModel(model)) {
+  const vendor = vendorOf(model);
+  if (vendor === "subq") return Object.values(WORKERS).find(worker => workerVendor(worker) === vendor);
+  if (vendor === "morph") {
     const morph = model.includes("kimi") ? "kimi" : model.includes("deepseek") || model.includes("dsv") ? "deepseek" : undefined;
     if (morph) return Object.values(WORKERS).find(worker => worker.lane.toLowerCase() === morph);
   }
   return undefined;
 }
 
+const workerVendor = (worker: (typeof WORKERS)[string]) =>
+  worker.runner === "codex" ? vendorOf(CROSS_VENDOR[worker.lane] ?? "") : undefined;
+
 export function lanePlacement(lane?: string): LanePlacement {
   const worker = workerFor(lane);
   if (!worker || worker.runner === "gemini") return {};
   return {
     runner: worker.runner,
-    morph: worker.runner === "codex" && isMorphModel(CROSS_VENDOR[worker.lane] ?? ""),
+    keyed: workerVendor(worker) !== undefined,
   };
 }
 
@@ -48,8 +53,9 @@ export function laneIdentity(lane?: string): string | undefined {
 }
 
 export function laneLab(lane?: string): string | undefined {
+  const worker = workerFor(lane), vendor = worker ? workerVendor(worker) : vendorOf(lane ?? "");
+  if (vendor) return vendor;
   const placement = lanePlacement(lane);
-  if (placement.morph) return "morph";
   if (placement.runner === "claude") return "anthropic";
   if (placement.runner === "codex") return "openai";
   return undefined;

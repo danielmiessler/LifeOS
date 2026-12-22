@@ -30,8 +30,9 @@ spyOn(Bun, "serve").mockImplementation(options => {
       model_provider: string; model_providers: Record<string, { base_url: string; wire_api: string; env_http_headers: Record<string, string> }>;
     };
     const provider = config.model_providers[config.model_provider]!;
-    if (provider.wire_api !== "responses" || provider.env_http_headers["x-fleet-grant"] !== "FLEET_MORPH_GRANT"
-      || provider.base_url !== "http://127.0.0.1:38381/morph/v1") throw new Error("bad Codex provider");
+    const vendor = config.model_provider;
+    if (provider.wire_api !== "responses" || provider.env_http_headers["x-fleet-grant"] !== `FLEET_${vendor.toUpperCase()}_GRANT`
+      || provider.base_url !== `http://127.0.0.1:38381/${vendor}/v1`) throw new Error("bad Codex provider");
     const req = new Request(provider.base_url + "/responses", { method: "POST", headers: { "x-fleet-grant": grant! },
       body: JSON.stringify({ model: argv[argv.indexOf("--model") + 1], stream: true, input: "brief" }) });
     const response = await handle(req, server);

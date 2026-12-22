@@ -171,12 +171,12 @@ test("the unit ceiling admits a Morph-only Linux box without Claude or Codex log
   saveRoster({ machines: [row] });
   const state = { at, machines: [morphMachine] };
   expect(unitCeiling(new Set(), undefined, { state, nowMs }).boxes[0]).toMatchObject({ additional: 0, reason: expect.stringContaining("Claude") });
-  const morph = unitCeiling(new Set(), undefined, { state, nowMs, runner: "codex", morph: true });
+  const morph = unitCeiling(new Set(), undefined, { state, nowMs, runner: "codex", keyed: true });
   expect(morph.computed > 0).toBe(true);
   expect(morph.boxes[0]!.additional).toBeGreaterThan(0);
   expect(morph.boxes[0]!.reason).toBeUndefined();
-  expect(morph.project({ runner: "codex", morph: true })).toEqual(expect.any(Function));
-  expect(morph.project({ runner: "codex", morph: false })).toBeUndefined();
+  expect(morph.project({ runner: "codex", keyed: true })).toEqual(expect.any(Function));
+  expect(morph.project({ runner: "codex", keyed: false })).toBeUndefined();
 });
 
 test("the unit ceiling never projects a Codex run on a Linux box whose bubblewrap is refused", () => {

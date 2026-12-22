@@ -2314,6 +2314,30 @@ test("ISC-87: when the batch exceeds available capacity, its leader still starts
   expect(result.waiting).toBe(2);
 });
 
+test("ISC-87: a batch avoids every member's struck-out lanes, and the leader builds alone when none is shared", async () => {
+  repo.batching = true;
+  await smallIssues();
+  const { placed, deps } = dispatchDeps();
+  const strike = async (n: number, lane: string) => {
+    for (let i = 0; i < 2; i++) {
+      const runId = `strike-${n}-${lane}-${i}`;
+      await ledger.dispatch(key(n), { runId, host: "box", files: [], leaseMs: 1000, route: { lane, tier: "high", why: "test" } });
+      await ledger.finish(key(n), runId, { type: "failed", reason: "reset", transport: true });
+    }
+  };
+  const lanes: string[][] = [];
+  const route: Router = async (unit, avoid) => { lanes.push([...avoid]); return deps.route(unit, avoid); };
+  const usual = (await deps.route({} as Unit, []))!.lane, other = (await deps.route({} as Unit, [usual]))!.lane;
+  await strike(1, usual);
+  await dispatchReady(ledger, 1, now, { ...deps, route, project: () => undefined });
+  expect(lanes[0]).toEqual([usual]);
+  await strike(2, other);
+  const result = await dispatchReady(ledger, 1, now, { ...deps, route });
+  expect(result.placed.map(u => [u.key, u.members])).toEqual([[key(2), undefined]]);
+  expect(placed.at(-1)!.lane).toBe(usual);
+  expect(result.escalated).toEqual([]);
+});
+
 test("ISC-87: a leader without a lane leaves the slot and its batch member available", async () => {
   repo.batching = true;
   await smallIssues();

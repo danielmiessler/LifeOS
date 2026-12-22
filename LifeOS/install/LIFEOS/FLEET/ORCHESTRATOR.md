@@ -904,8 +904,8 @@ Claude lanes use a Fleet worktree. Other lanes read the detached checkout locall
 a run level for `TOOLS/Inference.ts`, as `judgeModel` does. The coordinator makes one inference call with the same
 brief and the clone's Git diff from each previously reviewed commit to the current head.
 
-Fleet skips any delta candidate that is a builder lane recorded for the PR. When a Morph lane
-built the PR, Fleet also skips every Morph lane and any opaque `{ "model": ... }` gateway route,
+Fleet skips any delta candidate that is a builder lane recorded for the PR. When a lane
+reached by API key (Morph or SubQ) built the PR, Fleet also skips every lane of that vendor and any opaque `{ "model": ... }` gateway route,
 because a gateway route's model identity cannot be established from its name. A skipped candidate consumes no
 retry. When no independent candidate remains, the pass holds the head with a clear reason. Fleet
 recomputes the same selection when it collects the review.
@@ -989,8 +989,8 @@ When Fleet reconciles a merged PR, it queues one review on the unit, including w
 the issue stays open for verification. A batch uses its leader. Dry polling can record
 the queue entry. Only the live loop launches a worker. Fleet takes the first configured
 box worktree lane that is independent of every builder lane recorded for the PR. Supported
-lanes are `opus`, `sonnet`, `astra` and `sol`. A lane whose model is served through Morph never
-takes a second look. A lane never reviews a PR its own lane built or repaired, and a builder Fleet
+lanes are `opus`, `sonnet`, `astra` and `sol`. A lane reached by API key (Morph or SubQ)
+never takes a second look. A lane never reviews a PR its own lane built or repaired, and a builder Fleet
 cannot identify blocks every lane. A PR with no recorded builder, such as an adopted dependency
 PR, takes the first configured lane. If none is independent, the pass reports a hold. A Codex reviewer is projected with its own runner; otherwise the default projection
 is used.
@@ -1137,7 +1137,7 @@ choices, the advisor must select one of them. An off-list answer goes to the pri
 In either case, `ask the principal` or `defer` on the first line counts as a deferral, ignoring
 case and punctuation. Fleet asks the principal without recording an answer or consulting later
 advisors. Third-party advisors should exit non-zero or print nothing if they cannot choose.
-Each command runs at most once with a fresh timeout. Two advisors can take up to 20 seconds
+Each command runs at most once with a fresh timeout. Two advisors can take up to 80 seconds
 by default or four minutes with the setting above. Fleet stops the command's process group at
 the deadline and limits stdout and stderr to 256 KiB each.
 
@@ -1345,15 +1345,15 @@ disabled, both checks use the usual overlap and stacking rules.
 
 `dispatchReady` in `lib/orchestrator.ts` takes the units `nextDispatches` picks, at most one per free slot. A
 unit waiting for files or a shared resource leaves capacity for the next eligible unit.
-For each unit, BuildRoute picks the lane and tier and gives a reason, and the ledger records all three on the
-dispatch. Two transport failures on a lane rule it out until the next triage or retry. When no lane is left, the
+For each unit, Fleet takes the first lane in the repo's `buildLanes` that the unit has not struck out on. The ledger
+records the lane, its tier and the reason on the dispatch. Two transport failures on a lane rule it out until the next triage or retry. When no lane is left, the
 unit is escalated. The build brief comes from `buildBrief` and includes the issue's full thread, the repo's own
 agent rules at origin/main and your per-repo rules file.
 
 Set `buildLanes` on an entry in `orchestrate.repos` to choose the ordered builder lanes for BUILD, PR repair and
 merge repair. The first lane not struck out is used; it defaults to `["opus", "sonnet"]`. Any Claude or Codex lane in
 `WORKERS` (`TOOLS/lib/WorkerLanes.ts`) can build; Gemini lanes can't. Capacity is projected for the lane's runner, and a
-Codex lane whose model is served through Morph needs no Codex login on the box. Verification keeps the Claude lanes
+Codex lane whose model is reached by API key (Morph or SubQ) needs no Codex login on the box. Verification keeps the Claude lanes
 because `--verify-vite` is Claude only.
 
 Before a unit is placed, `lib/dispatch-gates.ts` holds it back when any of these is true, and the result lists it under

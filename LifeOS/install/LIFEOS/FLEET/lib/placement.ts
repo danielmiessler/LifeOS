@@ -171,7 +171,8 @@ export interface WorkerOptions extends PlacementOptions {
   linuxOnly?: boolean;
   worktree?: boolean;
   exclusive?: boolean;
-  morph?: boolean;
+  /** The run's model is reached with a Coordinator-held API key, so the box needs no Codex login. */
+  keyed?: boolean;
 }
 
 /** Automatic placement ranks eligible machines by requested clone freshness, preference, spread and room. */
@@ -211,7 +212,7 @@ export function pickWorkerHost(want: string, o: WorkerOptions & { placed?: Place
     if (r && exclude?.includes(r.name)) return "is excluded by fleet.json";
     if (r && on(r).some(p => o.exclusive || p.exclusive)) return "cannot share an exclusive reservation";
     const { size, loadUnits } = reservationFor(config, r, o);
-    return workerRefusal(r, r ? byName.get(r.name) : undefined, stateAt, nowMs, runner, r ? on(r) : [], r && limitsFor(config, r.name), o.morph, { ...size, loadUnits }, o.worktree) ?? linux(r);
+    return workerRefusal(r, r ? byName.get(r.name) : undefined, stateAt, nowMs, runner, r ? on(r) : [], r && limitsFor(config, r.name), o.keyed, { ...size, loadUnits }, o.worktree) ?? linux(r);
   };
   if (want !== "auto") {
     const row = roster.find((r) => r.name === want);
@@ -238,7 +239,7 @@ export function pickWorkerHost(want: string, o: WorkerOptions & { placed?: Place
 }
 
 /** Why a machine cannot take a codex worker run right now, or null when it can. Pure. */
-export function workerRefusal(row: Machine | undefined, m: MachineState | undefined, stateAt: string | undefined, nowMs = Date.now(), runner: WorkerRunner | "prime" = "codex", placed: PlacedRun[] = [], limits: AdmissionLimits = row ?? {}, morph = false, candidate?: { ramGb: number; loadUnits?: number }, worktree = false): string | null {
+export function workerRefusal(row: Machine | undefined, m: MachineState | undefined, stateAt: string | undefined, nowMs = Date.now(), runner: WorkerRunner | "prime" = "codex", placed: PlacedRun[] = [], limits: AdmissionLimits = row ?? {}, keyed = false, candidate?: { ramGb: number; loadUnits?: number }, worktree = false): string | null {
   if (!row) return "is not enrolled in Fleet";
   if (row.self) return "is this machine; run without --host";
   if (!m || !stateAt) return "has no Fleet check yet; run fleet check";
@@ -254,7 +255,7 @@ export function workerRefusal(row: Machine | undefined, m: MachineState | undefi
   if (runner === "claude") return claudeRefusal(m);
   if (runner === "command") return commandRefusal(m);
   if (!m.facts?.tools.codex) return "has no codex installed";
-  if (!morph && !m.facts.logins.codex && !m.facts.macHeld?.codex) return "has codex signed out and the Mac holds no Codex account (fleet account add codex <slug>)";
+  if (!keyed && !m.facts.logins.codex && !m.facts.macHeld?.codex) return "has codex signed out and the Mac holds no Codex account (fleet account add codex <slug>)";
   if (!m.facts.codexSandbox?.confines) return `cannot sandbox a codex run (${m.facts.codexSandbox?.reason ?? "not probed yet; run fleet check"})`;
   if (worktree && m.facts.os === "linux" && !m.facts.bwrapOk)
     return "cannot sandbox a Codex worktree build (" + (m.facts.tools.bwrap ? "bubblewrap is refused" : "no bubblewrap") + ")";

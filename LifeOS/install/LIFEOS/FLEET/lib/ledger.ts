@@ -8,6 +8,7 @@ import { readyToClose, proves, testPath, type Verification, verifyCommand, verif
 import { BASE_MOVES } from "./fresh-base";
 import { TRIAGE_CODE } from "./triage";
 import { laneIdentity, laneLab } from "./lane-placement";
+import { VENDOR_IDS } from "../jobs/codex-vendor";
 import { SECOND_LOOK_LANES } from "./orchestrate-config";
 
 export type Terminal = "merged" | "closed" | "skipped";
@@ -142,7 +143,7 @@ export type Unit = {
   secondLook?: { at: number; lane: string; verdict: "APPROVE" | "defects" | "unavailable"; reason?: string };
   batch?: { leader: string; runId: string; prUrl?: string };
   /** Only the leader carries the individual plans for the build and any PR repairs. */
-  members?: Pick<Unit, "key" | "triage">[];
+  members?: (Pick<Unit, "key" | "triage"> & Partial<Pick<Unit, "attempts" | "attemptsAtTriage">>)[];
   /** A PR can predate its first Fleet run. Keep its reservation independent of repair history. */
   dependencyPr?: DependencyPr;
   requestedReviews?: (RequestedReview & { at: number })[];
@@ -606,7 +607,7 @@ export function independentReviewer(builders: ReadonlySet<string | undefined>, l
   if (!SECOND_LOOK_LANES.some(name => name === lane)) return false;
   const reviewerId = laneIdentity(lane);
   const reviewerLab = laneLab(lane);
-  if (!reviewerId || !reviewerLab || reviewerLab === "morph") return false;
+  if (!reviewerId || !reviewerLab || VENDOR_IDS.some(id => id === reviewerLab)) return false;
   for (const builder of builders) {
     if (!builder) return false;
     const builderId = laneIdentity(builder);

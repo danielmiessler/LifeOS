@@ -183,6 +183,8 @@ async function relayBroker(request: Request, grant: string, target: BrokerTarget
     const signal = AbortSignal.any([shutdown, request.signal, AbortSignal.timeout(timeoutMs)]);
     return await fetch(`http://127.0.0.1:${port}${pathname}${search}`, {
       method: request.method, headers, body: request.method === "POST" ? body : undefined, redirect: "error", signal,
+      // Bun's fetch gives up after five silent minutes by itself; the signal above is the limit here.
+      ...{ timeout: false },
     });
   } catch {
     return reject(503, "Fleet broker unavailable");
@@ -190,7 +192,7 @@ async function relayBroker(request: Request, grant: string, target: BrokerTarget
 }
 
 /** Codex gets a stable local grant. Only this relay sees the rotating SSH forward and Mac grant. */
-export function startBrokerRelay(broker: BrokerTarget, path: string) {
+export function startBrokerRelay(broker: BrokerTarget, path: string, timeoutMs = 300_000) {
   const grant = randomBytes(32).toString("hex");
   const shutdown = new AbortController();
   const server = Bun.serve({
@@ -199,7 +201,7 @@ export function startBrokerRelay(broker: BrokerTarget, path: string) {
       if (new URL(request.url).pathname !== path) return new Response(null, { status: 404 });
       // Buffered Responses calls may take several minutes before the first byte arrives.
       server.timeout(request, 0);
-      return relayBroker(request, grant, broker, shutdown.signal, 300_000);
+      return relayBroker(request, grant, broker, shutdown.signal, timeoutMs);
     },
     error: () => new Response(null, { status: 502 }),
   });

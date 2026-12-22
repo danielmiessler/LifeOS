@@ -13,7 +13,7 @@
 import { spawn, spawnSync } from "node:child_process";
 import { cachedBrowser, dependencyTrees } from "./playwright";
 import { startBrokerRelay } from "./inference-endpoint";
-import { isMorphModel, morphCodexConfig, MORPH_RESPONSES_PATH } from "./morph";
+import { vendorCodexConfig, vendorGrantEnv, vendorName, vendorOf, vendorResponsesPath, vendorTurnMs } from "./codex-vendor";
 import { codexLoginExpiry, renewCodexLogin, takeCredential, writePrivate } from "./run-credential";
 import { randomBytes } from "node:crypto";
 import { chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
@@ -28,11 +28,11 @@ async function main() {
   const dir = process.argv[2];
   const spec = JSON.parse(dir ? readFileSync(join(dir, "spec.json"), "utf8") : "{}") as import("./claude-play").CheckJob & { agentMs?: number; model?: string; effort?: string; sandbox?: string; title?: string; group?: string; net?: string; account?: string; broker?: { port: number }; deny?: { home?: string[]; abs?: string[] } };
   if (!dir || !spec.model || !spec.effort || !spec.sandbox) { console.error("worker-play: needs a run dir and a model, effort and sandbox"); process.exit(2); }
-  const morph = isMorphModel(spec.model);
+  const vendor = vendorOf(spec.model);
   let macLogin = false;
-  if (morph) {
+  if (vendor) {
     if (!spec.broker || "credential" in spec || spec.account || existsSync(join(dir, "codexhome", "auth.json"))) {
-      console.error("worker-play: Morph requires a broker and an unsigned Codex home");
+      console.error(`worker-play: ${vendorName(vendor)} requires a broker and an unsigned Codex home`);
       process.exit(2);
     }
   } else {
@@ -83,7 +83,7 @@ async function main() {
     if (typeof abs !== "string" || !abs.startsWith("/")) fail(`deny entry ${String(abs)} is not an absolute path`);
     denied.add(abs); denied.add(real(abs));
   }
-  // Only this supervisor reads the Mac grant, for login renewal or the Morph relay.
+  // Only this supervisor reads the Mac grant, for login renewal or the vendor relay.
   if (spec.broker && existsSync(join(runDir, "broker"))) denied.add(join(runDir, "broker"));
   if (denied.size === 0) fail("needs the list of credential stores the run may not read");
   // The sign-in file itself, wherever the scratch home's link and the box's own lead.
@@ -216,9 +216,9 @@ async function main() {
   // Staging or a delayed launch may have consumed the entire usable lifetime.
   let stopAt = loginDeadline();
   if (stopAt <= Date.now()) { recordExpiry(); process.exit(1); }
-  const relay = morph ? startBrokerRelay({ run: dir, port: spec.broker!.port, deadline }, "/morph" + MORPH_RESPONSES_PATH) : undefined;
-  if (relay) env.FLEET_MORPH_GRANT = relay.grant;
-  const provider = relay ? morphCodexConfig(relay.url) : [];
+  const relay = vendor ? startBrokerRelay({ run: dir, port: spec.broker!.port, deadline }, `/${vendor}${vendorResponsesPath(vendor)}`, vendorTurnMs(vendor)) : undefined;
+  if (relay) env[vendorGrantEnv(vendor!)] = relay.grant;
+  const provider = relay ? vendorCodexConfig(vendor!, relay.url) : [];
   const child = spawn("codex", ["exec", "--model", spec.model, "-c", `model_reasoning_effort=${spec.effort}`, ...provider, ...permission, "--strict-config",
     "--skip-git-repo-check", "--cd", work, "--json", "-o", join(dir, "final.txt"), "-"], {
     cwd: work, env, detached: true, stdio: [openSync(join(dir, "prompt.txt"), "r"), "pipe", "inherit"],

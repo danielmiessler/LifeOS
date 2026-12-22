@@ -37,12 +37,12 @@ describe("ULVim is optional", () => {
   });
 });
 
-describe("Morph lanes on a fleet machine", () => {
+describe("API-key lanes on a fleet machine", () => {
   const args = (lane: string) => [lane, "--slug", "t", "--cwd", tmpdir(), "--host", "auto"];
-  for (const model of ["morph-app-a", "morph-app-b"]) test(`${model} needs a sandbox, but no Codex login on Linux or macOS`, () => {
+  for (const model of ["morph-app-a", "morph-app-b", "subq-savant-a"]) test(`${model} needs a sandbox, but no Codex login on Linux or macOS`, () => {
     const launch = progress.parseArgs(["--model", model, "--slug", "t", "--cwd", tmpdir(), "--host", "auto", "--prompt", "review"]);
     expect(launch.host).toBe("auto");
-    expect(launch.model).toMatch(/^morph-/);
+    expect(launch.model).toBe(model);
     const at = new Date().toISOString();
     for (const os of ["macos", "linux"] as const) {
       const roster = [{ name: "box", ssh: "box", os, owned: true, enrolled: at }];

@@ -210,6 +210,17 @@ export function limitHit(stderr: string, events = "", runner: Lane = "codex"): b
   return false;
 }
 
+/**
+ * Whether codex gave up its turn on HTTP 429. Read only for a run with no pool account: on an account it could be a
+ * passing throttle, which must not mark the account out. A retry codex got past is an `error` line, not `turn.failed`.
+ */
+export function rateLimitedTurn(events: string): boolean {
+  return events.split("\n").some((line) => {
+    if (!line.includes('"turn.failed"')) return false;
+    try { const e = JSON.parse(line); return e?.type === "turn.failed" && /\b429\b/.test(String(e.error?.message ?? "")); } catch { return false; }
+  });
+}
+
 /** The box-side probe: lists sign-ins by slug and reads each one's usage from its own issuer. Prints JSON with
  *  percentages, reset times and HTTP status only; a token never reaches stdout. Plain JS so any bun on the box runs it. */
 export function probeProgram(haikuModel: string): string {

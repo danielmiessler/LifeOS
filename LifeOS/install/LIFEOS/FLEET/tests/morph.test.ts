@@ -13,6 +13,8 @@ const root = mkdtempSync(join(tmpdir(), "fleet-morph-"));
 const box = join(root, "box"), task = join(root, "task"), repoDir = join(root, "repo"), install = join(root, "config", "LIFEOS");
 const origin = "https://forge.invalid/team/project";
 const secret = "synthetic-" + crypto.randomUUID();
+const subqSecret = "synthetic-" + crypto.randomUUID();
+const secrets = [secret, subqSecret];
 const grantSecret = "sk-ant-" + "a".repeat(30);
 const reset = new Date(Math.floor(Date.now() / 1000) * 1000 + 7200_000).toISOString();
 const saved = { ...process.env };
@@ -53,10 +55,12 @@ beforeAll(() => {
   Object.assign(process.env, {
     HOME: root, LIFEOS_DIR: install, CLAUDE_CONFIG_DIR: join(root, "config"), FLEET_CODEX_ACCOUNTS: join(root, "empty"),
     FLEET_ROSTER: join(root, "fleet.json"), FLEET_STATE: join(root, "state.json"), FLEET_ACCOUNTS: join(root, "accounts.json"),
-    FLEET_PARKED: join(root, "parked.jsonl"), FLEET_REPOS: join(root, "repos.json"), MORPH_API_KEY: secret, XDG_CACHE_HOME: join(root, "cache"),
+    FLEET_PARKED: join(root, "parked.jsonl"), FLEET_REPOS: join(root, "repos.json"), MORPH_API_KEY: secret, SUBQ_API_KEY: subqSecret, XDG_CACHE_HOME: join(root, "cache"),
   });
   writeFileSync(process.env.FLEET_REPOS!, JSON.stringify({ repos: [origin] }));
   mkdirSync(join(box, "fleet/worker"), { recursive: true });
+  mkdirSync(join(box, ".codex"));
+  writeFileSync(join(box, ".codex/auth.json"), "{}"); // the box's own login, which a run with a vendor key must not take
   mkdirSync(join(box, ".bun/bin"), { recursive: true });
   writeFileSync(join(box, ".bun/bin/bun"), `#!/bin/sh\nexec "${process.execPath}" --no-env-file "$@"\n`, { mode: 0o755 });
   spyOn(console, "log").mockImplementation((...args) => { output.push(args.join(" ")); });
@@ -66,10 +70,10 @@ beforeAll(() => {
     facts: { os: "linux", cores: 8, ramGb: 16, load: idleLoad, tools: { codex: "1" }, logins: { codex: false }, codexSandbox: { confines: true }, bwrapOk: true } }] }));
   writeFileSync(join(box, "codex"), `#!/bin/sh
 set -eu
-test -z "\${MORPH_API_KEY-}"
+test -z "\${MORPH_API_KEY-}\${SUBQ_API_KEY-}"
 if [ "$1" = sandbox ]; then echo "LIFEOS_PROBE_RAN r=1 w=1"; exit 0; fi
 test "$1" = exec
-printf '%s\\n' "$FLEET_MORPH_GRANT" "$@" > ../exec.tmp
+printf '%s\\n' "\${FLEET_MORPH_GRANT-$FLEET_SUBQ_GRANT}" "$@" > ../exec.tmp
 mv ../exec.tmp ../exec
 for i in $(seq 1 500); do [ ! -f ../final.txt ] || exit 0; sleep 0.01; done
 exit 1
@@ -80,7 +84,8 @@ exit 1
   });
   spyOn(globalThis, "fetch").mockImplementation((async (url, init) => {
     const headers = new Headers(init?.headers);
-    const authorized = headers.get("authorization") === "Bearer " + secret;
+    const vendorKey = String(url).startsWith("https://api.subq.ai/") ? subqSecret : secret;
+    const authorized = headers.get("authorization") === "Bearer " + vendorKey;
     if (url === MORPH_USAGE_URL) {
       authorizedUsage = authorized;
       return Response.json({ ultraDailyAllowance: { spent, limit: 10, resetsAt: reset }, diagnostic: secret });
@@ -88,8 +93,8 @@ exit 1
     if (String(url).endsWith("/responses")) {
       const { model } = await new Response(init?.body).json() as { model: string };
       calls.push({ url: String(url), model, authorized, grant: headers.has("x-fleet-grant") });
-      return new Response("data: " + JSON.stringify({ response: { model: secret, output: secret, usage: { input_tokens: 7, output_tokens: 2 } } }) + "\n\n",
-        { headers: { "content-type": "text/event-stream", "x-echo": secret } });
+      return new Response("data: " + JSON.stringify({ response: { model: vendorKey, output: vendorKey, usage: { input_tokens: 7, output_tokens: 2 } } }) + "\n\n",
+        { headers: { "content-type": "text/event-stream", "x-echo": vendorKey } });
     }
     return Response.json({});
   }) as typeof fetch);
@@ -137,23 +142,29 @@ afterAll(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-for (const model of ["morph-app-a", "morph-app-b"]) {
-  test(`${model} exec reaches Morph through the broker, with no key in box files, spec, events or Replay`, async () => {
+for (const [model, provider, url] of [
+  ["morph-app-a", "morph", "https://api.morphllm.com/v1/responses"],
+  ["morph-app-b", "morph", "https://api.morphllm.com/v1/responses"],
+  ["subq-savant-a", "subq", "https://api.subq.ai/v1/responses"],
+] as const) {
+  test(`${model} exec reaches ${provider} through the broker, with no key in box files, spec, events or Replay`, async () => {
     spent = 4;
     const before = calls.length;
     expect(await launch(model)).toBe(0);
-    expect(calls.slice(before)).toEqual([{ url: "https://api.morphllm.com/v1/responses", model, authorized: true, grant: false }]);
+    expect(calls.slice(before)).toEqual([{ url, model, authorized: true, grant: false }]);
     const spec = JSON.parse(readFileSync(join(run, "spec.json"), "utf8"));
     expect(Object.keys(spec.broker)).toEqual(["port"]);
     expect(spec.credential).toBeUndefined();
     expect(spec.account).toBeUndefined();
     expect(existsSync(join(run, "codexhome/auth.json"))).toBe(false);
     expect(readFileSync(join(run, "final.txt"), "utf8")).toContain("[REDACTED]");
-    expect(rows.some(r => r.stream === "fleet-broker" && r.data.provider === "morph" && r.data.model === model && r.data.input_tokens === 7)).toBe(true);
-    expect(JSON.stringify([rows, output]).includes(secret)).toBe(false);
+    expect(rows.some(r => r.stream === "fleet-broker" && r.data.provider === provider && r.data.model === model && r.data.input_tokens === 7)).toBe(true);
+    // A limit error must archive the half-done edits, whether or not the run has a pool account.
+    expect(fleet.collect).toHaveBeenLastCalledWith(expect.objectContaining({ limitOutput: expect.objectContaining({ resultDir: expect.any(String) }) }));
+    for (const key of secrets) expect(JSON.stringify([rows, output]).includes(key)).toBe(false);
     for (const path of readdirSync(root, { recursive: true }) as string[]) {
       const f = join(root, path);
-      if (statSync(f).isFile()) expect(readFileSync(f).includes(secret), path).toBe(false);
+      if (statSync(f).isFile()) for (const key of secrets) expect(readFileSync(f).includes(key), path).toBe(false);
     }
   }, 15000);
 }
@@ -201,7 +212,7 @@ test("a secret-bearing worktree brief is rejected before quota parking", async (
   const beforeOutput = output.length;
   spent = 10;
   try {
-    for (const prompt of [secret, grantSecret]) {
+    for (const prompt of [secret, subqSecret, grantSecret]) {
       const code = await launch("morph-app-a", { slug: "secret-wt", cwd: repoDir, worktree: true, prompt: `do not leak ${prompt}` });
       expect(code).not.toBe(0);
       expect(output.at(-1)).toContain("credential-shaped brief refused");

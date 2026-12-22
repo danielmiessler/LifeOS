@@ -214,6 +214,13 @@ describe("git mode", () => {
       expect(readFileSync(join(resultDir, "limited.patch"), "utf8")).toContain("+export const a = 99;");
       expect(readFileSync(join(cwd, "a.ts"), "utf8")).toBe("export const a = 1;\n");
     }
+    // A run on a vendor key has no account to mark out, so a turn that gave up on HTTP 429 is archived too.
+    const throttled = temp("fleet-result-");
+    const gaveUp = await collect({ ...opts, staged: { ...staged, runner: "codex" }, limitOutput: { resultDir: throttled, stderrTail: "", noAccount: true,
+      events: JSON.stringify({ type: "turn.failed", error: { message: "exceeded retry limit, last status: 429 Too Many Requests" } }) } });
+    expect(gaveUp.limited).toBe(true);
+    expect(readFileSync(join(throttled, "limited.patch"), "utf8")).toContain("+export const a = 99;");
+    expect(readFileSync(join(cwd, "a.ts"), "utf8")).toBe("export const a = 1;\n");
     writeFileSync(join(run, "final.txt"), message);
     const events = [{ type: "result", is_error: false, result: message }, { type: "assistant", message },
       { type: "fleet.check", tail: "PASS parser handles rate_limit_error" }, { type: "error", message }]

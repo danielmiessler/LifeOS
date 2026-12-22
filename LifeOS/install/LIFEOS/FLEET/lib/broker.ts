@@ -1,7 +1,7 @@
 import type { EventEmitter } from "node:events";
-import { MORPH_BASE_URL, MORPH_RESPONSES_PATH } from "../jobs/morph";
+import { VENDOR_IDS, vendorKeyName, vendorOrigin, vendorResponsesPath, type VendorId } from "../jobs/codex-vendor";
 
-export type ProviderId = "cf-gateway" | "gemini" | "cf-ai-run" | "openai" | "anthropic" | "morph";
+export type ProviderId = "cf-gateway" | "gemini" | "cf-ai-run" | "openai" | "anthropic" | VendorId;
 
 export type BrokerCall = {
   run: string;
@@ -34,13 +34,16 @@ const requestLimit = 20 * 1024 * 1024;
 const responseLimit = 50 * 1024 * 1024;
 const mcpLimit = 1024 * 1024;
 
+const vendorRoute = (id: VendorId) => ({
+  origin: vendorOrigin(id),
+  path: new RegExp(`^${vendorResponsesPath(id)}$`),
+  key: vendorKeyName(id),
+  header: "authorization",
+});
+
 const routes = {
-  morph: {
-    origin: new URL(MORPH_BASE_URL).origin,
-    path: new RegExp(`^${MORPH_RESPONSES_PATH}$`),
-    key: "MORPH_API_KEY",
-    header: "authorization",
-  },
+  morph: vendorRoute("morph"),
+  subq: vendorRoute("subq"),
   "cf-gateway": {
     origin: "https://gateway.ai.cloudflare.com",
     path: /^\/v1\/([^/]+)\/[A-Za-z0-9_-]+\//,
@@ -298,7 +301,10 @@ export function startBroker(o: BrokerOpts) {
       upstreams.add(controller);
       const upstream = await send(target, {
         method: req.method, headers, body: req.method === "POST" ? body : undefined, redirect: "manual",
-        signal: mcp ? AbortSignal.any([controller.signal, req.signal, AbortSignal.timeout(30_000)]) : controller.signal,
+        signal: mcp ? AbortSignal.any([controller.signal, req.signal, AbortSignal.timeout(30_000)])
+          : AbortSignal.any([controller.signal, AbortSignal.timeout(Math.max(1, Math.ceil(deadline! - Date.now())))]),
+        // Bun's fetch gives up after five silent minutes by itself; the grant's deadline above is the limit here.
+        ...{ timeout: false },
       });
       if (mcp) {
         if (!upstream.ok) {
@@ -351,7 +357,7 @@ export function startBroker(o: BrokerOpts) {
     maxRequestBodySize: Number.MAX_SAFE_INTEGER,
     fetch(req, server) {
       // Buffered Responses streams can outlast Bun's idle timeout.
-      if (allowed.has("morph")) server?.timeout(req, 0);
+      if (VENDOR_IDS.some(id => allowed.has(id))) server?.timeout(req, 0);
       else if (mcpRoutes.has(new URL(req.url).pathname)) server?.timeout(req, 35);
       return track(new URL(req.url).pathname === "/codex-login" ? codexLogin(req) : handle(req));
     },

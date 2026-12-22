@@ -13,6 +13,16 @@ const row = (slug: string, five: number, week: number, weekResetH: number, o: Pa
   fiveHour: { pct: five, resetsAt: iso(2) }, sevenDay: { pct: week, resetsAt: iso(weekResetH) }, ...o,
 });
 
+test("a turn codex gave up on HTTP 429 counts as rate limited, and a retry it got past does not", async () => {
+  const { limitHit, rateLimitedTurn } = await import("../lib/accounts");
+  const message = "exceeded retry limit, last status: 429 Too Many Requests";
+  const failed = JSON.stringify({ type: "turn.failed", error: { message } });
+  expect(rateLimitedTurn(failed)).toBe(true);
+  expect(rateLimitedTurn(JSON.stringify({ type: "error", message }) + "\n" + JSON.stringify({ type: "turn.completed" }))).toBe(false);
+  expect(rateLimitedTurn(JSON.stringify({ type: "turn.failed", error: { message: "bad request" } }))).toBe(false);
+  expect(limitHit("", failed)).toBe(false);
+});
+
 describe("pickAccount", () => {
   test("a box never probed runs on its default sign-in", () => {
     expect(pickAccount({ accounts: [] }, "box", "claude", NOW)).toMatchObject({ ok: true, slug: "default" });
