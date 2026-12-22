@@ -72,6 +72,24 @@ function unit(files: string[], o: { patch?: string; reserved?: string[] } = {}):
 }
 const reading = (prs: OpenPr[]) => ({ openPrs: async () => prs });
 
+test("code carried over several builds is held by an open PR on a file only that code touches", async () => {
+  const c = clone(), candidate = unit(["b.txt"]);
+  const run = (runId: string, patch: string, builtOn: string[]) => {
+    const at = join(dir, "MEMORY", "WORK", runId);
+    mkdirSync(at, { recursive: true });
+    writeFileSync(join(at, "claude-run.patch"), patch);
+    writeFileSync(join(at, "orchestrator.json"), JSON.stringify({ runId, builtOn }));
+    return join(at, "claude-run.patch");
+  };
+  const first = candidate.attempts[0]!;
+  const one = run(first.runId, c.patch(18, "candidate"), []);
+  candidate.attempts.push({ ...first, runId: first.runId + "-2" });
+  const pr = c.pr(1, "feature/human", 3, "pr one");
+  run(first.runId + "-2", "", [one]);
+  expect(await overlapVerdict(candidate, c.repo, [], reading([pr]))).toMatchObject({ go: false, reason: expect.stringContaining("#1") });
+  expect(await overlapVerdict(candidate, c.repo, [], reading([{ ...pr, files: ["c.txt"] }]))).toEqual({ go: true });
+});
+
 test("a unit whose earlier patch merges cleanly with an open PR on the same file is not held", async () => {
   const c = clone();
   const pr = c.pr(1, "feature/human", 3, "pr one");

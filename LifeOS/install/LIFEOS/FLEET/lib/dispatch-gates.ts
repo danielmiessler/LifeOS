@@ -7,10 +7,12 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Runner } from "./act";
 import { acquireSlot, checkOverlap, type Git, LONGEST_SLOT_MS, readSlots, releaseSlot, type Slot } from "./gates";
+import { carryFor } from "./carry";
 import { currentPrUrl, type Unit } from "./ledger";
 import { workerBuilds } from "./live-worker";
 import type { OpenPrsFor } from "./open-prs";
 import type { RepoOrchestration } from "./orchestrate-config";
+import { parsePatch } from "./quality";
 
 export { type OpenPrsFor, openPrsVia } from "./open-prs";
 /** The open PR a unit builds on: its URL, the branch a PR built on it targets, and the head commit to build from. */
@@ -31,6 +33,8 @@ export function earlierPatch(unit: Unit, runDir: (runId: string) => string = wor
     if (attempt.stackOn || attempt.prRepair || attempt.prDelta || attempt.batchKeys || attempt.verifySha) return undefined;
     const lane = attempt.route?.lane;
     if (!lane) continue;
+    // A run that built on earlier runs' code hands back only its own step of the change.
+    try { if (JSON.parse(readFileSync(join(runDir(attempt.runId), "orchestrator.json"), "utf8")).builtOn?.length) return undefined; } catch { /* no placement: one build */ }
     let patch: string;
     try { patch = readFileSync(join(runDir(attempt.runId), `${lane}-run.patch`), "utf8"); } catch { continue; }
     if (!patch.trim()) continue;
@@ -57,7 +61,10 @@ export async function overlapVerdict(unit: Unit, repo: RepoOrchestration, reserv
   const gate = { repoDir: repo.clone, base: "origin/main", openPrs: () => o.openPrs(repo), git: o.git, runner: o.runner };
   // A leader's patch describes only its own issue, not a joining batch member's change.
   const patch = unit.members ? undefined : earlierPatch(unit, o.runDir);
-  const overlap = patch === undefined ? await checkOverlap({ files }, gate)
+  // Without one patch to judge, every file the code it starts from touches counts as its own.
+  const carried = patch === undefined ? carryFor(unit, o.runDir ?? workerBuilds().dir)?.patches ?? [] : [];
+  const touched = [...new Set([...files, ...carried.flatMap(file => parsePatch(readFileSync(file)).map(f => f.path))])];
+  const overlap = patch === undefined ? await checkOverlap({ files: touched }, gate)
     : await checkOverlap({ files, patch }, gate).catch((error: Error) => {
       if (!/does not apply/.test(error.message)) throw error;
       return checkOverlap({ files }, gate);

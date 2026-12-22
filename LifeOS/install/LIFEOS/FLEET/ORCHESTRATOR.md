@@ -1261,7 +1261,17 @@ terminal session. For a refused action, the principal's comment on the associate
 fleet orchestrate answer <id> "<the principal's words>"
 ```
 
-Fleet checks the last 2,000 lines of each of the 20 newest session files modified in the past 48 hours.
+When Fleet's own question lists options ("How should Fleet proceed? a) ...") and the principal answers in plain words, name the option those words mean:
+
+```
+fleet orchestrate answer <id> --option a "<the principal's words>"
+```
+
+The words are still checked as the principal's own, and must be whole sentences of theirs. Fleet posts them on the issue with the option they were taken as.
+Use it only when the meaning is clear; otherwise ask again. When several units wait on the same question, give the id as
+`owner/name#N:<id>`. It never applies to refused actions or off-limits releases.
+
+Fleet checks the last 25,000 lines of each of the 20 newest session files modified in the past 48 hours.
 Only the principal's own words count. Agent comments, tool output, reminders and pasted blocks cannot supply
 an answer. Fleet quotes a terminal answer on the issue before resuming the unit. Approval of a refused action
 must name the action, its repo and its target and say yes. Anything else leaves the unit parked.
@@ -1345,16 +1355,26 @@ disabled, both checks use the usual overlap and stacking rules.
 
 `dispatchReady` in `lib/orchestrator.ts` takes the units `nextDispatches` picks, at most one per free slot. A
 unit waiting for files or a shared resource leaves capacity for the next eligible unit.
-For each unit, Fleet takes the first lane in the repo's `buildLanes` that the unit has not struck out on. The ledger
+For each unit, Fleet takes the first lane in the repo's `buildLanes` that the unit has not struck out on. A retry that
+starts from an earlier build's code stays with the lane that built it until that lane fails twice in a row, and a PR
+repair passes over a lane that would leave the PR without a configured reviewer while another is open. The ledger
 records the lane, its tier and the reason on the dispatch. Two transport failures on a lane rule it out until the next triage or retry. When no lane is left, the
 unit is escalated. The build brief comes from `buildBrief` and includes the issue's full thread, the repo's own
 agent rules at origin/main and your per-repo rules file.
 
 Set `buildLanes` on an entry in `orchestrate.repos` to choose the ordered builder lanes for BUILD, PR repair and
-merge repair. The first lane not struck out is used; it defaults to `["opus", "sonnet"]`. Any Claude or Codex lane in
+merge repair. The first lane not struck out is used, apart from the retry and repair rules above; it defaults to `["opus", "sonnet"]`. Any Claude or Codex lane in
 `WORKERS` (`TOOLS/lib/WorkerLanes.ts`) can build; Gemini lanes can't. Capacity is projected for the lane's runner, and a
 Codex lane whose model is reached by API key (Morph or SubQ) needs no Codex login on the box. Verification keeps the Claude lanes
 because `--verify-vite` is Claude only.
+
+A failed build's code is not thrown away. When Fleet's checks, the quality gates or the time limit stop a build, the next
+one starts from its code, applied to the current base, with the reason and the failed checks' output in its brief. The
+lane that built it tries once more. After two failed builds in a row on one lane, another lane takes the code over, by
+preference one that leaves a reviewer from a lab that built none of it. The new run's checks and review cover the whole
+change. Fleet starts from an empty checkout, and says why, when the code no longer applies, touches off-limits paths or
+would have no independent reviewer. Builders run only the tests that cover their change. Fleet runs the full suites
+after they hand back, on the checks' own time limits.
 
 Before a unit is placed, `lib/dispatch-gates.ts` holds it back when any of these is true, and the result lists it under
 `held` with the reason:
@@ -1400,20 +1420,23 @@ Playwright and local-app tests use Linux box capacity. Other configured slots re
 Run `fleet quality <run-dir> --checkout <dir> --base <branch>` on the checkout that holds the commit. Fleet reads a
 scratch clone of HEAD and compares it to the tip of `<base>`. It stages the build base on the builder's Linux box
 or another available Fleet box with the normal dependency cache. It applies the test edits, runs the changed
-tests, applies the remaining edits, then runs changed and marker tests. Each test runs from its nearest package
-directory with the package's runner. If dependencies are unavailable, review is deferred, or the base moves before
+tests, applies the remaining edits, then runs changed and marker tests. Each test runs with its package's
+runner, from the nearest package directory or the ancestor package whose Vitest config covers it. If dependencies are unavailable, review is deferred, or the base moves before
 publication, the live loop keeps the checkout and retries quality on the next pass without charging a failed build. The
 builder is the run in `<run-dir>`: its handed-back patch (`<agent>-run.patch`, written when the run was collected) on
-that base must be exactly HEAD, or nothing is recorded. The result is recorded for that repo, base SHA and head SHA.
+that base, on top of the patches of any earlier builds it started from, must be exactly HEAD, or nothing is recorded. The result is recorded for that repo, base SHA and head SHA.
 `fleet policy open-pr ... --unit owner/name#N` refuses (exit 3) unless that record exists, GitHub's `<base>` is still
 at the recorded SHA, the actual change clears the open PR overlap check against current heads,
 the unit is not parked, and
 every one of these holds:
 - Each high-severity finding has a rebuttal with a note or has been resolved on re-review. Medium and low
   findings appear in the PR body as advisory feedback.
+  When a review fails a build, the repair brief lists its medium findings apart from the blocking ones.
 - When tests change, at least one changed case fails before and passes after, and all judged cases pass after
-  the change. Cases passing both ways are regression guards. File-level results alone cannot prove a case.
+  the change. Cases passing both ways are regression guards. File-level results alone cannot prove a named case; a
+  file whose changed cases come from a table counts when the whole file fails before and passes after.
   Fail-before is not applicable to tests without an ancestor `package.json` in the checkout.
+  Neither is it to a setup or fixture module in a test folder that declares no test.
 - Split or speed up a timing-out test. Fleet allows a timeout increase only for a test that starts a process
   or runtime. Fleet counts a browser as a runtime for the whole file when the path contains `playwright`
   (case-insensitive), the file imports `@playwright/test` or `puppeteer`, or a test takes a `page` or

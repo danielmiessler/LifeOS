@@ -25,14 +25,15 @@ await import("./offline");
 const { leasesPath, reserveHost } = await import("../lib/leases");
 const { runCaps } = await import("../lib/run-caps");
 const { unitArgv } = await import("../lib/unit");
-const { ciRepairHeads, DAY_MS, Ledger } = await import("../lib/ledger");
+const { builderLanes, ciRepairHeads, DAY_MS, Ledger } = await import("../lib/ledger");
 const { digest } = await import("../lib/digest");
-const { blocksReview, evidenceFor, qualityProblems, recordEvidence } = await import("../lib/pr-evidence");
+const { blocksReview, evidenceFor, mediumLeft, qualityProblems, recordEvidence } = await import("../lib/pr-evidence");
 const { fingerprint } = await import("../lib/refusal");
 const { answerFor } = await import("../lib/ruling");
 const { attribute } = await import("../../TOOLS/AgentComment");
 const { checksStatus, fleetChecks } = await import("../../TOOLS/lib/WorkerRun");
 const { act } = await import("../lib/act");
+const { stoppedRepair } = await import("../lib/carry");
 const { acquireSlot, questionId, readSlots, releaseSlot, slotsPath } = await import("../lib/gates");
 const { runRecordFor, saveRun } = await import("../lib/run-record");
 const { claimWalk, finishWalk, runWalk, walkQueue } = await import("../lib/walk");
@@ -120,6 +121,7 @@ class FakeGitHub {
   crossRepository = false;
   changedFiles = [{ filename: "apps/web/cart.ts", status: "modified", patch: PATCH }];
   required: string[] = [];
+  ruleset: string[] = [];
   checks: Record<string, unknown>[] = [];
   jobLog = "";
   checkHead?: string;
@@ -257,7 +259,8 @@ class FakeGitHub {
       if (endpoint === `repos/${SLUG}/pulls/501` && last === ".node_id") return "PR_501";
       if (endpoint === `repos/${SLUG}/pulls/501/files?per_page=100` && args.includes("--paginate") && args.includes("--slurp"))
         return json([this.changedFiles.slice(0, 100), this.changedFiles.slice(100)]);
-      if (endpoint === `repos/${SLUG}/pulls/501` && last === ".base.ref") return this.prs.get(PR_URL)!.base;
+      if (endpoint === `repos/${SLUG}/pulls/501` && last === ".base.ref, (.stack.base.ref // empty)") return this.prs.get(PR_URL)!.base;
+      if (endpoint === `repos/${SLUG}/pulls/501` && last === ".base.repo.default_branch") return "main";
       if (endpoint === `repos/${SLUG}/rulesets`) return "[[]]";
       if (args.at(-1) === ".mergeable_state") return this.mergeableState ?? "clean";
       if (endpoint === `repos/${SLUG}/pulls/501/requested_reviewers` && args.includes("POST")) {
@@ -320,7 +323,8 @@ class FakeGitHub {
           const start = Math.max(0, end - 100);
           return json({ state: pr.state, isInMergeQueue: this.inQueue, mergeQueueEntry: this.inQueue ? { state: this.queueEntry } : null, mergeable: this.mergeable, mergeStateStatus: this.mergeStateStatus, changedFiles: this.changedFiles.length,
             isCrossRepository: this.crossRepository, headRefOid: pr.head, headRefName: pr.branch, baseRefName: pr.base,
-            baseRef: { branchProtectionRule: { requiredStatusCheckContexts: this.required } }, author: { login: this.prAuthor },
+            baseRef: { branchProtectionRule: { requiredStatusCheckContexts: this.required },
+              rules: { nodes: [{ parameters: null }, { parameters: {} }, { parameters: { requiredStatusChecks: this.ruleset.map(context => ({ context })) } }] } }, author: { login: this.prAuthor },
             reviews: { totalCount: this.reviewNodes?.length ?? this.reviews, nodes: this.reviewNodes?.slice(start, end)
               ?? (this.countsOnly ? undefined : Array.from({ length: this.reviews }, (_, i) =>
                 submitted(`reviewer-${i}`, this.queued !== undefined && this.openedHead ? this.openedHead : pr.head))),
@@ -367,10 +371,10 @@ class FakeWorker implements Builds {
     if (existsSync(file)) return { kind: "result", result: JSON.parse(readFileSync(file, "utf8")) };
     return this.states.get(slug)!;
   }
-  /** The run ends: its result, its patch beside it, and the patch applied to the checkout. `result`: more of the result line. */
+  /** The run ends: its result, its patch beside it, and the patch applied to the checkout. A checkout that already holds an earlier build's code gets no default patch. `result`: more of the result line. */
   async finish(o: { verdict?: string; final?: string; patch?: string; reason?: string; result?: Record<string, unknown> } = {}, run = this.started.at(-1)!) {
     this.states.delete(run.slug);
-    const patch = o.patch ?? PATCH;
+    const patch = o.patch ?? (run.placement?.carried ? "" : PATCH);
     if (patch || run.checkBase) writeFileSync(join(this.dir(run.slug), `${run.lane}-run.patch`), patch);
     if (patch) {
       writeFileSync(join(dir, "applied.patch"), patch);
@@ -402,7 +406,7 @@ function gatesWith(review: Review | Review[] = { verdict: "pass", findings: [] }
       accounts: () => ({ accounts: [] }), now: () => now, repoQuality: () => ({ review: true }), localHost: () => null,
     });
     if (judged.published) patches.push(judged.published.patch.toString());
-    return { retry: judged.result.retry, ok: judged.result.ok && judged.recorded !== null, problems: qualityProblems(judged.result), findings: judged.result.review.findings.filter(blocksReview) };
+    return { retry: judged.result.retry, ok: judged.result.ok && judged.recorded !== null, problems: qualityProblems(judged.result), findings: judged.result.review.findings.filter(blocksReview), advisory: mediumLeft(judged.result.review.findings), fixed: judged.result.review.fixed?.length };
   };
   return { gates, reviews, patches };
 }
@@ -1117,7 +1121,7 @@ test("a PR the principal adopted with no issue is repaired from its own changes,
   expect(pass.errors).toEqual([]);
   expect(pass.placed).toEqual([key]);
   const { brief } = worker.started[0]!;
-  for (const text of ["# Adopted PR", "Keep its intent", `Changed files: ${path}`, PR_URL]) expect(brief).toContain(text);
+  for (const text of ["# Adopted PR", "Keep its intent", `Changed files: ${path}`, PR_URL, "## Test-only proof", '"sabotage_patch"']) expect(brief).toContain(text);
   expect(brief).not.toContain("pin the dependency back");
 });
 
@@ -1633,6 +1637,80 @@ test("stale requests share the thread repair budget and take precedence over an 
   expect(hub.prComments).toHaveLength(1);
 });
 
+for (const why of ["too few earlier reviews allow a delta", "its delta review failed", "every delta lane built the PR"]) test(`the last repair is sent for review once when ${why}`, async () => {
+  const failed = why === "its delta review failed", built = why === "every delta lane built the PR";
+  repo.mergeGate = { exactHead: true, maxRounds: 1, requestReview: { comment: "@audit check", waitMinutes: 10 }, deltaReview };
+  const { head } = await openForReview();
+  hub.reviewNodes = [submitted("alpha", head), ...(failed || built ? [submitted("beta", head)] : [])];
+  hub.threads = [{ id: "fix", login: CODEX, isResolved: false, body: "Fix fallback." }];
+  await livePass(repo, ledger, deps());
+  if (built) repo.mergeGate.deltaReview = { ...deltaReview, lane: worker.started.at(-1)!.lane! };
+  await worker.finish({ patch: REPAIR + answersPatch([{ threadId: "fix", action: "fixed", reply: "Fixed fallback." }]) });
+  expect((await livePass(repo, ledger, deps())).errors).toEqual([]);
+  const next = hub.prs.get(PR_URL)!.head;
+  if (failed) {
+    expect((await livePass(repo, ledger, deps())).placed).toEqual([KEY]);
+    expect(hub.prComments).toEqual([]);
+    await worker.finish({ patch: "", final: "uncertain" });
+    await livePass(repo, ledger, deps());
+  }
+  await livePass(repo, ledger, deps());
+  now += 10 * 60_000;
+  expect((await livePass(repo, ledger, deps())).rows[0]!.what).toBe(`requested review round 2 at ${next.slice(0, 12)}`);
+  for (let i = 0; i < 4; i++) {
+    const pass = await livePass(repo, ledger, deps());
+    expect(pass.placed).toEqual([]);
+    expect(pass.rows[0]!.what).toStartWith("waiting for post-PR reviews");
+  }
+  expect(hub.prComments.map(c => c.body)).toEqual([attribute("@audit check")]);
+});
+
+test("a repaired head still gets its review request when the last round only answered a thread there", async () => {
+  repo.mergeGate = { exactHead: true, maxRounds: 2, requestReview: { comment: "@audit check", waitMinutes: 10 }, deltaReview };
+  const { head } = await openForReview();
+  hub.reviewNodes = [submitted("alpha", head)];
+  hub.threads = [{ id: "fix", login: CODEX, isResolved: false, body: "Fix fallback." }];
+  await livePass(repo, ledger, deps());
+  await worker.finish({ patch: REPAIR + answersPatch([{ threadId: "fix", action: "fixed", reply: "Fixed fallback." }]) });
+  await livePass(repo, ledger, deps());
+  const next = hub.prs.get(PR_URL)!.head;
+  hub.reviewNodes.push(submitted("alpha", next));
+  hub.threads.push({ id: "again", login: CODEX, isResolved: false, body: "Cover the fallback." });
+  expect((await livePass(repo, ledger, deps())).placed).toEqual([KEY]);
+  await worker.finish({ patch: answersPatch([{ threadId: "again", action: "rebutted", reply: "The fallback is covered." }]) });
+  expect((await livePass(repo, ledger, deps())).errors).toEqual([]);
+  expect(hub.prs.get(PR_URL)!.head).toBe(next);
+  now += 10 * 60_000;
+  expect((await livePass(repo, ledger, deps())).rows[0]!.what).toBe(`requested review round 3 at ${next.slice(0, 12)}`);
+});
+
+test("a PR repair is told once what the review found in the repair stopped before it", async () => {
+  const { head } = await openForReview();
+  const { gates } = gatesWith({ verdict: "fail", findings: [{ severity: "high", file: "src/cart.ts", line: 4, summary: "drops the coupon" }] });
+  hub.reviewNodes = [submitted("alpha", head)];
+  hub.threads = [{ id: "fix", login: CODEX, isResolved: false, body: "Fix fallback." }];
+  const pass = () => livePass(repo, ledger, deps({ gates }));
+  await pass();
+  await worker.finish({ patch: REPAIR + answersPatch([{ threadId: "fix", action: "fixed", reply: "Fixed fallback." }]) });
+  await pass();
+  await pass();
+  expect(worker.started).toHaveLength(3);
+  expect(worker.started.at(-1)!.brief.split("drops the coupon")).toHaveLength(2);
+});
+
+test("a last round that only answers a thread on the same head sends no further review request", async () => {
+  repo.mergeGate = { exactHead: true, maxRounds: 1, requestReview: { comment: "@audit check", waitMinutes: 0 }, deltaReview };
+  const { head } = await openForReview();
+  hub.reviewNodes = [submitted("alpha", head)];
+  hub.threads = [{ id: "fix", login: CODEX, isResolved: false, body: "Fix fallback." }];
+  await livePass(repo, ledger, deps());
+  await worker.finish({ patch: answersPatch([{ threadId: "fix", action: "rebutted", reply: "The fallback is covered." }]) });
+  expect((await livePass(repo, ledger, deps())).errors).toEqual([]);
+  expect(hub.prs.get(PR_URL)!.head).toBe(head);
+  expect((await livePass(repo, ledger, deps())).rows[0]!.what).toContain("waiting for post-PR reviews");
+  expect(hub.prComments).toEqual([]);
+});
+
 test("a Fleet repair alone triggers one read-only delta at the published head and its attributed approval covers earlier reviews", async () => {
   repo.mergeGate = { maxRounds: 2, exactHead: true, deltaReview, reviewers: ["alpha", "beta"],
     verdicts: [{ pattern: "^Release review at", name: "Release" }] };
@@ -1664,6 +1742,20 @@ test("a Fleet repair alone triggers one read-only delta at the published head an
   expect(asks().at(-1)).toMatchObject({ action: "merge", subject: "#501@" + next });
   expect(worker.started).toHaveLength(3);
   expect(hub.gh.flat().some(arg => arg.includes("requested_reviewers"))).toBe(false);
+});
+
+test("a delta review still counts when the parent merges during it and the PR moves onto main", async () => {
+  await stackParent();
+  const { head } = await openForReview();
+  repo.mergeGate = { exactHead: true, maxRounds: 0, deltaReview: { ...deltaReview, lane: "sonnet" }, reviewers: ["alpha", "beta"] };
+  hub.reviewNodes = [submitted("alpha", hub.originMain), submitted("beta", head)];
+  expect((await livePass(repo, ledger, deps())).placed).toEqual([KEY]);
+  expect(worker.started.at(-1)).toMatchObject({ readOnly: true });
+  hub.open = [];
+  hub.prs.get(PR_URL)!.base = "main";
+  await worker.finish({ patch: "", final: "APPROVE" });
+  expect((await livePass(repo, ledger, deps())).errors).toEqual([]);
+  expect(hub.prComments.map(c => c.body)).toEqual([attribute(`Release review at ${head}\n\n**APPROVE**`)]);
 });
 
 for (const fault of ["BLOCK", "dirty", "moved", "invalid"]) {
@@ -1876,7 +1968,7 @@ test("an answered advisory sticky finding leaves the PR queued while a blocking 
   expect(hub.inQueue).toBe(false);
 });
 
-test("ISC-100: a new blocking thread dequeues the PR while an advisory repair is running", async () => {
+test("a new blocking thread dequeues the PR while an advisory repair is running", async () => {
   await queuedForReview();
   repo.mergeGate = { stickyBots: ["scanner"] };
   hub.prComments = [verdict("scanner", "LOW: unused argument")];
@@ -2463,7 +2555,7 @@ const failing = (name: string, run: number, job: number) =>
   ({ isRequired: true, name, status: "COMPLETED", conclusion: "FAILURE", detailsUrl: `https://github.com/${SLUG}/actions/runs/${run}/job/${job}`, databaseId: job });
 
 for (const failure of ["missing runner", "disconnected runner", "runner loss in logs", "base failure"]) {
-  test(`ISC-56: ${failure} reruns once and escalates on the next failure even with a new workflow ID`, async () => {
+  test(`${failure} reruns once and escalates on the next failure even with a new workflow ID`, async () => {
     const { head, branch } = await openForReview();
     rerunPolicy();
     hub.checks = [failing("build", 6, 99)];
@@ -2483,7 +2575,7 @@ for (const failure of ["missing runner", "disconnected runner", "runner loss in 
   });
 }
 
-test("ISC-56: the same diagnostic under a different job name escalates across a restart", async () => {
+test("the same diagnostic under a different job name escalates across a restart", async () => {
   await openForReview();
   hub.checks = [failing("build", 6, 99)];
   const error = "AssertionError: expected the cart total to include the coupon";
@@ -2499,7 +2591,7 @@ test("ISC-56: the same diagnostic under a different job name escalates across a 
   expect(worker.started).toHaveLength(2);
 });
 
-test("ISC-56: a legacy commit status failing on main never starts a repair", async () => {
+test("a legacy commit status failing on main never starts a repair", async () => {
   await openForReview();
   hub.redStatuses.add("tests");
   hub.checks = [{ isRequired: true, context: "tests", state: "FAILURE" }];
@@ -2507,7 +2599,7 @@ test("ISC-56: a legacy commit status failing on main never starts a repair", asy
   expect(worker.started).toHaveLength(1);
 });
 
-test("ISC-56: main turning red during the repair prevents a local commit and push", async () => {
+test("main turning red during the repair prevents a local commit and push", async () => {
   const { head, branch } = await openForReview();
   rerunPolicy();
   hub.checks = [failing("build", 6, 99)];
@@ -2523,7 +2615,7 @@ test("ISC-56: main turning red during the repair prevents a local commit and pus
   expect(hub.reruns).toEqual(["6"]);
 });
 
-test("ISC-56: a repeated repair failure escalates immediately even beside another repairable failure", async () => {
+test("a repeated repair failure escalates immediately even beside another repairable failure", async () => {
   await openForReview();
   hub.checks = [failing("build", 6, 99)];
   hub.jobLog = "build: cart total expected 9, got 10";
@@ -2919,6 +3011,68 @@ test("every changed test must appear in the green run, by path or case name, acr
   expect(hub.gh.filter(a => a.includes("--log"))).toEqual(Array(5).fill(["run", "view", "--repo", SLUG, "234", "--log"]));
 });
 
+test("a changed-tests hold at its limit lifts once the logs show the tests, so the next review can be placed", async () => {
+  await openForReview();
+  repo.mergeGate = { stalledPasses: 2 };
+  hub.changedFiles = [{ filename: "cart.spec.ts", status: "added", patch: "" }];
+  hub.checks = [greenJob];
+  hub.jobLog = "";
+  for (let i = 0; i < 3; i++) await livePass(repo, ledger, deps());
+  expect((await ledger.get(KEY))!.prStall!.escalation).toContain("changed tests not seen");
+  hub.jobLog = "PASS cart.spec.ts";
+  hub.reviews = 0;
+  const result = await livePass(repo, ledger, deps());
+  expect(result.errors).toEqual([]);
+  expect(result.rows[0]!.what).not.toContain("changed tests not seen");
+  expect((await ledger.get(KEY))!.prStall).toBeUndefined();
+});
+
+test("a changed-tests hold at its limit does not block a repair once the logs show the tests", async () => {
+  await openForReview();
+  repo.mergeGate = { stalledPasses: 2 };
+  hub.changedFiles = [{ filename: "cart.spec.ts", status: "added", patch: "" }];
+  hub.checks = [greenJob];
+  hub.jobLog = "";
+  for (let i = 0; i < 3; i++) await livePass(repo, ledger, deps());
+  hub.threads = [{ id: "new", isResolved: false, login: CODEX, body: "HIGH: missing fallback" }];
+  expect((await livePass(repo, ledger, deps())).placed).toEqual([]);
+  hub.jobLog = "PASS cart.spec.ts";
+  expect((await livePass(repo, ledger, deps())).placed).toEqual([KEY]);
+});
+
+test("a changed-tests hold at its limit stays through a merge queue failure that was not the PR's fault", async () => {
+  await queuedForReview();
+  repo.mergeGate = { stalledPasses: 2, queueReruns: 2 };
+  hub.changedFiles = [{ filename: "cart.spec.ts", status: "added", patch: "" }];
+  hub.checks = [greenJob];
+  hub.jobLog = "";
+  hub.idleJobs.add("81");
+  queueRemoves([queueJob("e2e", 81, "cancelled")]);
+  for (let i = 0; i < 3; i++) await livePass(repo, ledger, deps());
+  const held = (await ledger.get(KEY))!.prStall!;
+  expect(held.escalation).toContain("changed tests not seen");
+  for (let i = 0; i < 2; i++) {
+    expect((await livePass(repo, ledger, deps())).errors).toEqual([]);
+    expect((await ledger.get(KEY))!.prStall).toEqual(held);
+  }
+});
+
+test("a check a ruleset requires is waited for before it exists, with no log read and no strike", async () => {
+  await openForReview();
+  hub.changedFiles = [{ filename: "cart.spec.ts", status: "added", patch: "" }];
+  hub.ruleset = ["tests", "CI Passed"];
+  hub.checks = [greenJob];
+  hub.jobLog = "";
+  const waiting = await livePass(repo, ledger, deps());
+  expect(waiting.rows[0]!.what).toContain("waiting for required CI: CI Passed");
+  expect((await ledger.get(KEY))!.prStall).toBeUndefined();
+  expect(hub.gh.flat()).not.toContain("--log");
+  hub.checks = [greenJob, { ...greenJob, name: "CI Passed" }];
+  hub.jobLog = "PASS cart.spec.ts";
+  expect((await livePass(repo, ledger, deps())).errors).toEqual([]);
+  expect(asks()).toMatchObject([{ action: "merge" }]);
+});
+
 test("missing logs hold green CI, optional checks cannot supply proof and the repo may opt out", async () => {
   await openForReview();
   hub.changedFiles = [{ filename: "cart.spec.ts", status: "added", patch: "" }];
@@ -3237,7 +3391,7 @@ test("a PR only behind its base, with no conflict, gets no merge, rebase or push
   expect(calls.some(a => a.includes("merge") || a.includes("rebase") || a.includes("push"))).toBe(false);
 });
 
-for (const reason of ["", "failed_checks"]) test(`ISC-79: missing ${reason ? "group run" : "removal reason"} escalates once on that head`, async () => {
+for (const reason of ["", "failed_checks"]) test(`missing ${reason ? "group run" : "removal reason"} escalates once on that head`, async () => {
   repo.mergeGate = { stalledPasses: 2 };
   const head = await queuedForReview();
   queueRemoves([], reason);
@@ -3252,7 +3406,7 @@ for (const reason of ["", "failed_checks"]) test(`ISC-79: missing ${reason ? "gr
   expect(worker.started).toHaveLength(1);
 });
 
-test("ISC-79: a late removal event is retried and starts the right repair when visible", async () => {
+test("a late removal event is retried and starts the right repair when visible", async () => {
   await queuedForReview();
   hub.inQueue = false;
   expect((await lookPass()).rows[0]!.what).toContain("waiting for the merge queue removal reason");
@@ -3264,7 +3418,7 @@ test("ISC-79: a late removal event is retried and starts the right repair when v
   expect((await ledger.get(KEY))!.attempts.at(-1)?.prRepair?.queueChecks).toEqual(["integration"]);
 });
 
-test("ISC-79: a conflict ejection starts a merge from the timeline reason in the same pass", async () => {
+test("a conflict ejection starts a merge from the timeline reason in the same pass", async () => {
   const head = await queuedForReview();
   const tip = await mainMoves("apps/web/cart.ts", CART.replace("applyCoupon(0)", "applyCoupon(2)"));
   queueRemoves([], "merge_conflict");
@@ -3344,13 +3498,14 @@ test("keeping the modified file in a modify/delete conflict passes quality with 
   expect((await livePass(repo, ledger, d)).placed).toEqual([KEY]);
   const run = worker.started.at(-1)!;
   expect(readFileSync(join(run.cwd, "apps/web/cart.ts"), "utf8")).toContain("applyCoupon(1)");
-  await worker.finish({ patch: "", result: { checks_status: "pass" } });
+  await worker.finish({ patch: "", result: { checks_status: "partial" } });
   const published = await livePass(repo, ledger, d);
   expect(published.errors).toEqual([]);
   const pushed = hub.prs.get(PR_URL)!.head;
   expect(await parents(pushed)).toEqual([head, tip]);
   expect(evidenceFor(SLUG, "main", pushed)?.quality.ok).toBe(true);
   expect(calls.some(args => args.includes("apply"))).toBe(false);
+  expect((await ledger.get(KEY))!.attempts.at(-1)).toMatchObject({ outcome: "pr-open", partialChecks: true });
 });
 
 test("a closing marker in a file marked -diff still stops a merge repair", async () => {
@@ -3644,6 +3799,21 @@ test("a hold first seen after retry gets its full stall window", async () => {
   now++;
   expect(await holdShown()).toBe(reason);
   expect((await ledger.get(KEY))?.prStalled).toMatchObject({ reason, since: firstSeen });
+});
+
+test("a unit closed while its PR was stalled is left alone on later passes", async () => {
+  await openForReview();
+  needThreeReviews(1);
+  repo.stalledHours = 0.5;
+  await holdShown();
+  now += 31 * 60_000;
+  await holdShown();
+  expect((await ledger.get(KEY))!.prStalled).toBeDefined();
+  await ledger.reconcile(KEY, "closed", { reason: "Dependency PR closed", prUrl: PR_URL });
+  for (const _ of [1, 2]) expect((await livePass(repo, ledger, deps())).errors).toEqual([]);
+  expect((await ledger.get(KEY))!.state).toBe("closed");
+  expect(await stalledLines()).toBe("- none");
+  expect(JSON.parse(readFileSync(join(dir, `pr-holds-${SLUG.replace("/", "-")}.json`), "utf8"))).toEqual({});
 });
 
 test("a stall ends when its reason or head changes or the PR merges, and each hold on each head is posted once", async () => {
@@ -4104,7 +4274,7 @@ test("the empty merge gate waits for a second current-head review", async () => 
   expect(asks()).toEqual([]);
 });
 
-test("ISC-56: exactHead false counts distinct non-authors across commits and shows the reviewed heads", async () => {
+test("exactHead false counts distinct non-authors across commits and shows the reviewed heads", async () => {
   repo.mergeGate = { exactHead: false };
   const { head } = await openForReview();
   hub.reviewNodes = [submitted("Owner", head), submitted("One", hub.originMain), submitted("ONE", hub.originMain), submitted("Two", head)];
@@ -4460,8 +4630,30 @@ for (const fault of ["checks", "quality", "moved", "gone"]) {
     expect(hub.pushed.get(branch)).toBe(head);
     expect(hub.threads[0]!.isResolved).toBe(false);
     expect(asks()).toEqual([]);
+    const next = worker.started[2]!;
+    expect(next.placement.base).toBe(head);
+    if (fault === "gone") expect(next.brief).not.toContain("## An earlier repair of this same head");
+    else {
+      expect(next.brief).toContain("## An earlier repair of this same head");
+      expect(next.brief).toContain("+  return applyCoupon(1) ?? 0;");
+    }
   });
 }
+
+test("a stopped repair's edits are passed on only for the same head and while another lab can still review them", async () => {
+  const { head } = await openForReview();
+  hub.threads = [{ id: "T", login: CODEX, isResolved: false, body: "Missing fallback." }];
+  const d = deps({ gates: async () => ({ ok: false, problems: ["review failed"], findings: [] }) });
+  await livePass(repo, ledger, d);
+  const run = worker.started[1]!;
+  writeFileSync(join(worker.dir(run.slug), "timeout.patch"), REPAIR);
+  await worker.finish({ verdict: "timeout", patch: "" });
+  await livePass(repo, ledger, { ...d, maxUnits: 0 });
+  const unit = (await ledger.get(KEY))!, dir = (id: string) => worker.dir(id);
+  expect(stoppedRepair(unit, PR_URL, head, run.lane, dir)).toMatchObject({ runId: run.slug, diff: REPAIR });
+  expect(stoppedRepair(unit, PR_URL, hub.originMain, run.lane, dir)).toBeUndefined();
+  expect(stoppedRepair(unit, PR_URL, head, run.lane === "astra" ? "opus" : "astra", dir)).toBeUndefined();
+});
 
 const spec = "apps/web/checkout.spec.ts";
 const check = verifyCommand(spec, { sha: "", targets: { [spec]: { dir: "apps/web", runner: "playwright" } } });
@@ -5140,8 +5332,9 @@ test("end to end: poll → dispatch → patch → gates → push → open-pr →
   ]);
   const merge = ["api", "--hostname", "github.com", `repos/${SLUG}/pulls/501`, "--jq", ".head.sha"];
   expect(pass5.map(shown)).toEqual([...triageReads, reconcile, prView, merge,
-    ["api", "--hostname", "github.com", `repos/${SLUG}/pulls/501`, "--jq", ".base.ref"],
-    ["api", "--hostname", "github.com", "graphql", "-f", "query=query", "-f", `owner=${SLUG.split("/")[0]}`, "-f", `name=${SLUG.split("/")[1]}`, "-f", "branch=main", "--jq", ".data.repository.mergeQueue.id // empty"]]);
+    ["api", "--hostname", "github.com", `repos/${SLUG}/pulls/501`, "--jq", ".base.ref, (.stack.base.ref // empty)"],
+    ["api", "--hostname", "github.com", "graphql", "-f", "query=query", "-f", `owner=${SLUG.split("/")[0]}`, "-f", `name=${SLUG.split("/")[1]}`, "-f", "branch=main", "--jq", ".data.repository.mergeQueue.id // empty"],
+    ["api", "--hostname", "github.com", `repos/${SLUG}/pulls/501`, "--jq", ".base.repo.default_branch"]]);
   expect(pass6).toEqual(pass5);
   expect(hub.threads[0]!.isResolved).toBe(true);
   expect([...hub.pushed.keys()]).toEqual([branchOf(head)]);
@@ -5180,7 +5373,7 @@ test("an expired lease is reclaimed for a running worker and a finished handback
   expect(worker.started).toHaveLength(1);
 });
 
-test("ISC-119: missing sabotage gets two proof retries, then fails with the reason", async () => {
+test("missing sabotage gets two proof retries, then fails with the reason", async () => {
   const d = deps({ gates: gatesWith().gates });
   await livePass(repo, ledger, d);
   expect(worker.started[0]!.brief).toContain('"sabotage_patch"');
@@ -5193,7 +5386,7 @@ test("ISC-119: missing sabotage gets two proof retries, then fails with the reas
 +test("cart loads", async ({ page }) => { await page.goto("/cart"); await expect(page).toHaveTitle("Cart"); });
 `;
   for (let i = 0; i < 2; i++) {
-    await worker.finish({ patch, result: { checks_status: "pass" } });
+    await worker.finish({ patch: i ? "" : patch, result: { checks_status: "pass" } });
     const pass = await livePass(repo, ledger, d);
     expect(pass.errors).toEqual([]);
     expect(pass.placed).toEqual([KEY]);
@@ -5201,17 +5394,17 @@ test("ISC-119: missing sabotage gets two proof retries, then fails with the reas
     expect((await ledger.get(KEY))!.attempts[i]!.outcome).toBe("retry-proof");
     expect(hub.pushed.size).toBe(0);
   }
-  await worker.finish({ patch, result: { checks_status: "pass" } });
+  await worker.finish({ patch: "", result: { checks_status: "pass" } });
   expect((await livePass(repo, ledger, d)).errors).toEqual([]);
   expect((await ledger.get(KEY))!.attempts[2]).toMatchObject({ outcome: "failed", reason: expect.stringContaining(SABOTAGE_RETRY) });
-  await worker.finish({ patch, result: { checks_status: "pass" } });
+  await worker.finish({ patch: "", result: { checks_status: "pass" } });
   expect((await livePass(repo, ledger, d)).placed).toEqual([]);
   const unit = (await ledger.get(KEY))!;
   expect(unit.state).toBe("escalated");
   const { evidence, opened } = unit.triage;
   await ledger.triage(KEY, "take", { evidence, opened });
   await livePass(repo, ledger, d);
-  await worker.finish({ patch, result: { checks_status: "pass" } });
+  await worker.finish({ patch: "", result: { checks_status: "pass" } });
   expect((await livePass(repo, ledger, d)).placed).toEqual([KEY]);
   expect((await ledger.get(KEY))!.attempts[4]!.outcome).toBe("retry-proof");
   expect(hub.pushed.size).toBe(0);
@@ -5228,7 +5421,7 @@ test("a removal-only test edit offers the fail-before waiver after proof retries
 `;
   await livePass(repo, ledger, d);
   for (let i = 0; i < 4; i++) {
-    await worker.finish({ patch, result: { checks_status: "pass" } });
+    await worker.finish({ patch: i ? "" : patch, result: { checks_status: "pass" } });
     expect((await livePass(repo, ledger, d)).errors).toEqual([]);
   }
   const unit = (await ledger.get(KEY))!;
@@ -5241,7 +5434,7 @@ test("a removal-only test edit offers the fail-before waiver after proof retries
   expect(unit.note?.question).toBe(example.trim().replace(/\s+/g, " "));
 });
 
-test("ISC-119: a proof retry carries that review's findings into the fresh build brief", async () => {
+test("a proof retry carries that review's findings into the fresh build brief", async () => {
   const finding = { id: "R1", severity: "high" as const, file: "tests/cart.test.ts", line: 9, summary: "The cart total ignores discounts" };
   const d = deps({ gates: async () => ({ ok: false, retry: SABOTAGE_RETRY, problems: [SABOTAGE_RETRY], findings: [finding] }) });
   await livePass(repo, ledger, d);
@@ -5262,7 +5455,7 @@ async function failGateTwice(d: LiveDeps) {
 
 const missingProof: Gates = async () => ({ ok: false, findings: [], problems: ["cart.test.ts has no fail-before proof"] });
 
-test("ISC-120: the advisor chooses a sabotage proof, re-dispatches and cannot grant a waiver", async () => {
+test("the advisor chooses a sabotage proof, re-dispatches and cannot grant a waiver", async () => {
   const calls: string[] = [];
   const decision = "retry the build with a sabotage proof\nThe advisor chose this from 3 listed options with 91.0% confidence.";
   const d = deps({ gates: missingProof, advise: async q => { calls.push(q); return { decision }; } });
@@ -5285,7 +5478,7 @@ test("ISC-120: the advisor chooses a sabotage proof, re-dispatches and cannot gr
   expect(existsSync(d.questionsPath!)).toBe(false);
 });
 
-test("ISC-120: a deferred waiver question parks once, survives replay and resumes on an issue reply", async () => {
+test("a deferred waiver question parks once, survives replay and resumes on an issue reply", async () => {
   let calls = 0;
   const d = deps({ gates: missingProof, advise: async () => { calls++; return { decision: "ask the principal for a fail-before waiver" }; } });
   const pass = await failGateTwice(d);
@@ -5419,7 +5612,97 @@ test("an unlisted principal reply does not choose a build action", async () => {
   expect((await ledger.get(KEY))!.state).toBe("skipped");
 });
 
-test("ISC-120: the listed skip decision leaves the issue alone without publishing", async () => {
+test("the principal's plain words settle a listed question once the caller names the option they mean", async () => {
+  const d = deps({ gates: missingProof, advise: async () => null });
+  await failGateTwice(d);
+  const [park] = waitingOnPrincipal(ledger.peek());
+  principalSays("yes, try it again");
+  expect((await answerPark(park!.id, "yes, try it again", ledger, d)).message).toContain("--option");
+  expect(await answerPark(park!.id, "yes, try it again", ledger, d, "z")).toMatchObject({ ok: false, message: expect.stringContaining("no option z") });
+  expect(await answerPark(park!.id, "words nobody wrote", ledger, d, "a")).toMatchObject({ ok: false });
+  expect(waitingOnPrincipal(ledger.peek())).toEqual([park]);
+  expect(await answerPark(park!.id, "yes, try it again", ledger, d, "a")).toMatchObject({ ok: true });
+  expect(hub.comments.at(-1)!.body).toMatch(/> yes, try it again\n\nTaken as: a\) retry the build/);
+  ledger = new Ledger(process.env.FLEET_LEDGER!, { now: () => now });
+  expect(await livePass(repo, ledger, d)).toMatchObject({ errors: [], placed: [KEY] });
+  expect((await ledger.get(KEY))!.answers?.[park!.ref]).toMatchObject({ quote: "yes, try it again", choice: expect.stringContaining("retry the build") });
+});
+
+test("an option needs the principal's whole sentence and cannot contradict a letter they gave", async () => {
+  const d = deps({ gates: missingProof, advise: async () => null });
+  await failGateTwice(d);
+  const [park] = waitingOnPrincipal(ledger.peek());
+  const say = (words: string, option: string) => answerPark(park!.id, words, ledger, d, option);
+  principalSays("yesterday was fine");
+  principalSays("do not retry #42");
+  principalSays("b");
+  expect((await say("yes", "a")).ok).toBe(false);
+  expect(await say("retry #42", "a")).toMatchObject({ ok: false, message: expect.stringContaining("whole sentence") });
+  expect(await say("b", "a")).toMatchObject({ ok: false, message: expect.stringContaining("another option") });
+  expect(waitingOnPrincipal(ledger.peek())).toEqual([park]);
+  principalSays(`answer ${park!.ref}: b. Leave it alone.`);
+  expect((await say("Leave it alone.", "a")).ok).toBe(false);
+  for (const [reply, rest] of [["B! Leave this for now.", "Leave this for now."], ["Option B. Not worth it today.", "Not worth it today."],
+    ["Option B please. Park it for now.", "Park it for now."], ["B please", "B please"], ["B — skip it", "B — skip it"], ["option b then", "option b then"], ["Please choose option B.", "Please choose option B."],
+    ["I considered option A, but choose option B.", "I considered option A, but choose option B."], ["Option A failed. Use option B.", "Option A failed. Use option B."], ["I prefer option **B**.", "I prefer option **B**."],
+    ["skip the issue. I considered option A.", "skip the issue"],
+    ["**B** — skip it.", "**B** — skip it."], ["Please choose __option B__.", "Please choose __option B__."]] as const) {
+    principalSays(reply);
+    expect((await say(rest, "a")).ok).toBe(false);
+  }
+  principalSays("Option A should work");
+  expect((await say("Option A should work", "b")).ok).toBe(false);
+  principalSays("I would pick option A over option B.");
+  for (const option of ["a", "b"]) expect((await say("I would pick option A over option B.", option)).ok).toBe(false);
+  principalSays("retry this one; only if CI is green");
+  expect((await say("retry this one", "a")).ok).toBe(false);
+  principalSays("answer 123456789abc: try that again");
+  expect((await say("try that again", "a")).ok).toBe(false);
+  expect(waitingOnPrincipal(ledger.peek())).toEqual([park]);
+  principalSays("yes retry #42.  Then tell me how it went");
+  expect(await say("yes retry #42", "a")).toMatchObject({ ok: true });
+});
+
+for (const [words, option] of [["A lot has changed, retry it", "a"], ["skip #42, it's a duplicate", "b"], ["B, skip it. It's a duplicate.", "b"], ["Option B please", "b"], ["Option B's too risky, retry it", "a"],
+  ["please ask for a waiver", "c"], ["yes retry #42. The C++ fix is in.", "a"]] as const)
+  test(`the words "${words}" can be taken as option ${option}`, async () => {
+    const d = deps({ gates: missingProof, advise: async () => null });
+    await failGateTwice(d);
+    const [park] = waitingOnPrincipal(ledger.peek());
+    principalSays(words);
+    expect(await answerPark(park!.id, words, ledger, d, option)).toMatchObject({ ok: true });
+  });
+
+test("a configured review by model still counts as a reviewer left, until a lab reached by API key builds", async () => {
+  const { reviewersLeft } = await import("../lib/live");
+  const left = reviewersLeft({ ...repo, secondLook: undefined, mergeGate: { maxRounds: 0, deltaReview: { lane: "opus", name: "Release", fallbacks: [{ model: "dynamic/review" }] } } } as never);
+  expect(left(new Set(["opus"]))).toBe(true);
+  expect(left(new Set([undefined]))).toBe(false);
+  const only = reviewersLeft({ ...repo, secondLook: undefined, mergeGate: { maxRounds: 0, deltaReview: { lane: "opus", name: "Release" } } } as never);
+  expect(only(new Set(["opus"]))).toBe(false);
+});
+
+test("a question two units share is answered only for the unit the caller names", async () => {
+  const question = "The fleet has no builder lane left. How should Fleet proceed? a) retry the build b) ask the principal";
+  const ref = questionId(question), other = `${SLUG}#43`;
+  hub.issues = [ISSUE, ISSUE_43];
+  const d = deps({ gates: missingProof, advise: async () => null });
+  await livePass(repo, ledger, d);
+  for (const key of [KEY, other]) await ledger.ask(key, ref, question);
+  principalSays("yes, retry it");
+  expect(await answerPark(ref, "yes, retry it", ledger, d, "a")).toMatchObject({ ok: false, message: expect.stringContaining(`${other}:${ref}`) });
+  expect(await answerPark(`${KEY}:${ref}`, "yes, retry it", ledger, d, "a")).toMatchObject({ ok: true, message: expect.stringContaining(KEY) });
+  expect(waitingOnPrincipal(ledger.peek()).filter(w => w.ref === ref).map(w => w.key)).toEqual([other]);
+});
+
+test("an option never stands in for the principal's approval of a refused action", async () => {
+  const d = deps({ gates: missingProof, advise: async () => null });
+  await failGateTwice(d);
+  await ledger.refuse(KEY, { fingerprint: "f".repeat(64), action: "push", reason: "refused" });
+  expect(await answerPark("f".repeat(12), "yes", ledger, d, "a")).toMatchObject({ ok: false, message: expect.stringContaining("no listed options") });
+});
+
+test("the listed skip decision leaves the issue alone without publishing", async () => {
   const pass = await failGateTwice(deps({ gates: missingProof, advise: async () => ({ decision: "skip the issue" }) }));
   expect(pass.errors).toEqual([]);
   expect((await ledger.get(KEY))!.state).toBe("skipped");
@@ -5427,7 +5710,7 @@ test("ISC-120: the listed skip decision leaves the issue alone without publishin
   expect(hub.pushed.size).toBe(0);
 });
 
-test("ISC-120: a 502 reading one escalation leaves its sibling running and retries the advisor after restart", async () => {
+test("a 502 reading one escalation leaves its sibling running and retries the advisor after restart", async () => {
   hub.issues = [ISSUE, ISSUE_43];
   hub.failCommentReads = 1;
   const calls: string[] = [];
@@ -5447,7 +5730,7 @@ test("ISC-120: a 502 reading one escalation leaves its sibling running and retri
   expect((await replay.get(KEY))?.state).toBe("skipped");
 });
 
-test("ISC-120: polling leaves an unmarked escalation with the principal", async () => {
+test("polling leaves an unmarked escalation with the principal", async () => {
   await livePass(repo, ledger, deps({ maxUnits: 0 }));
   await ledger.escalate(KEY, "a second push did not verify");
   const calls: string[] = [];
@@ -5457,7 +5740,7 @@ test("ISC-120: polling leaves an unmarked escalation with the principal", async 
   expect((await ledger.get(KEY))?.state).toBe("escalated");
 });
 
-test("ISC-120: a different failure after an advisor retry waits for the principal across restarts", async () => {
+test("a different failure after an advisor retry waits for the principal across restarts", async () => {
   const calls: string[] = [];
   const d = deps({ advise: async q => { calls.push(q); return { decision: "retry the build" }; } });
   await livePass(repo, ledger, d);
@@ -5479,7 +5762,7 @@ test("ISC-120: a different failure after an advisor retry waits for the principa
   expect((await ledger.get(KEY))?.advisorRetryUsed).toBeUndefined();
 });
 
-test("ISC-120: a missing builder lane gets one retry, then a fresh choice without another retry", async () => {
+test("a missing builder lane gets one retry, then a fresh choice without another retry", async () => {
   const calls: string[] = [];
   const d = deps({ route: async () => null, advise: async q => { calls.push(q); return { decision: "retry the build" }; } });
   expect((await livePass(repo, ledger, d)).escalated).toEqual([]);
@@ -5507,7 +5790,7 @@ test("ISC-120: a missing builder lane gets one retry, then a fresh choice withou
   expect(next?.ref).not.toBe(park!.ref);
 });
 
-test("ISC-120: the advisor can wait out a broken base but cannot enqueue a failing head", async () => {
+test("the advisor can wait out a broken base but cannot enqueue a failing head", async () => {
   const head = await queuedForReview();
   hub.baseRed.e2e = "https://github.com/" + SLUG + "/actions/runs/700/job/701";
   queueRemoves([queueJob("e2e", 81)]);
@@ -5528,7 +5811,7 @@ test("ISC-120: the advisor can wait out a broken base but cannot enqueue a faili
   expect(enqueued()).toEqual([head, head, head]);
 });
 
-test("ISC-120: a merge policy ask bypasses the advisor", async () => {
+test("a merge policy ask bypasses the advisor", async () => {
   const calls: string[] = [];
   const d = deps({ advise: async q => { calls.push(q); return { decision: "approve" }; } });
   await openForReview(d);
@@ -5537,7 +5820,7 @@ test("ISC-120: a merge policy ask bypasses the advisor", async () => {
   expect(calls).toEqual([]);
 });
 
-test("ISC-85, ISC-120: a visibility question bypasses the advisor and another unit runs", async () => {
+test("a visibility question bypasses the advisor and another unit runs", async () => {
   const calls: string[] = [];
   const d = deps({ advise: async q => { calls.push(q); return { decision: "approve" }; } });
   await livePass(repo, ledger, d);
@@ -5590,7 +5873,7 @@ for (const response of ["defer", "failure"]) test(`a stalled PR resumes after ad
   expect(unit.withdrawn).toMatchObject([{ ref: park!.ref }]);
 });
 
-for (const defer of [false, true]) test(`ISC-120: a stalled CI gate waits without another repair on the ${defer ? "principal" : "advisor"} decision`, async () => {
+for (const defer of [false, true]) test(`a stalled CI gate waits without another repair on the ${defer ? "principal" : "advisor"} decision`, async () => {
   await openForReview();
   const calls: string[] = [];
   const previous = "keep monitoring this PR without another repair on this head";
@@ -5792,7 +6075,7 @@ test("PR repair and merge repair follow the repo builder order", async () => {
   expect(worker.started.at(-1)!.brief).toContain("merge-conflict-1");
 });
 
-test("ISC-85: retry cannot retire a pending question and the next pass reads a verified reply", async () => {
+test("retry cannot retire a pending question and the next pass reads a verified reply", async () => {
   const pass = () => livePass(repo, ledger, deps());
   await pass();
   await worker.finish({ final: '{"verdict":"needs-judgment","question":"Which version of the API?"}', patch: "" });
@@ -6099,7 +6382,7 @@ async function stackParent() {
   return { stack, prHead };
 }
 
-test("ISC-95: live dispatch skips a retry when an open PR carries its worker patch", async () => {
+test("live dispatch skips a retry when an open PR carries its worker patch", async () => {
   await livePass(repo, ledger, deps());
   await worker.finish({ verdict: "failure", reason: "build failed", patch: PATCH });
   writeFileSync(join(repo.clone, "apps/web/cart.ts"), CART.replace("applyCoupon(0)", "applyCoupon(1)"));
@@ -6166,9 +6449,10 @@ for (const change of ["advanced", "merged"] as const) {
     expect(fresh.cwd).not.toBe(old.cwd);
     expect(existsSync(old.cwd)).toBe(false);
     expect(fresh.brief).toContain("Handle empty carts");
-    expect(fresh.placement).toMatchObject({ base: tip, start: tip, baseBranch: base });
-    expect(fresh.placement).not.toHaveProperty("builtOn");
-    expect((await git(["-C", fresh.cwd, "rev-parse", "HEAD"])).trim()).toBe(tip);
+    // The reviewed change is rebuilt on the refreshed base, as one commit.
+    expect(fresh.placement).toMatchObject({ start: tip, baseBranch: base, carried: true });
+    expect((await git(["-C", fresh.cwd, "rev-parse", "HEAD"])).trim()).toBe(fresh.placement.base);
+    expect((await git(["-C", fresh.cwd, "rev-parse", "HEAD^"])).trim()).toBe(tip);
     await worker.finish();
     const published = await livePass(repo, ledger, deps());
     expect(published.errors).toEqual([]);
@@ -6176,6 +6460,135 @@ for (const change of ["advanced", "merged"] as const) {
     expect((await git(["-C", fresh.cwd, "rev-parse", "HEAD^"])).trim()).toBe(tip);
   });
 }
+
+test("a finished build whose stack parent merged before the push starts the next build from its code", async () => {
+  await stackParent();
+  await livePass(repo, ledger, deps());
+  const first = worker.started[0]!;
+  await worker.finish();
+  hub.open = [];
+  const pass = await livePass(repo, ledger, deps());
+  expect(pass.errors).toEqual([]);
+  expect(creates()).toHaveLength(0);
+  expect(pass.rows[0]!.what).toContain("stack parent changed before push");
+  const second = worker.started[1]!;
+  expect(second.placement).toMatchObject({ baseBranch: "main", carried: true });
+  expect(second.placement.builtOn).toHaveLength(1);
+  expect(second.brief).toContain(`This checkout already holds the change ${first.slug} made`);
+  expect(readFileSync(join(second.cwd, "apps/web/cart.ts"), "utf8")).toBe(await git(["-C", repo.clone, "show", `${second.placement.base}:apps/web/cart.ts`]));
+  await worker.finish({ patch: "" });
+  expect((await livePass(repo, ledger, deps())).rows).toContainEqual({ key: KEY, what: `opened ${PR_URL}` });
+  expect((await ledger.get(KEY))!.attempts.map(a => a.outcome)).toEqual(["abandoned", "pr-open"]);
+});
+
+test("a build after a stacked try is pushed when main moved during it and its gates passed on the new main", async () => {
+  await stackParent();
+  await livePass(repo, ledger, deps());
+  await worker.finish();
+  hub.open = [];
+  await livePass(repo, ledger, deps());
+  const second = worker.started[1]!;
+  await mainMoves("README.md", "An unrelated merge.\n");
+  hub.originMain = (await git(["-C", repo.clone, "rev-parse", "origin/main"])).trim();
+  expect(second.placement.start).not.toBe(hub.originMain);
+  await worker.finish({ patch: "" });
+  const pass = await livePass(repo, ledger, deps());
+  expect(pass.errors).toEqual([]);
+  expect(pass.rows).toContainEqual({ key: KEY, what: `opened ${PR_URL}` });
+  expect(worker.started).toHaveLength(2);
+});
+
+for (const kind of ["code", "answers"]) {
+  test(`a stacked PR's repair with ${kind} survives its parent merging, which moves the PR onto main`, async () => {
+    const { stack } = await stackParent();
+    const { gates, patches } = gatesWith(), d = deps({ gates });
+    const { branch, head } = await openForReview(d);
+    expect(hub.prs.get(PR_URL)!.base).toBe(stack);
+    hub.threads = [{ id: "T", login: CODEX, isResolved: false, body: "Missing fallback." }];
+    expect((await livePass(repo, ledger, d)).placed).toEqual([KEY]);
+    expect(worker.started[1]!.placement.baseBranch).toBe(stack);
+    hub.open = [];
+    await mainMoves("apps/web/cart.ts", CART + "// rounding\n");
+    hub.prs.get(PR_URL)!.base = "main";
+    hub.pushed.delete(stack);
+    await worker.finish({ patch: (kind === "code" ? REPAIR : "") + answersPatch([{ threadId: "T", action: kind === "code" ? "fixed" : "rebutted", reply: "The fallback is there." }]),
+      result: { checks_status: "pass" } });
+    const pass = await livePass(repo, ledger, d);
+    expect(pass.errors).toEqual([]);
+    expect(pass.rows.map(r => r.what).join("\n")).not.toContain("PR repair stopped");
+    expect((await ledger.get(KEY))!.attempts.at(-1)!.reason).toBeUndefined();
+    expect(hub.threads[0]!.isResolved).toBe(true);
+    if (kind === "answers") expect(hub.pushed.get(branch)).toBe(head);
+    else {
+      expect(hub.pushed.get(branch)).not.toBe(head);
+      expect(patches.at(-1)).toContain("applyCoupon(1) ?? 0");
+    }
+  });
+}
+
+test("a stacked PR's repair already pushed still answers its threads after its parent merges", async () => {
+  await stackParent();
+  const { gates } = gatesWith(), d = deps({ gates });
+  const { head } = await openForReview(d);
+  hub.threads = [{ id: "T", login: CODEX, isResolved: false, body: "Missing fallback." }];
+  await livePass(repo, ledger, d);
+  writeFileSync(process.env.FLEET_POLICY!, JSON.stringify({ repos: { [SLUG]: { ...POLICY.repos[SLUG], "answer-review": "ask" } } }));
+  await worker.finish({ patch: REPAIR + answersPatch([{ threadId: "T", action: "fixed", reply: "Added fallback." }]), result: { checks_status: "pass" } });
+  expect((await livePass(repo, ledger, d)).errors).toEqual([]);
+  const next = hub.prs.get(PR_URL)!.head;
+  expect(next).not.toBe(head);
+  hub.open = [];
+  hub.prs.get(PR_URL)!.base = "main";
+  withDecisionSession(() => decide(process.env.FLEET_POLICY_ASKS!, asks()[0].id, true));
+  expect((await livePass(repo, ledger, d)).errors).toEqual([]);
+  expect(hub.threads[0]!.isResolved).toBe(true);
+  expect((await ledger.get(KEY))!.attempts.at(-1)).toMatchObject({ prHead: next });
+});
+
+test("a build that lost its base restarts on the main its parent merged into, even when the merge landed during the pass", async () => {
+  await stackParent();
+  await livePass(repo, ledger, deps());
+  await worker.finish();
+  const before = (await git(["-C", repo.clone, "rev-parse", "origin/main"])).trim();
+  await mainMoves("README.md", "The parent's change.\n");
+  const merged = (await git(["-C", repo.clone, "rev-parse", "origin/main"])).trim();
+  expect(merged).not.toBe(before);
+  await git(["-C", repo.clone, "update-ref", "refs/remotes/origin/main", before]);
+  hub.open = [];
+  const d = deps();
+  const run = d.runner;
+  let abandoned = false;
+  d.runner = async (file, args, cwd) => {
+    abandoned ||= (await ledger.get(KEY))!.attempts[0]!.outcome === "abandoned";
+    if (abandoned && file === "git" && args.includes("fetch") && args.at(-1) === "main")
+      await git(["-C", repo.clone, "update-ref", "refs/remotes/origin/main", merged]);
+    return run(file, args, cwd);
+  };
+  expect((await livePass(repo, ledger, d)).errors).toEqual([]);
+  expect(worker.started[1]!.placement).toMatchObject({ start: merged, carried: true });
+});
+
+test("a PR built on another lane's carried code counts both lanes as its builders", async () => {
+  const fleet = fullFleet(), placement = () => fleet;
+  await livePass(repo, ledger, deps({ placement, route: async () => ({ lane: "sol", tier: "high", why: "test" }) }));
+  await worker.finish({ result: { checks_status: "fail" } });
+  await livePass(repo, ledger, deps({ placement, route: async () => ({ lane: "astra", tier: "high", why: "test" }) }));
+  expect(worker.started[1]!).toMatchObject({ lane: "astra", placement: { carried: true } });
+  await worker.finish({ patch: "" });
+  expect((await livePass(repo, ledger, deps({ placement }))).rows).toContainEqual({ key: KEY, what: `opened ${PR_URL}` });
+  expect([...builderLanes((await ledger.get(KEY))!, PR_URL)].sort()).toEqual(["astra", "sol"]);
+});
+
+test("a PR repair passes over the lane that would leave the PR without a configured reviewer", async () => {
+  repo.secondLook = { lanes: ["opus", "sonnet"] };
+  await openForReview();
+  expect(worker.started[0]!.lane).toBe("opus");
+  repo.buildLanes = ["sonnet", "sol"];
+  hub.threads = [{ id: "T", login: CODEX, isResolved: false, body: "Missing fallback." }];
+  const fleet = fullFleet();
+  expect((await livePass(repo, ledger, deps({ placement: () => fleet }))).placed).toEqual([KEY]);
+  expect(worker.started[1]!.lane).toBe("sol");
+});
 
 test("a stack merge during the repair blocks the stale push even when its branch still exists", async () => {
   const { stack } = await stackParent();
@@ -6801,7 +7214,7 @@ test("a build whose Fleet checks failed, or that reports none the repo configure
   expect(failed.rows).toEqual([{ key: KEY, what: "failed: Fleet's checks did not pass (fail: fleet-check test pass, fleet-check typecheck fail, fleet-check lint pass); it is placed again" }]);
   expect(failed.placed).toEqual([KEY]);
   // A verdict of success with no checks status at all, in a repo that configures checks, is unknown.
-  await worker.finish();
+  await worker.finish({ patch: REPAIR });
   const second = await livePass(repo, ledger, deps());
   expect(second.rows).toEqual([{ key: KEY, what: "escalated after 2 failed builds: Fleet's checks (test, typecheck, lint) reported no status" }]);
   expect(hub.pushed.size).toBe(0);
@@ -6816,7 +7229,7 @@ test("a build failing Fleet's checks keeps each failed check's tail, and its esc
   const reason = `Fleet's checks did not pass (fail: fleet-check test fail, fleet-check typecheck pass, fleet-check lint pass); failing test files: ${file}`;
   for (const [pass, what] of [[1, `failed: ${reason}; it is placed again`], [2, `escalated after 2 failed builds: ${reason}`]] as const) {
     if (pass === 1) await livePass(repo, ledger, deps());
-    await worker.finish({ result: { checks_status: "fail", checks: [failing, fleetCheck("typecheck", "pass"), fleetCheck("lint", "pass")] } });
+    await worker.finish({ patch: pass === 1 ? PATCH : REPAIR, result: { checks_status: "fail", checks: [failing, fleetCheck("typecheck", "pass"), fleetCheck("lint", "pass")] } });
     expect((await livePass(repo, ledger, deps())).rows).toEqual([{ key: KEY, what }]);
   }
   const unit = (await ledger.get(KEY))!;
@@ -6824,6 +7237,243 @@ test("a build failing Fleet's checks keeps each failed check's tail, and its esc
   expect(unit.state).toBe("escalated");
   expect(digest(await ledger.list(), now)).toContain(`- ${KEY} 2 builds failed; the last: ${reason}`);
   expect(creates()).toEqual([]);
+});
+
+const ASTRA = { model: "gpt-6-astra", co_authored_by: "Co-Authored-By: gpt-6-astra <noreply@openai.com>" };
+const checksFail = (tail: string) => ({ checks_status: "fail", checks: [{ ...fleetCheck("test", "fail"), tail }, fleetCheck("typecheck", "pass"), fleetCheck("lint", "pass")] });
+const checksPass = { checks_status: "pass", checks: ["test", "typecheck", "lint"].map(script => fleetCheck(script, "pass")) };
+
+test("a build stopped on review findings asks about the findings themselves, and says how many the builder marked fixed", async () => {
+  const first = { severity: "high", file: "apps/web/cart.ts", line: 2, summary: "the total is NaN" };
+  const second = { severity: "high", file: "apps/web/cart.ts", line: 9, summary: "a coupon applies twice, with no fail-before test" };
+  const { gates } = gatesWith([{ verdict: "fail", findings: [first] }, { verdict: "fail", findings: [second] }]);
+  const asked: string[] = [], d = deps({ gates, advise: async question => (asked.push(question), null) });
+  await livePass(repo, ledger, d);
+  await worker.finish();
+  await livePass(repo, ledger, d);
+  await worker.finish({ patch: REPAIR, final: JSON.stringify({ review_responses: [{ id: "R1", status: "fixed", note: "guarded" }] }) });
+  await livePass(repo, ledger, d);
+  const reason = (await ledger.get(KEY))!.note!.reason!;
+  expect(reason).toContain("R1 (high, apps/web/cart.ts:9): a coupon applies twice");
+  expect(reason).toContain("builder marked 1 earlier fixed");
+  expect(asked.at(-1)).toContain("a coupon applies twice");
+  expect(asked.at(-1)).toContain("a) retry the build\nb) skip the issue");
+  expect(hub.comments.map(c => c.body).join("\n")).not.toContain("coupon");
+});
+
+test("a build that fails Fleet's checks hands its code and the failure to the same lane, on the current base", async () => {
+  writeFileSync(process.env.FLEET_REPOS!, JSON.stringify({ repos: [], checks: PROJECT_CHECKS }));
+  const fleet = fullFleet(), { gates, reviews, patches } = gatesWith(), d = deps({ placement: () => fleet, gates });
+  repo.buildLanes = ["astra", "opus"];
+  await livePass(repo, ledger, d);
+  const first = worker.started[0]!;
+  expect(first.lane).toBe("astra");
+  repo.buildLanes = ["sol", "astra"];
+  await worker.finish({ result: { ...ASTRA, ...checksFail("cart total is NaN") } });
+  const tip = await commitOnMain("README.md", "shop\n", "Add a readme");
+  const pass = await livePass(repo, ledger, d);
+  expect(pass.errors).toEqual([]);
+  expect(pass.placed).toEqual([KEY]);
+  const second = worker.started[1]!;
+  expect(second.lane).toBe("astra");
+  expect(second.placement).toMatchObject({ start: tip, carried: true, builtOn: [join(worker.dir(first.slug), "astra-run.patch")] });
+  expect(second.placement.base).not.toBe(tip);
+  expect(second.checkBase).toBe(tip);
+  expect(readFileSync(join(second.cwd, "apps/web/cart.ts"), "utf8")).toContain("applyCoupon(1)");
+  expect(await git(["-C", second.cwd, "status", "--porcelain"])).toBe("");
+  expect((await git(["-C", second.cwd, "rev-parse", "HEAD^"])).trim()).toBe(tip);
+  expect(second.brief).toContain("## Code already in this checkout");
+  expect(second.brief).toContain("cart total is NaN");
+  expect(await git(["worktree", "list"], repo.clone)).not.toContain("-carry");
+
+  await worker.finish({ patch: REPAIR, result: { ...ASTRA, ...checksPass } }, second);
+  const published = await livePass(repo, ledger, d);
+  expect(published.errors).toEqual([]);
+  expect(published.rows).toEqual([{ key: KEY, what: `opened ${PR_URL}` }]);
+  expect(reviews).toHaveLength(1);
+  expect(patches[0]).toContain("-  return applyCoupon(0);");
+  expect(patches[0]).toContain("+  return applyCoupon(1) ?? 0;");
+});
+
+test("a build stopped at its time limit keeps its code, and a run that leaves it unchanged is judged on its own checks", async () => {
+  writeFileSync(process.env.FLEET_REPOS!, JSON.stringify({ repos: [], checks: PROJECT_CHECKS }));
+  repo.buildLanes = ["astra", "opus"];
+  const fleet = fullFleet(), { gates, reviews, patches } = gatesWith(), d = deps({ placement: () => fleet, gates });
+  await livePass(repo, ledger, d);
+  const first = worker.started[0]!;
+  writeFileSync(join(worker.dir(first.slug), "timeout.patch"), PATCH);
+  await worker.finish({ verdict: "timeout", patch: "", result: { ...ASTRA } });
+  expect((await livePass(repo, ledger, d)).placed).toEqual([KEY]);
+  const second = worker.started[1]!;
+  expect(second.lane).toBe("astra");
+  expect(readFileSync(join(second.cwd, "apps/web/cart.ts"), "utf8")).toContain("applyCoupon(1)");
+  await worker.finish({ patch: "", result: { ...ASTRA, ...checksPass } }, second);
+  const pass = await livePass(repo, ledger, d);
+  expect(pass.errors).toEqual([]);
+  expect(pass.rows).toEqual([{ key: KEY, what: `opened ${PR_URL}` }]);
+  expect(reviews).toHaveLength(1);
+  expect(patches[0]).toContain("+  return applyCoupon(1);");
+});
+
+test("after a second failure on one lane, another lane takes the code over", async () => {
+  writeFileSync(process.env.FLEET_REPOS!, JSON.stringify({ repos: [], checks: PROJECT_CHECKS }));
+  repo.buildLanes = ["astra", "opus", "sol"];
+  const fleet = fullFleet(), { gates, reviews } = gatesWith();
+  const d = deps({ placement: () => fleet, gates, advise: async () => ({ decision: "retry the build" }) });
+  await livePass(repo, ledger, d);
+  await worker.finish({ result: { ...ASTRA, ...checksFail("one") } });
+  await livePass(repo, ledger, d);
+  await worker.finish({ patch: REPAIR, result: { ...ASTRA, ...checksFail("two") } });
+  await livePass(repo, ledger, d);
+  const unit = (await ledger.get(KEY))!;
+  if (unit.state === "escalated") throw new Error(`the advisor did not retry: ${JSON.stringify(unit.note)}`);
+  expect(worker.started).toHaveLength(3);
+  expect(worker.started[2]!.lane).toBe("sol");
+  expect(readFileSync(join(worker.started[2]!.cwd, "apps/web/cart.ts"), "utf8")).toContain("applyCoupon(1) ?? 0");
+  expect(worker.started[2]!.placement.builtOn).toHaveLength(2);
+  // Sol kept Astra's code as it was, so Astra's lab may not review it.
+  await worker.finish({ patch: "", result: { ...ASTRA, ...checksPass } });
+  expect((await livePass(repo, ledger, d)).rows).toEqual([{ key: KEY, what: `opened ${PR_URL}` }]);
+  expect(reviews).toHaveLength(1);
+  expect(reviews[0]!.join(" ")).toMatch(/\bopus\b/);
+});
+
+test("a build that kept earlier code as it was can answer its review without new code", async () => {
+  writeFileSync(process.env.FLEET_REPOS!, JSON.stringify({ repos: [], checks: PROJECT_CHECKS }));
+  const { gates, reviews } = gatesWith([{ verdict: "fail", findings: [{ severity: "high", file: "apps/web/cart.ts", line: 2, summary: "Empty carts" }] }, { verdict: "pass", findings: [] }]);
+  const d = deps({ gates });
+  await livePass(repo, ledger, d);
+  writeFileSync(join(worker.dir(worker.started[0]!.slug), "timeout.patch"), PATCH);
+  await worker.finish({ verdict: "timeout", patch: "" });
+  await livePass(repo, ledger, d);
+  await worker.finish({ patch: "", result: checksPass });
+  const failed = await livePass(repo, ledger, { ...d, maxUnits: 0 });
+  expect(failed.rows[0]!.what).toContain("R1");
+  // The second failure escalated, so its checkout is gone; its findings are not.
+  const unit = (await ledger.get(KEY))!;
+  await ledger.triage(KEY, "take", { evidence: unit.triage.evidence, opened: unit.triage.opened });
+  await livePass(repo, ledger, d);
+  const third = worker.started[2]!;
+  expect(third.brief).toContain("- R1 (high, apps/web/cart.ts:2): Empty carts");
+  expect(third.placement.builtOn).toHaveLength(1);
+  await worker.finish({ patch: REPAIR, result: checksPass }, third);
+  expect((await livePass(repo, ledger, d)).rows).toEqual([{ key: KEY, what: `opened ${PR_URL}` }]);
+  expect(reviews).toHaveLength(2);
+});
+
+test("a rebuttal of the review of unchanged earlier code reads that run's checks, not the stopped run's", async () => {
+  writeFileSync(process.env.FLEET_REPOS!, JSON.stringify({ repos: [], checks: PROJECT_CHECKS }));
+  const { gates, reviews } = gatesWith({ verdict: "fail", findings: [{ severity: "high", file: "apps/web/cart.ts", line: 2, summary: "Empty carts" }] });
+  const d = deps({ gates });
+  await livePass(repo, ledger, d);
+  writeFileSync(join(worker.dir(worker.started[0]!.slug), "timeout.patch"), PATCH);
+  await worker.finish({ verdict: "timeout", patch: "" });
+  await livePass(repo, ledger, { ...d, maxUnits: 0 });
+  const { evidence, opened } = (await ledger.get(KEY))!.triage;
+  await ledger.triage(KEY, "take", { evidence, opened });
+  await livePass(repo, ledger, d);
+  await worker.finish({ patch: "", result: checksPass });
+  await livePass(repo, ledger, d);
+  const repair = worker.started[2]!;
+  expect(repair.cwd).toBe(worker.started[1]!.cwd);
+  await worker.finish({ patch: "", final: 'No.\n{"review_responses":[{"id":"R1","status":"rebutted","note":"An empty cart is refused earlier."}]}', result: checksPass }, repair);
+  const pass = await livePass(repo, ledger, d);
+  expect(pass.errors).toEqual([]);
+  expect(pass.rows).toEqual([{ key: KEY, what: `opened ${PR_URL}` }]);
+  expect(reviews).toHaveLength(1);
+});
+
+test("a reviewed checkout is not handed to the only lab that could still review it", async () => {
+  repo.buildLanes = ["astra"];
+  const fleet = fullFleet(), { gates } = gatesWith({ verdict: "fail", findings: [{ severity: "high", file: "apps/web/cart.ts", line: 2, summary: "Empty carts" }] });
+  const d = deps({ placement: () => fleet, gates });
+  await livePass(repo, ledger, d);
+  await worker.finish({ result: ASTRA });
+  repo.buildLanes = ["opus"];
+  const pass = await livePass(repo, ledger, d);
+  expect(pass.errors).toEqual([]);
+  const [first, second] = worker.started;
+  expect(second!.lane).toBe("opus");
+  expect(second!.cwd).not.toBe(first!.cwd);
+  expect(second!.placement.dropped).toContain("no independent reviewer");
+  expect(second!.brief).toContain("Empty carts");
+  expect(second!.brief).toContain("Rebuild the change from this fresh checkout");
+  expect(second!.brief).toContain("line numbers come from the earlier attempt and may differ in this checkout");
+  expect(second!.brief).not.toContain("The base changed.");
+  expect(second!.brief).not.toContain("leave the code unchanged");
+  expect(readFileSync(join(second!.cwd, "apps/web/cart.ts"), "utf8")).toBe(CART);
+});
+
+test("a build after a stopped run still reads what the review before it found", async () => {
+  writeFileSync(process.env.FLEET_REPOS!, JSON.stringify({ repos: [], checks: PROJECT_CHECKS }));
+  const { gates } = gatesWith({ verdict: "fail", findings: [{ severity: "high", file: "apps/web/cart.ts", line: 2, summary: "Empty carts" }] });
+  const d = deps({ gates });
+  await livePass(repo, ledger, d);
+  await worker.finish({ result: checksPass });
+  await livePass(repo, ledger, d);
+  const second = worker.started[1]!;
+  expect(second.brief.split("Empty carts")).toHaveLength(2);
+  writeFileSync(join(worker.dir(second.slug), "timeout.patch"), PATCH);
+  await worker.finish({ verdict: "timeout", patch: "" });
+  await livePass(repo, ledger, { ...d, maxUnits: 0 });
+  const { evidence, opened } = (await ledger.get(KEY))!.triage;
+  await ledger.triage(KEY, "take", { evidence, opened });
+  const pass = await livePass(repo, ledger, d);
+  expect(pass.errors).toEqual([]);
+  const third = worker.started[2]!;
+  expect(third.brief).toContain("1 review finding not answered (R1)");
+  expect(third.brief).toContain("- R1 (high, apps/web/cart.ts:2): Empty carts");
+});
+
+test("an older review's findings are not repeated once a later review replaced them", async () => {
+  writeFileSync(process.env.FLEET_REPOS!, JSON.stringify({ repos: [], checks: PROJECT_CHECKS }));
+  const { gates } = gatesWith({ verdict: "fail", findings: [{ severity: "high", file: "apps/web/cart.ts", line: 2, summary: "Empty carts" }] });
+  const d = deps({ gates });
+  await livePass(repo, ledger, d);
+  await worker.finish({ result: checksPass });
+  await livePass(repo, ledger, d);
+  const second = worker.started[1]!;
+  expect(second.brief.split("Empty carts")).toHaveLength(2);
+  writeFileSync(join(worker.dir(second.slug), "timeout.patch"), PATCH);
+  writeFileSync(join(worker.dir(second.slug), "repair.json"), JSON.stringify({ findings: [{ id: "R1", severity: "high", file: "apps/web/cart.ts", line: 2, summary: "Coupon applied twice" }] }));
+  await worker.finish({ verdict: "timeout", patch: "" });
+  await livePass(repo, ledger, { ...d, maxUnits: 0 });
+  const { evidence, opened } = (await ledger.get(KEY))!.triage;
+  await ledger.triage(KEY, "take", { evidence, opened });
+  const pass = await livePass(repo, ledger, d);
+  expect(pass.errors).toEqual([]);
+  const third = worker.started[2]!;
+  expect(third.brief).toContain("- R1 (high, apps/web/cart.ts:2): Coupon applied twice");
+  expect(third.brief).not.toContain("Empty carts");
+});
+
+test("carried code that no longer applies is left behind, and the pass says why", async () => {
+  writeFileSync(process.env.FLEET_REPOS!, JSON.stringify({ repos: [], checks: PROJECT_CHECKS }));
+  const start = async () => {
+    await livePass(repo, ledger, deps());
+    await worker.finish({ result: checksFail("x") });
+  };
+  await start();
+  const tip = await commitOnMain("apps/web/cart.ts", CART.replace("applyCoupon(0)", "applyCoupon(0) * taxRate()"), "Tax the cart");
+  const pass = await livePass(repo, ledger, deps());
+  expect(pass.placed).toEqual([KEY]);
+  const second = worker.started[1]!;
+  expect(second.placement).toMatchObject({ base: tip, start: tip, dropped: `it no longer applies to ${tip.slice(0, 12)}` });
+  expect(second.placement.builtOn).toBeUndefined();
+  expect(second.checkBase).toBeUndefined();
+  expect(pass.rows).toContainEqual({ key: KEY, what: `${second.slug} starts without ${worker.started[0]!.slug}'s code: it no longer applies to ${tip.slice(0, 12)}` });
+  expect(second.brief).not.toContain("## Code already in this checkout");
+});
+
+test("carried code that touches an off-limits path is left behind", async () => {
+  writeFileSync(process.env.FLEET_REPOS!, JSON.stringify({ repos: [], checks: PROJECT_CHECKS }));
+  await livePass(repo, ledger, deps());
+  await worker.finish({ patch: WITH_ORDERS, result: checksFail("x") });
+  repo.offLimits = ["apps/api"];
+  const pass = await livePass(repo, ledger, deps());
+  expect(pass.placed).toEqual([KEY]);
+  expect(worker.started[1]!.placement).toMatchObject({ dropped: "it touches off-limits paths: apps/api/orders.ts" });
+  expect(readFileSync(join(worker.started[1]!.cwd, "apps/api/orders.ts"), "utf8")).toContain("roundCents(0)");
 });
 
 test("the review body flags changed package scripts even for a passing gate", async () => {
@@ -9063,6 +9713,107 @@ test("a quality box lacking a browser prerequisite parks the checkout with its l
   expect(hub.pushed.get(branchOf(head))).toBe(head);
 });
 
+test("a blocking review finding goes back to a builder even when the box could not run the browser tests", async () => {
+  const line = "prerequisite missing on box3: the app at http://localhost:5173 — install: a webServer";
+  const finding = { id: "R1", severity: "high" as const, summary: "The link loses the order at sign-in" };
+  const d = deps({ gates: async () => ({ ok: false, prerequisite: line, problems: [line], findings: [finding] }) });
+  await livePass(repo, ledger, d);
+  await worker.finish();
+  await livePass(repo, ledger, d);
+  const first = (await ledger.get(KEY))!.attempts[0]!;
+  expect(first.outcome).toBe("failed");
+  expect(first.reason).toContain(finding.summary);
+  expect(first.reason).toContain(line);
+  if (worker.started.length < 2) await livePass(repo, ledger, d);
+  expect(worker.started).toHaveLength(2);
+  expect(worker.started[1]!.brief).toContain(finding.summary);
+  expect(hub.pushed.size).toBe(0);
+});
+
+test("a finding beside a missing prerequisite is named once in the escalation and cannot pose as its cause", async () => {
+  const line = "prerequisite missing on box3: the app at http://localhost:5173 — install: a webServer";
+  const finding = { id: "R1", severity: "high" as const, summary: "The link ships without a fail-before test" };
+  const asked: string[] = [], d = deps({ gates: async () => ({ ok: false, prerequisite: line, problems: [line], findings: [finding] }), advise: async q => (asked.push(q), null) });
+  await livePass(repo, ledger, d);
+  await worker.finish();
+  await livePass(repo, ledger, d);
+  if (worker.started.length < 2) await livePass(repo, ledger, d);
+  await worker.finish({ patch: REPAIR });
+  await livePass(repo, ledger, d);
+  expect(asked.at(-1)!.split(finding.summary)).toHaveLength(2);
+  expect(asked.at(-1)).toContain(line);
+  expect(asked.at(-1)).toContain("a) retry the build\nb)");
+});
+
+test("a gap only the repo can close stops the build once with a question, frees its files and keeps its code", async () => {
+  const line = "prerequisite missing on every box: the app at http://localhost:5173 (baseURL in apps/web/playwright.config.ts, which starts no webServer) — install: a webServer";
+  let gates = 0, said: string | null = null;
+  const advisory = [{ id: "R2", severity: "medium" as const, file: "apps/web/cart.ts", line: 2, summary: "Saved carts open in place" }];
+  const d = deps({ gates: async () => { gates++; return { ok: false, prerequisite: line, problems: [line], findings: [], advisory }; },
+    searchMemory: async () => said ? { quote: said } as never : null });
+  await livePass(repo, ledger, d);
+  await worker.finish();
+  for (let i = 0; i < 3; i++) await livePass(repo, ledger, d);
+  expect(gates).toBe(1);
+  expect(worker.started).toHaveLength(1);
+  const unit = (await ledger.get(KEY))!;
+  expect(unit.state).toBe("parked");
+  expect(unit.parked).toHaveLength(1);
+  expect(unit.parked![0]!.reason).toContain("the app at http://localhost:5173");
+  expect(hub.pushed.size).toBe(0);
+
+  const quote = "The config starts the app now, retry.";
+  hub.comments.push({ author: { login: PRINCIPAL }, body: `answer ${unit.parked![0]!.ref}: ${quote}`, url: `https://github.com/${SLUG}/issues/42#issuecomment-9` });
+  for (let i = 0; i < 4 && worker.started.length < 2; i++) await livePass(repo, ledger, d);
+  expect(worker.started).toHaveLength(2);
+  expect(worker.started[1]!.placement).toMatchObject({ carried: true });
+  const brief = worker.started[1]!.brief;
+  expect(brief).toContain("Its review left nothing that blocks");
+  expect(brief).toContain("Saved carts open in place");
+  expect(brief).not.toContain("## Review findings to repair");
+
+  // The same gap after an answer is a new question, never the old answer again, from the ledger or from memory.
+  said = quote;
+  await worker.finish();
+  for (let i = 0; i < 4; i++) await livePass(repo, ledger, d);
+  expect(worker.started).toHaveLength(2);
+  const again = (await ledger.get(KEY))!;
+  expect(again.state).toBe("parked");
+  expect(again.parked).toHaveLength(1);
+  expect(again.parked![0]!.ref).not.toBe(unit.parked![0]!.ref);
+});
+
+test("medium findings on code that no longer applies say the checkout does not hold it", async () => {
+  const line = "prerequisite missing on every box: the app at http://localhost:5173 (baseURL in apps/web/playwright.config.ts, which starts no webServer) — install: a webServer";
+  const advisory = [{ id: "R2", severity: "medium" as const, file: "apps/web/cart.ts", line: 2, summary: "Saved carts open in place" }];
+  const d = deps({ gates: async () => ({ ok: false, prerequisite: line, problems: [line], findings: [], advisory }) });
+  await livePass(repo, ledger, d);
+  await worker.finish();
+  await livePass(repo, ledger, d);
+  await commitOnMain("apps/web/cart.ts", CART.replace("applyCoupon(0)", "applyCoupon(0) * taxRate()"), "Tax the cart");
+  const { ref } = (await ledger.get(KEY))!.parked![0]!;
+  hub.comments.push({ author: { login: PRINCIPAL }, body: `answer ${ref}: It starts now, retry.`, url: `https://github.com/${SLUG}/issues/42#issuecomment-9` });
+  for (let i = 0; i < 4 && worker.started.length < 2; i++) await livePass(repo, ledger, d);
+  const second = worker.started[1]!;
+  expect(second.placement.dropped).toContain("no longer applies");
+  expect(second.brief).toContain("Saved carts open in place");
+  expect(second.brief).toContain("This fresh checkout does not hold the reviewed change");
+});
+
+test("a PR repair that meets a gap only the repo can close waits on one question", async () => {
+  await openForReview();
+  hub.threads = [{ id: "T", login: CODEX, isResolved: false, body: "Missing fallback." }];
+  const line = "prerequisite missing on every box: the app at http://localhost:5173 — install: a webServer";
+  const d = deps({ gates: async () => ({ ok: false, prerequisite: line, problems: [line], findings: [] }) });
+  expect((await livePass(repo, ledger, d)).placed).toEqual([KEY]);
+  await worker.finish({ patch: REPAIR + answersPatch([{ threadId: "T", action: "fixed", reply: "Added fallback." }]) });
+  for (let i = 0; i < 3; i++) expect((await livePass(repo, ledger, d)).placed).toEqual([]);
+  const unit = (await ledger.get(KEY))!;
+  expect(unit.state).toBe("pr-open");
+  expect(unit.parked).toHaveLength(1);
+  expect(worker.started).toHaveLength(2);
+});
+
 test("advisory findings go straight to the PR without a repair attempt", async () => {
   const { gates } = gatesWith({ verdict: "concerns", findings: [
     { severity: "low", summary: "Clarify the coupon label" },
@@ -9080,8 +9831,40 @@ test("advisory findings go straight to the PR without a repair attempt", async (
   expect(worker.started).toHaveLength(1);
   const create = creates()[0]!;
   const body = create[create.indexOf("--body") + 1]!;
-  expect(body).toContain("| R1 | low |  | Clarify the coupon label | rebutted | advisory, not fixed: below the blocking severity |");
-  expect(body).toContain(`| R2 | medium |  | Explain the rounding rule | rebutted | advisory, not fixed: ${quote} |`);
+  expect(body).toContain("| R1 | low |  | Clarify the coupon label | not fixed | advisory, not fixed: below the blocking severity |");
+  expect(body).toContain(`| R2 | medium |  | Explain the rounding rule | not fixed | advisory, not fixed: below the blocking severity |`);
+});
+
+test("a repair brief names the medium findings the review left, apart from the blocking ones and without the low ones", async () => {
+  const { gates } = gatesWith([{ verdict: "fail", findings: [
+    { severity: "high", summary: "The refresh keeps a stale comparison" },
+    { severity: "medium", file: "apps/web/cart.ts", line: 2, summary: "Saved carts without a fingerprint are skipped" },
+    { severity: "low", summary: "Clarify the coupon label" },
+  ] }, { verdict: "fail", findings: [{ severity: "high", summary: "Saved carts without a fingerprint are skipped" }, { severity: "medium", summary: "The rounding rule is unexplained" }] }]);
+  const d = deps({ gates });
+  await livePass(repo, ledger, d);
+  await worker.finish();
+  await livePass(repo, ledger, d);
+  const [blocking, rest] = worker.started[1]!.brief.split("Also raised, not blocking");
+  expect(blocking).toContain("- R1 (high): The refresh keeps a stale comparison");
+  expect(blocking).not.toContain("without a fingerprint");
+  expect(rest).toContain("- R2 (medium, apps/web/cart.ts:2): Saved carts without a fingerprint are skipped");
+  expect(rest).not.toContain("coupon label");
+  await worker.finish({ patch: REPAIR });
+  await livePass(repo, ledger, d);
+  const { reason, question } = (await ledger.get(KEY))!.note!;
+  expect(reason).toContain("Saved carts without a fingerprint are skipped");
+  expect(`${reason} ${question}`).not.toContain("rounding rule");
+});
+
+test("a repair brief with no medium findings says nothing about them", async () => {
+  const { gates } = gatesWith({ verdict: "fail", findings: [{ severity: "high", summary: "Missing coupon" }, { severity: "low", summary: "Clarify the coupon label" }] });
+  const d = deps({ gates });
+  await livePass(repo, ledger, d);
+  await worker.finish();
+  await livePass(repo, ledger, d);
+  expect(worker.started[1]!.brief).toContain("Missing coupon");
+  expect(worker.started[1]!.brief).not.toContain("Also raised, not blocking");
 });
 
 test("a repair can answer every finding with reasons and publish the reviewed commit unchanged", async () => {
@@ -9836,6 +10619,21 @@ test("a repair push GitHub still does not show when read again escalates once, w
   expect(after.escalated).toEqual([KEY]);
   expect(hub.threads[0]!.isResolved).toBe(false);
   expect((await ledger.get(KEY))!).toMatchObject({ state: "escalated", note: { prUrl: PR_URL } });
+});
+
+test("a delta review's verdict is read from its own first line when reasons follow, and an approval that also objects is refused", async () => {
+  const { deltaVerdict } = await import("../lib/live");
+  for (const v of ["APPROVE", "BLOCK"] as const) {
+    for (const reply of [v, `**${v}**`, `{"verdict":"${v}"}`, `**${v}**\n\nI could inspect the whole delta.\n- **Tests:** all passed.\n\nOne minor point, not blocking: the new if block repeats a name. I couldn't run the tests here. I reviewed both diffs, but could not access the database or fetch dependencies.`, `${v}\r\nreasons`])
+      expect(deltaVerdict(reply)).toBe(v);
+  }
+  for (const reply of ["uncertain", "", "APPROVE with reservations\nreasons", "I would not APPROVE this.\nAPPROVE", "APPROVE\nreasons\n**BLOCK**",
+    "**APPROVE**\nThe first diff is fine.\n\n**BLOCK** — the second drops the null check.", "APPROVE\nFinal verdict: BLOCK",
+    "APPROVE\nFirst diff is fine.\n**Block** the second.", "APPROVE\n_BLOCK_", '{"verdict":"APPROVE","reason":"BLOCK the second diff."}', "APPROVE\n- Second diff: **Request changes**.",
+    "APPROVE\nI could not inspect the second diff.", "APPROVE\nI couldn't review the second diff.", "APPROVE\nThe second diff could not be reviewed.", "APPROVE\nI could only inspect the first diff.", "APPROVE\n**Second diff:** Block — regression.", "APPROVE\nI wasn't able to inspect the second diff.", "APPROVE\nSecond diff: Block — drops the null check.", undefined])
+    expect(deltaVerdict(reply)).toBeUndefined();
+  expect(deltaVerdict("APPROVE\nFirst diff is fine.\nSecond diff: **Block** — drops the null check.")).toBeUndefined();
+  expect(deltaVerdict("**BLOCK**\nI can't APPROVE the second diff.")).toBe("BLOCK");
 });
 
 test("a second look's verdict is read from its first line when notes follow", async () => {

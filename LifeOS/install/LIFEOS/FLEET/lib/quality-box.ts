@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import type { Pair, TestPlan } from "../jobs/quality-checks";
-import { knownGaps, recordGap, type Gap } from "./prerequisites";
+import { everyBox, knownGaps, recordGap, type Gap } from "./prerequisites";
 import { FLEET_PATH } from "./probe";
 import { checkLimits, gitSource } from "./repo";
 import { loadRoster, runOn, sshTransport } from "./roster";
@@ -11,11 +11,13 @@ export type BoxContext = { checkout: string; base?: string; host?: string };
 export type BoxResult = Pair[] | { prerequisite: Gap };
 export type BoxTests = (context: BoxContext, plan: TestPlan) => Promise<BoxResult | null>;
 
-/** A box's report that it lacks a browser prerequisite, named after the box and kept so placement avoids it for this repo. */
+/** A box's report that it lacks a browser prerequisite, named after the box and kept so placement avoids it for this repo.
+ *  An app the repo never starts is no box's fault: recording it would stop quality for every other change too. */
 export function boxGap(output: unknown, host: string, repo: string): { prerequisite: Gap } | undefined {
   const p = (output as { prerequisite?: Record<string, unknown> } | null)?.prerequisite;
   if (!p || Array.isArray(output) || !["what", "where", "how"].every(k => typeof p[k] === "string" && p[k])) return;
   const gap: Gap = { host, what: String(p.what), where: String(p.where), how: String(p.how), ...(p.byFleet === true && { byFleet: true }) };
+  if (p.app === true) return { prerequisite: everyBox(gap) };
   recordGap(repo, gap);
   return { prerequisite: gap };
 }

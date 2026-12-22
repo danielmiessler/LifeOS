@@ -358,6 +358,33 @@ describe("a base rerun runs only the failing test files", () => {
   });
 });
 
+describe("a PR repair's reply files are not part of its change", () => {
+  const base = { "package.json": JSON.stringify({ workspaces: ["apps/*"] }), "README.md": "a\n",
+    "apps/a/package.json": JSON.stringify({ name: "a", scripts: { test: "vitest run" } }), "apps/a/x.ts": "export const x = 1;\n",
+    "apps/b/package.json": JSON.stringify({ name: "b", scripts: { test: "vitest run" } }) };
+  const replies = { "thread-answers.json": "[]\n", "follow-ups.json": "[]\n" };
+  const run = async (edits: Record<string, string>) => {
+    const r = repo(base, edits), ran: string[] = [];
+    const results = await agentChecks({ run: r.run, realHome: r.home, git: r.git, limits: { budget: 1 },
+      checks: [spec(), spec({ script: "test:b", scope: "root", when: ["apps/b"] })],
+      runIn: async dir => { ran.push(dir); return { kind: "test", script: "test", outcome: "pass", exit: 0, ms: 1, tail: "" }; } });
+    return { ran, partial: results.some(c => c.partial) };
+  };
+
+  test("a code fix with replies runs the same checks as the code fix alone, and none is partial", async () => {
+    const code = { "apps/a/x.ts": "export const x = 2;\n" };
+    expect(await run(code)).toEqual({ ran: ["apps/a"], partial: false });
+    expect(await run({ ...code, ...replies })).toEqual({ ran: ["apps/a"], partial: false });
+  });
+
+  test("a root file still counts, and a repair that only replies still runs its checks", async () => {
+    const root = await run({ "apps/a/x.ts": "export const x = 2;\n", "README.md": "b\n", ...replies });
+    expect(root).toEqual({ ran: ["apps/a", "."], partial: true });
+    const only = await run(replies);
+    expect(only.ran).toContain(".");
+  });
+});
+
 describe("a failure the base has too does not fail the change", () => {
   // `base` fail alone on the base; `head` fail alone on the change, by default every file the full run failed.
   const checks = (o: { base?: string[]; head?: string[]; change?: CheckResult; files?: Record<string, string>; edits?: Record<string, string>; spec?: CheckSpec }) => {

@@ -405,6 +405,16 @@ test("a merge-in repair whose conflicts miss the manifests installs the PR's add
   expect(existsSync(join(f.remote, "reinstall-deps.sh"))).toBe(false);
 });
 
+test("an earlier build's one-parent change installs its own dependencies unless it changed what selects them", () => {
+  const f = fixture();
+  const run = (...args: string[]) => { const r = Bun.spawnSync(["git", "-C", f.cwd, "-c", "user.name=t", "-c", "user.email=t@localhost", ...args]); if (r.exitCode) throw new Error(r.stderr.toString()); return r.stdout.toString().trim(); };
+  const commit = (file: string, body: string) => { writeFileSync(join(f.cwd, file), body); run("add", "--", file); run("commit", "-qm", file); return run("rev-parse", "HEAD"); };
+  run("init", "-q");
+  commit("base.ts", "0");
+  expect(worker.installableMerge(f.cwd, commit("cart.ts", "1"))).toBe(true);
+  expect(worker.installableMerge(f.cwd, commit("package-lock.json", lockfile({ zod: "3.23.8" })))).toBe(false);
+});
+
 test("a merge-in repair with a conflicted lockfile installs the tip, then the agent's resolution before the checks", async () => {
   const f = fixture();
   const repair = mergeRepair(f, { "package.json": manifest({}), "package-lock.json": lockfile({}) },

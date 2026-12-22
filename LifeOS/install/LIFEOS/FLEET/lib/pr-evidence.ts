@@ -24,44 +24,29 @@ const fileFor = (repo: string, base: string, head: string, dir: string) =>
   join(dir, `${createHash("sha256").update(JSON.stringify([repo.toLowerCase(), base, head.toLowerCase()])).digest("hex")}.json`);
 
 const answered = (f: Finding) => (f.status === "fixed" || f.status === "rebutted") && typeof f.note === "string" && !!f.note.trim();
-export const blocksReview = (f: Finding) => f.severity === "high" && !answered(f);
-export const needsAdvisoryAnswer = (f: Finding) => f.severity !== "high" && !answered(f);
+const blockingSeverity = (f: Finding) => f.severity === "high";
+export const blocksReview = (f: Finding) => blockingSeverity(f) && !answered(f);
+const needsAdvisoryAnswer = (f: Finding) => !blockingSeverity(f) && !answered(f);
 
-/** Prefer an explicit finding ID. Otherwise match the file and shared terms, favoring recent owner answers on ties. */
-function advisoryReason(f: Finding, unit: Unit): string | undefined {
-  const reasons = [
-    ...Object.values(unit.answers ?? {}).sort((a, b) => b.at - a.at).map(a => a.quote),
-    unit.triage.override?.reason, unit.note?.reason, unit.triage.reason,
-  ];
-  const topics = new Set(f.summary.toLowerCase().match(/[\p{L}\p{N}_]{4,}/gu));
-  let best: string | undefined, matches = 0;
-  for (const reason of reasons) {
-    if (!reason) continue;
-    const ids = reason.toUpperCase().match(/\bR\d+\b/g);
-    if (ids?.includes(f.id)) return reason;
-    if (ids) continue;
-    const words = new Set(reason.toLowerCase().match(/[\p{L}\p{N}_]{4,}/gu));
-    let score = f.file && reason.includes(f.file) ? 1 : 0;
-    for (const word of topics) {
-      if (words.has(word) && !/^(this|that|with|from|have|when|will|should|would|could|only|into|file|issue|change|test|tests)$/.test(word)) score++;
-    }
-    if (score > matches) { best = reason; matches = score; }
-  }
-  return best;
+const ADVISORY = "advisory, not fixed: ";
+/** Apply after the worker's responses, before saving the review and rendering its table. Only an answer given to this very
+ *  finding counts: a note from the ledger would put the owner's words on a finding the owner never saw. */
+export function answerAdvisory(f: Finding): Finding {
+  if (!needsAdvisoryAnswer(f)) return f;
+  return { ...f, status: "rebutted", note: ADVISORY + squash(f.note?.trim() || "below the blocking severity") };
 }
 
-/** Apply after the worker's responses, before saving the review and rendering its table. */
-export function answerAdvisory(f: Finding, unit?: Unit): Finding {
-  if (!needsAdvisoryAnswer(f)) return f;
-  const reason = f.note?.trim() || (unit && advisoryReason(f, unit)) || "below the blocking severity";
-  return { ...f, status: "rebutted", note: `advisory, not fixed: ${squash(reason)}` };
+/** The medium findings nobody answered. They do not block, but the next review often raises one again as high. */
+export function mediumLeft(findings: Finding[]): Finding[] | undefined {
+  const left = findings.filter(f => f.severity === "medium" && (!answered(f) || f.note!.startsWith(ADVISORY)));
+  return left.length ? left : undefined;
 }
 
 export const cell = (s: string) => s.replace(/\|/g, "\\|").replace(/\r\n?|\n/g, " ");
 
-export function findingRow(f: Finding): string {
+export function findingRow(f: Finding, status = f.note?.startsWith(ADVISORY) ? "not fixed" : f.status): string {
   const where = f.file ? `${f.file}${f.line ? `:${f.line}` : ""}` : "";
-  return `| ${f.id} | ${f.severity} | ${cell(where)} | ${cell(f.summary)} | ${f.status} | ${cell(f.note ?? "")} |`;
+  return `| ${f.id} | ${f.severity} | ${cell(where)} | ${cell(f.summary)} | ${status} | ${cell(f.note ?? "")} |`;
 }
 
 export function reviewProblems(r: DiffReview): string[] {
@@ -73,6 +58,9 @@ export function reviewProblems(r: DiffReview): string[] {
     ...(r.verdict === "fail" && !r.findings.length ? ["the reviewer failed the change but named no finding to answer"] : []),
   ];
 }
+
+/** What a test-only change must give the sabotage proof: a table row's printed name cannot be tied to its declaration. */
+export const SABOTAGE_NAME = "Give at least one added or changed test its own plain string name on the declaration line, and make that test fail with the sabotage and pass without it. Never rely on test.each, it.each or a computed name for this proof.";
 
 /** Every reason this quality result cannot open a PR: unanswered review, weakened or focused test, unproved test, unexplained timeout raise, marker test not passing. Pure. */
 export function qualityProblems(q: Pick<QualityResult, "retry" | "review" | "fail_before" | "timeouts" | "markers"> & Partial<Pick<QualityResult, "simplify" | "prerequisite">>): string[] {
@@ -134,7 +122,8 @@ export function evidenceFor(repo: string, base: string, head: string, dir = qual
     typeof e.base_sha === "string" && /^[a-f0-9]{40}$/.test(e.base_sha) && Array.isArray(e.files) && e.files.every((f) => typeof f === "string");
   if (!same || !Array.isArray(e.quality.review?.findings)) return null;
   // Refresh stale passing records through quality so the report and PR agree. Keep blockers for reviewProblems to explain.
+  // Records saved before advisory rows read "not fixed" carry the stored status.
   const rows = new Set(e.quality.pr_body.split("\n"));
   return e.quality.review.findings.every(f => blocksReview(f) ||
-    (answered(f) && !/[\r\n]/.test(f.note!) && rows.has(findingRow(f)))) ? e : null;
+    (answered(f) && !/[\r\n]/.test(f.note!) && (rows.has(findingRow(f)) || rows.has(findingRow(f, f.status))))) ? e : null;
 }

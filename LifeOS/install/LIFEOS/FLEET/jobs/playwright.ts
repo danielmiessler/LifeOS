@@ -208,7 +208,8 @@ export function channelMounts(home: string, run: string, channels: Channel[], pl
   return mounts;
 }
 
-export type Missing = { what: string; where: string; how: string; byFleet?: boolean };
+/** `app`: the repo's own config leaves the app unstarted, so no box can ever run its tests. */
+export type Missing = { what: string; where: string; how: string; byFleet?: boolean; app?: boolean };
 
 /** The browser registry entry Playwright resolves for this package, from the playwright-core it imports. */
 function playwrightCore(dir: string, work: string) {
@@ -229,7 +230,7 @@ const LOCAL = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::(\d{1,5}))?(?:[/?
 /** What a browser test in `dir` needs before it can start: Playwright's own browser for the package's version, each channel
  *  the config names, and a webServer for a local baseURL. The first gap, or undefined. */
 export function browserGap(o: { dir: string; work: string; file: string; args?: string[]; env?: Record<string, string | undefined>;
-  registry?: string; channels: ChannelMount[]; platform?: string }): Missing | undefined {
+  registry?: string; channels: ChannelMount[]; platform?: string; /** The repo's own command starts the app around this run. */ appStarts?: boolean }): Missing | undefined {
   const found = packageConfig(o.dir, o.args, o.env);
   const label = (p: string) => relative(o.work, join(o.dir, p));
   const core = playwrightCore(o.dir, o.work);
@@ -252,7 +253,7 @@ export function browserGap(o: { dir: string; work: string; file: string; args?: 
   }
   // Checks run in their own network namespace, so only a webServer Playwright starts inside it can serve a local baseURL.
   const url = found.config.baseURL;
-  if (url && LOCAL.test(url) && !found.config.webServer) return { what: `the app at ${url}`, where: `baseURL in ${where}, which starts no webServer`, how: APP_HOW(url, where) };
+  if (url && LOCAL.test(url) && !found.config.webServer && !o.appStarts) return { what: `the app at ${url}`, where: `baseURL in ${where}, which starts no webServer`, how: APP_HOW(url, where), app: true };
 }
 
 const APP_HOW = (url: string, config: string) =>

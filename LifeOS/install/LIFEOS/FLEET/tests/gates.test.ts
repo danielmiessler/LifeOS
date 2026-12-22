@@ -215,7 +215,7 @@ test("a lockfile conflict in a real patch still holds the build", async () => {
     .toMatchObject({ decision: "hold", prs: [{ number: 1 }] });
 });
 
-test("ISC-95: a retry ignores a stale PR's conflict with main but holds or stacks on its own conflict", async () => {
+test("a retry ignores a stale PR's conflict with main but holds or stacks on its own conflict", async () => {
   const r = scratch();
   const stale = r.pr(1, "fleet/stale", { "x.txt": "1=other" });
   const same = r.pr(2, "feature/a", { "x.txt": "1=other", "a.txt": "3=changed a" });
@@ -239,7 +239,7 @@ test("a clean shared file clears a PR that conflicts with main only outside the 
     .toEqual({ decision: "build", clean: [pr] });
 });
 
-test("ISC-95: a patch cannot clear an expected file it did not edit", async () => {
+test("a patch cannot clear an expected file it did not edit", async () => {
   const r = scratch();
   const other = r.pr(2, "feature/b", { "b.txt": "1=changed b" });
   const patch = r.patch("cand", { "a.txt": "3=candidate" });
@@ -248,7 +248,7 @@ test("ISC-95: a patch cannot clear an expected file it did not edit", async () =
   expect(result).toMatchObject({ decision: "hold", prs: [other] });
 });
 
-test("ISC-95: fetch a missing pull ref and merge against the listed commit only", async () => {
+test("fetch a missing pull ref and merge against the listed commit only", async () => {
   const r = scratch();
   const patch = r.patch("cand", { "a.txt": "3=candidate" });
   const remote = join(dir, "remote");
@@ -346,8 +346,9 @@ function fakeRunner() {
   const runner: Runner = async (file, args) => {
     calls.push([file, ...args]);
     if (args.at(-1) === ".head.sha") return head;
-    if (args.at(-1) === ".base.ref") return "main\n";
+    if (args.at(-1) === ".base.ref, (.stack.base.ref // empty)") return "main\n";
     if (args.at(-1) === ".data.repository.mergeQueue.id // empty") return "";
+    if (args.at(-1) === ".base.repo.default_branch") return "main\n";
     if (args[3] === `repos/${repo}/rulesets`) return "[[]]";
     if (args.at(-1) === ".mergeable_state") return "clean";
     if (args.includes("PUT")) return "true";
@@ -411,7 +412,7 @@ test("a parked unit cannot be dispatched, and a refusal of the action holds for 
   expect(await act(merge, fake.runner)).toMatchObject({ reason: "refused" });
 });
 
-test("ISC-96: an earlier permit cannot lift another unit's fresh refusal in the same clock tick", async () => {
+test("an earlier permit cannot lift another unit's fresh refusal in the same clock tick", async () => {
   policyAuto();
   await triaged(KEY, OTHER);
   const fp = await parkRefusal(ledger, KEY, merge, { source: "permission", reason: "approval required" });
@@ -654,7 +655,7 @@ test("only a reply to the question resumes it; the principal's next unrelated co
   expect((await ledger.get(KEY))?.parked).toBeUndefined();
 });
 
-test("ISC-85: a tagged prior ruling answers a new question even if its original marker is gone", async () => {
+test("a tagged prior ruling answers a new question even if its original marker is gone", async () => {
   await triaged(KEY);
   const w = world({ advice: "allow" });
   principalSays(w, "answer " + questionId(question) + ": reject trailing commas");
@@ -664,7 +665,7 @@ test("ISC-85: a tagged prior ruling answers a new question even if its original 
   expect(questionLines()).toEqual([]);
 });
 
-test("ISC-120: escalation comments omit hosts and output, and the full local question still accepts a quoted reply", async () => {
+test("escalation comments omit hosts and output, and the full local question still accepts a quoted reply", async () => {
   await triaged(KEY, OTHER);
   const reason = `quality run quality-42 on box-17 lost after retry: google.com ${"diagnostic ".repeat(300)}end`;
   const options = ["retry the build", "skip the issue"];
@@ -690,7 +691,7 @@ test("ISC-120: escalation comments omit hosts and output, and the full local que
   expect(body.length).toBeLessThan(400);
 });
 
-test("ISC-85: worker questions about action terminology can reach the advisor and reuse one lock per unit", async () => {
+test("worker questions about action terminology can reach the advisor and reuse one lock per unit", async () => {
   await triaged(KEY);
   const w = world({ advice: "use the shorter label" });
   for (const text of ["Which label fits a merge conflict?", "Should the push notification mention deploy status?",
@@ -702,7 +703,7 @@ test("ISC-85: worker questions about action terminology can reach the advisor an
 });
 
 for (const action of ["merge the PR", "push to main", "deploy to production", "make the repo public", "grant permission", "publish the package"]) {
-  test(`ISC-85: a request to ${action} stays with the principal`, async () => {
+  test(`a request to ${action} stays with the principal`, async () => {
     await triaged(KEY);
     const w = world({ advice: "yes" });
     expect(await askPrincipal(KEY, `Is it safe to ${action}?`, { judgment: true }, w.deps)).toMatchObject({ status: "parked" });
@@ -710,7 +711,7 @@ for (const action of ["merge the PR", "push to main", "deploy to production", "m
   });
 }
 
-test("ISC-85: one advisor command in progress does not block another unit's question", async () => {
+test("one advisor command in progress does not block another unit's question", async () => {
   await triaged(KEY, OTHER);
   const first = world(), second = world();
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
@@ -729,7 +730,7 @@ test("ISC-85: one advisor command in progress does not block another unit's ques
   expect(questionLines()).toHaveLength(2);
 });
 
-test("ISC-96: a recorded classifier refusal bypasses both memory and the advisor", async () => {
+test("a recorded classifier refusal bypasses both memory and the advisor", async () => {
   await triaged(KEY);
   await parkRefusal(ledger, KEY, merge, { source: "classifier", reason: "approval required" });
   const w = world({ advice: "approve" });

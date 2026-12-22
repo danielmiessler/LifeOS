@@ -337,6 +337,11 @@ test("worker brief names the gate and its scope without giving the worker a pers
   expect(text).toContain("bun run lint");
   expect(text).toContain('BUILD_STORE="$TMPDIR/build"');
   expect(text).not.toContain("fleet-cache");
+  expect(text).toMatch(/run only the tests that cover your change/i);
+  const suites = text.split("\n").filter(line => line.includes("bun run test:cached"));
+  expect(suites).toHaveLength(1);
+  expect(suites[0]).toMatch(/^- Fleet: /);
+  expect(text.split("\n").find(line => line.includes("bun run lint"))).toMatch(/^- You: /);
   const flagged = recipe.checkBrief(config({ ...gate, caches: [{ name: "bazel", args: ["--disk_cache={cache}"] }] }));
   expect(flagged).toContain(`-- --disk_cache="$TMPDIR/bazel"`);
   expect(flagged).not.toContain("fleet-cache");

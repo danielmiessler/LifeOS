@@ -32,6 +32,13 @@ export const bareDir = (key: string) => { invariant(/^[0-9a-f]{16}$/.test(key), 
 
 // Case is kept: a host may treat case-distinct paths as different repos.
 const normUrl = (u: string) => u.trim().replace(/\.git$/, "").replace(/\/+$/, "");
+/** owner/name of a GitHub url in its https, ssh or ssh-alias (git@github.com-work:owner/name) form. */
+const githubSlug = (u: string) => /^(?:https:\/\/|ssh:\/\/)?(?:[^@/]+@)?github\.com(?:-[\w.-]+)?[:/]([\w.-]+\/[\w.-]+)$/i.exec(normUrl(u))?.[1]?.toLowerCase();
+/** The entry a url-keyed map holds for `url`: the same text first, else the same GitHub repo written another way. */
+function entryFor(all: Record<string, unknown>, url: string): unknown {
+  const entries = Object.entries(all), slug = githubSlug(url);
+  return (entries.find(([u]) => normUrl(u) === normUrl(url)) ?? (slug ? entries.find(([u]) => githubSlug(u) === slug) : undefined))?.[1];
+}
 const keyOf = (identity: string) => createHash("sha256").update(identity).digest("hex").slice(0, 16);
 /** A stable key for a repo: its origin url, or its root commit when it has no origin. Pure given git. */
 export function repoKey(root: string): string {
@@ -284,7 +291,7 @@ export function repoChecks(url: string, file = reposFile()): CheckSpec[] {
 }
 
 function checkedScripts(url: string, all: Record<string, unknown>): CheckSpec[] {
-  const entry = Object.entries(all).find(([u]) => normUrl(u) === normUrl(url))?.[1];
+  const entry = entryFor(all, url);
   if (entry === undefined) return [];
   invariant(Array.isArray(entry), `fleet-repos.json checks for ${url} must be a list`);
   const seen = new Set<string>();
@@ -317,7 +324,7 @@ function checkedScripts(url: string, all: Record<string, unknown>): CheckSpec[] 
 /** Pre-PR quality gates (lib/quality.ts) for one repo. `"quality": { "<origin url>": { "review": false } }` turns the cross-lineage review off. */
 export type QualityConfig = { review: boolean };
 export function repoQuality(url: string, file = reposFile()): QualityConfig {
-  const entry = Object.entries(repoConfig(file).quality).find(([u]) => normUrl(u) === normUrl(url))?.[1];
+  const entry = entryFor(repoConfig(file).quality, url);
   if (entry === undefined) return { review: true };
   invariant(entry !== null && typeof entry === "object" && !Array.isArray(entry), `fleet-repos.json quality for ${url} must be a map`);
   const { review = true, ...unknown } = entry as { review?: unknown };

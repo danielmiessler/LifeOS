@@ -6,8 +6,11 @@ import { existsSync, readFileSync } from "node:fs";
 import type { Runner } from "./act";
 import type { Unit } from "./ledger";
 import type { RepoOrchestration } from "./orchestrate-config";
-import { draftedDoneCheck } from "./pr-evidence";
+import { draftedDoneCheck, SABOTAGE_NAME } from "./pr-evidence";
 import { verifyBrief } from "./verify";
+
+export const TEST_ONLY_PROOF = "## Test-only proof\n\n" +
+  'If the complete PR only adds or changes tests, include "sabotage_patch" in the final JSON line of your report. Its value is a JSON string containing a minimal git diff against the base that breaks the behavior under test. Change existing source only. Capture the diff with its final newline and restore the source before finishing. Never leave the sabotage or a patch file in the checkout. Fleet will run the changed tests with the sabotage (must fail) and again without it (must pass). ' + SABOTAGE_NAME;
 
 export type Brief = { text: string; agentRules: string[]; userRules?: string };
 type Comment = { author?: { login?: string } | null; createdAt?: string; body?: string };
@@ -71,7 +74,6 @@ export async function buildBrief(unit: Unit, repos: RepoOrchestration[], runner:
     agentRules.forEach((path, i) => sections.push(`### ${path}`, ruleTexts[i]!.trimEnd()));
   }
   if (userRules !== undefined) sections.push(`## Principal's rules for ${slug}`, userRules.trimEnd());
-  sections.push("## Test-only proof",
-    'If the complete PR only adds or changes tests, include "sabotage_patch" in the final JSON line of your report. Its value is a JSON string containing a minimal git diff against the base that breaks the behavior under test. Change existing source only. Capture the diff with its final newline and restore the source before finishing. Never leave the sabotage or a patch file in the checkout. Fleet will run the changed tests with the sabotage (must fail) and again without it (must pass).');
+  sections.push(TEST_ONLY_PROOF);
   return { text: sections.join("\n\n") + "\n", agentRules, ...(userRules !== undefined && { userRules: repo.rulesFile }) };
 }

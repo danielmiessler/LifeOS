@@ -16,6 +16,7 @@ import { beforeCommand, planTests, verifyCommand } from "../lib/verify";
 
 // Install the offline mocks before loading modules that depend on the surrounding hooks.
 const { buildBrief } = await import("../lib/brief");
+const { SABOTAGE_NAME } = await import("../lib/pr-evidence");
 const { openPrsVia } = await import("../lib/dispatch-gates");
 const { digest, digestDue, writeDigest } = await import("../lib/digest");
 const { Ledger } = await import("../lib/ledger");
@@ -2139,6 +2140,8 @@ test("the brief carries the full thread, the repo's agent rules at origin/main a
   gh.tree = { "apps/web/cart.ts": "cartTotal" };
   const bare = await buildBrief((await ledger.get(key(1)))!, [repo], gh.runner);
   expect(bare.agentRules).toEqual([]);
+  // The proof refuses a table test, so the builder has to know before it writes one.
+  expect(bare.text).toContain(SABOTAGE_NAME);
   expect(bare.userRules).toBeUndefined();
   expect(bare.text).toContain("Also on mobile.");
 });
@@ -2149,7 +2152,7 @@ async function take(n: number, files: string[], opened: string, rank = repo.prio
   });
 }
 
-test("ISC-87: one issue list read includes the oldest issue beyond the first 500", async () => {
+test("one issue list read includes the oldest issue beyond the first 500", async () => {
   gh.issues = Array.from({ length: 501 }, (_, i) => issue(501 - i, "Fix rounding", done));
   const issues = await openIssues(SLUG, gh.runner);
   expect(gh.calls.filter(call => call.startsWith("gh issue list"))).toHaveLength(1);
@@ -2289,7 +2292,7 @@ test("one placement covers both threads, checks and reservations, then a failed 
   expect((await loaded.get(key(2)))!.triage.evidence!.files).toEqual(["src/cart.ts"]);
 });
 
-test("ISC-87: a batch cannot take a new file from an earlier independent issue", async () => {
+test("a batch cannot take a new file from an earlier independent issue", async () => {
   repo.batching = true;
   await smallIssues();
   await take(3, ["src/tax.ts"], "2025-01-01", 0);
@@ -2302,7 +2305,7 @@ test("ISC-87: a batch cannot take a new file from an earlier independent issue",
   expect(reordered.units[0]!.members).toBeUndefined();
 });
 
-test("ISC-87: when the batch exceeds available capacity, its leader still starts first", async () => {
+test("when the batch exceeds available capacity, its leader still starts first", async () => {
   repo.batching = true;
   await smallIssues();
   await take(3, ["src/orders.ts"], "2026-02-01", 2);
@@ -2314,7 +2317,7 @@ test("ISC-87: when the batch exceeds available capacity, its leader still starts
   expect(result.waiting).toBe(2);
 });
 
-test("ISC-87: a batch avoids every member's struck-out lanes, and the leader builds alone when none is shared", async () => {
+test("a batch avoids every member's struck-out lanes, and the leader builds alone when none is shared", async () => {
   repo.batching = true;
   await smallIssues();
   const { placed, deps } = dispatchDeps();
@@ -2338,7 +2341,7 @@ test("ISC-87: a batch avoids every member's struck-out lanes, and the leader bui
   expect(result.escalated).toEqual([]);
 });
 
-test("ISC-87: a leader without a lane leaves the slot and its batch member available", async () => {
+test("a leader without a lane leaves the slot and its batch member available", async () => {
   repo.batching = true;
   await smallIssues();
   const { deps } = dispatchDeps({ route: async u => u.key === key(2) ? null : routes.codex! });
@@ -2348,7 +2351,7 @@ test("ISC-87: a leader without a lane leaves the slot and its batch member avail
   expect(result.waiting).toBe(0);
 });
 
-test("ISC-91: a late batchable take stacks by default and waits only with batching enabled", async () => {
+test("a late batchable take stacks by default and waits only with batching enabled", async () => {
   await smallIssues();
   const { deps } = dispatchDeps();
   await dispatchReady(ledger, 1, now, deps);
@@ -2369,7 +2372,7 @@ test("ISC-91: a late batchable take stacks by default and waits only with batchi
   expect((await nextDispatches(ledger, 1, now, deps)).units.map(u => u.key)).toEqual([key(1)]);
 });
 
-test("ISC-91: a connected batch grows in order up to eight distinct paths", async () => {
+test("a connected batch grows in order up to eight distinct paths", async () => {
   repo.batching = true;
   await smallIssues();
   const evidence = (await ledger.get(key(1)))!.triage.evidence!;
@@ -2844,7 +2847,7 @@ const cloneWith = (...has: string[]): Git => async (args) => {
   return has.includes(rev) ? { code: 0, stdout: `${rev}\n` } : { code: 1, stdout: "" };
 };
 
-test("ISC-95: each pass reads open PRs once per repo and the next pass sees new conflicts", async () => {
+test("each pass reads open PRs once per repo and the next pass sees new conflicts", async () => {
   await take(1, ["a.txt"], "2026-01-01");
   await take(2, ["b.txt"], "2026-01-02");
   const gates = { repos: [repo], openPrs: openPrsVia(gh.runner), git: cloneWith(SHA) };
@@ -2856,7 +2859,7 @@ test("ISC-95: each pass reads open PRs once per repo and the next pass sees new 
   expect(reads()).toHaveLength(2);
 });
 
-test("ISC-95: at most eight PR file reads run together and each requests 100 paths per page", async () => {
+test("at most eight PR file reads run together and each requests 100 paths per page", async () => {
   gh.open = Array.from({ length: 19 }, (_, i) => ({
     number: i + 1, url: prUrl(i + 1), headRefName: "docs", headRefOid: SHA, files: [], changedFiles: 1,
   }));
@@ -2877,7 +2880,7 @@ test("ISC-95: at most eight PR file reads run together and each requests 100 pat
   expect(prs.every(pr => pr.files.includes("README.md"))).toBe(true);
 });
 
-test("ISC-95: an oversized PR holds builds in its repo, logs once and leaves the slot for another repo", async () => {
+test("an oversized PR holds builds in its repo, logs once and leaves the slot for another repo", async () => {
   await take(1, ["a.txt"], "2026-01-01");
   await take(2, ["b.txt"], "2026-01-02");
   const other = { ...repo, repo: "example/tools" };
@@ -2897,7 +2900,7 @@ test("ISC-95: an oversized PR holds builds in its repo, logs once and leaves the
   } finally { warn.mockRestore(); }
 });
 
-test("ISC-95: an older open PR and the old path of a small rename both reach the gate", async () => {
+test("an older open PR and the old path of a small rename both reach the gate", async () => {
   const url = `https://github.com/${SLUG}/pull/1`;
   gh.open = Array.from({ length: 201 }, (_, i) => ({
     number: 201 - i, url: `https://github.com/${SLUG}/pull/${201 - i}`, headRefName: "docs", headRefOid: SHA,
@@ -2921,7 +2924,7 @@ test("ISC-95: an older open PR and the old path of a small rename both reach the
   expect(failed.filter(pr => pr.unreadable).map(pr => pr.url)).toEqual([url]);
 });
 
-test("ISC-95: an overlapping file beyond the nested file cap holds the unit and truncated pages fail closed", async () => {
+test("an overlapping file beyond the nested file cap holds the unit and truncated pages fail closed", async () => {
   const url = `https://github.com/${SLUG}/pull/8`;
   const files = Array.from({ length: 100 }, (_, i) => ({ path: `src/${i}.ts` }));
   gh.open = [{ number: 8, url, headRefName: "feature/cart", headRefOid: SHA, files, changedFiles: 101 }];

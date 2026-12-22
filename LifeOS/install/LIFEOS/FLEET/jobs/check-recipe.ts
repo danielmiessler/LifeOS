@@ -29,9 +29,14 @@ export function checkBrief(checks?: CheckSpec[]) {
     const when = c.when ? " for changes to " + c.when.join(", ") + " or their dependencies" : "";
     const env = (c.caches ?? []).flatMap(cache => (cache.env ?? []).map(key => key + '="$TMPDIR/' + cache.name + '" ')).join("");
     const args = (c.caches ?? []).flatMap(cache => (cache.args ?? []).map(arg => arg.replaceAll("{cache}", '"$TMPDIR/' + cache.name + '"')));
-    return "- Run `" + env + "bun run " + c.script + (args.length ? " -- " + args.join(" ") : "") + "` " + where + when + ".";
+    return (c.kind === "test" ? "- Fleet: `" : "- You: `") + env + "bun run " + c.script + (args.length ? " -- " + args.join(" ") : "") + "` " + where + when + ".";
   });
-  return ["## Fleet checks", ...lines, "", ""].join("\n");
+  return ["## Fleet checks", "",
+    "Your time limit is for the change. While you build, run only the tests that cover your change, never a full suite, and do not wait on one.",
+    "Fleet runs every check below itself after you hand back, on separate time limits, and sends any failure to a builder with your code.",
+    "Your sandbox may refuse sockets and subprocesses. Leave tests that need them to Fleet and name them in your report.",
+    "Run the lines marked You before you finish. Use the cache settings of a line marked Fleet when you run part of its suite.",
+    "", ...lines, "", ""].join("\n");
 }
 
 export const scriptName = /^[A-Za-z0-9][\w:.-]{0,63}$/;

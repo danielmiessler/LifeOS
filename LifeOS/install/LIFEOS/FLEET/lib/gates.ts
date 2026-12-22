@@ -334,7 +334,7 @@ function publicQuestion(question: string, ref: string) {
     return `The PR repair failed again (${ref}). How should the PR repair proceed?`;
   const split = question.lastIndexOf(proceed);
   if (split < 0 || !/^\s+a\) /.test(question.slice(split + proceed.length))) return question;
-  const reason = question.slice(0, split);
+  const reason = stopCause(question.slice(0, split));
   const summary = /^Merge queue hold on /i.test(reason) ? "The merge queue is on hold"
     : /^https:\/\/github\.com\/.*\/pull\/\d+ (?:held|stalled) /i.test(reason) ? "The PR is stalled"
     : /fail[- ]before/i.test(reason) ? "The build lacks fail-before proof"
@@ -374,20 +374,37 @@ async function replyTo(ref: string, question: string, comments: IssueComment[], 
   return { answer: null, unmatched };
 }
 
+/** Sets a reviewer's own words apart from the cause of a stop, so they cannot be read as the cause. */
+export const OPEN_FINDINGS = " Open review findings: ";
+export const stopCause = (reason: string) => reason.split(OPEN_FINDINGS)[0]!;
+
 /** Resume a parked unit on a verified answer, quoted verbatim on the issue first. Anything less leaves the unit parked. An off-limits release question needs an affirmative release. */
-async function settle(key: string, ref: string, quote: string, comments: IssueComment[], d: QuestionDeps, options?: readonly string[]): Promise<Asked> {
-  if (options && !listedChoice(quote, options)) return { status: "held", reason: "Reply with the option letter" };
+async function settle(key: string, ref: string, quote: string, comments: IssueComment[], d: QuestionDeps, options?: readonly string[], option?: string): Promise<Asked> {
+  const choice = option === undefined ? undefined : /^[a-z]$/.test(option) ? options?.[option.charCodeAt(0) - 97] : undefined;
+  if (option !== undefined && !choice) return { status: "held", reason: options ? `the question has no option ${option}` : "the question has no listed options" };
+  const accepts = choice && options ? (words: string) => {
+    const reply = words.replace(/[*_`]+/g, "");
+    // "a" before a space can be the article and "I" the pronoun, so only b to h count there without the word "option".
+    const letter = /^\(?(?:option\s+\(?(?=[a-z](?![\w'’]))|\(?(?=[b-h]\s|[a-z](?:[^\w\s'’]|\s*$)))([a-z])/i.exec(reply.trim())?.[1]?.toLowerCase();
+    // A reply that names two options says nothing certain, so it is held.
+    const named = [...letter ? [letter] : [], ...[...reply.matchAll(/\boption\s+\(?([a-hj-z])(?![\w'’])/gi)].map(m => m[1]!.toLowerCase())];
+    if (named.some(l => l !== option)) return false;
+    return letter ? true : (listedChoice(reply, options) ?? choice) === choice;
+  } : undefined;
+  if (accepts && !accepts(quote)) return { status: "held", reason: "the words name another option" };
+  if (options && !choice && !listedChoice(quote, options)) return { status: "held", reason: "Reply with the option letter, or name the option the words mean with --option" };
   const sources = [...asSources(comments), ...await d.readSources()];
   const release = (await d.ledger.get(key))?.parked?.some(p => p.ref === ref && p.release);
-  const answer = release ? releaseFor(ref, key, quote, sources, d.principal) : answerFor(ref, quote, sources, d.principal, !!options);
+  const answer = release ? releaseFor(ref, key, quote, sources, d.principal) : answerFor(ref, quote, sources, d.principal, !!options, accepts);
   if (!answer.ok) return { status: "held", reason: answer.reason };
   const said = answer.ruling.quote;
   const onIssue = comments.some((c) => sameLogin(c.author, d.principal) && squash(ownWords(c.body)).includes(squash(said)));
-  if (!onIssue) {
-    const posted = await d.post({ action: "comment", issueUrl: d.issueUrl, body: `Principal's ruling, verbatim:\n\n${quoted(quote)}\n\n${answerMarker(ref)}` });
+  if (!onIssue || choice) {
+    const taken = choice ? `Taken as: ${option}) ${choice}\n\n` : "";
+    const posted = await d.post({ action: "comment", issueUrl: d.issueUrl, body: `Principal's ruling, verbatim:\n\n${quoted(quote)}\n\n${taken}${answerMarker(ref)}` });
     if (!posted.allow) return { status: "held", reason: "the answer could not be quoted on the issue" };
   }
-  await d.ledger.resume(key, answer.ruling);
+  await d.ledger.resume(key, answer.ruling, choice);
   return { status: "resumed", quote: said };
 }
 
@@ -458,7 +475,7 @@ export async function askPrincipal(key: string, question: string, o: { judgment?
     const refused = unit.parked?.find(p => p.kind === "refusal");
     if (refused) return { status: "held", reason: refused.reason };
     const known = unit.answers?.[ref];
-    if (known) return { status: "answered", via: "ledger", answer: known.quote };
+    if (known) return { status: "answered", via: "ledger", answer: known.choice ?? known.quote };
     const comments = await d.readComments();
     const parked = unit.parked?.some((p) => p.kind === "question" && p.ref === ref) ?? false;
 
@@ -509,11 +526,11 @@ export async function askPrincipal(key: string, question: string, o: { judgment?
   });
 }
 
-/** The principal answered. With no `quote` the answer is their reply to our question on the issue; none yet means the unit keeps waiting. */
-export async function answerQuestion(key: string, question: string, o: { quote?: string }, d: QuestionDeps): Promise<Asked | { status: "waiting" }> {
+/** The principal answered. `option` is the listed letter the caller reads their own words as. With no `quote` the answer is their reply to our question on the issue; none yet means the unit keeps waiting. */
+export async function answerQuestion(key: string, question: string, o: { quote?: string; option?: string }, d: QuestionDeps): Promise<Asked | { status: "waiting" }> {
   const ref = questionId(question);
   const comments = await d.readComments();
   const options = principalOptions(question);
   const quote = o.quote ?? (await replyTo(ref, question, comments, d, options)).answer;
-  return quote === null ? { status: "waiting" } : settle(key, ref, quote, comments, d, options);
+  return quote === null ? { status: "waiting" } : settle(key, ref, quote, comments, d, options, o.option);
 }

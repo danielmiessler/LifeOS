@@ -234,6 +234,10 @@ export function configPieces(key: string, version: string | undefined, configs: 
 /** A box that lacked what a repo's browser tests need, as one run found it. */
 export type Gap = Missing & { host: string };
 export const PREREQUISITE = "prerequisite missing on ";
+const EVERY_BOX = "every box";
+/** The verdict travels as text, so a gap only the repo can close is told by the host it names. */
+export const repoGap = (line: string) => line.startsWith(`${PREREQUISITE}${EVERY_BOX}:`);
+export const everyBox = (m: Missing): Gap => ({ ...m, host: EVERY_BOX });
 export const prerequisiteLine = (g: Gap) =>
   `${PREREQUISITE}${g.host}: ${g.what} (${g.where}) — install: ${g.byFleet ? `fleet install ${g.host} (${g.how})` : g.how}`;
 

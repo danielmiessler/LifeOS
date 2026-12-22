@@ -513,12 +513,37 @@ export async function act(operation: Operation, runner: Runner = run, reserve?: 
   if (op.action === "merge") {
     const endpoint = `repos/${repo}/pulls/${number}`;
     const [owner, name] = repo.split("/") as [string, string];
-    let head: string;
+    let head: string, stacked = false;
     const hasQueue = async () => {
-      const base = (await api(endpoint, "--jq", ".base.ref")).trim();
+      const [base, trunk] = (await api(endpoint, "--jq", ".base.ref, (.stack.base.ref // empty)")).trim().split("\n") as [string, string?];
       branchName(base);
-      return (await api("graphql", "-f", `query=${mergeQueueQuery}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-f", `branch=${base}`,
+      stacked = trunk !== undefined;
+      // Merging a stacked PR also lands every open PR below it, ungated. Only the lowest open one targets the stack's own base.
+      if (stacked && base !== trunk) throw new Stop({ allow: false, reason: "quality", why: `stacked on ${base}, which must merge first` });
+      const queue = (await api("graphql", "-f", `query=${mergeQueueQuery}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-f", `branch=${base}`,
         "--jq", ".data.repository.mergeQueue.id // empty")).trim();
+      // GitHub names no stack for a PR merely based on another PR's branch. A direct merge there reaches that PR, not the trunk.
+      if (!queue && !stacked && base !== (await api(endpoint, "--jq", ".base.repo.default_branch")).trim()
+        && (await api(`repos/${repo}/branches/${encodeURIComponent(base)}`, "--jq", ".protected")).trim() !== "true") {
+        const parents = (await api(`repos/${repo}/pulls?state=all&head=${encodeURIComponent(`${owner}:${base}`)}`, "--paginate", "--jq", '.[] | if .merged_at then "merged" else .state end')).trim().split("\n").filter(Boolean);
+        // A long-lived branch also has closed PRs of its own, from each release, but other PRs have landed on it. A branch Fleet made is never one.
+        const landed = async () => (await api(`repos/${repo}/pulls?state=closed&base=${encodeURIComponent(base)}`, "--paginate", "--jq", ".[].merged_at // empty")).trim() !== "";
+        if (parents.includes("open") || (parents.length && !(parents[0] === "merged" && !base.startsWith("fleet/") && await landed()))) throw new Stop({ allow: false, reason: "quality", why: parents.includes("open") ? `stacked on ${base}, which must merge first`
+          : `based on ${base}, whose own PR is closed: retarget it` });
+      }
+      return queue;
+    };
+    // gh queues through auto-merge, which GitHub refuses for a stacked PR; this is its one merge call for them.
+    const queueStacked = async (endpoint: string, head: string) => {
+      const read = ["-H", "X-GitHub-Api-Version: 2026-03-10", "--jq", '[.status, .details.uuid // "", .details.message // ""] | @tsv'];
+      let [status, uuid, message] = (await api(`${endpoint}/merge-async`, "-X", "PUT", "-f", `sha=${head}`, "-f", "merge_action=merge_queue",
+        "-F", "bypass_rules=false", ...read)).trim().split("\t");
+      const id = uuid;
+      for (let i = 0; status === "pending" && id && /^[\w-]+$/.test(id) && i < 15; i++) {
+        await new Promise(r => setTimeout(r, 2000));
+        [status, uuid, message] = (await api(`${endpoint}/merge-async/${id}`, ...read)).trim().split("\t");
+      }
+      if (status !== "enqueued") throw new Error(`stacked PR was not queued: ${message || status}`);
     };
     let queue: string | undefined;
     return perform(repo, async () => {
@@ -552,7 +577,8 @@ export async function act(operation: Operation, runner: Runner = run, reserve?: 
         return "merged";
       }
       // A queued base takes the PR through its queue, pinned to the gated head; --auto or --admin would skip the queue's checks.
-      await runner("gh", ["pr", "merge", number, "--repo", repo, "--match-head-commit", head]);
+      if (stacked) await queueStacked(endpoint, head);
+      else await runner("gh", ["pr", "merge", number, "--repo", repo, "--match-head-commit", head]);
       const state = (await api("graphql", "-f", `query=${queueEntryQuery}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${number}`,
         "--jq", ".data.repository.pullRequest.mergeQueueEntry.state // empty")).trim();
       // gh can exit 0 without queueing; only the queue entry read back proves it.
@@ -568,8 +594,14 @@ export async function act(operation: Operation, runner: Runner = run, reserve?: 
   return perform(repo, `${target} thread ${threadId} ${reaction ? content(body, reaction) : content(body)}`, async () => {
     // The mutation takes only a global node ID, so verify ownership against the gated PR.
     const thread = ["graphql", "-f", `id=${threadId}`];
-    const info = await api(...thread, "-f", `query=${threadQuery}`, "--jq", op.expectedHead ? ".data.node" : ".data.node.pullRequest.url");
-    const node = op.expectedHead ? JSON.parse(info) : null;
+    const read = () => api(...thread, "-f", `query=${threadQuery}`, "--jq", op.expectedHead ? ".data.node" : ".data.node.pullRequest.url");
+    let info = await read(), node = op.expectedHead ? JSON.parse(info) : null;
+    // GitHub can show the old head for a few seconds after Fleet's own push.
+    for (let i = 0; i < 3 && node?.pullRequest && node.pullRequest.headRefOid !== op.expectedHead; i++) {
+      await new Promise(r => setTimeout(r, 1000));
+      info = await read();
+      node = JSON.parse(info);
+    }
     if (op.expectedHead && (node?.pullRequest?.headRefOid !== op.expectedHead || node.pullRequest.state !== "OPEN" || node.isResolved))
       throw new Error("PR or thread changed before reply");
     const url = node ? node.pullRequest.url : info;

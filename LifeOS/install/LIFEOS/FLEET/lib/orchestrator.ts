@@ -59,7 +59,7 @@ export async function openIssues(repo: string, runner: Runner): Promise<Issue[]>
 }
 
 const repoOf = (key: string) => key.split("#")[0]!.toLowerCase();
-const terminal = (unit: Unit) => unit.state === "merged" || unit.state === "closed" || unit.state === "skipped";
+export const terminal = (unit: Unit) => unit.state === "merged" || unit.state === "closed" || unit.state === "skipped";
 // Old search summaries say "refs" even for a bare mention. Only a check under the current rule can clear this.
 // An escalation that waits for the owner stays until the owner releases it.
 export const uncheckedVerify = (unit: Unit) => unit.triage.verdict === "verify" && !unit.note?.needsOwner &&
@@ -774,7 +774,7 @@ export async function dispatchReady(ledger: Ledger, slots: number, now: number, 
 }
 
 const VERDICTS: readonly string[] = ["take", "verify", "skip", "split", "blocked"];
-const USAGE = "usage: fleet orchestrate poll --dry [--repo owner/name] | sweep [--repo owner/name] [--dry-run] | retriage --repo owner/name [--older-than 3d] [--max N] [--dry-run] | run --repo owner/name [--once] [--max-units N] | walks | walk-claim <key> | walk-record <key> <slot> <json> | walk-release <key> <slot> [--not-visible <reason>] | questions | answer <id> <the principal's words> | waive <owner/name#N> fail-before <the principal's words> | adopt <owner/name#N | PR URL> [--issue <owner/name#M>] | digest [--force] | retry <owner/name#N> --reason <why> | triage <owner/name#N> <take|verify|skip|split|blocked> --reason <why> [--files a,b] [--done <check>] [--parts a|b] | accept-test <owner/name#N|all-not-visible> --by <the principal's words> [--deploy-accepted]";
+const USAGE = "usage: fleet orchestrate poll --dry [--repo owner/name] | sweep [--repo owner/name] [--dry-run] | retriage --repo owner/name [--older-than 3d] [--max N] [--dry-run] | run --repo owner/name [--once] [--max-units N] | walks | walk-claim <key> | walk-record <key> <slot> <json> | walk-release <key> <slot> [--not-visible <reason>] | questions | answer <id> [--option <letter>] <the principal's words> | waive <owner/name#N> fail-before <the principal's words> | adopt <owner/name#N | PR URL> [--issue <owner/name#M>] | digest [--force] | retry <owner/name#N> --reason <why> | triage <owner/name#N> <take|verify|skip|split|blocked> --reason <why> [--files a,b] [--done <check>] [--parts a|b] | accept-test <owner/name#N|all-not-visible> --by <the principal's words> [--deploy-accepted]";
 const UNIT_KEY = /^([\w-]+\/[\w.-]+)#([1-9]\d*)$/;
 const PR_URL = /^https:\/\/github\.com\/([\w-]+\/[\w.-]+)\/pull\/([1-9]\d*)\/?$/;
 
@@ -949,7 +949,7 @@ export async function orchestrateCli(args: string[], runner: Runner = defaultRun
       if (!waiting.length) console.log("nothing waits for the principal");
       for (const w of waiting) {
         console.log(`${w.id}  ${w.key}  ${w.kind === "question" ? "asks" : "refused"}: ${w.reason}`);
-        console.log(w.policy === "close" ? `    ${closeInstructions(w.id)}` : `    fleet orchestrate answer ${w.id} "<the principal's exact words from GitHub or Claude Code>"`);
+        console.log(w.policy === "close" ? `    ${closeInstructions(w.id)}` : `    fleet orchestrate answer ${waiting.some(o => o !== w && o.id === w.id && w.kind === "question") ? `${w.key}:` : ""}${w.id}${/ How should Fleet proceed\? a\) /.test(w.reason) ? " [--option <letter>]" : ""} "<the principal's exact words from GitHub or Claude Code>"`);
       }
       for (const u of units) for (const q of terminal(u) ? [] : u.withdrawn ?? []) {
         console.log(`${q.ref}  ${u.key}  closed: ${q.question}`);
@@ -958,15 +958,16 @@ export async function orchestrateCli(args: string[], runner: Runner = defaultRun
       return 0;
     }
     if (sub === "answer" || sub === "waive") {
-      const id = rest[0], words = rest.slice(sub === "waive" ? 2 : 1).join(" ");
-      if (!id || !words.trim() || (sub === "waive" && (!UNIT_KEY.test(id) || rest[1] !== "fail-before"))) {
+      const named = sub === "answer" && rest[1] === "--option", option = named ? rest[2] ?? "" : undefined;
+      const id = rest[0], words = rest.slice(named ? 3 : sub === "waive" ? 2 : 1).join(" ");
+      if (!id || !words.trim() || (named && !/^[a-z]$/.test(option!)) || (sub === "waive" && (!UNIT_KEY.test(id) || rest[1] !== "fail-before"))) {
         console.error(USAGE);
         return 2;
       }
       const { answerPark, waiveFailBefore } = await import("./live");
       const { principalLogin } = await import("./ruling");
-      const apply = sub === "waive" ? waiveFailBefore : answerPark;
-      const r = await apply(id, words, ledger, { runner, principal: principalLogin });
+      const by = { runner, principal: principalLogin };
+      const r = await (sub === "waive" ? waiveFailBefore(id, words, ledger, by) : answerPark(id, words, ledger, by, option));
       (r.ok ? console.log : console.error)(r.message);
       return r.ok ? 0 : 1;
     }

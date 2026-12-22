@@ -28,12 +28,13 @@ import { boxGap, boxTests, type BoxContext, type BoxResult, type BoxTests } from
 import { knownGaps, PREREQUISITE, prerequisiteLine } from "./prerequisites";
 import { type Pair, type Sample, type TestCase, type TestFile, type TestPlan } from "../jobs/quality-checks";
 import { importedRunner } from "./verify";
-import { testAsset } from "./close-proof";
+import { localCommandFor, type ProofConfig, testAsset } from "./close-proof";
+import { loadOrchestrate } from "./orchestrate-config";
 export { caseOutcome, type TestCase } from "../jobs/quality-checks";
 import { type AccountsState, loadAccounts, MAC, MIN_HEADROOM, pickAccount } from "./accounts";
 import { Ledger, ledgerFile } from "./ledger";
 import { markerScope } from "./marker-scope";
-import { answerAdvisory, blocksReview, cell, evidenceFor, needsAdvisoryAnswer, qualityProblems, recordEvidence, reviewProblems, findingRow, withRunEvidence } from "./pr-evidence";
+import { answerAdvisory, blocksReview, cell, evidenceFor, mediumLeft, qualityProblems, recordEvidence, reviewProblems, findingRow, SABOTAGE_NAME, withRunEvidence } from "./pr-evidence";
 import { isolatedCheckout, notBuiltBy, type Published, publishedCommits, runPatchFor } from "./quality-commits";
 import { checkLimits, gitSource, type QualityConfig, repoKey, repoQuality } from "./repo";
 import { loadRoster, loadState, runOn, sshTransport } from "./roster";
@@ -63,11 +64,14 @@ export type QualityDeps = {
   accounts: () => AccountsState;
   now: () => number;
   repoQuality: (url: string) => QualityConfig;
+  /** How the repo (owner/name) starts its app for a browser test. */
+  localApp?: (repo: string) => ProofConfig["localApp"];
   /** This machine's name in the roster, whose readings a review launched here runs on; null when it is not enrolled. */
   localHost?: () => string | null;
 };
 export const realDeps = (): QualityDeps => ({
   exec: spawnExec, boxTests, runWorker: spawnExec, accounts: () => loadAccounts(), now: Date.now, repoQuality,
+  localApp: (repo) => { try { return loadOrchestrate().repos.find((r) => r.repo.toLowerCase() === repo.toLowerCase())?.proof?.localApp; } catch { return; } },
   localHost: () => { try { return loadRoster().machines.find((m) => m.self)?.name ?? null; } catch { return null; } },
 });
 
@@ -217,19 +221,29 @@ export function reviewTask(files: DiffFile[], o: { builder: Lineage; repo: strin
 
 /** The verdict and findings from the last fenced JSON block (or a bare JSON reply) that carries a `findings` list; null when none does. Pure. */
 export function parseReview(message: string): { verdict: DiffReview["verdict"]; findings: Finding[] } | null {
-  const blocks = [...message.matchAll(/```(?:json)?\s*([\s\S]*?)```/g)].map((m) => m[1]!).reverse();
+  // An unfinished last block counts too: the reply was cut off inside it.
+  const blocks = [...message.matchAll(/```(?:json)?\s*([\s\S]*?)(?:```|$)/g)].map((m) => m[1]!).reverse();
   for (const text of [...blocks, message]) {
     let json: unknown;
-    try { json = JSON.parse(text.trim()); } catch { continue; }
+    try { json = JSON.parse(text.trim()); } catch {
+      const at = text === message ? -1 : text.search(/"(?:verdict|findings)"/);
+      if (at < 0) continue;
+      // The last findings list is the review, even when its JSON is broken. It stays whole, since splitting it could lose a finding.
+      if (!/"(?:summary|severity)"\s*:/.test(text.slice(at))) return null;
+      json = { findings: [text.slice(at).trim()] };
+    }
     const j = json as { verdict?: unknown; findings?: unknown };
-    if (!j || !Array.isArray(j.findings)) continue;
-    const findings = j.findings.flatMap((f: Record<string, unknown>, i): Finding[] => {
+    if (!j || typeof j !== "object" || !("findings" in j || "verdict" in j)) continue;
+    const said = "verdict" in j ? String(j.verdict).trim().toLowerCase() : undefined;
+    if (!Array.isArray(j.findings) || (said !== undefined && !["pass", "concerns", "fail"].includes(said))) return null;
+    const findings = j.findings.flatMap((f: Record<string, unknown> | string, i): Finding[] => {
       // An entry the reviewer wrote that cannot be read is still a finding: it is answered, never dropped.
-      if (!f || typeof f.summary !== "string" || !f.summary.trim()) return [{ id: `R${i + 1}`, severity: "high", summary: `unreadable finding: ${JSON.stringify(f).slice(0, 200)}`, status: "open" }];
-      const severity = f.severity === "high" || f.severity === "low" ? f.severity : "medium";
+      if (!f || typeof f === "string" || typeof f.summary !== "string" || !f.summary.trim()) return [{ id: `R${i + 1}`, severity: "high", summary: `unreadable finding: ${typeof f === "string" ? f : JSON.stringify(f).slice(0, 200)}`, status: "open" }];
+      const level = String(f.severity).trim().toLowerCase();
+      const severity = /^(?:critical|blocker|high|p[01])$/.test(level) ? "high" : level === "low" ? "low" : "medium";
       return [{ id: `R${i + 1}`, severity, ...(typeof f.file === "string" ? { file: f.file } : {}), ...(Number.isInteger(f.line) ? { line: f.line as number } : {}), summary: f.summary.trim(), status: "open" }];
     });
-    const verdict = j.verdict === "pass" || j.verdict === "concerns" || j.verdict === "fail" ? j.verdict : findings.length ? "concerns" : "pass";
+    const verdict = said ? said as "pass" | "concerns" | "fail" : findings.length ? "concerns" : "pass";
     return { verdict, findings };
   }
   return null;
@@ -402,6 +416,26 @@ export function simplifyPass(files: DiffFile[]): SimplifyFinding[] {
 export type FailBefore = { file: string; test?: string; proved: boolean; sabotage?: true; unproved?: true; notApplicable?: true; failedBefore: boolean | null; passedAfter: boolean | null; exitBefore?: number; exitAfter?: number; note?: string };
 export type { TestRunner } from "./test-runner";
 
+/**
+ * Vitest reads its config only from the directory it starts in. A nested package with neither a config nor a plain vitest
+ * script has its tests run by the package above it, whose config holds their environment and setup files.
+ */
+function vitestDir(work: string, nearest: string): string {
+  const configured = (dir: string) => readdirSync(join(work, dir)).some(f => /^(?:vitest|vite)\.config\.[cm]?[jt]s$/.test(f));
+  const scripted = (dir: string) => {
+    try {
+      return Object.values(JSON.parse(readFileSync(join(work, dir, "package.json"), "utf8")).scripts ?? {})
+        .some(s => typeof s === "string" && s.split(/&&|\|\||;/).some(c => /\bvitest\b/.test(c) && !/\s--config\b/.test(c)));
+    } catch { return false; }
+  };
+  if (configured(nearest) || scripted(nearest)) return nearest;
+  for (let dir = nearest; dir !== "." && dir !== dirname(dir);) {
+    dir = dirname(dir);
+    if (configured(dir) && scripted(dir)) return dir;
+  }
+  return nearest;
+}
+
 /** Resolve from the test upwards, stopping at the checkout even when it has no manifest. */
 function testTarget(work: string, file: string, text?: string) {
   if (text === undefined && file && existsSync(join(work, file))) text = readFileSync(join(work, file), "utf8");
@@ -409,7 +443,10 @@ function testTarget(work: string, file: string, text?: string) {
   const imported = hint === "node" ? undefined : hint;
   for (let dir = dirname(file); ; dir = dirname(dir)) {
     const manifest = join(work, dir, "package.json");
-    if (existsSync(manifest)) return { dir, runner: packageRunner(readFileSync(manifest, "utf8"), imported), packaged: true };
+    if (existsSync(manifest)) {
+      const runner = packageRunner(readFileSync(manifest, "utf8"), imported);
+      return { dir: runner === "vitest" ? vitestDir(work, dir) : dir, runner, packaged: true };
+    }
     if (dir === "." || dir === dirname(dir)) return { dir: ".", runner: imported ?? "bun", packaged: false };
   }
 }
@@ -438,7 +475,8 @@ export function declaredTestName(line: string) {
 
 /**
  * The test cases the diff adds or changes in one test file (`text` is the file after the change): the declaration on or
- * above each added line. `whole` when an added line belongs to no test whose name is a plain string.
+ * above each added line. `whole` when an added line belongs to no test whose name is a plain string;
+ * one above every test counts only where a table can use it, or where the file has no named case to prove.
  */
 export function changedCases(f: DiffFile, text: string): { cases: TestCase[]; whole: boolean } {
   const lines = text.split("\n"), cases = new Map<number, TestCase>();
@@ -450,20 +488,20 @@ export function changedCases(f: DiffFile, text: string): { cases: TestCase[]; wh
     imports.add(i + 1);
     if (/\bfrom\s*["']/.test(line)) importing = false;
   }
-  let whole = false;
+  let whole = false, top = false;
   for (const l of added(f)) {
     if (imports.has(l.no) || INERT.test(l.text)) continue;
     let at = l.no - 1;
     while (at >= 0 && !declares(lines[at] ?? "")) at--;
     const name = at >= 0 ? declaredTestName(lines[at]!) : undefined;
-    if (name === undefined) { whole = true; continue; }
+    if (name === undefined) { if (at < 0) top = true; else whole = true; continue; }
     cases.set(at + 1, { name, line: at + 1 });
   }
-  return { cases: [...cases.values()], whole };
+  return { cases: [...cases.values()], whole: whole || (top && (!cases.size || /\b(?:test|it|describe)(?:\.\w+)*\.(?:each|for)\b|\bfor\s*\(|\.forEach\(/.test(text))) };
 }
 
 const unavailable = "not run, deps unavailable";
-type TestDeps = Pick<QualityDeps, "exec" | "boxTests">;
+type TestDeps = Pick<QualityDeps, "exec" | "boxTests" | "localApp">;
 
 export const SABOTAGE_RETRY = 'Retry the test-only build with a valid "sabotage_patch" in the final JSON line. Supply a minimal git diff that applies to existing source and breaks the behavior under test.';
 
@@ -484,12 +522,12 @@ function proof(file: string, c: TestCase | undefined, index: number, pair: Pair 
   if (!pair?.before) return { ...id, proved: false, failedBefore: null, passedAfter: null, note: skip ?? unavailable };
   const { before: b, after: a } = pair;
   const before = b.outcomes[index], after = a.outcomes[index];
-  const failedBefore = c ? before == null ? null : before === "failed" && (!sabotage || b.code === 1) : b.code === 1;
+  const failedBefore = c ? before == null ? null : before === "failed" && b.code === 1 : b.code === 1;
   const passedAfter = c ? after == null ? null : after === "passed" && a.code === 0 : a.code === 0;
   const base = { ...id, failedBefore, passedAfter, exitBefore: b.code, exitAfter: a.code };
   if (sabotage) {
     // An unrelated test or a load error can fail the file while the new assertion still passes.
-    const note = !c ? "sabotage proof needs a named changed case"
+    const note = !c ? "sabotage proof needs a named changed case. " + SABOTAGE_NAME
       : !passedAfter ? "the changed case did not pass after restoring the source"
       : !failedBefore ? "the changed case did not fail with sabotage applied" : undefined;
     return { ...base, proved: !!c && failedBefore === true && passedAfter === true, ...(note && { note }) };
@@ -499,50 +537,70 @@ function proof(file: string, c: TestCase | undefined, index: number, pair: Pair 
     : { ...base, proved: false, unproved: true, note: `unproved: file-level exit ${b.code} without the change, ${a.code} with it` };
   const note = passedAfter === null ? `the runner did not report it with the change (exit ${a.code})`
     : !passedAfter ? `it failed with the change (exit ${a.code})`
+    : failedBefore === null && b.code === 1 && b.outcomes.every(o => o == null) ? "no case ran without the change. If the file imports something the change adds, load it with `await import(...)` inside the test"
     : failedBefore === null ? `the runner did not report it without the change (exit ${b.code})`
+    : before === "flaky" ? "without the change it failed, then passed on a retry"
+    : before === "failed" && !failedBefore ? `it failed without the change, but that run ended with exit ${b.code}`
     : !failedBefore ? "regression guard: passed without the change and with it" : undefined;
   return { ...base, proved: failedBefore === true && passedAfter === true, ...(note && { note }) };
 }
 
+const guards = (p: FailBefore) => p.failedBefore === false && !!p.passedAfter && !p.unproved && !p.sabotage && !/^(it failed )?without the change/.test(p.note ?? "");
+
 const changedTest = (f: DiffFile) => isTestPath(f.path) && !f.isDeleted && !f.binary;
+const TEST_NAME = /(?:^|[/._-])(?:test|spec|cy|e2e)\.[^/]+$|\.setup\.[^/]+$|(?:^|\/)test_[^/]+\.py$|_test\.(?:py|go)$/i;
+const TEST_LIBRARY = /^(?!\s*import\s+type\b).*["'](?:vitest|bun:test|node:test|@jest\/globals|@playwright\/test|playwright\/test|cypress|mocha|ava|uvu|tape)["']/m;
+// A regular expression's .test(value) is no test; a test registered through an object takes a title and a body.
+const TEST_CALL = /(?<![.\w])(?:test|it|describe|suite|context|specify)(?:\s*(?:[.(<,;}]|$)|\s+as\b)|\.(?:test|it|describe)\s*\(\s*(["'`]).*?\1\s*,/m;
+/** A setup or fixture module in a test folder: a script the runners' default patterns don't collect, and that neither loads a
+ *  test library nor names a test global, before the change or after it. Anything less certain still owes proof. */
+const testHelper = (f: DiffFile, text: string) => /\.[cm]?[jt]sx?$/i.test(f.path) && !!text && !TEST_NAME.test(f.path) && !/(?:^|\/)(?:__tests__|cypress)\//i.test(f.path) &&
+  ![text, f.hunks.flat().filter(l => l.kind === "del").map(l => l.text).join("\n")].some(code => TEST_LIBRARY.test(code) || TEST_CALL.test(code.replace(/\/\*[\s\S]*?\*\/|(?<=^|\s)\/\/.*/gm, "")));
 const removalOnly = (f: DiffFile) => f.hunks.some(h => h.some(l => l.kind === "del")) && !added(f).length;
 
 /** Both gates consume the same after report. A file-level failure never proves an individual case. A waiver changes only the proof selection, never the patch or marker cases. */
 export async function failBeforeProof(files: DiffFile[], work: string, deps: TestDeps,
-  o: { run?: boolean; markers?: MarkerSelection; context?: BoxContext; waiver?: QualityResult["fail_before_waiver"]; sabotagePatch?: string } = {}): Promise<FailBefore[]> {
+  o: { run?: boolean; markers?: MarkerSelection; context?: BoxContext; waiver?: QualityResult["fail_before_waiver"]; sabotagePatch?: string; repo?: string } = {}): Promise<FailBefore[]> {
   const changed = files.filter(f => changedTest(f) && !(o.waiver && removalOnly(f)));
   const markers: MarkerSelection = o.markers ?? new Map();
   const paths = [...new Set([...changed.map(f => f.path), ...markers.keys()])];
   if (!paths.length) return [];
   const patch = (test: boolean) => Buffer.concat(files.filter(f => isTestPath(f.path) === test).map(f => f.raw)).toString();
   const changePatch = patch(false);
-  const sabotage = !changePatch && changed.length > 0;
+  const read = (file: string) => { try { return readFileSync(join(work, file), "utf8"); } catch { return ""; } };
+  const helpers = new Set(changed.filter(f => testHelper(f, read(f.path))).map(f => f.path));
+  const sabotage = !changePatch && changed.length > helpers.size;
   const source = sabotage ? o.sabotagePatch ?? "" : changePatch;
   const skip = o.run === false ? "not run: tests were turned off (--no-run-tests)"
     : sabotage && (!source || !validSabotage(source, work)) ? SABOTAGE_RETRY : undefined;
   const jobs: TestFile[] = [];
+  const app = o.repo ? deps.localApp?.(o.repo) : undefined;
   const context = o.context ?? { checkout: work };
-  const probes: { file: string; c?: TestCase; index: number; notApplicable?: boolean }[] = [];
+  const probes: { file: string; c?: TestCase; index: number; notApplicable?: string; beside?: boolean }[] = [];
   for (const file of paths) {
     const marker = markers.get(file), change = changed.find(f => f.path === file);
-    let text = "";
-    try { text = readFileSync(join(work, file), "utf8"); } catch { /* no named cases */ }
+    const text = read(file);
     const target = marker?.target ?? testTarget(work, file, text);
     const { dir, runner, packaged } = target;
     const cases: TestCase[] = [];
-    if (change && !packaged) {
-      probes.push({ file, index: -1, notApplicable: true });
+    if (change && helpers.has(file)) {
+      probes.push({ file, index: -1, notApplicable: "a helper that declares no test" });
+    } else if (change && !packaged) {
+      probes.push({ file, index: -1, notApplicable: "no package.json above the test in this checkout" });
     } else if (change) {
       const named = changedCases(change, text);
       for (const c of named.cases) probes.push({ file, c, index: cases.push(c) - 1 });
       if (!named.cases.length) probes.push({ file, index: -1 });
+      // Changed lines outside the named cases, such as a test.each table, can only be judged through their file.
+      else if (named.whole && !sabotage) probes.push({ file, index: -1, beside: true });
     }
     if (marker) {
       for (const c of marker.cases) if (!cases.some(t => t.line === c.line)) cases.push(c);
     }
-    const before = !!change && packaged && !skip;
+    const before = !!change && packaged && !skip && !helpers.has(file);
     if (o.run !== false && (before || marker?.cases.length)) {
-      jobs.push({ file, dir, runner, cases, before });
+      const localApp = runner === "playwright" ? localCommandFor(file, app) : undefined;
+      jobs.push({ file, dir, runner, cases, before, ...(localApp && { localApp }) });
     }
   }
   const boxed = jobs.length ? await deps.boxTests(context, {
@@ -559,15 +617,22 @@ export async function failBeforeProof(files: DiffFile[], work: string, deps: Tes
     if (!r) { t.note = missing ?? unavailable; continue; }
     const outcomes = marker.cases.map(m => r.outcomes[job.cases.findIndex(c => c.line === m.line)]);
     t.exit = r.code;
-    if (outcomes.includes("failed") || (r.code !== 0 && outcomes.every(Boolean))) { t.status = "fail"; t.tail = r.tail; }
+    if (outcomes.includes("failed") || outcomes.includes("flaky") || (r.code !== 0 && outcomes.every(Boolean))) { t.status = "fail"; t.tail = r.tail; }
     else if (outcomes.some(x => !x)) {
       t.note = `the runner's report does not show ${t.cases.filter((_, j) => !outcomes[j]).map(c => JSON.stringify(c)).join(", ")} as run (exit ${r.code})`;
       t.tail = r.tail;
     } else t.status = "pass";
   }
-  return probes.map(p => p.notApplicable
-    ? { file: p.file, proved: false, notApplicable: true, failedBefore: null, passedAfter: null, note: "not applicable: no package.json above the test in this checkout" }
-    : proof(p.file, p.c, p.index, byFile.get(p.file), sabotage, skip ?? missing));
+  const rows: FailBefore[] = [];
+  for (const p of probes) {
+    const row: FailBefore = p.notApplicable
+      ? { file: p.file, proved: false, notApplicable: true, failedBefore: null, passedAfter: null, note: `not applicable: ${p.notApplicable}` }
+      : proof(p.file, p.c, p.index, byFile.get(p.file), sabotage, skip ?? missing);
+    // Beside named cases, the file's row counts only where it is the missing proof and the file did load without the change.
+    if (p.beside && (!row.proved || rows.some(r => r.file === p.file && (r.proved || r.failedBefore === null)))) continue;
+    rows.push(row);
+  }
+  return rows;
 }
 
 // ---------------------------------------------------------------------------------------------- raised timeouts
@@ -777,7 +842,8 @@ function markersOn(file: string, line: DiffLine, before: string, next: string, r
       || (render && value.length >= 3 && !DIRECTIVES.has(value))) add("string", value);
   }
   if (!locale) {
-    if (render || /<[^<>]*>/.test(text)) {
+    // A .ts file holds no JSX, so `>…<` there is a generic type unless the line has an HTML tag.
+    if (/\.[cm]?ts$/i.test(file) ? /<\/?\$\{|<\/[A-Za-z]|(?<![\w$])<(?!(?:string|number|boolean|void|never|unknown|any|object|null|undefined|bigint|symbol)\b)[a-z][a-z0-9-]*(?:\s[^<>]*)?\/?>/.test(text) : render || /<[^<>]*>/.test(text)) {
       for (const m of text.matchAll(JSX_TEXT)) add("string", m[1]!);
     }
     if (/(?<!=)>\s*$/.test(before) && /^\s*</.test(next) && !/[<>{}]/.test(text)) add("string", text);
@@ -803,6 +869,24 @@ function markerMoves(files: DiffFile[]) {
   return moves;
 }
 
+/** The lines with block comments blanked, so prose in a comment is never read as UI text. A comment the hunk doesn't close covers its first line only. */
+function withoutComments<L extends DiffLine>(lines: L[]): L[] {
+  const out = lines.map(l => ({ ...l }));
+  for (let i = 0; i < out.length; i++) {
+    for (let open = /(?:^|[\s{(;,>])\/\*/.exec(out[i]!.text); open; open = /(?:^|[\s{(;,>])\/\*/.exec(out[i]!.text)) {
+      const from = open.index + open[0].length - 2, end = out.findIndex((l, j) => j >= i && l.text.indexOf("*/", j === i ? from + 2 : 0) >= 0);
+      const head = out[i]!.text.slice(0, from);
+      if (end < 0) { out[i]!.text = head; break; }
+      const tail = out[end]!.text.slice(out[end]!.text.indexOf("*/", end === i ? from + 2 : 0) + 2);
+      if (end === i) { out[i]!.text = head + tail; continue; }
+      out[i]!.text = head;
+      for (let j = i + 1; j < end; j++) out[j]!.text = "";
+      out[end]!.text = tail;
+    }
+  }
+  return out;
+}
+
 /** Keep each origin: identical labels in two modules can have different consumers. */
 export function changedMarkers(files: DiffFile[], read?: (path: string) => string | null): Marker[] {
   const found = new Map<string, Marker>();
@@ -814,7 +898,7 @@ export function changedMarkers(files: DiffFile[], read?: (path: string) => strin
     const react = /\.[cm]?js$/i.test(f.path) && (f.hunks.some((h) => h.some((l) => REACT_IMPORT.test(l.text)))
       || REACT_IMPORT.test(read?.(f.path) ?? ""));
     for (const hunk of f.hunks) {
-      const side = (kind: "del" | "add") => hunk.filter((l) => l.kind === kind || l.kind === "ctx")
+      const side = (kind: "del" | "add") => withoutComments(hunk.filter((l) => l.kind === kind || l.kind === "ctx"))
         .flatMap((l, i, lines) => l.kind === kind ? markersOn(f.path, l, lines[i - 1]?.text ?? "", lines[i + 1]?.text ?? "", react) : []);
       const removed = side("del"), added = side("add");
       const record = (from: Marker[], other: Marker[]) => {
@@ -977,8 +1061,8 @@ export function prBody(r: Omit<QualityResult, "pr_body" | "ok" | "at" | "patch_s
   if (waiver) lines.push("fail-before waived by the principal for removal-only test changes", "", `> ${waiver.quote}`, "");
   if (!waiver && !r.fail_before.length) lines.push("No new or changed test files.");
   const header = r.fail_before.some(p => p.sabotage) ? "| test | fails with sabotage | passes after restoring source |" : "| test | fails without the change | passes with it |";
-  if (r.fail_before.length) lines.push(header, "|---|---|---|", ...r.fail_before.map((p) => p.notApplicable ? `| ${cell(p.file)} | not applicable | — |` : `| ${cell(`${p.file}${p.test !== undefined ? ` > ${p.test}` : ""}`)} | ${p.unproved ? "**unproved** (file level)" : p.failedBefore === null ? "not run" : p.failedBefore ? `yes (exit ${p.exitBefore})` : p.passedAfter ? "regression guard" : "**no**"} | ${p.unproved ? "**unproved** (file level)" : p.passedAfter === null ? "not run" : p.passedAfter ? "yes" : "**no**"} |`));
-  for (const p of r.fail_before.filter(x => x.note && !(x.failedBefore === false && x.passedAfter && !x.unproved))) lines.push("", `${p.file}${p.test ? ` > ${p.test}` : ""}: ${p.note!.split("\n")[0]}`);
+  if (r.fail_before.length) lines.push(header, "|---|---|---|", ...r.fail_before.map((p) => p.notApplicable ? `| ${cell(p.file)} | not applicable | — |` : `| ${cell(`${p.file}${p.test !== undefined ? ` > ${p.test}` : ""}`)} | ${p.unproved ? "**unproved** (file level)" : p.failedBefore === null ? "not run" : p.failedBefore ? `yes (exit ${p.exitBefore})` : guards(p) ? "regression guard" : "**no**"} | ${p.unproved ? "**unproved** (file level)" : p.passedAfter === null ? "not run" : p.passedAfter ? "yes" : "**no**"} |`));
+  for (const p of r.fail_before.filter(x => x.note && !guards(x))) lines.push("", `${p.file}${p.test ? ` > ${p.test}` : ""}: ${p.note!.split("\n")[0]}`);
   lines.push("", "### Test timeouts", "", r.timeouts.raises.length
     ? r.timeouts.raises.map((t) => `- ${t.file}:${t.line} ${t.form} ${t.before ?? "unset"} → ${t.unlimited ? "no limit" : t.after}: ${t.allowed ? "allowed (spawns a process, why line, timing table)" : `**violation** (${[!t.spawns && "no spawn", !t.why && "no why line", !t.timingTable && "no before/after timing table"].filter(Boolean).join(", ")}); split or speed the test instead`}`).join("\n")
     : "No raised timeouts.");
@@ -1002,7 +1086,7 @@ export async function runQuality(i: QualityInput, deps: QualityDeps): Promise<Qu
   const markers = await selectMarkers(changed, i.work, deps, { run });
   const sabotage = i.sabotagePatch ?? reportField(i.evidence, "sabotage_patch");
   const sabotagePatch = typeof sabotage === "string" ? sabotage : undefined;
-  const fail_before = await failBeforeProof(files, i.work, deps, { run, markers, waiver, sabotagePatch,
+  const fail_before = await failBeforeProof(files, i.work, deps, { run, markers, waiver, sabotagePatch, repo: i.repo,
     context: { checkout: i.checkout ?? i.work, base: i.from, host: i.host } });
   const retryProof = fail_before.some(p => p.note === SABOTAGE_RETRY);
   // A review read one patch; after a fix the bytes differ and it is read again, under a new review id.
@@ -1014,8 +1098,7 @@ export async function runQuality(i: QualityInput, deps: QualityDeps): Promise<Qu
     : { ...await reviewDiff({ files, work: i.work, builderModel: i.builderModel, repo: i.repo, repoUrl: i.repoUrl, slug: i.slug, answered }, deps), patch_sha256 };
   const fixed = reuse ? prior!.fixed ?? [] : fixedSince(prior, fresh, responses);
   const findings = applyResponses(fresh, responses);
-  const unit = i.runId && findings.some(needsAdvisoryAnswer) ? (units ?? matchingUnits())[0] : undefined;
-  const review: DiffReview = { ...fresh, findings: findings.map(f => answerAdvisory(f, unit)), fixed: fixed.length ? fixed : undefined, answered: answered?.length ? answered : undefined };
+  const review: DiffReview = { ...fresh, findings: findings.map(f => answerAdvisory(f)), fixed: fixed.length ? fixed : undefined, answered: answered?.length ? answered : undefined };
   const tests = [...markers.values()].map(m => m.test);
   const checks = [...fail_before, ...tests];
   const prerequisite = checks.find(p => p.note?.startsWith(PREREQUISITE))?.note;
@@ -1120,7 +1203,9 @@ function withRunNotes(reportFile: string, run: BoxTests): BoxTests {
   return async (context, plan) => {
     const results = await run(context, plan);
     if (results && !Array.isArray(results)) {
-      writeFileNoFollow(qualityFileFor(reportFile).replace(/\.json$/, ".log"), prerequisiteLine(results.prerequisite) + "\n", { mode: 0o600, durable: true });
+      const line = prerequisiteLine(results.prerequisite);
+      if (textHoldsSecret(Buffer.from(line))) throw new Error("credential-shaped value in the test output; nothing was written");
+      writeFileNoFollow(qualityFileFor(reportFile).replace(/\.json$/, ".log"), line + "\n", { mode: 0o600, durable: true });
     } else if (results) {
       const notes = results.flatMap(({ before, after }, i) => {
         const { file, runner, dir } = plan.files[i]!;
@@ -1165,6 +1250,11 @@ export async function judgeRun(o: { runDir: string; checkout?: string; base?: st
     const answers = repairResponses(report.final_message ?? "", repair);
     const answerOnly = previous && !existsSync(patchFile) && answers.some(r => r.status === "rebutted");
     const builder: typeof report = answerOnly ? JSON.parse(readFileSync(previous!, "utf8")) : report;
+    // Code from several builds is reviewed by a lineage that built none of it. When both reviewing lineages built some, the latest builder decides.
+    const builders = [builder, ...(o.builtOn ?? []).map(p => p.replace(/-run\.patch$/, "-result.json")).filter((f, i) => f !== o.builtOn![i] && existsSync(f))
+      .map(f => JSON.parse(readFileSync(f, "utf8")) as typeof report)].map(r => `${r.model ?? ""} ${r.co_authored_by ?? ""}`);
+    const lineages = new Set(builders.map(lineageOf));
+    const builderModel = lineages.has("anthropic") && lineages.has("openai") ? builders[0]! : builders.join(" ");
     const repo = repoUrl.replace(/^.*[/:]([^/:]+\/[^/]+?)(?:\.git)?$/, "$1");
     const published = checkout && base ? await publishedCommits(checkout, base, deps.exec) : null;
     if (published) {
@@ -1178,7 +1268,7 @@ export async function judgeRun(o: { runDir: string; checkout?: string; base?: st
       sabotagePatch: lineageSabotage(report.final_message ?? "", o.builtOn)
         ?? (o.priorHead && base ? evidenceFor(repo, base, o.priorHead)?.quality.sabotage_patch : undefined),
       checkout: root, from: published?.from ?? location.git?.base, host: location.host ?? report.host,
-      patch: published?.patch ?? readFileSync(patchFile), work: isolated?.work ?? work, builderModel: `${builder.model ?? ""} ${builder.co_authored_by ?? ""}`, evidence: builder.final_message ?? "",
+      patch: published?.patch ?? readFileSync(patchFile), work: isolated?.work ?? work, builderModel, evidence: builder.final_message ?? "",
       repo, repoUrl, runId: basename(resolve(runDir)), slug: `quality-${basename(runDir).replace(/[^A-Za-z0-9._-]/g, "-")}-${deps.now().toString(36)}`.slice(0, 120),
       responses: [...readResponses(runDir), ...answers], priorReview: o.rereview ? undefined : priorQuality(reportFile)?.review ?? repair, runTests: o.runTests ?? true,
     }, { ...deps, boxTests: withRunNotes(reportFile, deps.boxTests) });
@@ -1188,7 +1278,7 @@ export async function judgeRun(o: { runDir: string; checkout?: string; base?: st
   } finally { isolated?.remove(); }
 }
 
-export type GateVerdict = { ok: boolean; problems: string[]; findings: Pick<Finding, "id" | "severity" | "file" | "line" | "summary">[]; retry?: string; prerequisite?: string };
+export type GateVerdict = { ok: boolean; problems: string[]; findings: Pick<Finding, "id" | "severity" | "file" | "line" | "summary">[]; /** Medium findings left open, which do not block. */ advisory?: GateVerdict["findings"]; /** How many of the previous review's findings the builder marked fixed. */ fixed?: number; retry?: string; prerequisite?: string };
 type GateInput = { runDir: string; checkout: string; base: string; lane: string; repoUrl: string; builtOn?: string[]; priorHead?: string };
 type BoxRun = { runId: string; host: string };
 type QualityJob = GateInput & BoxRun;
@@ -1324,7 +1414,7 @@ export async function runQualityJob(job: QualityJob, deps: QualityDeps) {
     const judged = await withRunEvidence(new Ledger(ledgerFile()), job.runDir, () => judgeRun({ ...job, agent: job.lane }, deps));
     const q = judged.result;
     result = { kind: "result", verdict: { ...(q.prerequisite && { prerequisite: q.prerequisite }), retry: q.retry, ok: q.ok && judged.recorded !== null,
-      problems: qualityProblems(q), findings: q.review.findings.filter(blocksReview) } };
+      problems: qualityProblems(q), findings: q.review.findings.filter(blocksReview), advisory: mediumLeft(q.review.findings), fixed: q.review.fixed?.length } };
   } catch (error) {
     result = { kind: error instanceof BoxLost ? "gone" : "error", why: String(error).slice(0, 400) };
   }
@@ -1351,7 +1441,7 @@ export async function qualityCli(args: string[], deps: QualityDeps = realDeps())
     }, deps);
     const skipped = result.fail_before.filter(p => p.notApplicable).length;
     if (args.includes("--json")) console.log(JSON.stringify(result, null, 2));
-    else console.log(`${result.prerequisite ?? result.retry ?? (result.ok ? "pass" : "fail")}: review ${result.review.status}${result.review.verdict ? ` ${result.review.verdict}` : ""}${result.review.review_id ? ` (review_id ${result.review.review_id}, patch_sha256 ${result.patch_sha256})` : ""}, ${result.review.findings.filter((f) => f.status === "open").length} open findings; ${result.fail_before.filter(p => p.proved).length} fail-before proofs, ${result.fail_before.filter(p => p.failedBefore === false && p.passedAfter).length} regression guards${skipped ? `, fail-before not applicable to ${skipped} file(s) without package.json` : ""}; ${result.timeouts.violations.length} timeout violations; ${result.markers.tests.filter((t) => t.status !== "pass").length} marker tests not passing${result.markers.partial ? ` (${partialSummary(result.markers)})` : ""}\nwritten to ${written}${recorded && published ? `\nPR evidence for ${repo} ${base}@${published.baseSha.slice(0, 12)}..${published.head.slice(0, 12)}: ${recorded}` : ""}`);
+    else console.log(`${result.prerequisite ?? result.retry ?? (result.ok ? "pass" : "fail")}: review ${result.review.status}${result.review.verdict ? ` ${result.review.verdict}` : ""}${result.review.review_id ? ` (review_id ${result.review.review_id}, patch_sha256 ${result.patch_sha256})` : ""}, ${result.review.findings.filter((f) => f.status === "open").length} open findings; ${result.fail_before.filter(p => p.proved).length} fail-before proofs, ${result.fail_before.filter(guards).length} regression guards${skipped ? `, fail-before not applicable to ${skipped} file(s) (test helpers, or no package.json)` : ""}; ${result.timeouts.violations.length} timeout violations; ${result.markers.tests.filter((t) => t.status !== "pass").length} marker tests not passing${result.markers.partial ? ` (${partialSummary(result.markers)})` : ""}\nwritten to ${written}${recorded && published ? `\nPR evidence for ${repo} ${base}@${published.baseSha.slice(0, 12)}..${published.head.slice(0, 12)}: ${recorded}` : ""}`);
     return result.ok ? 0 : 1;
   } catch (error) { console.error(String(error)); return 1; }
 }

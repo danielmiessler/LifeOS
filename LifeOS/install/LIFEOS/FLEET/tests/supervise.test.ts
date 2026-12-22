@@ -300,6 +300,13 @@ test("a new escalation asks the model; the same escalation on the next pass does
   expect(r.asks[1]!.prompt).toContain(`- ${REPO}#4: newly escalated`);
 });
 
+test("a new escalation is put to the model in the ledger's words, not the pass report's shorter ones", async () => {
+  const key = `${REPO}#5`;
+  const r = await run([clean(`  ${key} escalated after 2 failed builds: 1 review finding not answered (R1)`)],
+    { reply: verdicts({ unit: key, verdict: "wait" }), ledgerEscalated: () => ({ [key]: { reason: "2 builds failed. Open review findings: R1: the total is NaN", id: "escalated@1" } }) });
+  expect(r.asks[0]!.prompt).toContain(`- ${key}: newly escalated: 2 builds failed. Open review findings: R1: the total is NaN`);
+});
+
 test("a unit failing on 3 passes in a row asks the model on the third", async () => {
   const failed = clean(`  ${REPO}#4 failed: tests failed; it is placed again`);
   const r = await run([failed, failed, clean(), failed, failed, failed]);

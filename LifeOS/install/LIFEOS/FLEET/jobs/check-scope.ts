@@ -15,6 +15,9 @@ import { checkSteps, executionBudgetMs, needsFullBudget, perPackageChecks, packa
 /** The run-folder file lib/repo.ts handbackCommand reads. */
 export const AGENT_PATCH = "agent.patch";
 
+/** What a PR repair writes at the checkout root for Fleet to read. lib/live.ts takes both out of the patch. */
+export const ANSWERS_FILE = "thread-answers.json", FOLLOW_UPS_FILE = "follow-ups.json";
+
 /** A package.json read as a regular file under 1 MiB, never through a link the agent could have planted. */
 export function readManifest(dir: string): Record<string, unknown> | null {
   try {
@@ -399,7 +402,10 @@ export async function agentChecks(o: { run: string; realHome: string; git?: Git;
   limits?: CheckLimits; reserve?: Reserve; emit?: (r: CheckResult) => void;
   onBase?: (root: string, dir: string, check: CheckSpec) => Promise<CheckResult> }): Promise<CheckResult[]> {
   if (!o.git) throw new Error("the run has no base commit to take the agent's patch against, so no check ran");
-  const changed = o.prime ? [] : await saveAgentPatch(o.run, o.realHome, o.git);
+  const patched = o.prime ? [] : await saveAgentPatch(o.run, o.realHome, o.git);
+  // Counted as root changes, the replies would run every package's checks and mark each result partial. A repair that
+  // only replies still runs its checks.
+  const code = patched.filter(f => f !== ANSWERS_FILE && f !== FOLLOW_UPS_FILE), changed = code.length ? code : patched;
   if (!o.prime && !changed.length) return scopedChecks(o.checks, [], [], o.runIn, o.emit);
   let base: Promise<string> | undefined, head: Promise<string> | undefined;
   try {

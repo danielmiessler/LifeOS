@@ -160,8 +160,25 @@ export function releaseFor(ref: string, key: string, quote: string, sources: Rul
   return { ok: true, ruling: mint({ kind: "answer", ref, quote: q, source: v.source, release: true }) };
 }
 
-/** The principal's verified answer to question `ref`, as a resume token; or why there is none. */
-export function answerFor(ref: string, quote: string, sources: RulingSource[], principal?: string, preserveLines = false): { ok: true; ruling: Ruling } | { ok: false; reason: string } {
-  const v = verifyRuling(quote, sources, principal);
+/** Whether `quote` is one or more whole sentences of `text`, so a fragment cannot drop the "do not" in front of it. */
+function wholeSentences(text: string, quote: string): boolean {
+  const said = squash(text), q = squash(quote);
+  for (let at = said.indexOf(q); at >= 0; at = said.indexOf(q, at + 1)) {
+    const rest = said.slice(at + q.length);
+    if (/(?:^|[.!?] )$/.test(said.slice(0, at)) && (/^[.!?]*$/.test(rest) || /^[.!?]+ /.test(rest) || (/[.!?]$/.test(q) && rest.startsWith(" ")))) return true;
+  }
+  return false;
+}
+
+/** The principal's verified answer to question `ref`, as a resume token; or why there is none. `accepts`: for words a caller interprets. The quote must then be whole sentences of a reply that `accepts` allows and that is not tagged for another question. */
+export function answerFor(ref: string, quote: string, sources: RulingSource[], principal?: string, preserveLines = false, accepts?: (reply: string) => boolean): { ok: true; ruling: Ruling } | { ok: false; reason: string } {
+  const usable = (s: RulingSource) => {
+    const own = s.kind === "isa" ? s.text : ownWords(s.text), tag = /^\s*answer\s+([0-9a-f]{12})\b\s*:?/i.exec(own);
+    if (tag && tag[1]!.toLowerCase() !== ref) return false;
+    const reply = own.slice(tag?.[0].length ?? 0).trim();
+    return accepts!(reply) && wholeSentences(reply, quote);
+  };
+  const v = verifyRuling(quote, accepts ? sources.filter(usable) : sources, principal);
+  if (accepts && !v.verified && verifyRuling(quote, sources, principal).verified) return { ok: false, reason: "quote the principal's whole sentence, from a reply that names no other option or question" };
   return v.verified ? { ok: true, ruling: mint({ kind: "answer", ref, quote: preserveLines ? quote.trim() : squash(quote), source: v.source }) } : { ok: false, reason: v.reason };
 }

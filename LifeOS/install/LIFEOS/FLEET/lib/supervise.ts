@@ -140,7 +140,8 @@ export function triggers(state: State, pass: PassRead, ledger: Record<string, Es
     acks.set(key, { ...acks.get(key), ...ack });
   };
   const escalated = new Map<string, { what: string; id: string }>(Object.entries(ledger ?? {}).map(([key, e]) => [key, { what: e.reason, id: e.id }]));
-  for (const [key, what] of pass.escalated) escalated.set(key, { what, id: escalated.get(key)?.id ?? `pass:${what}` });
+  // The ledger names the open findings; the pass report's row for the same stop does not.
+  for (const [key, what] of pass.escalated) if (!escalated.has(key)) escalated.set(key, { what, id: `pass:${what}` });
   for (const [key, what] of pass.errors) add(key, `error: ${what}`, {});
   for (const [key, { what, id }] of escalated) if (state.escalated[key] !== id) add(key, `newly escalated: ${what}`, { escalation: id });
   const streaks: Record<string, number> = {};

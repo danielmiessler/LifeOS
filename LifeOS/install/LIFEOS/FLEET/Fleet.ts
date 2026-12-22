@@ -52,6 +52,7 @@
  *                                                the top-rung model judging errors and escalations (lib/supervise.ts)
  *   fleet orchestrate questions                  what waits for the principal: questions and refused actions, and questions Fleet closed itself
  *   fleet orchestrate answer <id> <words>        the principal's answer or yes, verified verbatim on GitHub or in Claude Code
+ *                                                add --option <letter> before the words when they mean a listed option
  *   fleet orchestrate digest [--force]          write the day's run digest from the ledger
  *   fleet orchestrate triage <owner/name#N> <verdict> --reason <why>   override the judge's verdict
  *   fleet orchestrate adopt <owner/name#N | PR URL> [--issue <owner/name#M>]   tend an open PR someone else opened

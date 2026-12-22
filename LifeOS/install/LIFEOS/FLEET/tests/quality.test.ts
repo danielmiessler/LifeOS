@@ -9,14 +9,14 @@ import type { AccountRow, AccountsState } from "../lib/accounts";
 import type { QualityDeps, Exec } from "../lib/quality";
 import type { Runner } from "../lib/act";
 import { repoQuality } from "../lib/repo";
-import { checkFiles, reportCommand, sample, type TestFile } from "../jobs/quality-checks";
+import { caseOutcome, checkFiles, reportCommand, sample, type TestFile } from "../jobs/quality-checks";
 import type { BoxTests } from "../lib/quality-box";
 
 // Install the offline mocks before loading modules that depend on the surrounding hooks.
 const { failBeforeRef, Ledger } = await import("../lib/ledger");
 const { answerFor } = await import("../lib/ruling");
 const { attribute } = await import("../../TOOLS/AgentComment");
-const { qualityProblems } = await import("../lib/pr-evidence");
+const { evidenceFor: savedEvidence, qualityProblems, recordEvidence, findingRow } = await import("../lib/pr-evidence");
 const { launchWorker } = await import("../lib/live-worker");
 const {
   applyResponses, capacityLeft, changedCases, changedMarkers, failBeforeProof, markerCases, hasTimingTable, lineageOf, parsePatch, parseReview, prBody, qualityCli,
@@ -142,8 +142,8 @@ describe("review from another lineage", () => {
     const r = await reviewDiff({ files: SMALL, work: "/w", builderModel: "claude", repo: "o/r", repoUrl: "", slug: "s" }, d);
     expect(reviewOk(r)).toBe(true);
     const body = prBody({ review: r, simplify: [], fail_before: [], timeouts: { raises: [], violations: [] }, markers: { changed: [], tests: [] } });
-    expect(body).toContain("| R2 | low |  | Use the shared label | rebutted | advisory, not fixed: below the blocking severity |");
-    expect(body).toContain("| R1 | medium |  | Add a clearer empty state | rebutted | advisory, not fixed: below the blocking severity |");
+    expect(body).toContain("| R2 | low |  | Use the shared label | not fixed | advisory, not fixed: below the blocking severity |");
+    expect(body).toContain("| R1 | medium |  | Add a clearer empty state | not fixed | advisory, not fixed: below the blocking severity |");
   });
 
   test("each high finding must be fixed or rebutted, with a note, in the report; the review is never a post-PR review", async () => {
@@ -171,6 +171,23 @@ describe("review from another lineage", () => {
     expect(parseReview("```json\n{\"verdict\":\"fail\",\"findings\":[{\"summary\":\"x\"}]}\n```")?.findings[0]).toMatchObject({ id: "R1", severity: "medium", status: "open" });
   });
 
+  test("a findings list with broken JSON becomes one blocking finding that keeps all its text", () => {
+    const low = '{"severity":"low","file":"a.ts","line":3,"summary":"naming"}';
+    for (const rows of [[low, '{"severity":"high","file":"b.ts","line":892","summary":"never compared"}'], [low, '{"severity":"high","file":"b.ts'],
+      ['{"severity":"low","summary":"use ${x} and "findings": [] here"}', '{"severity":"high","summary":"' + "n".repeat(2000) + ' last"}']]) {
+      const found = parseReview(`Report.\n\`\`\`json\n{"verdict":"concerns","findings":[${rows.join(",")}]}\n\`\`\``)!;
+      expect(found).toMatchObject({ verdict: "concerns", findings: [{ id: "R1", severity: "high", status: "open" }] });
+      for (const row of rows) expect(found.findings[0]!.summary).toContain(row);
+    }
+    expect(parseReview("```json\n{\"verdict\":\"pass\",\"findings\":[],}\n```")).toBeNull();
+    expect(parseReview("```json\n{\"findings\":[]}\n```\n```json\n{\"verdict\":\"fail\",\"findings\":[{\"sev\n```")).toBeNull();
+    for (const tail of ['{"verdict":"fail","findings":[{"severity":"high","summary":"cut off', '{"verdict":"fail","find', '{"verdict":"fail","issues":[]}\n```', '{"verdict":"fail","findings":{"severity":"high","summary":"not a list"}}\n```'])
+      expect(parseReview(`\`\`\`json\n{"findings":[]}\n\`\`\`\n\`\`\`json\n${tail}`)?.findings ?? null).not.toEqual([]);
+    expect(["FAIL", "Concerns", "unsure", null, " "].map(verdict => parseReview(JSON.stringify({ verdict, findings: [] }))?.verdict)).toEqual(["fail", "concerns", undefined, undefined, undefined]);
+    for (const severity of ["critical", "CRITICAL", "High", "P1", "BLOCKER"])
+      expect(parseReview(JSON.stringify({ findings: [{ severity, summary: "deletes live data" }] }))!.findings).toMatchObject([{ severity: "high" }]);
+  });
+
   test("depth follows the size of the change and the subscription left; under the floor it waits", async () => {
     expect([10, 100, 1000].map((n) => reviewDepth(n, null))).toEqual(["light", "standard", "deep"]);
     expect([10, 100, 1000].map((n) => reviewDepth(n, 30))).toEqual(["light", "light", "standard"]);
@@ -196,6 +213,10 @@ describe("review from another lineage", () => {
     writeFileSync(file, JSON.stringify({ repos: ["https://github.com/org/app-b"], quality: { "https://github.com/org/app-b.git": { review: false } } }));
     expect(repoQuality("https://github.com/org/app-b", file)).toEqual({ review: false });
     expect(repoQuality("https://github.com/org/other", file)).toEqual({ review: true });
+    for (const same of ["git@github.com:org/app-b.git", "git@github.com-work:ORG/app-b", "ssh://git@github.com/org/app-b.git"])
+      expect(repoQuality(same, file)).toEqual({ review: false });
+    for (const other of ["git@gitlab.com:org/app-b.git", "git@github.com:other/app-b.git", "https://github.com.google.com/org/app-b"])
+      expect(repoQuality(other, file)).toEqual({ review: true });
     writeFileSync(file, JSON.stringify({ quality: { "https://github.com/org/app-b": { review: "no" } } }));
     expect(() => repoQuality("https://github.com/org/app-b", file)).toThrow("must be true or false");
     writeFileSync(file, JSON.stringify({ quality: { "https://github.com/org/app-b": { reveiw: false } } }));
@@ -337,16 +358,17 @@ describe("simplify pass and fail-before proof", () => {
   });
   const testOnly = (expr: string, patch?: string) => ({ ...run(FIX, { "tests/add.test.ts": SPEC(expr) }), ...proofInput(patch) });
 
-  test("ISC-119: a new test passing with sabotage or failing after restoration is unproved", async () => {
+  test("a new test passing with sabotage or failing after restoration is unproved", async () => {
     for (const [expr, failedBefore, passedAfter] of [["add(5, 0)", false, true], ["add(3, 3)", true, false]] as const) {
       const q = await runQuality(testOnly(expr, sabotage), fakeDeps());
       expect(q.fail_before).toMatchObject([{ test: "adds", sabotage: true, proved: false, failedBefore, passedAfter }]);
+      expect(q.pr_body).not.toContain("regression guard");
       expect(q.ok).toBe(false);
       expect(qualityProblems(q)).toEqual([expect.stringContaining("has no fail-before proof")]);
     }
   });
 
-  test("ISC-119: a CSS-only sabotage proves a changed case and restores the stylesheet", async () => {
+  test("a CSS-only sabotage proves a changed case and restores the stylesheet", async () => {
     const path = "src/theme.css", css = "body { color: navy; }";
     const patch = hunk(path, ["-" + css, "+body { color: red; }"]);
     const test = 'import { expect, test } from "bun:test";\ntest("theme", async () => { expect(await Bun.file("src/theme.css").text()).toContain("navy"); });\n';
@@ -357,7 +379,7 @@ describe("simplify pass and fail-before proof", () => {
     expect(readFileSync(join(r.work, path), "utf8")).toBe(css + "\n");
   });
 
-  test("ISC-119: missing, stale or test-editing sabotage asks the builder to retry before tests or paid review", async () => {
+  test("missing, stale or test-editing sabotage asks the builder to retry before tests or paid review", async () => {
     const testEdit = hunk("tests/add.test.ts", SPEC("add(2, 3)").trim().split("\n").map(l => " " + l).concat("+throw Error();"));
     const fixture = sabotage.replaceAll("src/add.ts", "fixtures/add.ts");
     for (const patch of [undefined, sabotage.replace("a + b", "a * b"), testEdit, fixture]) {
@@ -373,11 +395,12 @@ describe("simplify pass and fail-before proof", () => {
     }
   });
 
-  test("ISC-119: a file failure without a named changed case cannot prove sabotage", async () => {
+  test("a file failure without a named changed case cannot prove sabotage", async () => {
     const input = testOnly("add(2, 3)", sabotage);
     const dynamic = SPEC("add(2, 3)").replace('"adds"', 'String("adds")');
     const q = await runQuality({ ...input, ...run(FIX, { "tests/add.test.ts": dynamic }) }, fakeDeps());
     expect(q.fail_before).toMatchObject([{ proved: false, exitBefore: 1, exitAfter: 0 }]);
+    expect(qualityProblems(q)).toEqual([expect.stringContaining("plain string name on the declaration line")]);
     expect(q.ok).toBe(false);
   });
 
@@ -498,6 +521,15 @@ describe("tests that use what the diff changes", () => {
   ]);
 
   test("takes strings, roles and data markers from the removed lines, and leaves out what an added line keeps", () => {
+    expect(changedMarkers(files(hunk("src/view.tsx", ["-  {/* The button kept its tab's own left, so it jumped; the sheet now fixes it to the window's edge. */}", "-  /* see", "-    'order-detail.css' for \"Old copy here\"", "-  */ <b>Send now</b>",
+      "+  {/* 'Not shown either' */}<b>Send later</b>"]))).map(m => m.value).sort()).toEqual(["Send later", "Send now"]);
+    expect(changedMarkers(files(hunk("src/view.tsx", ['-  <b title="src/**/*.ts">Pick files</b>']))).map(m => m.value)).toContain("Pick files");
+    expect(changedMarkers(files(hunk("src/head.ts", ["-  <header>Order status<nav>", "+  <header>Delivery status<nav>"]))).map(m => m.value).sort()).toEqual(["Delivery status", "Order status"]);
+    expect(changedMarkers(files(hunk("src/tag.ts", ["-  return `<${tag}>Save changes</${tag}>`;", "+  return `<${tag}>Send changes</${tag}>`;"]))).map(m => m.value)).toEqual(expect.arrayContaining(["Save changes", "Send changes"]));
+    for (const file of ["src/api.ts", "types.d.ts"]) expect(changedMarkers(files(hunk(file, [
+      "-  invalidate<T>(options: PurgeOptions): Promise<PurgeResult>;", "+  purge<T extends Map<string, T>>(options: T): Promise<Map<T, string>> | ReadonlySet<T>;"])))).toEqual([]);
+    expect(changedMarkers(files(hunk("src/mail.ts", ["-  <p>Order shipped<br>", "+  <p>Order sent<br>", "   Details</p>`;"]))).map(m => m.value)).toEqual(expect.arrayContaining(["Order shipped", "Order sent"]));
+    expect(changedMarkers(files(hunk("src/mail.ts", ["-  return `<b>Order shipped</b>`;", "+  return `<b>Order sent</b>`;"]))).map(m => m.value)).toEqual(expect.arrayContaining(["Order shipped", "Order sent"]));
     const m = changedMarkers(files(UI, hunk("src/ui.test.ts", ["-expect(\"Old assertion\")"])));
     expect(m.map((x) => `${x.kind}:${x.value}`)).toEqual(["testid:save-btn", "role:tab", "string:Welcome back", "testid:submit-btn", "role:link", "string:Submit"]);
   });
@@ -1004,21 +1036,21 @@ describe("fleet quality <run-dir>", () => {
     expect(d.calls[0]!.argv).toContain("opus");
   });
 
-  for (const withNote of [false, true]) test(`a medium finding gets an answer in the report and PR ${withNote ? "with" : "without"} a unit note`, async () => {
+  for (const withNote of [false, true]) test(`a medium finding nobody answered says so in the report and PR ${withNote ? "and never borrows the unit's note" : "without a unit note"}`, async () => {
     const dir = runDir(), saved = process.env.FLEET_LEDGER;
     try {
       process.env.FLEET_LEDGER = join(dir, "ledger.jsonl");
       const ledger = new Ledger(process.env.FLEET_LEDGER);
-      const reason = "Keep the overflow behavior\nfor compatibility with a | b";
+      const reason = "R1: yes, give this overflow guard fix to Fleet";
       await ledger.triage("fleet/tools#77", "take", withNote ? { override: { judged: "blocked", reason } } : {});
       await ledger.dispatch("fleet/tools#77", { runId: basename(dir), host: "box", leaseMs: 60000 });
       const d = fakeDeps({ workerOut: reply("concerns", [{ severity: "medium", summary: "Add an overflow guard" }]) });
       const args = [dir, "--repo", "https://github.com/fleet/tools.git"];
       expect(await quiet(() => qualityCli(args, d))).toBe(0);
       const q = quality(dir);
-      const note = "advisory, not fixed: " + (withNote ? "Keep the overflow behavior for compatibility with a | b" : "below the blocking severity");
+      const note = "advisory, not fixed: below the blocking severity";
       expect(q.review.findings).toMatchObject([{ id: "R1", status: "rebutted", note }]);
-      expect(q.pr_body).toContain(`| R1 | medium |  | Add an overflow guard | rebutted | ${note.replace("|", "\\|")} |`);
+      expect(q.pr_body).toContain(`| R1 | medium |  | Add an overflow guard | not fixed | ${note} |`);
       writeFileSync(join(dir, "review-responses.json"), JSON.stringify([{ review_id: q.review.review_id, patch_sha256: q.patch_sha256,
         id: "R1", status: "rebutted", note: "Inputs are\nalready bounded" }]));
       expect(await quiet(() => qualityCli(args, d))).toBe(0);
@@ -1028,6 +1060,22 @@ describe("fleet quality <run-dir>", () => {
       if (saved === undefined) delete process.env.FLEET_LEDGER;
       else process.env.FLEET_LEDGER = saved;
     }
+  });
+
+  test("evidence saved while advisory rows still read rebutted stays valid", () => {
+    const dir = mkdtempSync(join(tmpdir(), "fleet-evidence-")), head = "b".repeat(40);
+    try {
+      const f = { id: "R1", severity: "medium" as const, summary: "Add a guard", status: "rebutted" as const, note: "advisory, not fixed: below the blocking severity" };
+      const save = (row: string) => recordEvidence({ repo: "fleet/tools", base: "main", base_sha: "a".repeat(40), head, files: [],
+        quality: { review: { findings: [f] }, pr_body: row } } as never, dir);
+      save(findingRow(f));
+      expect(findingRow(f)).toContain("| not fixed |");
+      expect(savedEvidence("fleet/tools", "main", head, dir)).not.toBeNull();
+      save(findingRow(f).replace("| not fixed |", "| rebutted |"));
+      expect(savedEvidence("fleet/tools", "main", head, dir)).not.toBeNull();
+      save("| R1 | something else |");
+      expect(savedEvidence("fleet/tools", "main", head, dir)).toBeNull();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
   test("findings open the gate shut until the builder answers them; a second run keeps the review it already paid for", async () => {
@@ -1101,6 +1149,70 @@ describe("quality gates before publication", () => {
     expect(await quiet(() => qualityCli([dir], fakeDeps()))).toBe(0);
     expect(quality(dir).pr_body).toContain("regression guard");
     expect(quality(dir).fail_before.map((p: { test: string; proved: boolean; failedBefore: boolean }) => [p.test, p.proved, p.failedBefore])).toEqual([["adds", true, true], ["adds zero", false, false]]);
+  });
+
+  test("a new constant beside a guard doesn't let an older failing test prove the change", async () => {
+    const dir = folder({ ...BUG, "tests/add.test.ts": spec(["adds", "add(2, 3) === 5"]) },
+      { ...FIX, "tests/add.test.ts": "const two = [2];\n_.each(two, () => {});\n" + spec(["adds", "add(2, 3) === 5"], ["adds zero", "add(two[0], 0) === 2"]) });
+    expect(await quiet(() => qualityCli([dir], fakeDeps()))).toBe(1);
+  });
+
+  test("a table's cases beside a regression guard prove the change through their file", async () => {
+    const guard = spec(["adds zero", "add(2, 0) === 2"]);
+    const table = (rows: string, body: string) => `${rows}test.each(${rows ? "rows" : "[[2, 3], [4, 1]]"})("adds %i and %i", (a, b) => { expect(${body}).toBe(5); });\n`;
+    for (const rows of ["", "const rows = [[2, 3], [4, 1]];\n"]) {
+      const dir = folder(BUG, { ...FIX, "tests/add.test.ts": guard + table(rows, "add(a, b)") });
+      expect(await quiet(() => qualityCli([dir], fakeDeps()))).toBe(0);
+      expect(quality(dir).fail_before).toMatchObject([{ test: "adds zero", proved: false, failedBefore: false }, { file: "tests/add.test.ts", proved: true, exitBefore: 1, exitAfter: 0 }]);
+    }
+    const loop = (rows: string) => `const rows = ${rows};\nfor (const [a, b] of rows) test(\`adds \${a} and \${b}\`, () => { expect(add(a!, b!)).toBe(5); });\n`;
+    const looped = folder({ ...BUG, "tests/add.test.ts": spec() + loop("[\n  [5, 0],\n]") }, { ...FIX, "tests/add.test.ts": loop("[\n  [5, 0],\n  [2, 3],\n]").replace(/^/, spec()) + 'test("adds zero", () => { expect(add(2, 0)).toBe(2); });\n' });
+    expect(await quiet(() => qualityCli([looped], fakeDeps()))).toBe(0);
+    const added = folder({ ...BUG, "tests/add.test.ts": spec() + table("const rows = [\n  [5, 0],\n];\n", "add(a, b)") },
+      { ...FIX, "tests/add.test.ts": spec() + table("const rows = [\n  [5, 0],\n  [2, 3],\n];\n", "add(a, b)") + 'test("adds zero", () => { expect(add(2, 0)).toBe(2); });\n' });
+    expect(await quiet(() => qualityCli([added], fakeDeps()))).toBe(0);
+  });
+
+  test("a table that passes without the change, or a file that cannot load without it, proves nothing beside a guard", async () => {
+    const guard = spec(["adds zero", "add(2, 0) === 2"]);
+    const passing = folder(BUG, { ...FIX, "tests/add.test.ts": guard + 'test.each([[2, 3]])("adds %i and %i", (a, b) => { expect(a + b).toBe(5); });\n' });
+    const unloaded = folder(BUG, { ...FIX, "src/new.ts": "export const one = 1;\n", "tests/add.test.ts": 'import { one } from "../src/new";\n' + guard + 'test.each([[1]])("is %i", n => { expect(one).toBe(n); });\n' });
+    for (const dir of [passing, unloaded]) {
+      expect(await quiet(() => qualityCli([dir], fakeDeps()))).toBe(1);
+      expect(quality(dir).fail_before.map((p: { test?: string }) => p.test)).toEqual(["adds zero"]);
+    }
+  });
+
+  test("a helper kept in a test folder owes no proof of its own, alone or beside a test", async () => {
+    const helper = { "tests/setup.ts": "export const ready = /ok/.test(\"ok\");\n" };
+    const beside = folder(BUG, { ...FIX, ...helper, "tests/add.test.ts": spec(["adds", "add(2, 3) === 5"]) });
+    expect(await quiet(() => qualityCli([beside], fakeDeps()))).toBe(0);
+    expect(quality(beside).fail_before).toMatchObject([{ file: "tests/add.test.ts", proved: true }, { file: "tests/setup.ts", notApplicable: true }]);
+    const alone = folder(BUG, { ...BUG, ...helper });
+    expect(await quiet(() => qualityCli([alone], fakeDeps()))).toBe(0);
+    for (const plain of ['import { test } from "bun:test";\ntest("zero", () => {});\n', 'import { test as check } from "bun:test";\ncheck("zero", () => {});\n',
+      'import * as t from "bun:test";\nt.test("zero", () => {});\n', 'const { test: check } = require("bun:test");\ncheck("zero", () => {});\n', 'test.each<[number]>([[1]])("is %i", () => {});\n', 'const check = test;\ncheck("zero", () => {});\n', 'globalThis.test("zero", () => {});\n'])
+      expect(await quiet(() => qualityCli([folder(BUG, { ...BUG, "tests/plain.ts": plain })], fakeDeps()))).toBe(1);
+  });
+
+  test("a helper keeps its proof where a runner would pick it up, or when the change removes a test from it", async () => {
+    const jest = folder(BUG, { ...BUG, "__tests__/cart.ts": "export const zero = 0;\n" });
+    expect(await quiet(() => qualityCli([jest], fakeDeps()))).toBe(1);
+    for (const name of ["tests/auth.setup.ts", "tests/auth.ts", "tests/test.ts", "tests/checkout.e2e.ts"])
+      expect(await quiet(() => qualityCli([folder(BUG, { ...BUG, [name]: name === "tests/auth.ts" ? 'import { test as setup } from "./fixtures";\nsetup("sign in", () => {});\n' : "export const zero = 0;\n" })], fakeDeps()))).toBe(1);
+    const old = 'import { test } from "bun:test";\nexport const zero = 0;\ntest("zero", () => {});\n';
+    expect(await quiet(() => qualityCli([folder({ ...BUG, "tests/cart.ts": old }, { ...BUG, "tests/cart.ts": "export const zero = 0;\n" })], fakeDeps()))).toBe(1);
+    const noted = folder(BUG, { ...BUG, "tests/port.ts": "// Shared by every test.\nexport const port = 1234;\n" });
+    expect(await quiet(() => qualityCli([noted], fakeDeps()))).toBe(0);
+  });
+
+  test("a test file that could not load without the change says how to prove its cases", async () => {
+    const added = { ...FIX, "src/new.ts": "export const one = 1;\n" };
+    const stuck = folder(BUG, { ...added, "tests/add.test.ts": 'import { expect, test } from "bun:test";\nimport { one } from "../src/new";\ntest("is one", () => { expect(one).toBe(1); });\n' });
+    expect(await quiet(() => qualityCli([stuck], fakeDeps()))).toBe(1);
+    expect(quality(stuck).fail_before[0]).toMatchObject({ proved: false, failedBefore: null, note: expect.stringContaining("await import") });
+    const inside = folder(BUG, { ...added, "tests/add.test.ts": 'import { expect, test } from "bun:test";\ntest("is one", async () => { expect((await import("../src/new")).one).toBe(1); });\n' });
+    expect(await quiet(() => qualityCli([inside], fakeDeps()))).toBe(0);
   });
 
   test("guards alone and a failure after the change both block publication", async () => {
@@ -1334,7 +1446,7 @@ describe("quality gates before publication", () => {
       try { return await qualityCli([b.dir, "--checkout", b.checkout, "--base", "main", "--repo", "https://github.com/fleet/tools.git"], d); } finally { console.log = log; console.error = err; }
     };
 
-    test("ISC-119: a tightened assertion proves a test-only HEAD without adding sabotage to the PR or review", async () => {
+    test("a tightened assertion proves a test-only HEAD without adding sabotage to the PR or review", async () => {
       const b = built({ testOnly: true });
       const sabotage_patch = hunk("src/add.ts", ["-" + FIX["src/add.ts"].trim(), "+" + BUG["src/add.ts"].trim()]);
       put(b.dir, { "sol-result.json": JSON.stringify({ verdict: "success", model: "gpt-6.2-sol", final_message: "Checked addition.\n" + JSON.stringify({ sabotage_patch }) }) });
@@ -1353,7 +1465,7 @@ describe("quality gates before publication", () => {
       expect(evidenceFor("fleet/tools", "main", b.head)).toMatchObject({ files: ["tests/add.test.ts"], quality: { ok: true, sabotage_patch } });
     });
 
-    test("ISC-119: a test-only repair reuses the newest lineage patch and rechecks it against HEAD", async () => {
+    test("a test-only repair reuses the newest lineage patch and rechecks it against HEAD", async () => {
       const b = built({ testOnly: true });
       const sabotage_patch = hunk("src/add.ts", ["-" + FIX["src/add.ts"].trim(), "+" + BUG["src/add.ts"].trim()]);
       const stale = sabotage_patch.replace("a + b", "a * b");
@@ -1379,7 +1491,7 @@ describe("quality gates before publication", () => {
       expect((await judge()).result.ok).toBe(true);
     });
 
-    test("ISC-119: a generated merge patch can recover proof only from the matching PR head", async () => {
+    test("a generated merge patch can recover proof only from the matching PR head", async () => {
       const b = built({ testOnly: true });
       const sabotage_patch = hunk("src/add.ts", ["-" + FIX["src/add.ts"].trim(), "+" + BUG["src/add.ts"].trim()]);
       put(b.dir, { "sol-result.json": JSON.stringify({ model: "sol", final_message: JSON.stringify({ sabotage_patch }) }) });
@@ -1441,6 +1553,16 @@ describe("quality gates before publication", () => {
       const { evidenceFor } = await import("../lib/pr-evidence");
       expect(evidenceFor("fleet/tools", "main", b.head)).toMatchObject({ base_sha: b.base,
         quality: { ok: true, pr_body: expect.stringContaining("Done check (drafted by Fleet): Adding 2 and 3 returns 5") } });
+    });
+
+    test("a detached job hands back the medium findings nobody answered beside the blocking ones", async () => {
+      const b = built();
+      const job = { runDir: b.dir, checkout: b.checkout, base: "main", lane: "sol", repoUrl: "https://github.com/fleet/tools.git", runId: "quality-medium", host: "box" };
+      mkdirSync(join(b.dir, job.runId));
+      const found = [["R1", "high"], ["R2", "medium"], ["R3", "low"]].map(([id, severity]) => ({ id, severity, file: "src/add.ts", line: 1, summary: `${severity} finding` }));
+      await runQualityJob(job, fakeDeps({ workerOut: reply("fail", found as never) }));
+      expect(lookQuality(b.dir, job.runId)).toMatchObject({ kind: "result", verdict: { ok: false,
+        findings: [{ id: "R1", severity: "high" }], advisory: [{ id: "R2", severity: "medium", file: "src/add.ts", line: 1, summary: "medium finding" }] } });
     });
 
     test("a detached run on a box lacking a browser prerequisite hands back that line, records no evidence and notes it", async () => {
@@ -1706,6 +1828,21 @@ describe("box quality checks", () => {
     expect(q.markers.tests[0]!.command).toContain("old.test.ts");
   });
 
+  test("a nested package without its own vitest setup runs its tests from the package above that does", async () => {
+    const work = temp("fleet-nested-");
+    const { testCommand } = await import("../lib/quality");
+    const uses = (scripts: Record<string, string>) => JSON.stringify({ scripts, devDependencies: { vitest: "1" } });
+    put(work, { "apps/web/package.json": uses({ "test:server": "vitest run --root . --dir server" }), "apps/web/vitest.config.ts": "export default {};",
+      "apps/web/server/package.json": uses({ "test:d1": "vitest run --config vitest.d1.config.ts" }), "apps/web/server/a.test.ts": 'import { test } from "vitest";' });
+    const command = () => testCommand(work, "apps/web/server/a.test.ts");
+    expect(command()).toEqual(["bunx", "vitest", "run", "server/a.test.ts"]);
+    // Its own plain vitest script, or its own config, keeps the tests where they are.
+    put(work, { "apps/web/server/package.json": uses({ test: "vitest run" }) });
+    expect(command()).toEqual(["bunx", "vitest", "run", "a.test.ts"]);
+    put(work, { "apps/web/server/package.json": uses({}), "apps/web/server/vite.config.ts": "export default {};" });
+    expect(command()).toEqual(["bunx", "vitest", "run", "a.test.ts"]);
+  });
+
   test("the nearest package test script chooses the runner for tests with globals", async () => {
     const work = temp("test-scripts-");
     const file = "src/math.test.ts";
@@ -1779,6 +1916,41 @@ jobs:
     expect(q.ok).toBe(true);
   });
 
+  test("a case that only failed on a run that passed on retry, or ran out of time, proves nothing", async () => {
+    const c = { name: "a", line: 1 };
+    const flaky = caseOutcome("playwright", JSON.stringify({ suites: [{ specs: [{ title: "a", line: 1, tests: [{ status: "flaky" }] }] }] }), c);
+    // Exit 1 with a flaky case: another case in the file failed for good.
+    for (const [code, outcome, why] of [[0, flaky, "passed on a retry"], [1, flaky, "passed on a retry"], [124, "failed" as const, "ended with exit 124"]] as const) {
+      const q = await runQuality(fixture(), fakeDeps({ boxTests: async (_, plan) => plan.files.map(f => ({
+        before: { code, outcomes: f.cases.map(() => outcome), tail: "" }, after: { code: 0, outcomes: f.cases.map(() => "passed" as const), tail: "" } })) }));
+      expect(q.fail_before.length).toBeGreaterThan(0);
+      expect(q.fail_before.some(p => p.proved)).toBe(false);
+      expect(q.pr_body).not.toContain("regression guard");
+      expect(q.pr_body).toContain(why);
+    }
+  });
+
+  test("a browser test under the repo's local app carries its start command, and no other test does", async () => {
+    const work = temp("quality-app-");
+    const spec = 'import { test } from "@playwright/test";\ntest("opens", async () => {});';
+    const unit = 'import { test } from "vitest";\ntest("adds", () => {});';
+    put(work, { "package.json": "{}", "apps/web/package.json": "{}", "apps/site/package.json": "{}", "apps/web/e2e/view.spec.ts": spec, "apps/site/e2e/view.spec.ts": spec, "apps/web/unit.test.ts": unit });
+    const add = (file: string, text: string) => hunk(file, text.split("\n").map(l => "+" + l), { isNew: true });
+    const patch = parsePatch(Buffer.from(hunk("apps/web/view.ts", ["-1", "+2"]) + add("apps/web/e2e/view.spec.ts", spec)
+      + add("apps/site/e2e/view.spec.ts", spec) + add("apps/web/unit.test.ts", unit)));
+    let files: TestFile[] = [];
+    await failBeforeProof(patch, work, fakeDeps({ boxTests: async (_, plan) => { files = plan.files; return null; },
+      localApp: repo => repo === "fleet/tools" ? { paths: ["apps/web/**"], command: ["apps/web/serve.sh", "--"] } : undefined }), { repo: "fleet/tools" });
+    expect(Object.fromEntries(files.map(f => [f.file, f.localApp]))).toEqual({
+      "apps/web/e2e/view.spec.ts": ["apps/web/serve.sh", "--"], "apps/site/e2e/view.spec.ts": undefined, "apps/web/unit.test.ts": undefined });
+  });
+
+  test("a full quality run looks the local app up by the change's own repo", async () => {
+    const asked: string[] = [];
+    await runQuality({ ...fixture(), repo: "fleet/tools" }, fakeDeps({ boxTests: async () => null, localApp: repo => { asked.push(repo); return undefined; } }));
+    expect(asked).toContain("fleet/tools");
+  });
+
   test("a box lacking a browser prerequisite stops both gates with its one line, neither a failed build nor a retry", async () => {
     const line = prerequisiteLine(GAP("box3"));
     const q = await runQuality(fixture(), fakeDeps({
@@ -1848,6 +2020,27 @@ for (const sabotage of [false, true]) test(`the staged supervisor runs the chang
   expect(results?.[0]?.before?.output?.length).toBe(3015);
   expect(phases).toEqual(["renders failed", "renders passed", "marker passed"]);
   expect(results?.map(r => [r.before?.outcomes, r.after?.outcomes])).toEqual([[["failed"], ["passed"]], [undefined, ["passed"]]]);
+});
+
+test("a file that cannot load without a module the change adds runs again with that module empty", async () => {
+  const supervisor = await import("../jobs/claude-play");
+  const run = temp("quality-added-"), work = join(run, "work"), file = "apps/web/view.test.ts", added = join(work, "apps/web/added.ts");
+  put(work, { "apps/web/package.json": '{"devDependencies":{"vitest":"1"}}', "node_modules/.bin/vitest": "#!/bin/sh\nexit 1\n" });
+  mkdirSync(join(run, "tmp"));
+  const seen: string[] = [];
+  const results = await checkFiles(run, {
+    files: [{ file, dir: "apps/web", runner: "vitest", before: true, cases: [{ name: "renders", line: 1 }, { name: "guards", line: 2 }] }],
+    tests: hunk(file, ['+test("renders", () => {});', '+test("guards", () => {});'], { isNew: true }),
+    source: hunk("apps/web/added.ts", ["+export const value = 2;"], { isNew: true }),
+  }, supervisor, (cmd) => {
+    const text = existsSync(added) ? readFileSync(added, "utf8") : "";
+    seen.push(text.trim());
+    const passed = text.includes("= 2"), report = /--outputFile=([^']+)/.exec(cmd.at(-1)!)![1]!;
+    writeFileSync(report, JSON.stringify({ testResults: [{ assertionResults: text ? [{ title: "renders", status: passed ? "passed" : "failed" }, { title: "guards", status: "passed" }] : [] }] }));
+    return { started: true, out: "", status: passed ? 0 : 1, timedOut: false };
+  });
+  expect(seen).toEqual(["", "export {};", "export const value = 2;"]);
+  expect(Array.isArray(results) && results.map(r => [r.before?.outcomes, r.after.outcomes])).toEqual([[["failed", "passed"], ["passed", "passed"]]]);
 });
 
 test("a missing installed runner returns unavailable before starting any check", async () => {

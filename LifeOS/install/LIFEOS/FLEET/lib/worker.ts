@@ -251,8 +251,13 @@ export const STAGING_LIMIT_MS = 7_200_000;
 const INSTALL_INPUT = /(?:^|\/)(?:package\.json|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml|bun\.lockb?|\.nvmrc|\.npmrc)$|^\.fleet\/setup\.sh$/;
 
 /** Whether `merge` in `root` merges its two parents with no conflict in a file that selects the toolchain or dependencies,
- *  or in the setup script staging runs before the agent. */
+ *  or in the setup script staging runs before the agent. A commit with one parent, an earlier build's change on the current
+ *  base, counts when it changes none of those files. */
 export function installableMerge(root: string, merge: string): boolean {
+  if (spawnSync("git", ["rev-parse", "--verify", "--quiet", merge + "^2"], { cwd: root }).status !== 0) {
+    const changed = spawnSync("git", ["diff", "--name-only", "--no-renames", "-z", merge + "^1", merge], { cwd: root, encoding: "utf8" });
+    return changed.status === 0 && !changed.stdout.split("\0").some(file => INSTALL_INPUT.test(file));
+  }
   const merged = spawnSync("git", ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", merge + "^1", merge + "^2"],
     { cwd: root, encoding: "utf8" });
   const [tree, ...conflicted] = (merged.stdout ?? "").split("\0");

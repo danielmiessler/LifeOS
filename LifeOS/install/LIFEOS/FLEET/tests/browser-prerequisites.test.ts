@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { CFT_VERSION, channelMounts, channelPath, environmentFailure, packageConfig, readPlaywrightConfig } from "../jobs/playwright";
 import { checkFiles, type TestPlan } from "../jobs/quality-checks";
-import { prerequisiteLine } from "../lib/prerequisites";
+import { knownGaps, prerequisiteLine } from "../lib/prerequisites";
+import { boxGap } from "../lib/quality-box";
 
 const supervisor = await import("../jobs/claude-play");
 const roots: string[] = [];
@@ -132,6 +133,19 @@ test("macOS cannot move a path: an installed bundle is allowed in Seatbelt, a mi
     .toMatchObject({ what: "Playwright 1.63.0's chromium (chromium-1200)" });
 });
 
+test("an app no config starts is the repo's gap: it names every box and marks none", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fleet-gap-")), before = process.env.FLEET_STATE;
+  roots.push(dir);
+  process.env.FLEET_STATE = join(dir, "state.json");
+  try {
+    const app = { what: "the app at http://localhost:5173", where: "config", how: "add a webServer", app: true };
+    expect(prerequisiteLine(boxGap({ prerequisite: app }, "box3", "repo")!.prerequisite)).toStartWith("prerequisite missing on every box: the app at");
+    expect(knownGaps("repo", undefined).size).toBe(0);
+    expect(boxGap({ prerequisite: { ...app, app: undefined, byFleet: true } }, "box3", "repo")!.prerequisite.host).toBe("box3");
+    expect(knownGaps("repo", undefined).has("box3")).toBe(true);
+  } finally { if (before === undefined) delete process.env.FLEET_STATE; else process.env.FLEET_STATE = before; }
+});
+
 test.skipIf(process.platform !== "linux")("a box without the channel browser stops before any spec runs, with one loud line", async () => {
   const { run, box } = appB({ cache: true });
   const result = await checkFiles(run, plan(), box, noRun);
@@ -153,6 +167,7 @@ test.skipIf(process.platform !== "linux")("Playwright's own browser for the repo
   const app = await checkFiles(browsers.run, plan(), browsers.box, noRun);
   expect(app).toMatchObject({ prerequisite: { what: "the app at http://localhost:5173",
     where: "baseURL in apps/app-b/web/playwright.config.ts, which starts no webServer", how: expect.stringContaining("give apps/app-b/web/playwright.config.ts a webServer") } });
+  expect(app && "prerequisite" in app && app.prerequisite).toMatchObject({ app: true });
   expect(app && "prerequisite" in app && app.prerequisite.byFleet).toBeUndefined();
 });
 
@@ -171,6 +186,78 @@ async function specRun(log: string, json: string) {
   });
   return { result, runs };
 }
+
+const START = "apps/app-b/scripts/start-app.sh";
+/** A start command shaped like an app's own dev script: it hands over its arguments, then stops the app and exits with their status. */
+const SERVE = (o: { start?: string; stop?: string } = {}) => `#!/bin/bash\nshift\n${o.start ?? ""}\n"$@"\ncode=$?\n${o.stop ?? ""}\nexit $code\n`;
+
+/** Run each command for real, with a stub in Playwright's place that answers run n with `answers[n]`. */
+async function served(answers: { status?: string; message?: string }[], o: { serve?: string | null; config?: string; timedOut?: boolean } = {}) {
+  const { run, work, box } = appB({ cft: true, cache: true, config: o.config });
+  if (o.serve !== null) { put(work, { [START]: o.serve ?? SERVE() }); chmodSync(join(work, START), 0o755); }
+  const bin = join(work, "node_modules/.bin/playwright"), answer = join(run, "answer"), calls = join(run, "calls"), bodies: string[] = [];
+  chmodSync(bin, 0o755);
+  const base = plan();
+  const result = await checkFiles(run, { ...base, files: base.files.map(f => ({ ...f, localApp: [START, "--"] })) }, box, (cmd) => {
+    const next = answers[bodies.length], body = cmd.at(-1)!;
+    bodies.push(body);
+    const out = / > '([^']+)\.log' 2>&1$/.exec(body)![1]!;
+    writeFileSync(answer, next?.status ? report([{ status: next.status, message: next.message }]) : "");
+    writeFileSync(bin, `#!/bin/sh\necho "$*" >> '${calls}'\n[ -s '${answer}' ] && cp '${answer}' '${out}'\nexit ${next?.status === "passed" ? 0 : 1}\n`);
+    const r = Bun.spawnSync(["/bin/sh", "-c", body], { cwd: join(work, "apps/app-b/web"), env: { PATH: dirname(bin) + ":/usr/bin:/bin" } });
+    return { started: true, out: "", status: o.timedOut ? null : r.exitCode, timedOut: !!o.timedOut };
+  });
+  return { result, bodies, calls: existsSync(calls) ? readFileSync(calls, "utf8").trim().split("\n") : [] };
+}
+const codes = (r: Awaited<ReturnType<typeof served>>["result"]) => Array.isArray(r) ? r.map(p => [p.before?.code, p.before?.outcomes, p.after.code, p.after.outcomes]) : r;
+const linux = test.skipIf(process.platform !== "linux");
+
+linux("a repo's configured start command serves the local baseURL and wraps both runs of the spec", async () => {
+  const { result, calls } = await served([{ status: "failed", message: "expected 1 to be 2" }, { status: "passed" }]);
+  expect(codes(result)).toEqual([[1, ["failed"], 0, ["passed"]]]);
+  expect(calls).toEqual(Array(2).fill("test e2e/header-overlap.spec.ts --reporter=json --workers=1"));
+});
+
+linux("a start command the checkout does not hold leaves the app missing", async () => {
+  const { result, bodies } = await served([], { serve: null });
+  expect(result).toMatchObject({ prerequisite: { what: "the app at http://localhost:5173", app: true } });
+  expect(bodies).toEqual([]);
+});
+
+linux("an app that never starts without the change is a prerequisite that carries the script's own error", async () => {
+  const { result, calls } = await served([], { serve: SERVE({ start: "echo \"API failed to start: missing data folder $PWD/data and $HOME/cache\"; exit 1" }) });
+  expect((result as { prerequisite: { how: string } }).prerequisite.how).not.toMatch(/\/(?:home|Users|tmp|private|var)\//);
+  expect(result).toMatchObject({ prerequisite: { what: "the app", where: `${START}, for ${SPEC}`, app: true, how: expect.stringContaining("missing data folder ") } });
+  expect(calls).toEqual([]);
+});
+
+linux("a start command that fails while stopping the app does not fail the tests it ran", async () => {
+  const { result } = await served([{ status: "passed" }, { status: "passed" }], { serve: SERVE({ stop: "exit 1" }) });
+  expect(codes(result)).toEqual([[0, ["passed"], 0, ["passed"]]]);
+});
+
+linux("a tool the start command lacks does not hide what the tests did, or why the app never started", async () => {
+  const stopped = await served([{ status: "failed", message: "no" }, { status: "passed" }], { serve: SERVE({ stop: "exit 127" }) });
+  expect(codes(stopped.result)).toEqual([[1, ["failed"], 0, ["passed"]]]);
+  const never = await served([], { serve: SERVE({ start: "missing-tool; exit 127" }) });
+  expect(never.result).toMatchObject({ prerequisite: { what: "the app", app: true, how: expect.stringContaining("missing-tool") } });
+});
+
+linux("a spec that runs out of time is a failed run, not a missing app", async () => {
+  const { result } = await served([{}, {}], { timedOut: true });
+  expect(codes(result)).toEqual([[124, [null], 124, [null]]]);
+});
+
+linux("a config with its own webServer is not wrapped", async () => {
+  const { bodies } = await served([{ status: "failed", message: "no" }, { status: "passed" }], { config: WEB_SERVER });
+  expect(bodies).toHaveLength(2);
+  for (const body of bodies) expect(body).toStartWith("playwright test ");
+});
+
+linux("a page that refuses the connection after the app started is a failed test, not a missing app", async () => {
+  const down = { status: "failed", message: "page.goto: net::ERR_CONNECTION_REFUSED at http://localhost:5173/" };
+  expect(codes((await served([{ status: "passed" }, down])).result)).toEqual([[0, ["passed"], 1, ["failed"]]]);
+});
 
 test.skipIf(process.platform !== "linux")("a spec run that dies on the app-b launch error is a prerequisite, not a failed build", async () => {
   const { result, runs } = await specRun(LOG, report([{ status: "failed", message: LAUNCH }, { status: "failed", message: LAUNCH }]));

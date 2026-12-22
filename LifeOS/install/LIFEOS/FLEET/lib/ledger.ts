@@ -16,9 +16,10 @@ export type State = "triaged" | "batched" | "awaiting-deploy" | "walk-queued" | 
 export type Verdict = "take" | "verify" | "skip" | "split" | "blocked";
 export type Outcome =
   | { type: "verification"; proof: Verification; nextRunId?: string }
-  | { type: "pr-open"; prUrl: string; prHead?: string; reason?: string; partialChecks?: boolean; babysitLeaseMs?: number; headReruns?: HeadRerun[] }
+  | { type: "pr-open"; prUrl: string; prHead?: string; reason?: string; partialChecks?: boolean; babysitLeaseMs?: number; headReruns?: HeadRerun[]; builtBy?: string[] }
   | { type: "failed"; reason: string; prClosed?: boolean; transport?: boolean; escalate?: true | "advisor"; failedChecks?: Evidence[]; headReruns?: HeadRerun[] }
-  | { type: "parked"; question: string }
+  /** `reason`: Fleet itself stopped a finished build, so its code carries to the next one. */
+  | { type: "parked"; question: string; reason?: string }
   | { type: "retry-proof"; reason: string }
   | { type: Terminal };
 
@@ -100,6 +101,8 @@ export type Attempt = Dispatch & {
   babysitLeaseMs?: number;
   prUrl?: string;
   prHead?: string;
+  /** Other lanes whose carried code is in the PR this run opened. */
+  builtBy?: string[];
   partialChecks?: boolean;
   reason?: string;
   transport?: boolean;
@@ -114,7 +117,8 @@ export type ReleaseScope = { change: string; files: string[] };
 /** A refusal needs a permit. Only a replayed retry from an older ledger retires the replaced run's question. A walk question asks permission to retry a walk that could not run. */
 export type Park = { kind: "refusal" | "question"; ref: string; reason: string; at: number; policy?: "close"; release?: ReleaseScope; walk?: true };
 export type Refusal = { action: string; target?: string; repo?: string; reason: string; at: number; permit?: { at: number; quote: string; source: string } };
-export type Answer = { quote: string; source: string; at: number; release?: ReleaseScope; walk?: true };
+/** `choice`: the listed option the caller read the quote as, when the quote does not name one itself. */
+export type Answer = { quote: string; source: string; at: number; choice?: string; release?: ReleaseScope; walk?: true };
 /** A question Fleet closed itself because it no longer applies, with why. */
 export type Withdrawn = { ref: string; question: string; why: string; at: number; release?: ReleaseScope };
 export const failBeforeRef = (key: string) => `fail-before:${key}`;
@@ -198,7 +202,7 @@ type Hold =
   | { type: "refuse"; fingerprint: string; action: string; target?: string; repo?: string; reason: string }
   | { type: "permit"; fingerprint: string; quote: string; source: string }
   | { type: "ask"; ref: string; reason: string; policy?: "close"; release?: ReleaseScope; walk?: true }
-  | { type: "resume"; ref: string; quote: string; source: string };
+  | { type: "resume"; ref: string; quote: string; source: string; choice?: string };
 
 /** A queued walk the walker released because its linked PR's fix cannot be shown read-only. */
 export const notVisibleWalk = (u: Unit) => u.state === "walk-queued" && !!u.notVisible && u.notVisible.pr === u.triage.verifyPr;
@@ -233,7 +237,7 @@ export function blockingDelta(unit: Unit, prUrl: string, head: string) {
   return tries.at(-1);
 }
 
-const publishedRepair = (a: Attempt, prUrl: string) => !a.reason && !a.question && a.prRepair?.prUrl === prUrl &&
+export const publishedRepair = (a: Attempt, prUrl: string) => !a.reason && !a.question && a.prRepair?.prUrl === prUrl &&
   a.prHead !== undefined && a.prHead !== a.prRepair.head;
 
 /** Heads Fleet published to repair required CI on this PR's head since required CI last passed there. A repair of merge queue checks alone is not one. */
@@ -542,12 +546,12 @@ function hold(unit: Unit, event: Hold & { at: number }, historical: boolean, rep
     if (!asked && !release) throw new Error(`${unit.key} is not waiting on ${event.ref}`);
     required(event.quote, "quote");
     required(event.source, "source");
-    unit.answers = { ...unit.answers, [event.ref]: { quote: event.quote, source: event.source, at, ...(release && { release }),
+    unit.answers = { ...unit.answers, [event.ref]: { quote: event.quote, source: event.source, at, ...(event.choice && { choice: event.choice }), ...(release && { release }),
       ...(asked?.walk && { walk: true as const }) } };
     delete unit.advisorRetryUsed;
     if (unit.note) delete unit.note.needsOwner;
     if (unit.deployHolds && event.ref === unit.deployPrompt?.ref) {
-      if (/^(?:retry|try again(?: now)?|check the original build again)[.!]?$/i.test(event.quote.trim())) unit.deployHolds = 0;
+      if (/^(?:retry|try again(?: now)?|check the original build again)[.!]?$/i.test((event.choice ?? event.quote).trim())) unit.deployHolds = 0;
       else {
         delete unit.deployHolds;
         unit.state = "escalated";
@@ -600,7 +604,7 @@ function apply(units: Units, event: Event, replay = false): Unit {
 
 export function builderLanes(unit: Unit, prUrl: string) {
   return new Set(unit.attempts.filter(a => a.prUrl === prUrl && !a.prDelta &&
-    (!a.prRepair || (a.prHead && a.prHead !== a.prRepair.head))).map(a => a.route?.lane));
+    (!a.prRepair || (a.prHead && a.prHead !== a.prRepair.head))).flatMap(a => [a.route?.lane, ...a.builtBy ?? []]));
 }
 
 export function independentReviewer(builders: ReadonlySet<string | undefined>, lane: string): boolean {
@@ -1356,6 +1360,11 @@ function applyChange(units: Units, event: Event, replay: boolean): Unit {
     attempt.babysitLeaseMs = outcome.babysitLeaseMs;
     attempt.prUrl = outcome.prUrl;
     if (outcome.partialChecks) attempt.partialChecks = true;
+    if (outcome.builtBy !== undefined) {
+      if (!Array.isArray(outcome.builtBy)) throw new Error("Invalid builder lanes");
+      outcome.builtBy.forEach(lane => required(lane, "builder lane"));
+      attempt.builtBy = outcome.builtBy;
+    }
     checkHeadReruns(outcome.headReruns);
     if (outcome.headReruns) attempt.headReruns = outcome.headReruns;
     unit.state = "pr-open";
@@ -1386,6 +1395,7 @@ function applyChange(units: Units, event: Event, replay: boolean): Unit {
     if (unit.state !== "dispatched") throw new Error("Only a running attempt can park");
     required(outcome.question, "question");
     attempt.question = outcome.question;
+    if (outcome.reason) attempt.reason = failureSummary(outcome.reason);
     unit.state = "parked";
     unit.note = { reason: "the run asked a question", question: outcome.question };
   } else {
@@ -1773,12 +1783,12 @@ export class Ledger {
     return this.record(key, { type: "advice", ref, question, decision });
   }
 
-  /** Resume a question. Only an answer token from ruling.ts (the principal's verified words) is accepted. */
-  async resume(key: string, ruling: Ruling) {
+  /** Resume a question. Only an answer token from ruling.ts (the principal's verified words) is accepted. `choice`: the listed option those words were taken as. */
+  async resume(key: string, ruling: Ruling, choice?: string) {
     if (!isRuling(ruling, "answer")) throw new Error("a resume needs the principal's verified answer from ruling.answerFor");
     const asked = (await this.get(key))?.parked?.find(p => p.ref === ruling.ref);
     if (asked?.release && !ruling.release) throw new Error("an off-limits release needs the principal's affirmative ruling from ruling.releaseFor");
-    return this.record(key, { type: "resume", ref: ruling.ref, quote: ruling.quote, source: ruling.source });
+    return this.record(key, { type: "resume", ref: ruling.ref, quote: ruling.quote, source: ruling.source, ...(choice && { choice }) });
   }
 
   async waiveFailBefore(key: string, ruling: Ruling) {

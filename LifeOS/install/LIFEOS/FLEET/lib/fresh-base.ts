@@ -72,6 +72,28 @@ export async function rebaseOnto(runner: Runner, lag: Lag, o: { clone: string; w
 }
 
 /**
+ * `patches` applied in order to `tip` as one commit, made in a fresh checkout at `scratch` that is removed before this
+ * returns: the commit, or why the code cannot be carried onto `tip`.
+ */
+export async function carryOnto(runner: Runner, o: { clone: string; tip: string; patches: string[]; scratch: string; message: string }): Promise<{ commit: string; files: string[] } | { why: string }> {
+  const { clone, tip, scratch } = o;
+  const git = (dir: string, ...args: string[]) => runner("git", ["-C", dir, ...args]);
+  if (existsSync(scratch)) await git(clone, "worktree", "remove", "--force", scratch);
+  await git(clone, "worktree", "add", "--quiet", "--detach", scratch, tip);
+  try {
+    try {
+      for (const patch of o.patches) await git(scratch, "apply", "--cached", "--whitespace=nowarn", "--", patch);
+    } catch { return { why: `it no longer applies to ${tip.slice(0, 12)}` }; }
+    const files = (await git(scratch, "diff", "--cached", "--name-only", "--no-renames", "-z", tip)).split("\0").filter(Boolean);
+    if (!files.length) return { why: `${tip.slice(0, 12)} already has it` };
+    await git(scratch, "-c", "core.hooksPath=/dev/null", "commit", "--no-verify", "--quiet", "-m", o.message);
+    return { commit: (await git(scratch, "rev-parse", "HEAD")).trim(), files };
+  } finally {
+    await git(clone, "worktree", "remove", "--force", scratch);
+  }
+}
+
+/**
  * `tip` merged into `head` in a fresh checkout at `scratch`, which is removed before this returns: a merge commit whose
  * first parent is `head`. A file the merge conflicts in is committed with its conflict markers for a repair to resolve,
  * and named in `files`. Null when `head` already holds `tip`.

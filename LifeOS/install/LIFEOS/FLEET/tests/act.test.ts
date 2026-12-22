@@ -93,7 +93,7 @@ function fixture() {
     queuedPages: "5\n3\n",
     mergeableState: "clean",
     local: head, remoteTip: head, pushed: "", lsRemote: [] as (string | null)[], prHead: head, threadUrl: prUrl, baseTip: BASE,
-    mergeResult: "true", fail: false, queue: "", queueEntry: "QUEUED", firstComment: "PRRC_1\tchatgpt-codex-connector", open: [] as { number: number; url: string; headRefName: string; headRefOid: string; files: { path: string }[] }[],
+    mergeResult: "true", fail: false, queue: "", bases: "main\n", baseProtected: "false", basePrs: "", landed: "", asyncMerge: [] as string[], queueEntry: "QUEUED", firstComment: "PRRC_1\tchatgpt-codex-connector", open: [] as { number: number; url: string; headRefName: string; headRefOid: string; files: { path: string }[] }[],
   };
   const runner: Runner = async (file, args, cwd) => {
     calls.push([file, ...args]);
@@ -121,7 +121,12 @@ function fixture() {
       if (args[3] === `repos/${repo}/git/ref/heads/main` || args[3] === `repos/${repo}/git/ref/heads/release`) return state.baseTip;
       if (args.at(-1) === ".object.sha") return state.remoteTip;
       if (args.at(-1) === ".data.node.pullRequest.url") return state.threadUrl;
-      if (args.at(-1) === ".base.ref") return "main\n";
+      if (args.at(-1) === ".base.ref, (.stack.base.ref // empty)") return state.bases;
+      if (args.at(-1) === ".base.repo.default_branch") return "main\n";
+      if (args[3] === `repos/${repo}/branches/${encodeURIComponent(state.bases.trim())}`) return state.baseProtected;
+      if (args[3]!.startsWith(`repos/${repo}/pulls?state=all&head=`)) return state.basePrs;
+      if (args[3]!.startsWith(`repos/${repo}/pulls?state=closed&base=`)) return state.landed;
+      if (args[3]!.startsWith(`repos/${repo}/pulls/31/merge-async/`)) return state.asyncMerge.shift()!;
       if (args.at(-1) === ".data.repository.mergeQueue.id // empty") return state.queue;
       if (args.includes("--paginate") && args.at(-1)?.includes("isInMergeQueue")) return state.queuedPages;
       if (args.at(-1) === ".data.repository.pullRequest.mergeQueueEntry.state // empty") return state.queueEntry;
@@ -132,6 +137,7 @@ function fixture() {
     if (state.fail) throw new Error("operation failed");
     if (args[3] === `repos/${repo}/issues`) return `https://github.com/${repo}/issues/75\n`;
     if (args.at(-1) === ".data.resolveReviewThread.thread.isResolved") return "true";
+    if (args[3] === `repos/${repo}/pulls/31/merge-async`) return state.asyncMerge.shift()!;
     if (args.includes("PUT")) return state.mergeResult;
     if (args.includes("POST")) return JSON.stringify({ head: { sha: state.prHead }, html_url: prUrl });
     if (file === "gh" && args[0] === "pr") return prUrl + "\n";
@@ -180,6 +186,23 @@ for (const op of [push, open, merge, reply, requestReview]) {
     expect(writes).toHaveLength(op.action === "open-pr" || op.action === "answer-review" ? 3 : 2);
     expect((await pending(op, runner)).id).not.toBe(ask.id);
     expect(readFileSync(asks, "utf8").match(/consumedAt/g)).toHaveLength(1);
+  });
+}
+
+for (const [name, heads, allowed] of [["waits until GitHub shows the pushed head", [changed, head], true], ["stops when GitHub never shows it", [changed], false]] as const) {
+  test(`a reply right after a push ${name}`, async () => {
+    configure(reply, "auto");
+    const { runner, writes } = fixture();
+    let reads = 0;
+    const lagging: Runner = async (file, args, cwd) => {
+      if (args.at(-1) !== ".data.node") return runner(file, args, cwd);
+      const headRefOid = heads[Math.min(reads++, heads.length - 1)];
+      return JSON.stringify({ isResolved: false, pullRequest: { url: prUrl, state: "OPEN", headRefOid }, comments: { nodes: [] } });
+    };
+    const answer = act({ ...reply, expectedHead: head }, lagging);
+    if (allowed) expect(await answer).toMatchObject({ allow: true });
+    else await expect(answer).rejects.toThrow("PR or thread changed before reply");
+    expect([reads, writes.length]).toEqual(allowed ? [2, 2] : [4, 0]);
   });
 }
 
@@ -441,7 +464,7 @@ test("merge refreshes the PR head, binds its number and sends GitHub the approve
   state.mergeResult = "true";
   expect((await act(merge, runner)).allow).toBe(true);
   // The head is read under the lock, then the base's merge queue (none here), then the bypass check, so GitHub merges the approved SHA.
-  expect(calls.slice(-6, -1).map(call => [call[4], call.at(-1)])).toEqual([[`repos/${repo}/pulls/31`, ".head.sha"], [`repos/${repo}/pulls/31`, ".base.ref"], ["graphql", ".data.repository.mergeQueue.id // empty"], [`repos/${repo}/rulesets`, "--slurp"], [`repos/${repo}/pulls/31`, ".mergeable_state"]]);
+  expect(calls.slice(-7, -1).map(call => [call[4], call.at(-1)])).toEqual([[`repos/${repo}/pulls/31`, ".head.sha"], [`repos/${repo}/pulls/31`, ".base.ref, (.stack.base.ref // empty)"], ["graphql", ".data.repository.mergeQueue.id // empty"], [`repos/${repo}/pulls/31`, ".base.repo.default_branch"], [`repos/${repo}/rulesets`, "--slurp"], [`repos/${repo}/pulls/31`, ".mergeable_state"]]);
   expect(writes.at(-1)).toEqual(["gh", "api", "--hostname", "github.com", `repos/${repo}/pulls/31/merge`,
     "-X", "PUT", "-f", `sha=${head}`, "--jq", ".merged"]);
 });
@@ -1032,6 +1055,51 @@ test("merge on a base with a merge queue enqueues the gated head with gh pr merg
   state.queueEntry = "UNMERGEABLE";
   await expect(act(merge, runner)).rejects.toThrow("merge queue entry UNMERGEABLE");
   expect(writes.filter(w => w.includes("PUT"))).toEqual([]);
+});
+
+test("the lowest open PR of a stack is queued through the asynchronous merge, pinned and without a bypass", async () => {
+  configure(merge, "auto");
+  const { runner, state, writes } = fixture();
+  state.queue = "MQ_main";
+  state.queuedPages = "2\n";
+  state.bases = "main\nmain\n";
+  state.asyncMerge = ["pending\tu-1\tMerge requested", "enqueued\t\tAdded to the merge queue"];
+  expect(await act(merge, runner)).toMatchObject({ allow: true, output: "queued QUEUED" });
+  expect(writes).toHaveLength(1);
+  expect(writes[0]).toEqual(expect.arrayContaining([`repos/${repo}/pulls/31/merge-async`, "PUT", `sha=${head}`, "merge_action=merge_queue", "bypass_rules=false"]));
+  state.asyncMerge = ["failed\t\tRequired check missing"];
+  await expect(act(merge, runner)).rejects.toThrow("Required check missing");
+});
+
+test("a PR above another open one in a stack waits before a queue entry is spent, because merging it would land both", async () => {
+  configure(merge, "auto");
+  for (const queue of ["MQ_main", ""]) {
+    const { runner, state, writes } = fixture();
+    state.queue = queue;
+    state.queuedPages = "2\n";
+    state.bases = "fleet/parent\nmain\n";
+    let reserved = false;
+    expect(await act(merge, runner, async () => { reserved = true; })).toMatchObject({ allow: false, why: "stacked on fleet/parent, which must merge first" });
+    expect(reserved).toBe(false);
+    expect(writes).toEqual([]);
+  }
+});
+
+test("a PR based on another PR's branch never merges into it, though GitHub names no stack", async () => {
+  configure(merge, "auto");
+  for (const [prs, why, landed = ""] of [["open\n", "stacked on fleet/parent, which must merge first"], ["closed\n", "based on fleet/parent, whose own PR is closed: retarget it"], ["closed\n", "based on fleet/parent, whose own PR is closed: retarget it", "2026-01-02T00:00:00Z\n"], ["merged\n", "based on fleet/parent, whose own PR is closed: retarget it", "2026-01-02T00:00:00Z\n"], ["closed\nmerged\n", "based on fleet/parent, whose own PR is closed: retarget it", "2026-01-02T00:00:00Z\n"]]) {
+    const { runner, state, writes } = fixture();
+    state.bases = "fleet/parent\n";
+    state.basePrs = prs!;
+    state.landed = landed;
+    expect(await act(merge, runner)).toMatchObject({ allow: false, why });
+    expect(writes).toEqual([]);
+  }
+  for (const change of [{ basePrs: "" }, { basePrs: "open\n", baseProtected: "true" }, { basePrs: "merged\n", landed: "2026-01-02T00:00:00Z\n" }]) {
+    const { runner, state } = fixture();
+    Object.assign(state, { bases: "develop\n" }, change);
+    expect(await act(merge, runner)).toMatchObject({ allow: true, output: "merged" });
+  }
 });
 
 test("an answer replies, then resolves its thread; a Codex review gets its reaction, and a reaction anywhere else stops before any write", async () => {
