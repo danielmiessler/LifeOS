@@ -217,12 +217,50 @@ function checkHooks(): void {
           const dep = `${m[1]}.ts`;
           if (onDisk.includes(dep) && !reachable.has(dep)) { reachable.add(dep); grew = true; }
         }
+        // A dispatcher hook loads its members by a path built at run time (`${name}.hook.ts`), so no import line
+        // names them. In such a file, a sibling hook named as a string literal is one of its members.
+        for (const dep of dynamicMembers(src, onDisk)) if (!reachable.has(dep)) { reachable.add(dep); grew = true; }
       }
     }
+    // A hook can also be loaded from outside hooks/: a bridge or plugin that imports it or builds its path.
+    for (const dep of externallyLoadedHooks(ROOT, onDisk)) reachable.add(dep);
     const inert = onDisk.filter((f) => !reachable.has(f));
-    if (inert.length > 0) add("hooks-inert", "warn", `${inert.length} hook file(s) neither registered nor imported by a live hook (landed-but-inert): ${inert.slice(0, 8).join(", ")}${inert.length > 8 ? " …" : ""}`);
-    else add("hooks-inert", "ok", "every hook file on disk is registered or imported by a live hook");
+    if (inert.length > 0) add("hooks-inert", "warn", `${inert.length} hook file(s) neither registered, imported or named by a live hook, nor loaded from LIFEOS/ or skills/ (landed-but-inert): ${inert.slice(0, 8).join(", ")}${inert.length > 8 ? " …" : ""}`);
+    else add("hooks-inert", "ok", "every hook file on disk is registered, loaded by a live hook, or loaded from LIFEOS/ or skills/");
   }
+}
+
+/** Sibling hooks a dispatcher names as string literals, when the file builds a hook path at run time. Empty otherwise. */
+export function dynamicMembers(src: string, onDisk: string[]): string[] {
+  if (!/\$\{[^}]+\}\.hook\.ts/.test(src)) return [];
+  return onDisk.filter((f) => new RegExp(`["']${f.replace(/\.hook\.ts$/, "")}["']`).test(src));
+}
+
+/**
+ * Hook files that code outside hooks/ loads: a string literal ending in hooks/<Name>.hook or hooks/<Name>.hook.ts
+ * (an import, a join, a spawn). The closing quote is required, so a path in a comment does not count.
+ */
+export function externallyLoadedHooks(root: string, onDisk: string[]): string[] {
+  const found = new Set<string>();
+  const skip = new Set(["node_modules", "MEMORY", "USER", ".git", "build", "dist", "out", "install"]);
+  const walk = (dir: string, depth: number): void => {
+    if (depth > 6) return;
+    let entries: import("node:fs").Dirent[] = [];
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (e.isDirectory()) { if (!skip.has(e.name)) walk(join(dir, e.name), depth + 1); continue; }
+      if (!e.name.endsWith(".ts") || e.name.endsWith(".test.ts") || e.name.endsWith(".d.ts")) continue;
+      let src = "";
+      try { src = readFileSync(join(dir, e.name), "utf8"); } catch { continue; }
+      for (const m of src.matchAll(/hooks\/([A-Za-z0-9_-]+)\.hook(?:\.ts)?["'`]/g)) {
+        const dep = `${m[1]}.hook.ts`;
+        if (onDisk.includes(dep)) found.add(dep);
+      }
+    }
+  };
+  walk(join(root, "LIFEOS"), 0);
+  walk(join(root, "skills"), 0);
+  return [...found];
 }
 
 // ── check 4: local-delta registry verification (if this install keeps one) ───
@@ -455,6 +493,16 @@ function selftest(): void {
     const parsed = JSON.parse(r.out);
     const hookFinding = parsed.findings.find((f: Finding) => f.id === "hooks-registered");
     expect("positive pole: existing registered hook → hooks-registered ok", hookFinding?.severity === "ok");
+    // Reachability poles: a member a dispatcher names, and a hook a bridge loads, are live; an unreferenced file is not.
+    writeFileSync(join(root, "hooks/Real.hook.ts"), "const load = (name: string) => import(`./${name}.hook.ts`);\nexport const MEMBERS = [\"Member\"];\n");
+    writeFileSync(join(root, "hooks/Member.hook.ts"), "export const run = () => null;\n");
+    writeFileSync(join(root, "hooks/Bridged.hook.ts"), "export const plan = () => null;\n");
+    writeFileSync(join(root, "hooks/Orphan.hook.ts"), "// hooks/Orphan.hook.ts is named only in comments\n");
+    mkdirSync(join(root, "LIFEOS/TOOLS"), { recursive: true });
+    writeFileSync(join(root, "LIFEOS/TOOLS/Bridge.ts"), "// hooks/Orphan.hook.ts is not loaded here\nexport const load = () => import(\"../../hooks/Bridged.hook\");\n");
+    r = run("bun", [import.meta.path, "--root", root, "--json"], { timeout: 600_000 });
+    const inertFinding = JSON.parse(r.out).findings.find((f: Finding) => f.id === "hooks-inert");
+    expect("reachability pole: dispatcher member and bridged hook are live, the orphan is inert", inertFinding?.severity === "warn" && inertFinding.message.includes("Orphan.hook.ts") && !inertFinding.message.includes("Member.hook.ts") && !inertFinding.message.includes("Bridged.hook.ts") && inertFinding.message.startsWith("1 "));
     // Version pole: a garbage VERSION must be critical.
     writeFileSync(join(root, "LIFEOS/VERSION"), "not-a-version\n");
     r = run("bun", [import.meta.path, "--root", root, "--json"], { timeout: 600_000 });
