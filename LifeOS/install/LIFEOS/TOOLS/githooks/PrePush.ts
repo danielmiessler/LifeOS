@@ -6,12 +6,16 @@
  * Replaces the per-call PublicPushGate, which parsed every Bash command for push shapes. Git calls this
  * on every push, whatever tool or spelling started it, with the remote's URL. The repository's
  * visibility is asked live from GitHub (`gh api repos/<owner>/<repo>`), never from a cache; anything
- * that is not a GitHub repository confirmed private refuses the push.
+ * that is not a GitHub repository confirmed private refuses the push. One exception: a non-GitHub remote whose
+ * URL is listed exactly in USER/CONFIG/push-remotes.json ({ "private_remotes": [...] }), the principal's own
+ * backup hosts. A GitHub URL is never taken from the list; it is always asked live.
  *
  * Usage (from the git pre-push hook): bun PrePush.ts <remote-name> <remote-url>
  * EXIT: 0 private · 1 public, unknown, or the check could not complete.
  */
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { lifeosPath } from "../Paths";
 
 /** owner/repo from a GitHub remote URL (ssh, https, ssh://), or null for anything else. */
 export function githubSlug(url: string): string | null {
@@ -31,14 +35,23 @@ export function githubPrivate(slug: string): boolean | null {
   return v === "true" ? true : v === "false" ? false : null;
 }
 
+/** True only for an exact entry in the principal's list; a missing or unreadable list allows nothing. */
+function listedPrivate(url: string, path: string): boolean {
+  try {
+    const list = JSON.parse(readFileSync(path, "utf8"))?.private_remotes;
+    return url !== "" && Array.isArray(list) && list.includes(url);
+  } catch { return false; }
+}
+
 function refuse(why: string): number {
   process.stderr.write(`✗ lifeos-pre-push: ${why}\n  This tree is private LifeOS content and pushes only to a private GitHub repository.\n`);
   return 1;
 }
 
-export function main(argv: string[]): number {
+export function main(argv: string[], listPath = lifeosPath("USER", "CONFIG", "push-remotes.json")): number {
   const [, url = ""] = argv;
   const slug = githubSlug(url);
+  if (!slug && listedPrivate(url, listPath)) return 0;
   if (!slug) return refuse("the remote is not a GitHub repository this check can confirm is private.");
   const isPrivate = githubPrivate(slug);
   if (isPrivate === null) return refuse("could not confirm the remote is private (gh api failed).");
