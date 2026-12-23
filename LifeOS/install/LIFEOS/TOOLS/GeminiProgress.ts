@@ -484,12 +484,14 @@ function removeRunTmp(path: string | undefined): void {
 
 export default async function main(argv: string[]): Promise<number> {
   let resultFile: string | null = null, binding: RunBinding | null = null;
+  let runLock: ReturnType<typeof import("../FLEET/lib/run-record").lockRun> | undefined;
   let eventsFd: number | undefined, runTmp: string | undefined;
   let keyRun: WorkerRun | undefined, keyStartMs = 0;
   try {
     const args = parseGeminiArgs(argv);
     binding = runBinding(args.slug, args.agent, Date.now());
     const slugDir = confinedSlugDir(args.slug);
+    runLock = (await import("../FLEET/lib/run-record")).lockRun(slugDir, args.agent);
     const paths = runFiles(slugDir, args.agent);
     assertSafeDestination(paths.resultFile, slugDir);
     resultFile = paths.resultFile;
@@ -619,6 +621,7 @@ export default async function main(argv: string[]): Promise<number> {
     }
     return refused ? 2 : 1;
   } finally {
+    runLock?.release();
     if (eventsFd !== undefined) closeSync(eventsFd);
     removeRunTmp(runTmp);
     // Router R320: one row after the key run, including when writing its artifacts failed.

@@ -18,7 +18,7 @@ import { releaseLease, reserveHost } from "./leases";
 import { FLEET_PATH, keepAwake } from "./probe";
 import { lifeosDir, sshTransport } from "./roster";
 import { beginUse } from "./use";
-import { cleanup, pickWorkerHost, privateRoots, privateTreeRefusal, remoteDir, stayReason, type WorkerHost } from "./worker";
+import { cleanup, pickWorkerHost, privateRoots, privateTreeRefusal, remoteDir, stageSandboxModules, stayReason, type WorkerHost } from "./worker";
 import type { Transport } from "./types";
 
 export const COMMAND_PLAY_FILE = join(import.meta.dir, "..", "jobs", "command-play.ts");
@@ -164,13 +164,14 @@ async function pipeTo(t: Transport, host: WorkerHost, command: string, input?: U
   return { code, err };
 }
 
-/** Puts the checkout and the two box-side files in a fresh run folder on the box. Throws with the reason. */
+/** Puts the checkout and the box-side files in a fresh run folder on the box. Throws with the reason. */
 export async function stageCommand(o: { host: WorkerHost; id: string; list: ShipList; transport?: Transport }): Promise<void> {
   const t = o.transport ?? sshTransport, d = remoteDir(o.id);
   const must = (r: { code: number; err: string }, what: string) => { if (r.code !== 0) throw new Error(`${what} failed (exit ${r.code}): ${r.err.trim().slice(-300)}`); };
   must(await pipeTo(t, o.host, `set -e; umask 077; d=${d}; chmod -R u+rwX "$d" 2>/dev/null || true; rm -rf "$d"; mkdir -p "$d/work" "$d/home" "$d/tmp"`), "making the run folder");
   // The archive is packed here from the bytes shipList read and checked, never by tar reading the folder again.
   must(await pipeTo(t, o.host, `set -e; d=${d}; tar -xf - -C "$d/work"`, packTar(o.list.entries)), "copying the checkout");
+  await stageSandboxModules(o.host, o.id, t);
   must(await pipeTo(t, o.host, `d=${d}; cat > "$d/claude-play.ts"`, readFileSync(SANDBOX_FILE)), "writing the sandbox");
   must(await pipeTo(t, o.host, `d=${d}; cat > "$d/command-play.ts"`, readFileSync(COMMAND_PLAY_FILE)), "writing the supervisor");
 }
@@ -262,7 +263,7 @@ export async function placeCommand(argv: string[], cwd: string, d: PlaceDeps = {
   const id = `heavy-${Date.now().toString(36)}-${process.pid}`;
   const label = commandLabel(argv);
   // shortcut: the lease and use row age out after six hours with no renewal, so a command running longer drops off the FLEET chip; renew both from the run loop when a six-hour command appears.
-  const r = (d.reserve ?? reserveHost)("auto", { item: id, runner: "command", pid: process.pid, size: COMMAND_SIZE, ...(list.system ? { os: "macos" as const } : {}) });
+  const r = await (d.reserve ?? reserveHost)("auto", { item: id, runner: "command", pid: process.pid, size: COMMAND_SIZE, ...(list.system ? { os: "macos" as const } : {}) });
   if (!r.ok || !("lease" in r) || !r.lease) return { placed: false, why: r.ok ? "no lease was taken" : r.reason };
   const host = r.host, t = d.transport ?? sshTransport;
   const endUse = (d.use ?? beginUse)({ root: lifeosDir(), host: host.name, kind: "job", label });

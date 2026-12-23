@@ -75,9 +75,13 @@ export const ONE_ACTUATOR_INSTALL = [
 ].join("\n");
 
 /** Major.Minor.Feature.Patch (ISC-229): a new or dropped piece is a Feature step, a pin or step change a Patch step. */
-export const FLEET_INSTALL_VERSION = "1.0.4.2";
+export const FLEET_INSTALL_VERSION = "1.0.7.0";
 /** sha256 of the pieces at each version (manifestFingerprint). Add the new version's line when you bump. */
 export const FINGERPRINTS: Record<string, string> = {
+  "1.0.7.0": "87de4cbe33c0f7d45286668ac0ceade0b3da257c8c7e3940ee045221563aeb66",
+  "1.0.6.1": "63c2e36ec29b76a9087894257f03ded44a2b792033db0a4c28aedca4a42b3b03",
+  "1.0.6.0": "0dfacb09807b15f80cd498c7434a8ada12d1d7117ccecf7c01cfeba47de8f471",
+  "1.0.5.0": "e20d028909c506cf98885925663b7b2b51eb202139b513f20c558dcd378a37d1",
   "1.0.4.2": "8d123a1290d01e8bdcb917ad1ba401d02555048fcd7994d56c80f12ade8b77a8",
   "1.0.0.0": "24dbecb626cecb988b6aaef089537b2de279829c4f07670feea52f5e91084a11",
   "1.0.0.1": "400532f4aa47b7407644b4511aeae93e0a9d17eaf0b2c652ea5938d9f4051b63",
@@ -142,8 +146,8 @@ export const FACT_READERS: Record<FactKey, (f: Facts) => string | null> = {
   codex: (f) => f.tools.codex ?? null,
   agy: (f) => f.tools.agy ?? null,
   lima: (f) => f.tools.lima ?? null,
-  "claude-login": (f) => (f.tools.claude && f.logins.claude ? "signed in" : null),
-  "codex-login": (f) => (f.tools.codex && f.logins.codex ? "signed in" : null),
+  "claude-login": (f) => (f.tools.claude && f.logins.claude ? "signed in" : f.tools.claude && f.macHeld?.claude ? "held on the Mac" : null),
+  "codex-login": (f) => (f.tools.codex && f.logins.codex ? "signed in" : f.tools.codex && f.macHeld?.codex ? "held on the Mac" : null),
   sandbox: (f) => (f.os === "macos" ? (f.tools.sandboxExec ? "sandbox-exec" : null) : f.bwrapOk ? (f.tools.bwrap ?? "bubblewrap") : null),
   "model-server": (f) => (f.modelServer.up ? "serving" : null),
 };
@@ -159,7 +163,7 @@ export const FACT_READERS: Record<FactKey, (f: Facts) => string | null> = {
  * publishes a server for this machine (Linux on x86-64 or ARM64, an Apple Silicon Mac); with no Rex on the coordinator the
  * piece applies nowhere (ISC-269).
  */
-export type WhereKey = "inference-hardware" | "harness" | "interceptor-build" | "test-browser-build" | "skiff-browser" | "rex-server";
+export type WhereKey = "inference-hardware" | "harness" | "interceptor-build" | "test-browser-build" | "skiff-browser" | "rex-server" | "ulvim-source";
 export const WHERE: Record<WhereKey, (f: Facts) => boolean> = {
   "inference-hardware": (f) => (f.appleGen ?? 0) >= 1 || f.spark || (f.gpu != null && f.appleGen == null),
   harness: (f) => f.uid != null && f.uid !== 0,
@@ -167,6 +171,8 @@ export const WHERE: Record<WhereKey, (f: Facts) => boolean> = {
   "test-browser-build": (f) => (f.os === "macos" ? (f.appleGen ?? 0) >= 1 : f.arch === "x86_64" || f.arch === "aarch64"),
   // A machine neither publisher builds for (an Intel Mac) runs its test browser in a skiff (lib/browser.ts).
   "skiff-browser": (f) => f.os === "macos" && (f.appleGen ?? 0) < 1,
+  // ULVim ships from the coordinator's own clone; with none there, no machine carries it or the editor it pins.
+  "ulvim-source": () => carried({ where: "ulvim-source" }),
   "rex-server": (f) => carried({ where: "rex-server" }) && (f.os === "macos" ? f.arch === "arm64" || (f.appleGen ?? 0) >= 1 : f.arch === "x86_64" || f.arch === "aarch64"),
 };
 
@@ -245,7 +251,11 @@ export const coordinator = { rex: (): string | null => {
 } };
 /** Pieces that exist only while the coordinator itself runs something. It is read before a machine's facts are known,
  *  so the probe never asks a machine about a piece no machine will carry (ISC-269). */
-const COORDINATOR_RUNS: Partial<Record<WhereKey, () => boolean>> = { "rex-server": () => coordinator.rex() != null };
+const COORDINATOR_RUNS: Partial<Record<WhereKey, () => boolean>> = {
+  "rex-server": () => coordinator.rex() != null,
+  "ulvim-source": () => statOk(join(homedir(), ".config", "nvim", "scripts", "install.ts")),
+};
+const statOk = (p: string): boolean => { try { return statSync(p).isFile(); } catch { return false; } };
 export const carried = (p: Pick<Piece, "where">): boolean => !p.where || (COORDINATOR_RUNS[p.where]?.() ?? true);
 
 
@@ -260,6 +270,11 @@ const PROMPT_TOML = readFileSync(join(KIT_DIR, "starship.toml"));
 export const ULVIM_COMMIT = "0c1797bf1681a7aae1e697b8be00c27a8c1baf2b";
 export const NEOVIM_VERSION = "0.12.6";
 const BUN_VERSION = "1.4.4";
+const NODE_VERSION = "26.13.1";
+const NODE_SHA256: Record<string, string> = {
+  aarch64: "80a330b35415382878df18d41afbd106ea89bfb3be0087d6608e289a14c5cc7d",
+  x86_64: "518674de2b621728a5e4486f5fb3b7d2900bb3cc4aa97969edaa463db99f9778",
+};
 // Published SHA-256 digests for the Bun release archives. Baseline x64 also runs on older CPUs.
 const BUN_ARCHIVE_SHA256 = {
   "darwin-aarch64": "c240d7f0ccb90c263a849fcdb09b7ee62630d921348ed6aafda86b9d577bc510",
@@ -318,6 +333,8 @@ const MAC_TOOLS = [
   { id: "bat", bin: "bat", formula: "bat", name: "bat", purpose: "the kit's cat, with highlighting", versionSh: "awk '{print $2; exit}'" },
 ];
 
+export const NEED_ROOT = `need_root() { sudo -n true >/dev/null 2>&1 || { echo "blocked: $1 (needs root, and this login has no passwordless sudo)"; exit 3; }; }`;
+
 /**
  * What every sh install runs after. PATH puts ~/.local/bin first, where Fleet's user-space installs land. need_root exits 3
  * (blocked, naming the step) where sudo would ask for a password; Fleet never works around that. fetch refuses a download
@@ -327,7 +344,7 @@ export const INSTALL_PRELUDE = [
   `export PATH="$HOME/.local/bin:$HOME/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" NONINTERACTIVE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_AUTO_UPDATE=1 DEBIAN_FRONTEND=noninteractive`,
   `T=$(mktemp -d 2>/dev/null || mktemp -d -t fleetinstall) || exit 1`,
   `trap 'rm -rf "$T"' EXIT`,
-  `need_root() { sudo -n true >/dev/null 2>&1 || { echo "blocked: $1 (needs root, and this login has no passwordless sudo)"; exit 3; }; }`,
+  NEED_ROOT,
   `fetch() { curl -fsSL --retry 2 --max-time 600 -o "$2" "$1" || { echo "download failed: $1"; exit 1; }; s=$( (shasum -a 256 "$2" 2>/dev/null || sha256sum "$2") | awk '{print $1}'); [ "$s" = "$3" ] || { echo "sha256 mismatch for $1: refusing it"; exit 1; }; }`,
   `apt_get() { need_root "sudo apt-get install -y $*"; sudo -n env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 apt-get install -y -q -o DPkg::Lock::Timeout=300 "$@" </dev/null >"$T/apt" 2>&1 || { tail -1 "$T/apt"; exit 1; }; }`,
   `brew_get() { command -v brew >/dev/null 2>&1 || { echo "blocked: install Homebrew first (the homebrew piece)"; exit 3; }; brew list --formula "$1" >/dev/null 2>&1 || brew install "$1" </dev/null >"$T/brew" 2>&1 || { tail -1 "$T/brew"; exit 1; }; }`,
@@ -355,6 +372,20 @@ inplug { print "D\t" $0; if ($0 ~ /\)/) inplug = 0; next }
 const LINUX_SHELL = `getent passwd "$(id -un)" | cut -d: -f7`;
 /** The tool's version, ~/.local/bin first (the kit puts it first on PATH), then the rest of PATH. */
 const toolVersion = (bin: string, versionSh: string) => `b="$HOME/.local/bin/${bin}"; [ -x "$b" ] || b=$(command -v ${bin}); [ -n "$b" ] && "$b" --version 2>/dev/null | ${versionSh}`;
+
+export function aptPiece(name: string, purpose: string, id = name): Piece {
+  const installed = `[ "$(dpkg-query -W -f='\${db:Status-Status}' ${name} 2>/dev/null)" = installed ]`;
+  return {
+    id, name, purpose, os: ["linux"], tier: "prereq", policy: "rolling", pin: { present: true },
+    check: { sh: `${installed} && echo installed` }, step: `sudo apt-get install -y ${name}`,
+    install: { kind: "sh", sh: `${installed} || apt_get ${name}` },
+  };
+}
+
+export const CI_PACKAGES = [
+  aptPiece("python3", "runs Python CI jobs"),
+  aptPiece("python3-venv", "creates isolated CI environments with pip"),
+];
 
 const both: Os[] = ["macos", "linux"];
 const PIECES: Piece[] = [
@@ -427,6 +458,13 @@ const PIECES: Piece[] = [
     check: { sh: `screen --version 2>/dev/null | awk '{print $3; exit}'` },
     install: { kind: "sh", sh: `apt_get screen` },
   },
+  {
+    id: "sqlite3", name: "SQLite CLI", os: ["linux"], tier: "prereq", policy: "rolling", step: "sudo apt-get install -y sqlite3", pin: { present: true },
+    purpose: "runs SQLite queries in end-to-end checks",
+    check: { sh: `sqlite3 --version 2>/dev/null | awk '{print $1; exit}'` },
+    install: { kind: "sh", sh: `apt_get sqlite3` },
+  },
+  ...CI_PACKAGES,
   // ── user space, kept by Fleet ──────────────────────────────────────────────────────────────────────────────────────
   {
     id: "bun", name: "bun", os: both, tier: "auto", policy: "pinned", pin: { exact: BUN_VERSION },
@@ -451,6 +489,20 @@ const PIECES: Piece[] = [
       `k="$(uname -s)-$(uname -m)"`, caseOf(TREE_SITTER_SHA256, "sum"), caseOf(TREE_SITTER_ASSET, "a"),
       `fetch "https://github.com/tree-sitter/tree-sitter/releases/download/v${TREE_SITTER_VERSION}/tree-sitter-$a.gz" "$T/ts.gz" "$sum"`,
       `mkdir -p "$HOME/.local/bin" && gunzip -c "$T/ts.gz" > "$HOME/.local/bin/tree-sitter.fleet-tmp" && chmod 755 "$HOME/.local/bin/tree-sitter.fleet-tmp" && mv "$HOME/.local/bin/tree-sitter.fleet-tmp" "$HOME/.local/bin/tree-sitter" || { echo "could not place tree-sitter"; exit 1; }`,
+    ].join("\n") },
+  },
+  {
+    // @openai/codex's wrapper is `#!/usr/bin/env node`: with no node on PATH, Codex never starts. The binary is copied,
+    // not symlinked, into ~/.local/bin, because worker-play's read-only profile binds that folder but not ~/.local/opt.
+    id: "node", name: "Node.js", os: ["linux"], tier: "auto", policy: "pinned", pin: { exact: NODE_VERSION }, where: "harness",
+    purpose: "the runtime Codex's wrapper needs on Linux",
+    check: { sh: toolVersion("node", "sed 's/^v//'") }, shell: { bin: "node", versionSh: "sed 's/^v//'" },
+    install: { kind: "sh", sh: [
+      `k=$(uname -m)`, caseOf(NODE_SHA256, "sum"),
+      `case "$k" in aarch64) a=arm64;; *) a=x64;; esac`,
+      `fetch "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-$a.tar.gz" "$T/node.tgz" "$sum"`,
+      `d="$HOME/.local/opt/node/${NODE_VERSION}"; rm -rf "$d" && mkdir -p "$d" "$HOME/.local/bin" && tar -xzf "$T/node.tgz" -C "$d" --strip-components=1 || { echo "could not unpack Node.js"; exit 1; }`,
+      `install -m 755 "$d/bin/node" "$HOME/.local/bin/node.fleet-tmp" && mv "$HOME/.local/bin/node.fleet-tmp" "$HOME/.local/bin/node" && ln -sf "$d/bin/npm" "$HOME/.local/bin/npm" && ln -sf "$d/bin/npx" "$HOME/.local/bin/npx" || { echo "could not place Node.js"; exit 1; }`,
     ].join("\n") },
   },
   ...LINUX_TOOLS.map((t): Piece => ({
@@ -522,7 +574,7 @@ const PIECES: Piece[] = [
     ].join("\n") },
   },
   {
-    id: "ulvim", name: "ULVim", os: both, tier: "auto", policy: "pinned", pin: { exact: ULVIM_COMMIT }, after: ["bun", "tree-sitter", "zsh-kit"],
+    id: "ulvim", name: "ULVim", os: both, tier: "auto", policy: "pinned", pin: { exact: ULVIM_COMMIT }, after: ["bun", "tree-sitter", "zsh-kit"], where: "ulvim-source",
     purpose: "our Neovim distribution, linked at ~/.config/nvim, with its shell layer sourced from ~/.zshrc",
     check: { sh: [
       `[ -f "$HOME/.config/nvim/scripts/install.ts" ] || exit 0`,
@@ -532,7 +584,7 @@ const PIECES: Piece[] = [
     install: { kind: "ulvim" },
   },
   {
-    id: "neovim", name: "Neovim at ULVim's pin", os: both, tier: "auto", policy: "pinned", pin: { exact: NEOVIM_VERSION }, after: ["ulvim"],
+    id: "neovim", name: "Neovim at ULVim's pin", os: both, tier: "auto", policy: "pinned", pin: { exact: NEOVIM_VERSION }, after: ["ulvim"], where: "ulvim-source",
     purpose: "the editor ULVim runs on: the upstream release ULVim pins, at ~/.local/bin/nvim",
     check: { sh: `"$HOME/.local/bin/nvim" --version 2>/dev/null | head -1 | sed 's/^NVIM v//'` }, shell: { bin: "nvim", versionSh: "head -1 | sed 's/^NVIM v//'" },
     install: { kind: "sh", sh: `cd "$HOME/.config/nvim" && cd "$(pwd -P)" && bun scripts/nvim-install.ts </dev/null >"$T/n" 2>&1 || { tail -1 "$T/n"; exit 1; }` },
@@ -552,13 +604,13 @@ const PIECES: Piece[] = [
   },
   {
     id: "claude-signin", name: "Claude Code sign-in", os: both, tier: "prereq", policy: "rolling", pin: { signedIn: true }, where: "harness",
-    purpose: "this machine's own Claude token, minted on it; never copied from anywhere and never made by Fleet (ISC-16)",
+    purpose: "this machine's own Claude token, minted on it; never copied from anywhere and never made by Fleet. Not needed while the Mac holds Claude accounts (fleet account add claude)",
     check: { fact: "claude-login" },
     install: { kind: "signin", how: "the principal runs fleet signin <machine>, then fleet signin <machine> --code <code>" },
   },
   {
     id: "codex-signin", name: "Codex sign-in", os: both, tier: "prereq", policy: "rolling", pin: { signedIn: true }, where: "harness",
-    purpose: "this machine's own Codex login; never copied from anywhere and never made by Fleet (ISC-16)",
+    purpose: "this machine's own Codex login; never copied from anywhere and never made by Fleet. Not needed while the Mac holds Codex accounts (fleet account add codex)",
     check: { fact: "codex-login" },
     install: { kind: "signin", how: "the principal runs codex login on the machine" },
   },
@@ -598,6 +650,13 @@ const PIECES: Piece[] = [
     id: "sandbox", name: "the job sandbox (bubblewrap)", os: ["linux"], tier: "prereq", policy: "rolling", step: "sudo apt-get install -y bubblewrap", pin: { present: true }, after: ["bwrap-apparmor"],
     purpose: "confines a job or worker run that asks for it (ISC-46, ISC-125)", check: { fact: "sandbox" },
     install: { kind: "sh", sh: `command -v bwrap >/dev/null 2>&1 || apt_get bubblewrap` },
+  },
+  {
+    // Without lingering, systemd stops the login's user manager when the last SSH session closes, and every run unit with it.
+    id: "linger", name: "lingering for the Fleet login", os: ["linux"], tier: "prereq", policy: "rolling", step: "sudo loginctl enable-linger <login>", pin: { present: true },
+    purpose: "keeps the login's systemd user manager up with no SSH session, so a run outlives the coordinator dropping",
+    check: { sh: `loginctl show-user "$(id -un)" -p Linger 2>/dev/null | grep -qx 'Linger=yes' && echo present` },
+    install: { kind: "sh", sh: `need_root "sudo loginctl enable-linger $(id -un)"; sudo -n loginctl enable-linger "$(id -un)"` },
   },
   {
     id: "lima", name: "Lima", os: both, tier: "auto", policy: "pinned", pin: { exact: LIMA_VERSION },
@@ -674,7 +733,7 @@ export const ULVIM_MARK = "$HOME/.config/fleet/ulvim-commit";
  *  command substitution, where some shells misparse a `case` pattern's parenthesis. */
 export function manifestProbe(pieces: readonly Piece[] = MANIFEST): string {
   const shellBlock = (os: Os) => {
-    const tools = pieces.filter((p) => p.os.includes(os) && p.shell);
+    const tools = pieces.filter((p) => p.os.includes(os) && p.shell && carried(p));
     return tools.length ? [shellProbe(tools)] : [];
   };
   const lines = (os: Os) => pieces.filter((p) => p.os.includes(os) && "sh" in p.check && carried(p)).flatMap((p, i) => [
@@ -737,9 +796,11 @@ export function pieceState(p: Piece, have: string | null): PieceState {
  * The record says only when the machine was last fully brought up. Undefined when the check carried no manifest readings
  * (a probe from before the manifest) and on the coordinator, which is the install's source, never its target.
  */
-export function installStatus(f: Facts | null, o: { self?: boolean; pieces?: readonly Piece[]; version?: string } = {}): InstallStatus | undefined {
+export function installStatus(f: Facts | null, o: { self?: boolean; pieces?: readonly Piece[]; version?: string; previous?: InstallStatus } = {}): InstallStatus | undefined {
   if (!f || !f.install || o.self) return undefined;
   const pieces = piecesFor(f, o.pieces).map((p) => shellState(p, pieceState(p, readingOf(p, f)), f.install!));
+  // Offline list refreshes the fixed manifest only. Preserve the last box-specific repo readings.
+  if (!o.pieces && o.previous) pieces.push(...o.previous.pieces.filter(p => p.id.startsWith("repo.")));
   const short = (s: PieceState) => s.status !== "ok";
   const manual = new Set((o.pieces ?? MANIFEST).filter((p) => p.install.kind === "manual").map((p) => p.id));
   const behind = pieces.some((s) => s.tier === "auto" && short(s));

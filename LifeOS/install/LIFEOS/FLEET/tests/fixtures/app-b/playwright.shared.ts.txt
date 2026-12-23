@@ -1,0 +1,8 @@
+import type { PlaywrightTestConfig } from '@playwright/test';
+
+// The settings every Playwright config in this folder shares, so the setup hook lives here once.
+export const sharedPlaywrightConfig = {
+  testDir: './e2e',
+  testMatch: '**/*.spec.ts',
+  globalSetup: './e2e/global-setup.ts',
+} satisfies PlaywrightTestConfig;

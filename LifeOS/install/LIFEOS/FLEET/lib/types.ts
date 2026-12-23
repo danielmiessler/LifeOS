@@ -6,7 +6,7 @@
 
 // ── the roster (USER/CONFIG/fleet.json) ──────────────────────────────────────────────────────────────────────────────
 /** One enrolled machine. Host, address and user live only in the principal's SSH config (ISC-3). */
-export interface Machine {
+export interface Machine extends AdmissionLimits {
   name: string;          // short lowercase label shown everywhere
   ssh: string;           // an alias from the principal's own ~/.ssh/config
   os: "macos" | "linux";
@@ -16,11 +16,26 @@ export interface Machine {
   self?: true;
   /** How `auto` placement treats this machine (ISC-263); absent means normal. Written only by `fleet prefer`. */
   prefer?: Preference;
+  checkWorkers?: number;
+  checkBudget?: number;
+  runCaps?: import("./run-caps").RunCaps;
+  runSize?: import("./run-caps").RunSize;
 }
 /** prefer: placed first while it has room · less: only when no other machine has room · manual: never by `auto`. */
 export type Preference = "prefer" | "less" | "manual";
-export interface Roster {
+/** Optional fleet defaults or per-machine overrides for starting new work. */
+export interface AdmissionLimits {
+  maxLoad?: number;
+  maxMemoryPct?: number;
+  maxLoadAgeSec?: number;
+}
+export interface Roster extends AdmissionLimits {
   machines: Machine[];
+  runSize?: import("./run-caps").RunSize;
+  /** Bring older boxes up to the manifest before placement. Defaults to true. */
+  autoCatchUp?: boolean;
+  transcriptDir?: string;
+  exclude?: string[];
   /** Short names for model tags (`qwen` → the Ollama tag), moved here from the local lane's old config. */
   aliases?: Record<string, string>;
 }
@@ -59,6 +74,9 @@ export interface Facts {
   /** Whether Fleet Skiff can launch VMs here (ISC-81): Lima, plus QEMU and /dev/kvm on Linux. */
   skiff?: { ready: boolean; reason?: string };
   logins: { claude: boolean; codex: boolean };
+  /** Lanes whose subscription accounts the Mac holds (lib/credentials.ts), recorded by the check: a run on this box
+   *  carries its credential in its spec, so a box with no sign-in of its own is fine for that lane. */
+  macHeld?: { claude: boolean; codex: boolean };
   /** Whether the job sandbox can confine a run here, and why not. */
   sandbox: { confines: boolean; reason?: string };
   /** Whether codex's own sandbox confines a command here, and why not; absent without codex (ISA F11). */
@@ -72,6 +90,9 @@ export interface Facts {
   privateTree?: string[];
   /** What the machine is carrying right now (ISC-48); absent when the probe could not read it. */
   load?: Load;
+  /** Last bundle fetch, in Unix seconds by standing repo key. */
+  cloneSync?: Record<string, number>;
+  toolCacheBytes?: Record<string, number>;
   /** Whether work is stalling here (ISC-248): macOS's memory-pressure level (1 normal, 2 warn, 4 critical), or Linux's
    *  pressure-stall shares over the last minute, each the percent of time some task waited. Absent when unreadable. */
   pressure?: { memLevel?: number; memSome60?: number; cpuSome60?: number; ioSome60?: number };
@@ -95,8 +116,7 @@ export interface InstallReadings {
   shellRead?: boolean;
   shell?: Record<string, { path: string; version: string }>;
 }
-/** The record on a machine (ISC-230): the manifest version it was last fully brought to, and when. It decides nothing;
- *  the live readings do. */
+/** Placement compares this version with the manifest. The installer checks the live pieces. */
 export interface InstallRecord { version: string; at: string }
 
 export type PieceStatus = "ok" | "missing" | "behind" | "signed-out";
@@ -118,8 +138,10 @@ export interface InstallStatus {
   pieces: PieceState[];
 }
 
-/** A load reading: 1-minute load average over the cores, memory in use over RAM (ISC-48). */
-export interface Load { load1: number; cpuPct: number; memUsedGb: number; memPct: number;
+/** Admission uses the five-minute average. cpuPct still describes load1 relative to the core count. */
+export interface Load { load1: number; load5: number; cpuPct: number; memUsedGb: number; memPct: number;
+  /** A light probe has its own timestamp. Full checks use MachineState.at. */
+  at?: string;
   /** Memory in use on the cards themselves, where they have their own and nvidia-smi reports it (ISC-96). */
   gpuMemUsedGb?: number }
 
@@ -150,6 +172,8 @@ export interface MachineState {
   capabilities: Capabilities;
   /** This machine's install against the manifest (ISC-231); absent on the coordinator and on a reading without one. */
   install?: InstallStatus;
+  /** Uncovered CI setup and workflow inspection failures at the synced commits. */
+  workflowDrift?: string[];
   /** Present while the machine is in trouble (ISC-248): it takes no new work until a check reads it clear (ISC-249). */
   trouble?: Trouble;
 }

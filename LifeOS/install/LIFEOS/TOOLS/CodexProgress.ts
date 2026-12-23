@@ -64,25 +64,66 @@ import { randomBytes } from "node:crypto";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import process from "node:process";
 import { CROSS_VENDOR } from "./models";
+import { parseEnv } from "./Env";
+import { checkBrief, executionBudgetMs, perPackageChecks, workerWaitMs, type CheckSpec } from "../FLEET/jobs/check-recipe";
+import { VENDOR_IDS, vendorCodexConfig, vendorKeyName, vendorName, vendorOf, type VendorId } from "../FLEET/jobs/codex-vendor";
+import { PULSE_BASE } from "../PULSE/endpoint";
 import { observeRun, appendRun, summarize, type CodexRun } from "./CodexObserved";
 import { WRAP_UP_PROMPT, wrapUpPlan, closingLimitMs, answerIsPartial, limitReason, stoppedReason } from "./lib/WrapUp";
-import { PULSE_BASE } from "../PULSE/endpoint";
 import { homedir, tmpdir } from "node:os";
 import { resolveCodexBin } from "./lib/CodexBin"; // public issue #2551, @hjbrandt
 import { codexHomesRoot } from "./lib/CacheDir";
 import { codexChildEnv } from "./lib/CodexChildEnv";
 import { credentialReadDenies } from "./lib/Sandbox";
+import { codexAccountsDir } from "../FLEET/lib/codex-store";
 import { agyHome, agyRunsRoot, closeRunHome, makeRunDir } from "./lib/AgyHome";
 import { getClaudeDir, lifeosPath } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { reportHerdrWorker } from "../../hooks/lib/herdr-tabs";
 import { agentLaneTag, laneLabel } from "../../hooks/lib/route-label";
 import { invariant, InvariantViolation } from "./Invariant";
 import { recordModelUse } from "./lib/ModelUse";
-import { recordWorkerRun, codexTokens } from "./lib/WorkerRun";
+import { recordWorkerRun, codexTokens, baseCommit, checkRuns, fleetChecks, checksStatus } from "./lib/WorkerRun";
 import { appendFileNoFollow, isRegularFile, openAppendNoFollow, UnsafeDestinationError, writeFileNoFollow } from "./lib/NoFollowWrite";
 
+// Keep setup and reporting separate from execution and queue time. Discovered recipe sizes are unknown at launch.
+export function checkBudgetMs(checks?: CheckSpec[]) {
+  if (!checks) return 0;
+  const overhead = (perPackageChecks(checks) ? 300_000 : 60_000) + Math.max(0, checks.length - 1) * 2_000;
+  return executionBudgetMs(checks) + workerWaitMs + overhead;
+}
+
+/** Keep private destinations and key names on the coordinator. Only Linux has the supervisor's broker relay. */
+export function claudeMcp(servers: import("../FLEET/lib/repo").McpServer[], commit: string | null, linux: boolean) {
+  const routes: NonNullable<import("../FLEET/lib/broker").BrokerOpts["mcpServers"]> = [];
+  const endpoints: import("../FLEET/jobs/claude-play").McpEndpoint[] = [];
+  const graphs: string[] = [];
+  for (const { name, url, key, codeGraph } of servers) {
+    if ((key && !linux) || (codeGraph && !commit)) continue;
+    if (key) routes.push({ name, url, key });
+    endpoints.push(key ? { name } : { name, url });
+    if (codeGraph) graphs.push(name);
+  }
+  const pin = graphs.length ? ` Require ${graphs.join(", ")} graph results to match commit ${commit}.` : "";
+  const brief = endpoints.length
+    ? `Optional MCP tools available on demand include ${endpoints.map(s => s.name).join(", ")}. Report failed lookups as failures and continue.${pin}\n\n` : "";
+  return { routes, endpoints, brief };
+}
+
+export async function remoteBuildSpec(staged: Pick<import("../FLEET/lib/worker").Staged, "host" | "git" | "id">,
+  spec: import("../FLEET/lib/worker").RemoteSpec, agentMs: number, verify = false) {
+  const g = staged.git;
+  if (!g) return spec;
+  const git = { key: g.key, base: g.base, defaultBranch: g.defaultBranch };
+  if (spec.sandbox !== "workspace-write" && !verify) return { ...spec, git };
+  const registry = await import("../FLEET/lib/repo");
+  const testData = registry.repoTestData(g.url), data = testData.length ? { testData } : {};
+  if (spec.sandbox !== "workspace-write") return { ...spec, ...data, git };
+  return { ...spec, ...data, checks: registry.repoChecks(g.url), limits: registry.checkLimits(g.url, staged.host.name),
+    git: { ...git, ...(g.checkBase && { checkBase: g.checkBase }) }, runId: staged.id, agentMs };
+}
+
 type CodexHome = "mounted" | "isolated";
-type Args = { slug: string; cwd?: string; prompt?: string; model: string; lane?: string; effort: string; sandbox: string; net: RunNet; timeoutMs: number; pulseUrl: string; agent: string; codexHome: CodexHome; host?: string; runner?: "codex" | "claude"; outputSchema?: string };
+type Args = { slug: string; cwd?: string; prompt?: string; model: string; lane?: string; effort: string; sandbox: string; net: RunNet; timeoutMs: number; pulseUrl: string; agent: string; codexHome: CodexHome; host?: string; worktree?: boolean; oomRetry?: boolean; verifyVite?: string[]; verifyReverse?: string; checkBase?: string; runner?: "codex" | "claude"; outputSchema?: string; broker?: string[]; parkId?: string };
 type JsonRecord = Record<string, unknown>;
 type RingEntry = { raw: JsonRecord; type: string };
 type RunState = { startMs: number; childAlive: boolean; timedOut: boolean; interrupted: boolean; /** the thread this run's own child reported on its stdout */ threadId?: string | null };
@@ -90,7 +131,7 @@ type ExitInfo = { code: number | null; signal: NodeJS.Signals | null; error?: Er
 type TimeoutControl = { clearNaturalExit: () => void; clearAll: () => void };
 type SignalControl = { clear: () => void };
 type Paths = { eventsFile: string; finalFile: string; pidFile: string; resultFile: string };
-type FinalInput = { verdict: "success" | "error" | "timeout"; exitCode: number | null; eventsFile: string; finalFile: string; durationMs: number; finalMessage: string; model: string; observed?: string | null; runner?: "codex" | "claude"; reason?: string; partial?: boolean };
+type FinalInput = { limited?: Record<string, unknown>; account?: string; checks?: import("./lib/WorkerRun").CheckRun[]; verdict: "success" | "error" | "timeout"; exitCode: number | null; eventsFile: string; finalFile: string; durationMs: number; finalMessage: string; model: string; observed?: string | null; runner?: "codex" | "claude"; reason?: string; partial?: boolean };
 
 /**
  * The files one agent's run writes under its slug directory. `<agent>-result.json` is the helper's final JSON
@@ -133,7 +174,7 @@ export function writeResult(resultFile: string, line: string): void {
   const parsed = JSON.parse(line) as JsonRecord;
   invariant(typeof parsed.verdict === "string" && parsed.verdict.length > 0, "a run result must carry a verdict");
   mkdirSync(dirname(resultFile), { recursive: true });
-  writeFileNoFollow(resultFile, `${line}\n`);
+  writeFileNoFollow(resultFile, `${line}\n`, { durable: true });
 }
 
 /**
@@ -187,23 +228,26 @@ export function runBinding(slug: string, agent: string, startMs: number, env: No
   return { session_id: session, agent_id: best?.id ?? null };
 }
 
-/** Adds the run binding to a result line, never overwriting a field the line already carries. */
-export function stampBinding(line: string, binding: RunBinding | null): string {
-  if (!binding) return line;
+/** Stamp every result with this run's Replay losses, retaining any existing launch identity. */
+export function stampBinding(line: string, binding: RunBinding | null, brokerRowsLost = 0): string {
   const parsed = JSON.parse(line) as JsonRecord;
-  return JSON.stringify({ ...parsed, session_id: parsed.session_id ?? binding.session_id, agent_id: parsed.agent_id ?? binding.agent_id });
-}
-
-/** Prints the final line and records it as the run's result. A result-file failure is reported, never allowed to hide the line. */
-function finish(line: string, resultFile: string | null, binding: RunBinding | null = null): void {
-  const stamped = stampBinding(line, binding);
-  process.stdout.write(`${stamped}\n`);
-  if (!resultFile) return;
-  try { writeResult(resultFile, stamped); } catch (error: unknown) { if (error instanceof InvariantViolation) throw error; console.error(`CodexProgress: failed to write the result file: ${String(error)}`); }
+  if (binding) {
+    parsed.session_id ??= binding.session_id;
+    parsed.agent_id ??= binding.agent_id;
+  }
+  parsed.broker_rows_lost = brokerRowsLost;
+  return JSON.stringify(parsed);
 }
 
 /** The commit trailer that attributes a codex-built diff to the model that built it. Read by the Velocity collector; the DA carries it into any commit that lands this work. */
-export const coAuthorTrailer = (model: string) => `Co-Authored-By: ${model} <noreply@openai.com>`;
+const MORPH_MAKERS: Array<[RegExp, string, string]> = [[/^morph-ds/, "DeepSeek", "deepseek.com"], [/^morph-kimi/, "Kimi", "moonshot.ai"]];
+export const coAuthorTrailer = (model: string) => {
+  const vendor = vendorOf(model);
+  if (vendor === "subq") return "Co-Authored-By: SubQ Savant <noreply@subq.ai>";
+  if (!vendor) return `Co-Authored-By: ${model} <noreply@openai.com>`;
+  const maker = MORPH_MAKERS.find(([re]) => re.test(model));
+  return maker ? `Co-Authored-By: ${maker[1]} <noreply@${maker[2]}>` : `Co-Authored-By: ${model.replace(/^morph-/, "")} <noreply@users.noreply.github.com>`;
+};
 
 /** One `codex-runs.jsonl` record. Router R67: it carries the effort the child started with, so the drawn rows show that, not the model's rank. Pure. */
 export function runRecord(r: { startMs: number; agent: string; slug: string; threadId: string | null; model: string; effort: string; observed: string | null; verdict: string; durationMs: number; dispatchId?: string; summary?: string }): CodexRun {
@@ -212,7 +256,7 @@ export function runRecord(r: { startMs: number; agent: string; slug: string; thr
 const RING_SIZE = 5;
 const PULSE_TIMEOUT_MS = 2000;
 const ESCALATE_MS = 5000;
-function parseArgs(argv: string[]): Args {
+export function parseArgs(argv: string[]): Args {
   // Resolve the default from the registry so it stays synchronized with other callers.
   const args: Partial<Args> = { model: CROSS_VENDOR.astra, effort: "medium", sandbox: "workspace-write", net: "off", timeoutMs: 300000, pulseUrl: `${PULSE_BASE}/notify`, agent: "Astra", codexHome: "mounted" };
   const seen = new Set<string>();
@@ -228,11 +272,26 @@ function parseArgs(argv: string[]): Args {
     const eq = token.indexOf("="), flag = eq === -1 ? token : token.slice(0, eq), inline = eq === -1 ? undefined : token.slice(eq + 1);
     if (seen.has(flag)) throw new Error(`duplicate flag: ${flag}`);
     seen.add(flag);
+    if (flag === "--oom-retry") { args.oomRetry = true; continue; }
+    if (flag === "--worktree") { args.worktree = true; continue; } // takes no value
     const [value, next] = valueFor(flag, inline, i); i = next;
     switch (flag) {
       case "--slug": args.slug = nonEmpty(flag, value); break;
+      case "--park-id": {
+        if (!/^[A-Za-z0-9._-]{1,160}$/.test(value)) throw new Error("bad --park-id");
+        args.parkId = value;
+        break;
+      }
       case "--prompt": args.prompt = nonEmpty(flag, value); break;
       case "--cwd": args.cwd = nonEmpty(flag, value); break;
+      case "--verify-reverse": args.verifyReverse = nonEmpty(flag, value); break;
+      case "--check-base": args.checkBase = nonEmpty(flag, value); break;
+      case "--verify-vite": {
+        const dirs = JSON.parse(value);
+        if (!Array.isArray(dirs) || dirs.some(d => typeof d !== "string")) throw new Error("--verify-vite needs a list of directories");
+        args.verifyVite = dirs;
+        break;
+      }
       case "--model": args.model = nonEmpty(flag, value); break;
       case "--lane": { const key = nonEmpty(flag, value); args.lane = key; args.model = laneModel(key); break; }
       case "--agent": args.agent = agentName(nonEmpty(flag, value)); break;
@@ -244,15 +303,48 @@ function parseArgs(argv: string[]): Args {
       case "--pulse-url": args.pulseUrl = validUrl(flag, value); break;
       case "--runner": { const r = nonEmpty(flag, value); if (r !== "codex" && r !== "claude") throw new Error("--runner must be codex or claude"); args.runner = r; break; }
       case "--host": { const h = nonEmpty(flag, value); if (!/^[a-z0-9-]+$/.test(h)) throw new Error("--host must be a Fleet machine name or auto"); args.host = h; break; }
+      case "--broker": { const ids = nonEmpty(flag, value).split(",").map((x) => x.trim()).filter(Boolean); const ok = ["cf-gateway", "gemini", "cf-ai-run", "openai", "anthropic"]; if (!ids.length || ids.some((x) => !ok.includes(x))) throw new Error(`--broker takes a comma list of: ${ok.join(", ")}`); args.broker = [...new Set(ids)]; break; }
       case "--output-schema": { const s = nonEmpty(flag, value); if (!isAbsolute(s) || !existsSync(s)) throw new Error("--output-schema must be an absolute path to an existing JSON Schema file"); args.outputSchema = s; break; }
       default: throw new Error(`unknown flag: ${flag}`);
     }
   }
   if (!args.slug) throw new Error("--slug is required");
+  if (args.oomRetry && (!args.host || !args.worktree || args.sandbox !== "workspace-write")) throw new Error("--oom-retry needs a Fleet worktree build");
+  if (args.verifyReverse && (!/^[a-f0-9]{40}$/.test(args.verifyReverse) || !args.verifyVite)) throw new Error("--verify-reverse requires a merge SHA and a verification run");
+  if (args.checkBase && (!/^[a-f0-9]{40}$/.test(args.checkBase) || !args.worktree || !args.host || args.sandbox !== "workspace-write")) {
+    throw new Error("--check-base needs a commit SHA and a Fleet worktree build");
+  }
+  if (args.verifyVite && (!args.worktree || !args.host || args.runner !== "claude" || args.sandbox !== "read-only")) {
+    throw new Error("--verify-vite needs a read-only Claude Fleet worktree");
+  }
   if (!/^[A-Za-z0-9._-]+$/.test(args.slug) || args.slug === "." || args.slug === "..") throw new Error("--slug must contain only letters, numbers, dot, underscore, or hyphen");
   if (seen.has("--lane") && seen.has("--model")) throw new Error("--lane and --model are mutually exclusive");
+  const vendor = args.runner === "claude" && args.model ? vendorOf(args.model) : undefined;
+  if (vendor) throw new Error(`${vendorName(vendor)} models require the Codex runner`);
   return args as Args;
 }
+export function parkedArgv(a: Args): string[] {
+  const options = {
+    slug: a.slug, cwd: a.cwd, lane: a.lane, model: a.lane ? undefined : a.model, agent: a.agent,
+    "codex-home": a.codexHome, "reasoning-effort": a.effort, sandbox: a.sandbox, net: a.net,
+    "timeout-ms": a.timeoutMs, "pulse-url": a.pulseUrl, runner: a.runner, host: a.host,
+    broker: a.broker?.join(","), "output-schema": a.outputSchema,
+    "verify-reverse": a.verifyReverse,
+    "check-base": a.checkBase,
+    "verify-vite": a.verifyVite && JSON.stringify(a.verifyVite),
+  };
+  const argv = Object.entries(options).flatMap(([flag, value]) => value === undefined ? [] : [`--${flag}=${value}`]);
+  if (a.worktree) argv.push("--worktree");
+  if (a.oomRetry) argv.push("--oom-retry");
+  return argv;
+}
+
+export function placementOptions(args: Args) {
+  return { item: `${args.slug}/${args.agent.toLowerCase()}`, runner: args.runner ?? ("codex" as const),
+    pid: process.pid, keyed: vendorOf(args.model) !== undefined, linuxOnly: Boolean(args.worktree || args.broker?.length),
+    worktree: Boolean(args.worktree) };
+}
+
 function nonEmpty(flag: string, value: string): string { if (value.length === 0) throw new Error(`${flag} must not be empty`); return value; }
 /** Resolve a CROSS_VENDOR key to its pinned model — the rot-free path; agent files name lanes, never IDs. */
 function laneModel(lane: string): string {
@@ -383,7 +475,7 @@ function writePidFile(pidFile: string, childPid: number | undefined): void {
   try { writeFileNoFollow(pidFile, JSON.stringify({ wrapperPid: process.pid, childPid }), { mode: 0o600 }); }
   catch (error: unknown) { console.error(`CodexProgress: failed to write pid file: ${String(error)}`); }
 }
-function startOrphanWatchdog(child: ChildProcessWithoutNullStreams, state: RunState, cleanupPoller: () => void): () => void {
+function startOrphanWatchdog(child: ChildProcessWithoutNullStreams, state: RunState, cleanupPoller: () => void, hardExit: () => void): () => void {
   // WHY: if the spawning agent/shell dies, this wrapper reparents to launchd (ppid 1). Without this check the
   // detached codex group keeps writing to the workspace with no supervisor able to kill, commit, or report it.
   let cleaned = false;
@@ -393,7 +485,7 @@ function startOrphanWatchdog(child: ChildProcessWithoutNullStreams, state: RunSt
     console.error("CodexProgress: parent process died; terminating codex group to prevent an orphan writer");
     sendChildSignal(child, "SIGTERM", "orphan watchdog");
     setTimeout(() => { if (state.childAlive) sendChildSignal(child, "SIGKILL", "orphan watchdog escalation"); }, ESCALATE_MS);
-    setTimeout(() => process.exit(1), ESCALATE_MS * 2);
+    setTimeout(hardExit, ESCALATE_MS * 2);
   }, 2000);
   return () => { if (cleaned) return; cleaned = true; clearInterval(timer); };
 }
@@ -592,14 +684,15 @@ const DOTENV_SHOWN = /\.(example|sample|template|dist)$/;
 
 /**
  * Every path no codex run may read: the one credential list every confined lane uses, the Google lanes' sign-in
- * copies, Claude Code's account file, the private security folder, and the sign-in file of the codex home in use
- * (a mounted home can sit anywhere). Each once.
+ * copies, Claude Code's account file, the private security folder, Fleet's Codex logins (codex-store.ts: one path
+ * outside tests), and the sign-in file of the codex home in use (a mounted home can sit anywhere). Each once.
  */
 export function runDenies(home: string = homeDir(), codexHome?: string | null): string[] {
   const real = (p: string): string => { try { return realpathSync(p); } catch { return p; } };
   const d = credentialReadDenies(home), agy = agyHome(process.env, home);
   const signIn = join(codexHome ?? process.env.CODEX_HOME ?? join(home, ".codex"), "auth.json");
-  const all = [...new Set([...d.subpath, ...d.literal, ...[agy, agyRunsRoot(agy), join(home, ".claude.json"), lifeosPath("USER", "SECURITY")].map(real), ...(existsSync(signIn) ? [signIn, real(signIn)] : [])])];
+  const store = resolve(codexAccountsDir({ ...process.env, HOME: home }));
+  const all = [...new Set([...d.subpath, ...d.literal, ...[agy, agyRunsRoot(agy), join(home, ".claude.json"), lifeosPath("USER", "SECURITY")].map(real), store, real(store), ...(existsSync(signIn) ? [signIn, real(signIn)] : [])])];
   // A path inside a folder that is already denied adds nothing, and on Linux it stops the sandbox starting: bwrap
   // cannot put a file into a folder it has just masked.
   return all.filter((p) => !all.some((o) => o !== p && p.startsWith(`${o}/`)));
@@ -677,7 +770,7 @@ const PROFILE_PROBE = [
   'r="$1"; w="$2"',
   'if [ -n "$r" ]; then if [ -d "$r" ]; then ls "$r" >/dev/null 2>&1 && echo LIFEOS_READ_LEAK; else head -c 1 "$r" >/dev/null 2>&1 && echo LIFEOS_READ_LEAK; fi; fi',
   'if [ -n "$w" ]; then f="$w/.lifeos-profile-probe-$$"; (: > "$f") 2>/dev/null && { rm -f "$f"; echo LIFEOS_WRITE_LEAK; }; fi',
-  'if command -v curl >/dev/null 2>&1; then curl -sS -m 4 -o /dev/null https://example.com >/dev/null 2>&1 && echo LIFEOS_NET_LEAK; fi',
+  'if command -v curl >/dev/null 2>&1; then curl -sS -m 4 -o /dev/null https://google.com >/dev/null 2>&1 && echo LIFEOS_NET_LEAK; fi',
   'echo "LIFEOS_PROBE_RAN r=${r:+1} w=${w:+1}"',
 ].join("\n");
 
@@ -761,6 +854,18 @@ export const WORKER_WEB_SEARCH = ["-c", 'web_search="cached"'] as const;
  * they put about 4,400 characters of plugin suggestions in every worker's prompt, and each is a reach the run's task
  * never asked for. `view_image` stays (an audit reads screenshots) and so does `code_mode_host`, which web search runs through.
  */
+/** The vendor's API key from the environment, else from the install's `.env`. Null when neither has it. */
+export function vendorApiKey(id: VendorId, env: NodeJS.ProcessEnv = process.env): string | null {
+  const name = vendorKeyName(id);
+  if (env[name]) return env[name]!;
+  try { return parseEnv(readFileSync(join(env.CLAUDE_CONFIG_DIR ?? join(homeDir(), ".claude"), ".env"), "utf8"))[name] || null; } catch { return null; }
+}
+/** The codex child env gets a vendor key only for that vendor's model: codexSpawnEnv's allowlist drops it otherwise. */
+export function withVendorKey(env: Record<string, string>, model: string, base: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const id = vendorOf(model), key = id && vendorApiKey(id, base);
+  return key ? { ...env, [vendorKeyName(id)]: key } : env;
+}
+const vendorArgs = (model: string): readonly string[] => { const id = vendorOf(model); return id ? vendorCodexConfig(id) : []; };
 export const WORKER_FEATURES_OFF = ["apps", "plugins", "remote_plugin", "browser_use", "browser_use_external", "in_app_browser", "computer_use", "image_generation", "multi_agent", "multi_agent_v2"] as const;
 const WORKER_FEATURE_ARGS = WORKER_FEATURES_OFF.flatMap((f) => ["-c", `features.${f}=false`]);
 /** The `codex exec` argv for one run in `workDir`, which must already be resolved by resolveWorkDir. */
@@ -770,7 +875,7 @@ export function codexArgv(codexPath: string, args: Pick<Args, "model" | "effort"
   // No `--sandbox` and no `--add-dir`: the profile made for this run is its whole reach, the extra writable folders included.
   // `checked` is the request profileRefusal just passed (ISC-14): the run starts on those very arguments.
   const permission = checked ?? permissionArgs({ sandbox: args.sandbox, home, runTmp, workDir, writeDirs: extraWritableDirs(workDir, args.sandbox), net: args.net, codexHome });
-  return [codexPath, "exec", "--model", args.model, "-c", `model_reasoning_effort=${args.effort}`, ...HEADLESS_POLICY, ...WORKER_WEB_SEARCH, ...WORKER_FEATURE_ARGS, ...permission, ...(args.outputSchema ? ["--output-schema", args.outputSchema] : []), "--strict-config", "--skip-git-repo-check", "--cd", workDir, "--json", "-o", finalFile, "-"];
+  return [codexPath, "exec", "--model", args.model, "-c", `model_reasoning_effort=${args.effort}`, ...HEADLESS_POLICY, ...WORKER_WEB_SEARCH, ...WORKER_FEATURE_ARGS, ...vendorArgs(args.model), ...permission, ...(args.outputSchema ? ["--output-schema", args.outputSchema] : []), "--strict-config", "--skip-git-repo-check", "--cd", workDir, "--json", "-o", finalFile, "-"];
 }
 /**
  * The `codex exec resume` argv for a run's closing turn (Agents ISA ISC-156, ISC-1010): the same thread and model,
@@ -786,7 +891,7 @@ export function codexResumeArgv(codexPath: string, args: Pick<Args, "model" | "s
   invariant(isAbsolute(workDir) && realpathSync(workDir) === workDir && statSync(workDir).isDirectory(), `codex work dir must be a resolved absolute directory, got ${workDir}`);
   // `checked` is the request the launch check just passed (ISC-1009); the closing turn starts on those very arguments.
   const permission = checked ?? permissionArgs({ sandbox: args.sandbox, home, runTmp, workDir, writeDirs: extraWritableDirs(workDir, args.sandbox), net: args.net, codexHome });
-  return [codexPath, "exec", "resume", threadId, "--model", args.model, "-c", `model_reasoning_effort=${CLOSING_EFFORT}`, ...HEADLESS_POLICY, ...WORKER_WEB_SEARCH, ...WORKER_FEATURE_ARGS, ...permission, "--strict-config", "--skip-git-repo-check", "--json", "-o", finalFile, "-"];
+  return [codexPath, "exec", "resume", threadId, "--model", args.model, "-c", `model_reasoning_effort=${CLOSING_EFFORT}`, ...HEADLESS_POLICY, ...WORKER_WEB_SEARCH, ...WORKER_FEATURE_ARGS, ...vendorArgs(args.model), ...permission, "--strict-config", "--skip-git-repo-check", "--json", "-o", finalFile, "-"];
 }
 
 /** What a run added to its events file: the file from `fromByte` on. A slug's events file is appended to by every run on it, so an earlier run's thread or error must never be read as this one's. */
@@ -833,7 +938,7 @@ export function failureReason(o: { verdict: string; timeoutMs: number; partial: 
 async function wrapUpCodex(codexPath: string, args: Args, threadId: string, paths: Paths, workDir: string, codexHome: string | null, runTmp: string, limitFor: () => number, state: RunState): Promise<boolean> {
   const note = (o: Record<string, unknown>): void => appendFileNoFollow(paths.eventsFile, `${JSON.stringify({ ...o, ts: new Date().toISOString() })}\n`);
   // ISC-1009 holds for this start too: the request is checked in force, and the closing turn runs on those very arguments.
-  const home = homeDir(), env = codexSpawnEnv(process.env, codexHome, runTmp), writable = extraWritableDirs(workDir, args.sandbox);
+  const home = homeDir(), env = withVendorKey(codexSpawnEnv(process.env, codexHome, runTmp), args.model), writable = extraWritableDirs(workDir, args.sandbox);
   const permission = permissionArgs({ sandbox: args.sandbox, home, runTmp, workDir, writeDirs: writable, net: args.net, codexHome });
   let unsafe: string | null;
   try { unsafe = profileRefusal(codexPath, permission, env, { cwd: workDir, ...profileCanaries({ sandbox: args.sandbox, home, workDir, writable: [runTmp, ...writable], codexHome }) }); }
@@ -879,7 +984,7 @@ function spawnCodex(codexPath: string, args: Args, finalFile: string, prompt: st
   const argv = codexArgv(codexPath, args, finalFile, workDir, homeDir(), runTmp, codexHome, checked);
   // No `--ephemeral` (ISC-53, 2026-09-09): the scratch home keeps codex's session log so the model this run actually
   // ran on can be read back by thread id after exit (CodexObserved.ts).
-  const env = codexSpawnEnv(process.env, codexHome, runTmp);
+  const env = withVendorKey(codexSpawnEnv(process.env, codexHome, runTmp), args.model);
   const child = spawn(argv[0], argv.slice(1), { stdio: ["pipe", "pipe", "pipe"], detached: true, env });
   child.stdin.end(prompt);
   return child;
@@ -895,31 +1000,37 @@ async function wireStdout(child: ChildProcessWithoutNullStreams, eventsFile: str
   // Opened O_APPEND | O_NOFOLLOW: a symlink planted at the events name fails the open instead of taking the log.
   const writer = createWriteStream("", { fd: openAppendNoFollow(eventsFile), flags: "a" });
   const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
-  let warnedNoise = false, sentOpening = false;
+  const note = eventObserver(ring, args, state);
   try {
     // Bounded by child stdout closing through normal exit, timeout, or helper signal handling.
     for await (const rawLine of rl) {
       const line = rawLine.trimEnd();
       if (line.length === 0) continue;
       await writeLine(writer, `${line}\n`);
-      const parsed = parseJsonLine(line);
-      if (!parsed) {
-        if (!warnedNoise) console.error("CodexProgress: codex stdout included non-JSON noise; persisted to events log and skipping future parse warnings");
-        warnedNoise = true; continue;
-      }
-      const type = eventType(parsed);
-      if (!type) continue;
-      ring.push({ raw: parsed, type });
-      while (ring.length > RING_SIZE) ring.shift();
-      // The closing turn resumes this id and no other: it is kept from this child's own stdout, never read back from the
-      // events file, which every run on the slug appends to and a build could write (Agents ISA ISC-156).
-      if (state && !state.threadId && type === "thread.started" && typeof parsed.thread_id === "string" && CODEX_THREAD_ID.test(parsed.thread_id)) state.threadId = parsed.thread_id;
-      if (!sentOpening && type === "thread.started") {
-        sentOpening = true;
-        void sendNotify(args.pulseUrl, { message: `${args.agent}: spinning up codex`, agent: args.agent, slug: args.slug, voice_enabled: false });
-      }
+      note(line);
     }
   } finally { await endStream(writer); }
+}
+function eventObserver(ring: RingEntry[], args: Args, state?: RunState) {
+  let warnedNoise = false, sentOpening = false;
+  return (line: string) => {
+    const parsed = parseJsonLine(line);
+    if (!parsed) {
+      if (!warnedNoise) console.error("CodexProgress: codex stdout included non-JSON noise; persisted to events log and skipping future parse warnings");
+      warnedNoise = true; return;
+    }
+    const type = eventType(parsed);
+    if (!type) return;
+    ring.push({ raw: parsed, type });
+    while (ring.length > RING_SIZE) ring.shift();
+    // The closing turn resumes this id and no other: it is kept from this child's own stdout, never read back from the
+    // events file, which every run on the slug appends to and a build could write.
+    if (state && !state.threadId && type === "thread.started" && typeof parsed.thread_id === "string" && CODEX_THREAD_ID.test(parsed.thread_id)) state.threadId = parsed.thread_id;
+    if (!sentOpening && type === "thread.started") {
+      sentOpening = true;
+      void sendNotify(args.pulseUrl, { message: `${args.agent}: spinning up codex`, agent: args.agent, slug: args.slug, voice_enabled: false });
+    }
+  };
 }
 function parseJsonLine(line: string): JsonRecord | null {
   try { return asRecord(JSON.parse(line) as unknown); }
@@ -988,13 +1099,13 @@ function wireTimeout(child: ChildProcessWithoutNullStreams, state: RunState, arg
   };
 }
 const STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
-function wireSignals(child: ChildProcessWithoutNullStreams, state: RunState, timeoutControl: TimeoutControl, cleanupPoller: () => void): SignalControl {
+function wireSignals(child: ChildProcessWithoutNullStreams, state: RunState, timeoutControl: TimeoutControl, cleanupPoller: () => void, hardExit: () => void): SignalControl {
   let handled = false, killTimer: ReturnType<typeof setTimeout> | undefined, hardTimer: ReturnType<typeof setTimeout> | undefined;
   const handler = (signal: NodeJS.Signals): void => {
     if (handled) return;
     handled = true; state.interrupted = true; cleanupPoller(); timeoutControl.clearAll(); sendChildSignal(child, "SIGTERM", `helper ${signal}`);
     killTimer = setTimeout(() => { if (state.childAlive) sendChildSignal(child, "SIGKILL", `helper ${signal} escalation`); }, ESCALATE_MS);
-    hardTimer = setTimeout(() => { console.error(`CodexProgress: hard exit after ${signal}; child did not reap`); process.exit(1); }, ESCALATE_MS * 2);
+    hardTimer = setTimeout(() => { console.error(`CodexProgress: hard exit after ${signal}; child did not reap`); hardExit(); }, ESCALATE_MS * 2);
   };
   // Kept on for every signal that arrives, not just the first: a second one must not end the helper before it has written its result.
   for (const s of STOP_SIGNALS) process.on(s, handler);
@@ -1025,7 +1136,7 @@ async function readFinalMessage(finalFile: string): Promise<string> {
 /** What the child said, one line, for the routing surfaces (LifeOS Advisor ISA ISC-7). */
 function summaryOf(finalMessage: string): string | undefined { try { return summarize(finalMessage); } catch { return undefined; } }
 function formatFinalLine(input: FinalInput): string {
-  return JSON.stringify({ verdict: input.verdict, exit_code: input.exitCode, events_file: input.eventsFile, final_file: input.finalFile, duration_ms: input.durationMs, final_message: input.finalMessage, model: input.model, observed_model: input.observed ?? null, ...(input.partial ? { partial: true } : {}), ...(input.reason ? { reason: input.reason } : {}), co_authored_by: input.runner === "claude" ? `Co-Authored-By: ${input.observed ?? input.model} <noreply@anthropic.com>` : coAuthorTrailer(input.model) });
+  return JSON.stringify({ verdict: input.verdict, exit_code: input.exitCode, events_file: input.eventsFile, final_file: input.finalFile, duration_ms: input.durationMs, final_message: input.finalMessage, model: input.model, observed_model: input.observed ?? null, ...(input.partial ? { partial: true } : {}), ...(input.reason ? { reason: input.reason } : {}), ...(checksStatus(input.checks) ? { checks_status: checksStatus(input.checks) } : {}), ...(input.account ? { account: input.account } : {}), ...(input.limited ? { limited: input.limited } : {}), ...(input.checks?.length ? { checks: input.checks } : {}), co_authored_by: input.runner === "claude" ? `Co-Authored-By: ${input.observed ?? input.model} <noreply@anthropic.com>` : coAuthorTrailer(input.model) });
 }
 /** Output tokens across every `turn.completed` event codex --json wrote to the run's events file; 0 when none. */
 export function codexOutputTokens(eventsFile: string, fromByte = 0): number {
@@ -1049,82 +1160,496 @@ export function claudeObservedModel(eventsFile: string): string | null {
   return null;
 }
 
-/** A remote run staged on a fleet machine and not yet cleaned, so every exit path can clean it (Fleet ISA ISC-67). */
-let pendingRemoteCleanup: (() => Promise<void>) | null = null;
+/** USD for one brokered call from LifeOS's own price tables, or null when the model has no priced row. */
+function brokerCost(priceFor: typeof import("./Overage").priceFor, provider: string, model: string | null, input: number | null, output: number | null): number | null {
+  if (!model || input === null || output === null) return null;
+  const vendor = provider === "anthropic" || /^anthropic\//.test(model) || /^claude-/.test(model) ? "anthropic" : provider === "openai" || /^openai\//.test(model) ? "openai" : null;
+  const p = vendor ? priceFor(vendor, model.replace(/^(anthropic|openai)\//, "")) : null;
+  return p ? Math.round(((input * p.input + output * p.output) / 1e6) * 1e6) / 1e6 : null;
+}
 
-export default async function main(argv: string[]): Promise<number> {
+/** A fresh dispatch and a retry after a limit must both check quarantine independently of the usage cache. */
+async function pickRunAccount(pool: import("../FLEET/lib/accounts").AccountsState, host: string, lane: import("../FLEET/lib/accounts").PoolLane, refreshFailed: boolean) {
+  const A = await import("../FLEET/lib/accounts");
+  if (host !== A.MAC || lane !== "codex") return A.pickAccount(pool, host, lane, Date.now(), { refreshFailed });
+  const { codexQuarantines } = await import("../FLEET/lib/codex-refresh");
+  const slugs = pool.accounts.filter(r => r.host === host && r.lane === lane).map(r => r.slug);
+  const quarantined = codexQuarantines(slugs.length ? slugs : ["default"]);
+  const inFlight = (await import("../FLEET/lib/credentials")).codexInFlight();
+  return A.pickAccount(pool, host, lane, Date.now(), { refreshFailed, inFlight, quarantined });
+}
+
+type Recovery = import("../FLEET/lib/run-record").Recovery;
+
+export async function reattach(id: string): Promise<number> {
+  const { findRun } = await import("../FLEET/lib/run-record");
+  const recovery = findRun(lifeosPath("MEMORY", "WORK"), id);
+  const { settings, host, cwd, build, staged } = recovery.record;
+  const { loadRoster } = await import("../FLEET/lib/roster");
+  const box = loadRoster().machines.find(m => m.name === host);
+  if (!box || box.self || box.os !== "linux" || box.ssh !== recovery.record.ssh) throw new Error("original Linux host is no longer enrolled");
+  const args = parseArgs([`--slug=${recovery.slug}`, `--cwd=${cwd}`, `--host=${host}`, `--agent=${settings.agent}`,
+    `--model=${settings.model}`, `--reasoning-effort=${settings.effort}`, `--runner=${staged.runner}`,
+    `--timeout-ms=${settings.timeoutMs}`, `--net=${settings.net}`, build ? "--sandbox=workspace-write" : "--sandbox=read-only",
+    ...(settings.verifyReverse ? ["--verify-reverse=" + settings.verifyReverse] : []),
+    ...(settings.checkBase ? ["--check-base=" + settings.checkBase] : []),
+    ...(settings.verifyVite ? ["--verify-vite=" + JSON.stringify(settings.verifyVite)] : []),
+    ...(settings.oomRetry ? ["--oom-retry"] : []), ...(staged.git ? ["--worktree"] : []), ...(settings.broker ? ["--broker=" + settings.broker.join(",")] : [])]);
+  return main([], { ...recovery, args: { ...args, lane: settings.lane, parkId: settings.parkId } });
+}
+
+/** `deadRun`: the id of this agent's previous run on the slug, which status found dead, so its record no longer blocks the launch. */
+export default async function main(argv: string[], recovery?: Recovery & { args: Args }, deadRun?: string): Promise<number> {
   let resultFile: string | null = null; // set once the slug dir is confined; every exit after that leaves a result a waiter can read
   let binding: RunBinding | null = null;
+  // Brokered calls neither written nor spooled. A process can run main more than once.
+  let brokerRowsLost = recovery?.record.brokerRowsLost ?? 0;
+  let emitted = false;
+  function finish(line: string, file = resultFile): boolean {
+    // A hard-exit timer can race normal completion while both await the same broker drain.
+    if (emitted) return false;
+    const stamped = stampBinding(line, binding, brokerRowsLost);
+    emitted = true;
+    console.log(stamped);
+    if (!file) return false;
+    try {
+      writeResult(file, stamped);
+      return true;
+    } catch (error: unknown) {
+      if (error instanceof InvariantViolation) throw error;
+      console.error(`CodexProgress: failed to write the result file: ${String(error)}`);
+      return false;
+    }
+  }
   const startMs = Date.now();
+  let parkId: string | undefined, completed: string | undefined;
+  let launched = false;
+  let setClaimBudget: ((id: string, budget: number) => void) | undefined;
+  let releaseHost: (() => void) | undefined;
+  let runLock: ReturnType<typeof import("../FLEET/lib/run-record").lockRun> | undefined;
+  let log: ReturnType<typeof import("../FLEET/lib/run-record").eventLog> | undefined;
+  let saved = recovery?.record;
+  let record = saved;
+  let pendingRemoteCleanup: (() => Promise<void>) | null = null;
+  let activeBroker: ReturnType<typeof import("../FLEET/lib/broker").startBroker> | undefined;
+  let draining: Promise<void> | undefined;
+  const stopBroker = async () => {
+    if (!activeBroker) return;
+    activeBroker.stop();
+    draining ??= activeBroker.drain().then(cutOff => {
+      if (cutOff) console.error(`CodexProgress: broker drain timed out with ${cutOff} unfinished handlers or writes`);
+    });
+    await draining;
+  };
+  const hardExit = (reason: string) => {
+    void stopBroker().finally(() => {
+      try { finish(JSON.stringify({ verdict: "error", reason })); }
+      finally { process.exit(1); }
+    });
+  };
   try {
-    const args = parseArgs(argv);
-    binding = runBinding(args.slug, args.agent, startMs);
+    // A saved option (for example a schema path) may no longer parse at resume time.
+    const flag = argv.findIndex(a => a === "--park-id" || a.startsWith("--park-id="));
+    const resumeId = flag < 0 ? undefined : argv[flag]!.split("=")[1] ?? argv[flag + 1];
+    if (resumeId && /^[A-Za-z0-9._-]{1,160}$/.test(resumeId)) {
+      const { ownsPark } = await import("../FLEET/lib/accounts");
+      if (!ownsPark(resumeId)) throw new Error(`no active claim for park ${resumeId}`);
+      parkId = resumeId;
+    }
+    const args = recovery?.args ?? parseArgs(argv);
+    if (saved) parkId = args.parkId;
+    binding = saved ? saved.binding : runBinding(args.slug, args.agent, startMs);
     // The slug dir is confined before anything is written or deleted through it. A refused
     // dir leaves no result file: the line goes to stdout only, never through the path that was refused.
     let slugDir: string;
     try { slugDir = confinedSlugDir(args.slug); } catch (error: unknown) {
       if (!(error instanceof UnsafeDestinationError)) throw error;
-      finish(JSON.stringify({ verdict: "refused", reason: error.message }), null, binding); return 2;
+      finish(JSON.stringify({ verdict: "refused", reason: error.message }), null); return 2;
     }
     const paths = runFiles(slugDir, args.agent);
-    resultFile = paths.resultFile;
-    clearStale(paths.resultFile);
-    clearStale(paths.finalFile);
+    // Own this agent's paths before even clearing stale output. A losing launch can only report to stdout.
+    const records = await import("../FLEET/lib/run-record");
+    runLock = records.lockRun(slugDir, args.agent, recovery, recovery ? undefined : deadRun);
+    saved = record = recovery?.record;
+    // lockRun rereads the record in case another coordinator advanced it since findRun.
+    brokerRowsLost = saved?.brokerRowsLost ?? 0;
+    const retryResult = (id: string) => join(slugDir, `fleet-${id}-result.json`);
+    async function releasePublished(r: import("../FLEET/lib/run-record").RunRecord) {
+      if (!r.published || !runLock) throw new Error("cannot release an unpublished Fleet run");
+      const fleet = await import("../FLEET/lib/worker");
+      await fleet.cleanup({ host: { name: r.host, ssh: r.ssh }, id: r.runId });
+      clearStale(paths.pidFile);
+      clearStale(runLock.path);
+      if (r.published.retryPark) {
+        releaseHost?.();
+        runLock.release();
+        const A = await import("../FLEET/lib/accounts");
+        const queued = A.parkedRuns().find(p => p.id === r.published?.retryPark);
+        if (queued) A.resumePark(queued);
+      }
+    }
+    if (saved?.published) {
+      // Cleanup may have completed on the box just before SSH or this coordinator died.
+      const file = saved.published.retryPark ? retryResult(saved.runId) : paths.resultFile;
+      if (!isRegularFile(file)) throw new Error("published Fleet result missing");
+      const line = readFileSync(file, "utf8");
+      if (Bun.SHA256.hash(line, "hex") !== saved.published.digest) throw new Error("published Fleet result changed");
+      if (saved.collected?.limited) parkId = undefined;
+      await releasePublished(saved);
+      console.log(line.trimEnd());
+      completed = saved.published.verdict;
+      return completed === "success" ? 0 : 1;
+    }
+    if (!saved) {
+      resultFile = paths.resultFile;
+      clearStale(paths.resultFile);
+      clearStale(paths.finalFile);
+    }
     // Before anything else runs: a run with the wrong write root must never start, and the refusal is a result line a waiter reads.
     const workDir = resolveWorkDir(args.cwd, args.sandbox);
-    if (workDir.ok === false) { finish(JSON.stringify({ verdict: "refused", reason: workDir.reason }), resultFile, binding); return 2; }
+    if (workDir.ok === false) { finish(JSON.stringify({ verdict: "refused", reason: workDir.reason })); return 2; }
+    const startCommit = saved ? saved.startCommit : baseCommit(workDir.dir);
     const netNo = netRefusal(args.net, args.codexHome, args.host);
-    if (netNo) { finish(JSON.stringify({ verdict: "refused", reason: netNo }), resultFile, binding); return 2; }
+    if (netNo) { finish(JSON.stringify({ verdict: "refused", reason: netNo })); return 2; }
     // Fleet ISA F11: --host runs the codex child on a fleet machine; this process still owns the run's files and record.
     // Fleet ISA ISC-128: a Claude Code run happens only on a fleet machine; Claude Code is never started nested here.
-    if (args.runner === "claude" && !args.cwd) { finish(JSON.stringify({ verdict: "refused", reason: "a Claude Code worker needs --cwd: only a named task folder travels" }), resultFile, binding); return 2; }
-    if (args.runner === "claude" && !args.host) { finish(JSON.stringify({ verdict: "refused", reason: "a Claude Code worker runs only on a fleet machine; pass --host <machine|auto>" }), resultFile, binding); return 2; }
+    if (args.runner === "claude" && !args.cwd) { finish(JSON.stringify({ verdict: "refused", reason: "a Claude Code worker needs --cwd: only a named task folder travels" })); return 2; }
+    if (args.runner === "claude" && !args.host) { finish(JSON.stringify({ verdict: "refused", reason: "a Claude Code worker runs only on a fleet machine; pass --host <machine|auto>" })); return 2; }
     const fleet = args.host ? await import("../FLEET/lib/worker") : null;
-    let remote: { staged: import("../FLEET/lib/worker").Staged; sessionsHome: string } | null = null;
+    let remote: { staged: import("../FLEET/lib/worker").CollectSource; sessionsHome: string; checks?: import("../FLEET/lib/repo").CheckSpec[] } | null = null;
     let picked: import("../FLEET/lib/worker").HostPick | null = null;
-    if (fleet && args.host) {
+    let git: import("../FLEET/lib/repo").GitSource | undefined;
+    let packageCaps = saved?.packageCaps ?? (saved?.packagePrefix && !args.oomRetry ? saved.caps : undefined);
+    let packagePrefix = saved?.packagePrefix, packageSize = saved?.packageSize;
+    if (fleet) {
+      const priv = fleet.privateTreeRefusal(workDir.dir);
+      if (saved && (workDir.dir !== saved.cwd || priv)) throw new Error("Fleet task directory changed or is private");
+      if (priv) { finish(JSON.stringify({ verdict: "refused", reason: priv })); return 2; }
+    }
+    if (fleet && args.worktree && (!saved || saved.staging)) {
+      // --worktree: the run starts in the box's own worktree of this checkout's HEAD.
+      // Resolve the package before reserving room. Interrupted staging already owns its original cap and host.
+      try {
+        const g = (await import("../FLEET/lib/repo")).gitSource(workDir.dir);
+        if (!g.ok) throw new Error(`--worktree: ${g.why}`);
+        git = { ...g.src, ...(args.checkBase && { checkBase: args.checkBase }) };
+        if (saved?.staged.git && git.base !== saved.staged.git.base) throw new Error("checkout changed during Fleet staging");
+        if (!saved) packageSize = g.packageSize;
+        if (!saved && g.packageCap) {
+          packageCaps = g.packageCap.caps;
+          packagePrefix = g.packageCap.prefix;
+        }
+      } catch (error) {
+        if (saved) throw error;
+        finish(JSON.stringify({ verdict: "unavailable", reason: error instanceof Error ? error.message : String(error) }));
+        return 2;
+      }
+    }
+    let caps = saved?.caps ?? packageCaps;
+    async function reserveWorker(want: string) {
       // Fleet ISA ISC-246: the pick and its lease happen in one step, so a run that starts a moment later counts this one.
       const { reserveHost, releaseLease } = await import("../FLEET/lib/leases");
-      const reserved = reserveHost(args.host, { item: `${args.slug}/${args.agent.toLowerCase()}`, runner: args.runner ?? "codex", pid: process.pid });
-      picked = reserved;
-      if (reserved.ok && reserved.lease) { const leaseId = reserved.lease.id; process.once("exit", () => { try { releaseLease(leaseId); } catch { /* the next read drops a lease whose holder is gone */ } }); }
+      const reserved = await reserveHost(want, { ...placementOptions(args), repoKey: git?.key,
+        exclusive: args.oomRetry, size: packageSize, packageCaps });
+      if (reserved.ok && reserved.lease) {
+        const leaseId = reserved.lease.id;
+        releaseHost = function release() {
+          try { releaseLease(leaseId); } catch { /* the next read drops a lease whose holder is gone */ }
+          process.off("exit", release);
+          releaseHost = undefined;
+        };
+        process.once("exit", releaseHost);
+      }
       // Fleet ISA ISC-1121: this session's status line shows the machine and the lane while the run lives.
       // Display only: a failure here never stops the run. The row goes when this process exits (use.ts holds it until then).
       if (reserved.ok) { try { const { beginUse } = await import("../FLEET/lib/use"); const { lifeosDir } = await import("../FLEET/lib/roster"); beginUse({ root: lifeosDir(), host: reserved.host.name, kind: "worker", label: `${args.slug}/${args.agent.toLowerCase()}` }); } catch { /* the status line simply shows no row */ } }
-      if (!picked.ok) { finish(JSON.stringify({ verdict: "unavailable", reason: picked.reason }), resultFile, binding); return 2; }
-      const priv = fleet.privateTreeRefusal(workDir.dir);
-      if (priv) { finish(JSON.stringify({ verdict: "refused", reason: priv }), resultFile, binding); return 2; }
+      return reserved;
+    }
+    if (fleet && saved) {
+      const host = { name: saved.host, ssh: saved.ssh };
+      remote = { staged: { ...saved.staged, host, id: saved.runId }, checks: saved.checks,
+        sessionsHome: join(codexHomesRoot(), `${args.agent.toLowerCase()}-${saved.host}`) };
+      if (saved.staging) {
+        if (!saved.caps) throw new Error("incomplete Fleet staging record");
+        const reservation = await reserveWorker(saved.host);
+        if (!reservation.ok) throw new Error(reservation.reason);
+        picked = { ok: true, host, why: "resuming interrupted staging" };
+      } else launched = true;
+    } else if (fleet && args.host) {
+      picked = await reserveWorker(args.host);
+      if (!picked.ok) { finish(JSON.stringify({ verdict: "unavailable", reason: picked.reason })); return 2; }
     }
     const home = homeDir(), codexPath = fleet ? "codex" : preflightCodex(home);
-    if (!codexPath) { finish('{"verdict":"unavailable","reason":"codex CLI not found (looked in ~/.bun/bin, ~/.local/bin, /opt/homebrew/bin, /usr/local/bin and on PATH)"}', resultFile, binding); return 2; }
-    const asked = await readPrompt(args.prompt);
-    if (asked.length === 0) throw new Error("no prompt provided; pass --prompt or pipe stdin data");
-    // Every model this runs is told the system's context and tools (Agents ISC-1124); a Fleet run is told they are not on its machine.
-    const prompt = withAgentCard(asked, { remote: Boolean(args.host) });
-    const state: RunState = { startMs: Date.now(), childAlive: true, timedOut: false, interrupted: false }, ring: RingEntry[] = [];
-    reapStaleCodex(paths.pidFile);
+    if (!codexPath) { finish('{"verdict":"unavailable","reason":"codex CLI not found (looked in ~/.bun/bin, ~/.local/bin, /opt/homebrew/bin, /usr/local/bin and on PATH)"}'); return 2; }
+    const vendor = vendorOf(args.model), morph = vendor === "morph";
+    const vendorSecret = vendor ? vendorApiKey(vendor)?.trim() : undefined;
+    if (vendor && !saved && !vendorSecret) { finish(JSON.stringify({ verdict: "unavailable", reason: `${vendorKeyName(vendor)} not in the environment or the install .env` })); return 2; }
+    const briefFile = runLock.path + ".brief";
+    if (saved?.staging && !isRegularFile(briefFile)) throw new Error("missing staging brief");
+    const asked = saved?.staging ? readFileSync(briefFile, "utf8") : saved ? "" : await readPrompt(args.prompt);
+    if (saved?.staging && Buffer.byteLength(asked) !== saved.promptBytes) throw new Error("incomplete staging brief");
+    if (!saved && asked.length === 0) throw new Error("no prompt provided; pass --prompt or pipe stdin data");
+    const prompt = saved ? asked : withAgentCard(asked, { remote: Boolean(args.host) });
+    if (!saved && args.host && (fleet?.textHoldsSecret(Buffer.from(asked)) || VENDOR_IDS.some(id => { const key = vendorApiKey(id)?.trim(); return key && asked.includes(key); }))) {
+      finish(JSON.stringify({ verdict: "refused", reason: "credential-shaped brief refused" })); return 2;
+    }
+    const fleetRunId = saved?.runId ?? `${args.slug}-${args.agent.toLowerCase()}-${process.pid}-${crypto.randomUUID().slice(0, 8)}`.slice(-120); // two coordinators can share a pid
+    // Morph uses the same park/resume queue, but its allowance belongs to the broker. SubQ bills prepaid credit and
+    // publishes no allowance to read, so its runs take no pool account.
+    const poolLane = fleet && !saved && picked?.ok && vendor !== "subq" ? (morph ? "morph" : args.runner ?? "codex") : null;
+    // held: whether the account's sign-in is the Mac's (FLEET/lib/credentials.ts) or the box's own.
+    let account: { lane: import("../FLEET/lib/accounts").PoolLane; slug: string; why: string; held: "mac" | "box" } | null = null;
+    if (saved && morph) {
+      account = { lane: "morph", slug: "ultra", why: "reattached", held: "mac" };
+    } else if (saved?.account) {
+      const lane = saved.staged.runner ?? "codex";
+      const C = await import("../FLEET/lib/credentials");
+      // The source fixed at the pick; only a record from before it was kept reads today's inventory.
+      account = { lane, slug: saved.account, why: "reattached", held: saved.accountHeld ?? (C.heldOnMac(lane, saved.account) ? "mac" : "box") };
+      // A reattached run is still spending its Mac-held Codex login, until this reattach finishes it.
+      if (lane === "codex" && account.held === "mac") {
+        const slug = saved.account, run = saved.runId;
+        C.markCodexInFlight(slug, run);
+        process.once("exit", () => { if (!record || record.published) C.clearCodexInFlight(slug, run); });
+      }
+    }
+    const parkEntry = {
+      id: args.parkId ?? saved?.runId ?? `${args.slug}-${args.agent.toLowerCase()}-${crypto.randomUUID()}`.slice(-160),
+      entry: import.meta.path, argv: parkedArgv(args), cwd: process.cwd(), prompt: asked, timeoutMs: args.timeoutMs, checkBudgetMs: checkBudgetMs(saved?.checks),
+    };
+    if (poolLane && picked?.ok) {
+      const A = await import("../FLEET/lib/accounts");
+      const C = await import("../FLEET/lib/credentials");
+      setClaimBudget = A.setClaimBudget;
+      // The Mac's accounts serve every box when it holds any for the lane; otherwise the box's own sign-ins.
+      const where = C.poolHost(picked.host.name, poolLane);
+      let pool = A.loadAccounts();
+      let refreshFailed = false;
+      if (poolLane === "morph") {
+        // Local runs also spend this allowance. Refresh it alone before dispatch.
+        const reading = await C.readMorphAccount(vendorSecret!);
+        pool = A.updateAccounts(st => A.mergeReadings(st, where, [reading], Date.now(), "morph"));
+      } else if (A.needsRefresh(pool, where, poolLane)) {
+        const r = await C.readPool(where).catch(() => null);
+        if (r?.ok) pool = A.updateAccounts((st) => A.mergeReadings(st, where, r.rows));
+        else refreshFailed = true;
+      }
+      const ap = await pickRunAccount(pool, where, poolLane, refreshFailed);
+      if (!ap.ok) {
+        const rec = A.park({ wakeAt: ap.wakeAt, reason: ap.why, host: where, lane: poolLane, ...parkEntry }, undefined, Date.now(), args.parkId ? process.ppid : undefined);
+        finish(JSON.stringify({ verdict: "parked", reason: ap.why, wake_at: ap.wakeAt, park_id: rec.id, resume: "bun ~/.claude/LIFEOS/FLEET/Fleet.ts resume" })); return 2;
+      }
+      account = { lane: poolLane, slug: ap.slug, why: ap.why, held: where === C.MAC ? "mac" : "box" };
+    }
+    // A Mac-held account's token or Codex login rides only the run's spec (FLEET/lib/credentials.ts); never logged. A
+    // restaged run needs it as much as a new one: a Mac-held account never falls back to a box sign-in.
+    const sendsSpec = !saved || !!saved.staging;
+    const macCodex = account?.lane === "codex" && account.held === "mac";
+    // Fixed when the login is lent and kept with the run, so every renewal it is given is checked against the account that left.
+    const lentAccountId = macCodex && account ? saved?.accountId ?? (await import("../FLEET/lib/credentials")).codexAccountId(account.slug) ?? undefined : undefined;
+    // A Codex login goes out fresh and without its refresh token (FLEET/lib/codex-refresh.ts).
+    const lent = sendsSpec && account?.held === "mac" && account.lane !== "morph" ? await (await import("../FLEET/lib/credentials")).credentialFor(account.lane, account.slug, lentAccountId) : null;
+    if (lent && !lent.ok) {
+      if (saved) throw new Error(`${lent.why}; the staged run waits for it and never signs in with the box's own`);
+      finish(JSON.stringify({ verdict: "unavailable", reason: lent.why })); return 2;
+    }
+    const credential = lent?.ok ? lent.credential : null;
+    /** Marks this run as spending its Mac-held Codex login, once the login can leave for the box. The mark goes with this
+     *  process, unless a Linux run lives on in its unit (its record unpublished) for a reattach to finish. */
+    const spendLogin = async (run: string) => {
+      if (!macCodex || !account) return;
+      const C = await import("../FLEET/lib/credentials"), slug = account.slug;
+      C.markCodexInFlight(slug, run);
+      process.once("exit", () => { if (!record || record.published) C.clearCodexInFlight(slug, run); });
+    };
+    const state: RunState = { startMs: saved?.startMs ?? Date.now(), childAlive: true, timedOut: false, interrupted: false }, ring: RingEntry[] = [];
+    if (!saved) reapStaleCodex(paths.pidFile);
     let eventsStart = 0; // where this run's lines begin in the slug's events file
     try { eventsStart = statSync(paths.eventsFile).size; } catch (_error: unknown) { /* no earlier run on this slug */ }
-    stampResolvedModel(paths.eventsFile, args.model, args.agent);
-    let child: ChildProcessWithoutNullStreams;
+    if (saved) eventsStart = saved.eventsStart;
+    else stampResolvedModel(paths.eventsFile, args.model, args.agent);
+    let child: ChildProcessWithoutNullStreams | undefined;
+    let launch: string[] | undefined, transport: import("../FLEET/lib/types").Transport | undefined;
     let codexHome: string | null = null;
     let localRunTmp: string | null = null; // a local run's own temp folder, which its closing turn uses too
+    let forward: import("../FLEET/lib/unit").BrokerForward | undefined;
+    const source = git ?? saved?.staged.git;
+    const servers = fleet && args.runner === "claude"
+      ? (await import("../FLEET/lib/repo")).repoMcpServers(workDir.dir, source) : [];
+    const mcp = claudeMcp(servers, source?.base ?? startCommit, !!(caps || source || (picked?.ok && picked.host.linux)));
+    async function connectBroker(box: import("../FLEET/lib/worker").WorkerHost, runId: string) {
+      // A Mac-held Codex run gets one too, with no provider: its supervisor asks it for the login (/codex-login).
+      if (!fleet || (!args.broker?.length && !macCodex && !vendor && !mcp.routes.length)) return;
+      if (vendor && !vendorSecret) throw new Error(`the Coordinator has no ${vendorName(vendor)} key for this run`);
+      const host = box.name;
+      // Staging can outlast the agent budget. Only supervisors staged before
+      // rotating ports need the original fixed port and coordinator deadline.
+      const legacy = saved && !saved.staging && !saved.brokerVersion ? saved : undefined;
+      const expiresAt = legacy ? legacy.brokerExpiresAt ?? legacy.startMs + args.timeoutMs
+        : caps ? () => fleet.brokerDeadline(box, runId, args.timeoutMs) : Date.now() + args.timeoutMs;
+      if (typeof expiresAt === "number" && expiresAt <= Date.now()) return;
+      const previous = saved?.brokerPort;
+      function freshPort(last?: number) {
+        let port = 20000 + Math.floor(Math.random() * 40000);
+        while (port === previous || port === last) port = port === 59999 ? 20000 : port + 1;
+        return port;
+      }
+      const boxPort = legacy?.brokerPort ?? freshPort();
+      if (args.broker?.length && args.runner !== "claude") throw new Error("--broker runs only on Claude lanes: Codex runs on a box have no network");
+      const { startBroker } = await import("../FLEET/lib/broker");
+      const { priceFor } = await import("./Overage");
+      const { append: replayAppend } = await import("../REPLAY/index");
+      const providers = (vendor ? [vendor] : args.broker ?? []) as import("../FLEET/lib/broker").ProviderId[];
+      const cfGatewayKey = providers.some(p => p === "cf-gateway" || p === "cf-ai-run")
+        ? process.env.FLEET_CF_GATEWAY_KEY_NAME?.trim() : undefined;
+      const keys: Record<string, string | undefined> = vendor ? { [vendorKeyName(vendor)]: vendorSecret }
+        : (await import("./lib/EnvKeys")).envKeys([
+          ...(providers.length || macCodex ? ["GEMINI_API_KEY", "GOOGLE_API_KEY", "CF_API_TOKEN", "OPENAI_API_KEY_OPTIN", "ANTHROPIC_API_KEY_LIFEOS", "CF_ACCOUNT_ID"] : []),
+          ...(cfGatewayKey ? [cfGatewayKey] : []),
+          ...mcp.routes.map(s => s.key),
+        ]);
+      const lentSlug = macCodex ? account?.slug : undefined;
+      const b = startBroker({ run: runId, providers, expiresAt, mcpServers: mcp.routes,
+        keyFor: (n) => keys[n], cfAccount: keys.CF_ACCOUNT_ID, cfGatewayKey,
+        codexLogin: lentSlug ? async ({ observed, force }) => {
+          const got = await (await import("../FLEET/lib/codex-refresh")).codexAccess(lentSlug, { observed, force, expectedAccount: lentAccountId });
+          const line = `${JSON.stringify({ type: "fleet.account.login", host, lane: "codex", account: lentSlug, outcome: got.ok ? (got.rotated ? "rotated" : "lent") : "refused", ...(got.ok ? {} : { why: got.why }), ts: new Date().toISOString() })}\n`;
+          if (log) log.local(line);
+          else appendFileNoFollow(paths.eventsFile, line);
+          return got;
+        } : undefined,
+        // Charge the attempt durably before dispatch. A SIGKILL leaves the charge
+        // in place, and only a recorded or spooled Replay row earns it back.
+        onAttempt: caps ? () => {
+          if (!record || !runLock || !log) throw new Error("missing Fleet broker checkpoint");
+          const next = brokerRowsLost + 1;
+          records.saveRun(runLock.path, { ...record, brokerRowsLost: next });
+          record.brokerRowsLost = brokerRowsLost = next;
+        } : undefined,
+        onCall: (c, attempted) => {
+          let cost_usd: number | null = null;
+          try { cost_usd = brokerCost(priceFor, c.provider, c.model, c.input_tokens, c.output_tokens); } catch { /* unpriced */ }
+          try {
+            const result = replayAppend({ writer: "tool:CodexProgress", stream: "fleet-broker", kind: c.refused ? "refused" : "call", ref: args.slug, title: `${c.provider} ${c.model ?? "?"} ${c.status} on ${host}`, data: { ...c, host, cost_usd } });
+            if (result.ok || "spooled" in result) {
+              if (attempted) brokerRowsLost--;
+            } else {
+              if (!attempted) brokerRowsLost++;
+              console.error("CodexProgress: broker row refused by Replay; counted in broker_rows_lost");
+            }
+          } catch (e) {
+            if (!attempted) brokerRowsLost++;
+            console.error(`CodexProgress: broker row not recorded: ${String(e)}`);
+          }
+          // log.local checkpoints the count with the event cursor. During staging there is no log yet.
+          if (record && record.brokerRowsLost !== brokerRowsLost) {
+            record.brokerRowsLost = brokerRowsLost;
+            if (!log) records.saveRun(runLock!.path, record);
+          }
+          const line = `${JSON.stringify({ type: "fleet.broker.call", ...c, cost_usd, ts: new Date().toISOString() })}\n`;
+          if (log) log.local(line);
+          else appendFileNoFollow(paths.eventsFile, line);
+        } });
+      activeBroker = b;
+      process.once("exit", b.stop);
+      if (caps && !legacy) {
+        let last: number | undefined;
+        forward = { macPort: b.port, nextPort() {
+          last = last === undefined ? boxPort : freshPort(last);
+          if (record && record.brokerPort !== last) {
+            record.brokerPort = last;
+            records.saveRun(runLock!.path, record);
+          }
+          return last;
+        } };
+      } else transport = fleet.forwardTransport(boxPort, b.port);
+      const line = `${JSON.stringify({ type: "fleet.broker.started", providers, ts: new Date().toISOString() })}\n`;
+      if (log) log.local(line);
+      else appendFileNoFollow(paths.eventsFile, line);
+      return { port: boxPort, grant: b.grant, cfAccount: mcp.routes.some(s => s.key === "CF_ACCOUNT_ID") ? undefined : keys.CF_ACCOUNT_ID };
+    }
     if (fleet && picked?.ok) {
-      const id = `${args.slug}-${args.agent.toLowerCase()}-${process.pid}`.slice(-120);
+      const id = fleetRunId;
+      // A build in a registered repo's worktree gets that repo's checks, which the box runs itself after the agent.
+      const g = git;
+      const build = await remoteBuildSpec({ host: picked.host, git, id }, {
+        verifyVite: g && args.verifyVite?.length ? { packageDir: g.sub, dirs: args.verifyVite } : undefined,
+        model: args.model, effort: args.effort, sandbox: args.sandbox, net: args.net, title: `${args.agent} · ${args.slug}`,
+        ...(!vendor && account ? { account: account.slug, ...(account.held === "mac" ? { accountHeld: "mac" as const } : {}) } : {}),
+        ...(credential ? { credential } : {}),
+      }, args.timeoutMs, !!args.verifyVite);
+      let staged: import("../FLEET/lib/worker").Staged;
       try {
-        const staged = await fleet.stage({ host: picked.host, id, cwd: workDir.dir, prompt, runner: args.runner ?? "codex" });
+        if (!saved && picked.host.linux) {
+          const { runCaps } = await import("../FLEET/lib/run-caps");
+          const { caps: hostCaps, machine } = picked.host.linux;
+          caps = runCaps(packageCaps ?? hostCaps, machine, args.oomRetry);
+        }
+        if (caps && !saved) {
+          if (fleet.textHoldsSecret(Buffer.from(prompt))) throw new Error("credential-shaped brief refused");
+          writeFileNoFollow(briefFile, prompt, { mode: 0o600, durable: true });
+          const staging = records.runRecordFor({ host: picked.host, id, runner: args.runner, git, shipped: [], stayed: [], bytes: 0 }, args,
+            { cwd: workDir.dir, build: args.sandbox === "workspace-write", caps, packageCaps, packagePrefix, packageSize, staging: true, stagingOwner: crypto.randomUUID(), account: account?.slug, accountHeld: account?.held, accountId: lentAccountId, binding,
+              startMs: state.startMs, startCommit, eventsStart, promptBytes: Buffer.byteLength(prompt),
+              parkOwner: parkId ? process.ppid : undefined, localBytes: statSync(paths.eventsFile).size });
+          records.saveRun(runLock!.path, staging);
+          record = staging;
+          // From here the record can send the login to the box.
+          await spendLogin(id);
+          parkEntry.id = args.parkId ?? id;
+          resultFile = null;
+        }
+        staged = await fleet.stage({
+          onToolchain: note => {
+            console.error(`CodexProgress: ${note}`);
+            appendFileNoFollow(paths.eventsFile, JSON.stringify({ type: "fleet.worker.toolchain", runId: id, note, ts: new Date().toISOString() }) + "\n");
+          },
+          unit: !!caps, verify: !!args.verifyVite, verifyReverse: args.verifyReverse, stagingOwner: record?.stagingOwner, host: picked.host, id, cwd: workDir.dir, prompt: mcp.brief + checkBrief(build.checks) + prompt, runner: args.runner ?? "codex", git, account: account?.slug, macHeld: !!vendor || account?.held === "mac" });
         remote = { staged, sessionsHome: join(codexHomesRoot(), `${args.agent.toLowerCase()}-${picked.host.name}`) };
         const f = fleet, s = staged;
-        pendingRemoteCleanup = () => f.cleanup({ host: s.host, id: s.id });
+        if (!caps) pendingRemoteCleanup = () => f.cleanup({ host: s.host, id: s.id });
       } catch (error: unknown) {
-        finish(JSON.stringify({ verdict: "unavailable", reason: `staging on ${picked.host.name} failed: ${error instanceof Error ? error.message : String(error)}` }), resultFile, binding); return 2;
+        if (record) throw error;
+        finish(JSON.stringify({ verdict: "unavailable", reason: `staging on ${picked.host.name} failed: ${error instanceof Error ? error.message : String(error)}` })); return 2;
       }
-      appendFileNoFollow(paths.eventsFile, `${JSON.stringify({ type: "fleet.worker.placed", host: picked.host.name, why: picked.why, sent_files: remote.staged.shipped.length, sent_bytes: remote.staged.bytes, kept_here: remote.staged.stayed, ts: new Date().toISOString() })}\n`);
-      child = fleet.spawnRemote(remote.staged, { model: args.model, effort: args.effort, sandbox: args.sandbox, net: args.net, title: `${args.agent} · ${args.slug}` }) as unknown as ChildProcessWithoutNullStreams;
+      runLock!.updateHost(staged.host.name);
+      appendFileNoFollow(paths.eventsFile, `${JSON.stringify({ type: "fleet.worker.placed",
+        ...(caps ? { runId: id, caps, caps_source: args.oomRetry ? "oom-retry" : packagePrefix ? `package:${packagePrefix}` : "machine" } : {}),
+        host: picked.host.name, why: picked.why, account: account?.slug ?? null, account_held: account?.held ?? null, account_why: account?.why ?? null, sent_files: remote.staged.shipped.length, sent_bytes: remote.staged.bytes, kept_here: remote.staged.stayed, ts: new Date().toISOString() })}\n`);
+      parkEntry.checkBudgetMs = checkBudgetMs(build.checks);
+      if (parkId) setClaimBudget?.(parkId, parkEntry.checkBudgetMs);
+      const brokerSpec = await connectBroker(staged.host, id);
+      const spec = { ...build, ...(brokerSpec ? { broker: brokerSpec } : {}), ...(mcp.endpoints.length ? { mcpServers: mcp.endpoints } : {}) };
+      remote.checks = spec.checks;
+      if (caps) {
+        const { unitArgv } = await import("../FLEET/lib/unit");
+        const unitSpec = { ...spec, agentMs: args.timeoutMs, runId: id };
+        launch = unitArgv(id, unitSpec, parkEntry.checkBudgetMs, caps);
+        await fleet.writeSpec(staged.host, id, unitSpec, caps);
+        record = records.runRecordFor(staged, args, { caps, packageCaps, packagePrefix, packageSize, brokerRowsLost, brokerPort: brokerSpec?.port, brokerVersion: brokerSpec ? 2 : undefined, cwd: workDir.dir, build: args.sandbox === "workspace-write",
+          checks: remote.checks, account: account?.slug, accountHeld: account?.held, accountId: lentAccountId, binding, startMs: state.startMs, startCommit, eventsStart,
+          promptBytes: Buffer.byteLength(prompt), parkOwner: parkId ? saved?.parkOwner ?? process.ppid : undefined, localBytes: statSync(paths.eventsFile).size });
+        records.saveRun(runLock!.path, record);
+        clearStale(briefFile);
+        log = records.eventLog(paths.eventsFile, runLock!.path, record);
+      } else {
+        await spendLogin(id);
+        child = await fleet.spawnRemote(staged, spec, transport) as unknown as ChildProcessWithoutNullStreams;
+        pendingRemoteCleanup = null;
+        launched = !!child.pid;
+        activeBroker?.revokeOnExit(child);
+      }
+    } else if (saved) {
+      clearStale(briefFile);
+      log = records.eventLog(paths.eventsFile, runLock!.path, saved);
+      if ((saved.settings.broker?.length || macCodex || vendor || (saved.brokerPort && mcp.routes.length)) && !saved.streamEnded) {
+        if (saved.brokerPort) await connectBroker({ name: saved.host, ssh: saved.ssh }, saved.runId);
+        else console.error("CodexProgress: this older run has no recorded broker port, following without a broker");
+      }
     } else {
       codexHome = args.codexHome === "isolated" ? await buildIsolatedCodexHome(home, args.agent) : null;
       // ISC-1007: the home was just cleared; a config file that is there all the same could allow the proxy a domain.
-      if (args.net === "local" && (codexHome === null || existsSync(join(codexHome, "config.toml")))) { finish(JSON.stringify({ verdict: "refused", reason: "a --net local run found a config file in its codex home" }), resultFile, binding); return 2; }
+      if (args.net === "local" && (codexHome === null || existsSync(join(codexHome, "config.toml")))) { finish(JSON.stringify({ verdict: "refused", reason: "a --net local run found a config file in its codex home" })); return 2; }
       // Every run gets one private temp folder, which goes when this process does. It is the one place a read-only run
       // can write (ISC-148); a build writes its task folder too, and its temp folder is its own, so it cannot touch
       // the files of a read-only run that is going on beside it (ISC-1008).
@@ -1141,10 +1666,10 @@ export default async function main(argv: string[]): Promise<number> {
         unsafe = profileRefusal(codexPath, checked, codexSpawnEnv(process.env, codexHome, runTmp),
           { cwd: workDir.dir, ...profileCanaries({ sandbox: args.sandbox, home, workDir: workDir.dir, writable: [runTmp, ...writable], codexHome }) });
       } catch (error: unknown) { unsafe = error instanceof Error ? error.message : String(error); }
-      if (unsafe) { finish(JSON.stringify({ verdict: "refused", reason: unsafe }), resultFile, binding); return 2; }
+      if (unsafe) { finish(JSON.stringify({ verdict: "refused", reason: unsafe })); return 2; }
       child = spawnCodex(codexPath, args, paths.finalFile, prompt, codexHome, workDir.dir, runTmp, checked);
     }
-    writePidFile(paths.pidFile, child.pid);
+    if (child) writePidFile(paths.pidFile, child.pid);
     // Herdr agents row: a Worker.ts leg is a background shell process the plugin roster never sees, so the
     // helper names itself on the pane. A wrapper leg (LIFEOS_DISPATCH_ID set) is already listed as a delegate.
     // The exit handler covers the hard-exit paths too; a SIGKILL is pruned by pid at the next report.
@@ -1152,65 +1677,198 @@ export default async function main(argv: string[]): Promise<number> {
       reportHerdrWorker(agentLaneTag(args.agent, laneLabel(args.model)));
       process.once("exit", () => { reportHerdrWorker(null); });
     }
-    child.stderr.pipe(process.stderr);
-    let stderrTail = "";
-    child.stderr.on("data", (b: Buffer) => { stderrTail = (stderrTail + b.toString()).slice(-2000); });
-    // Agents ISA ISC-156: a local codex run keeps a little of its limit for one closing turn.
-    const split = localRunTmp && args.runner !== "claude" ? wrapUpPlan(args.timeoutMs) : null;
-    const cleanupPoller = startProgressPoller(ring, args), timeoutControl = wireTimeout(child, state, args, cleanupPoller, split?.mainMs ?? args.timeoutMs), signalControl = wireSignals(child, state, timeoutControl, cleanupPoller), cleanupWatchdog = startOrphanWatchdog(child, state, cleanupPoller);
-    let stdoutError: Error | null = null;
-    const stdoutTask = wireStdout(child, paths.eventsFile, ring, args, state).catch((error: unknown) => { stdoutError = error instanceof Error ? error : new Error(String(error)); console.error(`CodexProgress: stdout wiring failed: ${String(error)}`); sendChildSignal(child, "SIGTERM", "stdout failure"); });
-    const exitInfo = await waitForChild(child);
-    state.childAlive = false; timeoutControl.clearNaturalExit(); cleanupPoller(); cleanupWatchdog();
-    // A process the run left behind can hold the child's stdout open after codex has gone. The drain waits five seconds,
-    // then that group is killed and the pipe closed, so the helper always reaches its result.
-    let drainTimer: ReturnType<typeof setTimeout> | undefined;
-    const drained = await Promise.race([stdoutTask.then(() => true), new Promise<boolean>((resolve) => { drainTimer = setTimeout(() => resolve(false), 5000); })]);
-    if (drainTimer) clearTimeout(drainTimer);
-    if (!drained) {
-      console.error("CodexProgress: stdout stayed open after codex exited; killing what the run left behind");
-      sendChildSignal(child, "SIGKILL", "stdout held open after exit"); child.stdout.destroy();
-      await Promise.race([stdoutTask, new Promise((resolve) => setTimeout(resolve, 1000))]);
-    }
-    signalControl.clear();
-    // Through the closing turn a signal is noted, never fatal: the helper still writes its result and says what stopped it.
-    const noteSignal = (): void => { state.interrupted = true; };
-    for (const s of STOP_SIGNALS) process.on(s, noteSignal);
-    let closed = false;
-    // A turn that ended well just as the stop fired is a finished run, not one that ran out of time.
-    if (state.timedOut && localRunTmp && exitInfo.code === 0 && isRegularFile(paths.finalFile) && readFileSync(paths.finalFile, "utf8").trim().length > 0) state.timedOut = false;
-    if (state.timedOut && split && localRunTmp && !state.interrupted) {
-      const threadId = state.threadId ?? null;
-      if (threadId) {
-        try { closed = await wrapUpCodex(codexPath, args, threadId, paths, workDir.dir, codexHome, localRunTmp, () => Math.min(split.wrapMs, closingLimitMs(state.startMs, args.timeoutMs)), state); }
-        catch (error: unknown) { if (error instanceof InvariantViolation) throw error; console.error(`CodexProgress: the closing turn failed: ${String(error)}`); }
+    let stderrTail = "", closed = false;
+    let stdoutError: Error | null = null, remoteFault: string | null = null;
+    let exitInfo: ExitInfo;
+    if (child) {
+      const stderrDone = new Promise<void>(resolve => {
+        child.stderr.once("end", resolve);
+        child.stderr.once("close", resolve);
+      });
+      child.stderr.pipe(process.stderr);
+      child.stderr.on("data", (b: Buffer) => { stderrTail = (stderrTail + b.toString()).slice(-2000); });
+      // A local Codex run keeps a little of its limit for one closing turn.
+      const split = localRunTmp && args.runner !== "claude" ? wrapUpPlan(args.timeoutMs) : null;
+      const cleanupPoller = startProgressPoller(ring, args);
+      const timeoutControl = wireTimeout(child, state, args, cleanupPoller, split?.mainMs ?? args.timeoutMs + checkBudgetMs(remote?.checks));
+      const signalControl = wireSignals(child, state, timeoutControl, cleanupPoller, () => hardExit("Child did not exit after a stop signal"));
+      const cleanupWatchdog = startOrphanWatchdog(child, state, cleanupPoller, () => hardExit("Parent process died and the child did not exit"));
+      const stdoutTask = wireStdout(child, paths.eventsFile, ring, args, state).catch((error: unknown) => { stdoutError = error instanceof Error ? error : new Error(String(error)); console.error(`CodexProgress: stdout wiring failed: ${String(error)}`); sendChildSignal(child, "SIGTERM", "stdout failure"); });
+      exitInfo = await waitForChild(child);
+      state.childAlive = false; timeoutControl.clearNaturalExit(); cleanupPoller(); cleanupWatchdog();
+      // A process the run left behind can hold the child's stdout open after codex has gone. The drain waits five seconds,
+      // then that group is killed and the pipe closed, so the helper always reaches its result.
+      let drainTimer: ReturnType<typeof setTimeout> | undefined;
+      const drained = await Promise.race([Promise.all([stdoutTask, stderrDone]).then(() => true), new Promise<boolean>((resolve) => { drainTimer = setTimeout(() => resolve(false), 5000); })]);
+      if (drainTimer) clearTimeout(drainTimer);
+      if (!drained) {
+        console.error("CodexProgress: output stayed open after codex exited; killing what the run left behind");
+        sendChildSignal(child, "SIGKILL", "output held open after exit"); child.stdout.destroy(); child.stderr.destroy();
+        await Promise.race([stdoutTask, new Promise((resolve) => setTimeout(resolve, 1000))]);
+      }
+      signalControl.clear();
+      // Through the closing turn a signal is noted, never fatal: the helper still writes its result and says what stopped it.
+      const noteSignal = (): void => { state.interrupted = true; };
+      for (const s of STOP_SIGNALS) process.on(s, noteSignal);
+      // A turn that ended well just as the stop fired is a finished run, not one that ran out of time.
+      if (state.timedOut && localRunTmp && exitInfo.code === 0 && isRegularFile(paths.finalFile) && readFileSync(paths.finalFile, "utf8").trim().length > 0) state.timedOut = false;
+      if (state.timedOut && split && localRunTmp && !state.interrupted) {
+        const threadId = state.threadId ?? null;
+        if (threadId) {
+          try { closed = await wrapUpCodex(codexPath, args, threadId, paths, workDir.dir, codexHome, localRunTmp, () => Math.min(split.wrapMs, closingLimitMs(state.startMs, args.timeoutMs)), state); }
+          catch (error: unknown) { if (error instanceof InvariantViolation) throw error; console.error(`CodexProgress: the closing turn failed: ${String(error)}`); }
+        }
+      }
+      // The pid file stays through the closing turn, so a waiter never sees a run with neither a helper nor a result.
+      try { unlinkSync(paths.pidFile); } catch (_error: unknown) { /* already gone */ }
+      for (const s of STOP_SIGNALS) process.off(s, noteSignal);
+    } else {
+      if (!remote || !log || !runLock || !record) throw new Error("Linux run has no event log");
+      const { followUnit, unitArgv } = await import("../FLEET/lib/unit");
+      const note = eventObserver(ring, args, state), poller = startProgressPoller(ring, args);
+      const sink = log, { id, host } = remote.staged;
+      writeFileNoFollow(paths.pidFile, JSON.stringify({ wrapperPid: process.pid, runId: id }), { mode: 0o600 });
+      pendingRemoteCleanup = null;
+      launched = true;
+      // A stop signal ends only this coordinator; the unit keeps running on the box.
+      const detach = async (reason: string) => {
+        await stopBroker();
+        // No result file: the run lives on in its unit and reattach writes the result.
+        finish(JSON.stringify({ verdict: "detached", reason, reattach: `bun ~/.claude/LIFEOS/FLEET/Fleet.ts reattach ${id}` }), null);
+      };
+      const onSignal = (s: NodeJS.Signals) => {
+        void detach(`coordinator got ${s}`).finally(() => process.exit(1));
+      };
+      for (const s of STOP_SIGNALS) process.on(s, onSignal);
+      try {
+        const append = (bytes: Buffer, synthetic?: boolean) => {
+          sink.remote(bytes, synthetic);
+          for (const line of bytes.toString().split("\n")) if (line) note(line);
+        };
+        let end = await followUnit(host, id, sink.start, append, launch, transport, activeBroker?.grant, forward);
+        if (end.neverLaunched && saved && !launch && record.caps && !record.relaunched && !sink.start && !record.streamEnded) {
+          const reservation = await reserveWorker(host.name);
+          if (!reservation.ok) throw new Error(reservation.reason);
+          // Lost acknowledgements only follow. Explicit reattach gets one submission after proving absence.
+          if (record.settings.broker?.length && !record.brokerVersion) {
+            // Only a proven unsubmitted unit can safely replace its staged supervisor.
+            if (!fleet || !record.brokerPort) throw new Error("cannot relaunch a legacy unit without a staged broker port");
+            await stopBroker();
+            if (activeBroker) process.off("exit", activeBroker.stop);
+            activeBroker = undefined;
+            draining = undefined;
+            transport = undefined;
+            await fleet.stageClaudeSupervisor(host, id);
+            record.brokerVersion = 2;
+            delete record.brokerExpiresAt;
+            await connectBroker(host, id);
+          }
+          if ((record.settings.broker?.length || vendor) && !activeBroker) throw new Error("cannot relaunch without a Fleet broker");
+          const retry = unitArgv(id, { model: args.model, effort: args.effort, sandbox: args.sandbox, agentMs: args.timeoutMs },
+            checkBudgetMs(record.checks), record.caps);
+          record.relaunched = true;
+          records.saveRun(runLock.path, record);
+          console.error(`Fleet unit ${id} never launched, retrying once`);
+          end = await followUnit(host, id, 0, append, retry, transport, activeBroker?.grant, forward);
+        }
+        if (end.neverLaunched) throw new Error(`Fleet unit ${id} never launched${record.relaunched ? " (relaunch exhausted)" : ""}`);
+        sink.end(end.endBytes);
+        remoteFault = end.fault ?? null;
+        stderrTail = end.stderrTail;
+        if (stderrTail) console.error(stderrTail);
+        exitInfo = { code: end.code, signal: null };
+      } catch (error) {
+        console.error(`CodexProgress: ${error}. Run fleet reattach ${id} to continue.`);
+        await detach(String(error));
+        return 1;
+      } finally {
+        for (const s of STOP_SIGNALS) process.off(s, onSignal);
+        poller();
       }
     }
-    // The pid file stays through the closing turn, so a waiter never sees a run with neither a helper nor a result.
-    try { unlinkSync(paths.pidFile); } catch (_error: unknown) { /* already gone */ }
-    for (const s of STOP_SIGNALS) process.off(s, noteSignal);
     const durationMs = Date.now() - state.startMs;
     void sendNotify(args.pulseUrl, { message: `${args.agent}: codex complete (${durationMs}ms, exit ${exitInfo.code})`, voice_enabled: false, agent: args.agent, slug: args.slug });
     if (exitInfo.error) console.error(`CodexProgress: codex spawn failed: ${exitInfo.error.message}`);
-    let remoteFault: string | null = null;
+    let accountLimited = false, collected = false;
     if (fleet && remote) {
+      // The box enforces the agent's own deadline when checks extend the run; that counts as this run timing out.
+      await stopBroker();
+      const events = eventsSince(paths.eventsFile, eventsStart);
+      if (!remoteFault && events.includes(`{"type":"fleet.agent.timeout","run":${JSON.stringify(remote.staged.id)}}`)) state.timedOut = true;
+      const limitOutput = !remoteFault && (account || vendor) && launched ? { events, stderrTail, resultDir: slugDir, noAccount: !account } : undefined;
       try {
-        const got = await fleet.collect({ staged: remote.staged, cwd: workDir.dir, build: args.sandbox === "workspace-write" && !state.timedOut && !state.interrupted, sessionsHome: remote.sessionsHome });
-        if (got.final) writeFileNoFollow(paths.finalFile, got.final);
-        if (got.sessionsDir) codexHome = got.sessionsDir;
-        appendFileNoFollow(paths.eventsFile, `${JSON.stringify({ type: "fleet.worker.collected", host: remote.staged.host.name, changed: got.changed, removed: got.removed, skipped: got.skipped, ts: new Date().toISOString() })}\n`);
+        if (saved && account && limitOutput && (await import("../FLEET/lib/accounts")).limitHit(stderrTail, events, saved.staged.runner)) {
+          parkEntry.prompt = await fleet.recoverBrief(remote.staged.host, remote.staged.id, saved.promptBytes);
+        }
+        if (record?.collected) {
+          accountLimited = record.collected.limited;
+          state.timedOut = record.collected.timedOut;
+          remoteFault ??= record.collected.fault;
+          codexHome = record.collected.sessionsDir;
+        } else {
+          const got = await fleet.collect({ staged: remote.staged, cwd: workDir.dir, limitOutput, events,
+            loginExpiredDir: remoteFault === "login-expired" && args.sandbox === "workspace-write" ? slugDir : undefined,
+            partialDir: args.sandbox === "workspace-write" ? slugDir : undefined,
+            build: !remoteFault && !exitInfo.signal && args.sandbox === "workspace-write" && !state.timedOut && !state.interrupted, sessionsHome: remote.sessionsHome });
+          accountLimited = !!got.limited;
+          if (!remoteFault && got.agentTimedOut) state.timedOut = true;
+          if (got.signal) remoteFault ??= `Fleet runner killed by ${got.signal}`;
+          if (got.final) writeFileNoFollow(paths.finalFile, got.final, { durable: true });
+          // fleet quality --checkout names this run as a commit's builder only when this patch, on the base, is that commit.
+          if (got.patch && (got.patch.length || args.checkBase)) {
+            writeFileNoFollow(paths.resultFile.replace(/-result\.json$/, "-run.patch"), got.patch, { durable: true });
+          }
+          if (got.sessionsDir) codexHome = got.sessionsDir;
+          if (record) {
+            record.collected = { limited: accountLimited, timedOut: state.timedOut, sessionsDir: codexHome, fault: remoteFault };
+            records.saveRun(runLock!.path, record);
+          }
+          appendFileNoFollow(paths.eventsFile, `${JSON.stringify({ type: "fleet.worker.collected", host: remote.staged.host.name, changed: got.changed, removed: got.removed, skipped: got.skipped, ts: new Date().toISOString() })}\n`);
+        }
+        collected = true;
       } catch (error: unknown) {
+        if (record) throw error;
+        if (limitOutput) {
+          const { limitHit } = await import("../FLEET/lib/accounts");
+          accountLimited ||= limitHit(stderrTail, events, args.runner);
+        }
         if (error instanceof InvariantViolation) throw error;
-        remoteFault = `collecting from ${remote.staged.host.name} failed: ${error instanceof Error ? error.message : String(error)}`;
+        const failure = `collecting from ${remote.staged.host.name} failed: ${error instanceof Error ? error.message : String(error)}`;
+        remoteFault = remoteFault ? `${remoteFault}. ${failure}` : failure;
         console.error(`CodexProgress: ${remoteFault}`);
-      } finally {
-        pendingRemoteCleanup = null;
-        await fleet.cleanup({ host: remote.staged.host, id: remote.staged.id }).catch((error: unknown) => { const why = `cleaning ${remote!.staged.host.name} failed: ${String(error)}`; console.error(`CodexProgress: ${why}`); remoteFault = remoteFault ?? why; });
+        console.error(`CodexProgress: retaining ${remote.staged.id} on ${remote.staged.host.name}`);
       }
     }
     const finalMessage = await readFinalMessage(paths.finalFile);
-    const verdict: "success" | "error" | "timeout" = state.timedOut ? "timeout" : exitInfo.code === 0 && !stdoutError && !exitInfo.error && !state.interrupted && !remoteFault ? "success" : "error";
+    const verdict: "success" | "error" | "timeout" = state.timedOut ? "timeout" : exitInfo.code === 0 && !accountLimited && !stdoutError && !exitInfo.error && !state.interrupted && !remoteFault ? "success" : "error";
     const exitCode = verdict === "timeout" ? null : exitInfo.code;
+    // A run stopped by its account's limit is never a failure to report. The account is marked out until its reset,
+    // and the run goes back to the start on the next account.
+    let limited: Record<string, unknown> | undefined, retryPark: string | undefined;
+    if (account && remote && verdict === "error" && accountLimited) {
+      // A retry keeps the original unit open even if parking or launching the next attempt fails.
+      parkId = undefined;
+      const A = await import("../FLEET/lib/accounts");
+      const C = await import("../FLEET/lib/credentials");
+      try {
+        const host = remote.staged.host.name, lane = account.lane, slug = account.slug;
+        // Readings and the exhausted mark are keyed by account: a Mac-held one is out on every box at once.
+        const where = account.held === "mac" ? C.MAC : host;
+        const r = await C.readPool(where).catch(() => null);
+        const seen = r?.ok ? r.rows.find((x) => x.lane === lane && x.slug === slug) : undefined;
+        const full = seen ? A.blockingReset(seen) : null;
+        const pool = A.updateAccounts((st) => { if (r?.ok) A.mergeReadings(st, where, r.rows); A.markExhausted(st, { host: where, lane, slug }, full, "hit its limit in a run"); });
+        const next = await pickRunAccount(pool, where, lane, !r?.ok);
+        if (!record) { releaseHost?.(); runLock?.release(); }
+        const existing = record && A.parkedRuns().find(p => p.id === parkEntry.id && !p.claim);
+        const rec = existing || A.park({ wakeAt: next.ok ? null : next.wakeAt, reason: `${slug} hit its limit; ${next.why}`, host: where, lane, ...parkEntry }, undefined, Date.now(), args.parkId ? saved?.parkOwner ?? process.ppid : undefined);
+        // A Linux retry must not compete with the record or publish this attempt to the next run's waiter.
+        if (record && next.ok) retryPark = rec.id;
+        const pid = !record && next.ok ? A.resumePark(rec) : null;
+        limited = { account: slug, park_id: rec.id, ...(pid ? { redispatched_pid: pid, next_account: next.ok ? next.slug : null } : { wake_at: next.ok ? null : next.wakeAt }) };
+        appendFileNoFollow(paths.eventsFile, `${JSON.stringify({ type: "fleet.account.limited", host, lane, account: slug, held: account.held, until: full, park_id: rec.id, redispatched: Boolean(pid), ts: new Date().toISOString() })}\n`);
+      } catch (error: unknown) { if (record) throw error; console.error(`CodexProgress: parking the limited run failed: ${String(error)}`); }
+    }
     const partial = answerIsPartial(verdict, finalMessage, closed);
     // ISC-53: what codex ran on, per process. `forge.model.resolved` is the invocation; this is
     // codex's own session log, bound by the thread id its stdout reported. Never blocks the run.
@@ -1227,18 +1885,88 @@ export default async function main(argv: string[]): Promise<number> {
     } catch (error: unknown) { console.error(`CodexProgress: observed-model stamp failed: ${String(error)}`); }
     // The ladder lights this model for the calling session, whether an agent or a direct Worker call started the run.
     recordModelUse(observed ?? args.model, args.runner === "claude" ? 0 : codexOutputTokens(paths.eventsFile, eventsStart), process.env, args.effort);
+    // The run's last test, typecheck and lint commands and their exit codes travel with its report.
+    let runChecks: import("./lib/WorkerRun").CheckRun[] = [];
+    try {
+      const lines = readFileSync(paths.eventsFile).subarray(eventsStart).toString("utf8").split("\n");
+      // Keep Fleet's evidence even if parsing the agent's reported commands fails.
+      if (remote?.checks) runChecks = fleetChecks(lines, remote.staged.id, remote.checks, perPackageChecks(remote.checks)) ?? [];
+      runChecks.push(...checkRuns(lines).map(c => ({ ...c, source: "reported" as const })));
+    } catch {
+      if (remote?.checks && !runChecks.length) runChecks = fleetChecks([], remote.staged.id, remote.checks, perPackageChecks(remote.checks)) ?? [];
+    }
     // Router R320: one Replay row per run, so usage, place and outcome are in the one record.
-    const recorded = recordWorkerRun({ agent: args.agent, lane: args.lane, runner: args.runner ?? "codex", model: args.model, observed_model: observed, effort: args.effort, sandbox: args.sandbox, slug: args.slug, cwd: workDir.dir, verdict, exit_code: exitCode, duration_ms: durationMs, tokens: args.runner === "claude" ? null : codexTokens(paths.eventsFile, eventsStart), ...(remote ? { host: remote.staged.host.name } : {}) });
+    const recorded = recordWorkerRun({ agent: args.agent, lane: args.lane, runner: args.runner ?? "codex", model: args.model, observed_model: observed, effort: args.effort, sandbox: args.sandbox, slug: args.slug, cwd: workDir.dir, verdict, exit_code: exitCode, duration_ms: durationMs, tokens: args.runner === "claude" ? null : codexTokens(paths.eventsFile, eventsStart), ...(remote ? { host: remote.staged.host.name } : {}), base_commit: startCommit, checks: runChecks, checks_status: checksStatus(runChecks) });
     if (recorded !== "recorded" && !recorded.startsWith("skipped")) console.error(`CodexProgress: worker-run row ${recorded}`);
     const reason = failureReason({ verdict, timeoutMs: args.timeoutMs, partial, interrupted: state.interrupted, durationMs, exitCode, signal: exitInfo.signal, runner: args.runner, remoteFault, spawnError: exitInfo.error?.message ?? null, vendorError: args.runner === "claude" ? null : lastErrorEvent(paths.eventsFile, eventsStart), stdoutError: (stdoutError as Error | null)?.message ?? null, stderrTail });
-    finish(formatFinalLine({ verdict, exitCode, eventsFile: paths.eventsFile, finalFile: paths.finalFile, durationMs, finalMessage, model: args.model, observed, runner: args.runner ?? "codex", reason, partial }), resultFile, binding);
+    const line = formatFinalLine({ verdict, exitCode, eventsFile: paths.eventsFile, finalFile: paths.finalFile, durationMs, finalMessage, model: args.model, observed, runner: args.runner ?? "codex", reason, partial, checks: runChecks, account: account?.slug, limited });
+    if (record) {
+      if (!record.collected || !runLock || !fleet || !remote) throw new Error("cannot publish an uncollected Fleet run");
+      const stamped = stampBinding(line, binding, brokerRowsLost);
+      // The re-dispatched run writes this slug's result, so a waiter keeps waiting for it.
+      writeResult(retryPark ? retryResult(record.runId) : paths.resultFile, stamped);
+      record.published = { verdict, retryPark, digest: Bun.SHA256.hash(stamped + "\n", "hex") };
+      records.saveRun(runLock.path, record);
+      await fleet.acknowledgeHandback(remote.staged.host, record.runId);
+      emitted = true;
+      console.log(stamped);
+      await releasePublished(record);
+    } else {
+      if (!finish(line, limited?.redispatched_pid ? retryResult(fleetRunId) : resultFile)) return 1;
+      if (fleet && remote && collected) {
+        const { host, id } = remote.staged;
+        await fleet.acknowledgeHandback(host, id);
+        await fleet.cleanup({ host, id });
+      }
+    }
+    completed = verdict;
     return verdict === "success" ? 0 : 1;
   } catch (error: unknown) {
+    await stopBroker();
+    // A submitted unit may still be running. Only pre-launch failures consume the staging retry.
+    // A busy host (another run holds it exclusively, or no room) is capacity, not a staging failure: wait for the next pass.
+    const busy = /cannot share an exclusive reservation|has no room for/.test(String(error));
+    if (record?.staging && runLock && !busy) {
+      const failure = Bun.SHA256.hash(String(error), "hex");
+      if (record.stagingFailure === failure) {
+        const reason = `Staging on ${record.host} failed twice: ${String(error)}`;
+        const result = runFiles(dirname(runLock.path), record.settings.agent).resultFile;
+        if (finish(JSON.stringify({ verdict: "error", stagingFailed: true, reason }), result)) {
+          const { host, ssh, runId, stagingOwner } = record;
+          clearStale(runLock.path);
+          clearStale(runLock.path + ".brief");
+          record = undefined;
+          completed = "error";
+          if (stagingOwner) {
+            const fleet = await import("../FLEET/lib/worker");
+            await fleet.cleanup({ host: { name: host, ssh }, id: runId, stagingOwner })
+              .catch(e => console.error(`CodexProgress: cleaning staging failed: ${e}`));
+          }
+        }
+        return 1;
+      }
+      record.stagingFailure = failure;
+      (await import("../FLEET/lib/run-record")).saveRun(runLock.path, record);
+    }
+    if (record) {
+      console.error(`CodexProgress: retaining ${record.runId}: ${String(error)}. Run fleet reattach ${record.runId} to continue.`);
+      finish(JSON.stringify({ verdict: "detached", reason: String(error), reattach: `fleet reattach ${record.runId}` }), null);
+      return 1;
+    }
     if (pendingRemoteCleanup) { const c = pendingRemoteCleanup; pendingRemoteCleanup = null; await c().catch((e: unknown) => console.error(`CodexProgress: cleaning the fleet machine failed: ${String(e)}`)); }
     if (error instanceof InvariantViolation) throw error; // an impossible state fails loud, never as an ordinary error verdict
     console.error(`CodexProgress: ${String(error)}`);
-    if (resultFile) { try { writeResult(resultFile, stampBinding(JSON.stringify({ verdict: "error", reason: `CodexProgress: ${String(error)}` }), binding)); } catch (writeError: unknown) { if (writeError instanceof InvariantViolation) throw writeError; console.error(`CodexProgress: failed to write the result file: ${String(writeError)}`); } }
+    const verdict = parkId && !launched ? "unavailable" : "error";
+    if (finish(JSON.stringify({ verdict, reason: `CodexProgress: ${String(error)}` }))) completed = verdict;
     return 1;
+  } finally {
+    await stopBroker();
+    log?.close();
+    runLock?.release();
+    if (activeBroker) process.off("exit", activeBroker.stop);
+    releaseHost?.();
+    if (!launched && !record && !completed) completed = "unavailable";
+    if (parkId && completed) (await import("../FLEET/lib/accounts")).finishPark(parkId, completed, undefined, saved?.parkOwner);
   }
 }
 // No top-level await: the workflow engine bundle reaches this module through a require() (AgenticJudge -> JudgeCall), and Bun refuses a required module with top-level await.

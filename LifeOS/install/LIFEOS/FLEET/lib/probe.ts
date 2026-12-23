@@ -5,7 +5,8 @@
  * type one into existence (ISC-6).
  */
 import type { Capabilities, Facts, Load, Machine, MachineState, ModelServer, Transport, Trouble } from "./types";
-import { installStatus, manifestProbe, parseInstallReadings } from "./manifest";
+import { installStatus, MANIFEST, manifestProbe, parseInstallReadings, type Piece } from "./manifest";
+import { machineManifest } from "./prerequisites";
 import { runOn, sshHost, transportFor } from "./roster";
 import { readPressure, type Pressure } from "../../TOOLS/MachinePressure";
 
@@ -18,7 +19,7 @@ export const FLEET_DIR = `"$HOME/fleet"`;
 export const MODEL_PORT = 11434;
 
 /**
- * Runs `cmd` (a shell word list) in place of the shell, keeping a Mac awake for exactly its length (ISC-264), the way
+ * Runs `cmd` (a shell word list) in place of the shell, keeping a Mac awake for exactly its length.
  * Use the platform to choose a sleep inhibitor. Checking for the command alone can select a Linux
  * executable that does not accept the macOS options.
  */
@@ -35,17 +36,17 @@ export const DISK_MIN_GB = 20;
 /** Load per core at or above which work is queued for the CPU, where pressure-stall readings are absent. */
 export const OVERLOAD_PER_CORE = 2;
 
-/** Load lines (ISC-48, ISC-50): the 1-minute load average and memory in use. On a Mac, memory in use is what Activity
+/** Load lines: the 1- and 5-minute load averages and memory in use. On a Mac, memory in use is what Activity
  *  Monitor calls Memory Used: app memory (anonymous less purgeable) plus wired plus compressed. On Linux, total less available. */
 const LOAD_MAC = [
-  `  echo "load=$(sysctl -n vm.loadavg 2>/dev/null | awk '{print $2}')"`,
+  `  sysctl -n vm.loadavg 2>/dev/null | awk '{print "load=" $2; print "load5=" $3}'`,
   `  vm_stat 2>/dev/null | awk '/page size of/{ps=$8} /^Anonymous pages/{a=$3} /^Pages purgeable/{p=$3} /^Pages wired down/{w=$4} /occupied by compressor/{c=$5} END{if(ps) printf "memused=%.0f\\n", (a-p+w+c)*ps}'`,
   `  echo "idle=$(ioreg -c IOHIDSystem 2>/dev/null | awk '/HIDIdleTime/{print int($NF/1000000000); exit}')"`,
   // What the GPU holds of the shared RAM (ISC-96): the IOAccelerator's own figure, readable without root.
   `  ioreg -r -d 1 -c IOAccelerator 2>/dev/null | tr ',' '\\n' | awk -F'=' '/"In use system memory"/{gsub(/[^0-9]/,"",$2); if($2!="") {print "gpumemused=" $2; exit}}'`,
 ];
 const LOAD_LINUX = [
-  `  echo "load=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)"`,
+  `  awk '{print "load=" $1; print "load5=" $2}' /proc/loadavg 2>/dev/null`,
   `  awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} END{if(t) printf "memused=%.0f\\n", (t-a)*1024}' /proc/meminfo 2>/dev/null`,
   // GPU memory in use (ISC-96): the cards' own from nvidia-smi; a GB10 reports [N/A] there, since its GPU uses the RAM,
   // so it is the sum its compute processes hold, zero when none runs. A failed query prints nothing, never a zero.
@@ -61,8 +62,36 @@ export const LOAD_PROBE = [
   `fi`, `true`,
 ].join("\n");
 
+// Git writes FETCH_HEAD after importing a bundle. Probe its timestamp without reading its contents.
+export const CLONE_PROBE = [
+  "/bin/sh -c '",
+  'for bare in "$HOME"/fleet-repos/*.git; do',
+  '  [ -d "$bare" ] && [ ! -L "$bare" ] && [ -f "$bare/FETCH_HEAD" ] && [ ! -L "$bare/FETCH_HEAD" ] || continue',
+  '  key=${bare##*/}; key=${key%.git}',
+  '  case "$key" in *[!a-f0-9]*) continue;; esac',
+  '  stamp=$(stat -c %Y "$bare/FETCH_HEAD" 2>/dev/null || stat -f %m "$bare/FETCH_HEAD" 2>/dev/null) || continue',
+  '  echo "clone.$key=$stamp"',
+  "done'",
+].join("\n");
+
+export const TOOL_CACHE_PROBE = `/bin/sh -c '
+root="$HOME/fleet-cache"
+[ ! -L "$root" ] || exit 0
+for repo in "$root"/????????????????; do
+  [ -d "$repo" ] && [ ! -L "$repo" ] || continue
+  key=\${repo##*/}
+  case "$key" in *[!0-9a-f]*) continue;; esac
+  for dir in "$repo"/*; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+    name=\${dir##*/}
+    case "$name" in *[!a-zA-Z0-9_.-]*) continue;; esac
+    size=$(du -sk "$dir" 2>/dev/null) || continue
+    echo "toolcache.$key/$name=\${size%%[!0-9]*}"
+  done
+done'`;
+
 /** The probe a machine runs: one `key=value` per line, nothing that needs a terminal or root. */
-export const PROBE = [
+const BASE_PROBE = [
   // The PATH this login got, kept for the manifest's interactive shell read (ISC-230), before Fleet sets its own.
   `FLEET_LOGIN_PATH="$PATH"; export FLEET_LOGIN_PATH`,
   `export PATH=${FLEET_PATH}`,
@@ -100,6 +129,7 @@ export const PROBE = [
   `if codex login status 2>&1 | grep -qi '^logged in'; then echo codexLogin=yes; else echo codexLogin=no; fi`,
   // Whether codex's own sandbox confines a command here (Fleet ISA F11): seatbelt on a Mac, bubblewrap on Linux.
   `if command -v codex >/dev/null 2>&1; then e=$(codex sandbox -- /bin/sh -c true 2>&1 >/dev/null) && echo codexsbx=yes || echo "codexsbxerr=$(printf %s "$e" | tr '\\n' ' ' | cut -c1-200)"; fi`,
+  CLONE_PROBE, TOOL_CACHE_PROBE,
   `echo "leftover=$(du -sk ${FLEET_DIR} 2>/dev/null | awk '{printf "%.0f\\n", $1*1024}')"`,
   // printf, never print: some awks print a large product in exponent form, which parses as nothing. A disk past full
   // (root's reserved blocks) reports negative space, read as zero free.
@@ -107,13 +137,17 @@ export const PROBE = [
   // A private LifeOS or PAI install in this home (ISC-113), looked for as a folder at the four places the installers
   // put one; no Fleet machine but the coordinator should carry one. An install anywhere else in the home is not seen.
   `p=""; for d in .claude/LIFEOS .claude/PAI .config/LIFEOS .config/PAI; do if [ -d "$HOME/$d" ]; then p="$p $d"; fi; done; echo "privatetree=$p"`,
-  // The official Fleet install's own checks and the record its installer left (ISA F18), in this same round trip.
-  manifestProbe(),
-  `true`,
 ].join("\n");
+const probeWith = (pieces: readonly Piece[]) => [BASE_PROBE, manifestProbe(pieces), "true"].join("\n");
+export const PROBE = probeWith(MANIFEST);
 /** The coordinator's own probe: the same, without the official install's checks, since the coordinator is the install's
- *  source and carries no status (lib/manifest.ts installStatus), so its interactive shell is never started every check. */
-export const SELF_PROBE = PROBE.replace(`\n${manifestProbe()}\n`, "\n");
+ *  source and carries no status (lib/manifest.ts installStatus), so its interactive shell is never started every check.
+ *  Its codex commands run on an empty CODEX_HOME made for the probe and removed after it, never the principal's
+ *  everyday ~/.codex, which Fleet never inspects. */
+export const SELF_PROBE = [
+  `CODEX_HOME=$(mktemp -d "\${TMPDIR:-/tmp}/fleet-probe-codex.XXXXXX") || exit 1; export CODEX_HOME; trap 'rm -rf "$CODEX_HOME"' EXIT`,
+  BASE_PROBE, "true",
+].join("\n");
 
 
 const num = (s: string | undefined): number | null => (s && /^\d+(\.\d+)?$/.test(s.trim()) ? Number(s.trim()) : null);
@@ -129,18 +163,19 @@ const keyValues = (out: string): Map<string, string> => {
 /** The load reading in a probe's output (ISC-48), or undefined when it lacks the figures to make one honestly. */
 export function parseLoad(out: string): Load | undefined {
   const kv = keyValues(out);
-  const cores = num(kv.get("cores")), load1 = num(kv.get("load")), used = num(kv.get("memused"));
+  const cores = num(kv.get("cores")), load1 = num(kv.get("load")), load5 = num(kv.get("load5")), used = num(kv.get("memused"));
   const total = num(kv.get("membytes")) ?? (num(kv.get("memkb")) != null ? num(kv.get("memkb"))! * 1024 : null);
-  if (!cores || load1 == null || used == null || !total) return undefined;
+  if (!cores || load1 == null || load5 == null || used == null || !total) return undefined;
   const gpuUsed = num(kv.get("gpumemused"));
-  return { load1: Math.round(load1 * 100) / 100, cpuPct: Math.round((load1 / cores) * 100), memUsedGb: Math.round((used / 1024 ** 3) * 10) / 10, memPct: Math.round((used / total) * 100),
+  return { load1: Math.round(load1 * 100) / 100, load5, cpuPct: Math.round((load1 / cores) * 100),
+    memUsedGb: Math.round((used / 1024 ** 3) * 10) / 10, memPct: Math.round((used / total) * 10000) / 100,
     ...(gpuUsed != null ? { gpuMemUsedGb: Math.round((gpuUsed / 1024 ** 3) * 10) / 10 } : {}) };
 }
 
 /**
  * The desk machine's own load and facts take the shared machine reading (Vigil ISA F33; ISC-1133): `cpuPct` becomes
  * real CPU occupancy over the last minute, and `selfPressure` carries the state so `deriveTrouble` never reads the
- * load average there. An unknown reading keeps the probe's load figures and still blocks the load-only verdict.
+ * load average there. An unknown reading omits CPU figures and blocks the load-only verdict.
  */
 export function selfLoad(load: Load | undefined, p: Pressure = readPressure()): Load | undefined {
   if (!load) return load;
@@ -153,6 +188,19 @@ export function withSelfReading<F extends { load?: Load; selfPressure?: Facts["s
   const load = selfLoad(facts.load, p);
   const { load: _probe, ...rest } = facts;
   return { ...rest, ...(load ? { load } : {}), selfPressure: { state: p.state, why: p.why, ...(p.cpu ? { cpuAvg60: p.cpu.avg60 } : {}) } } as unknown as F;
+}
+
+/** A bounded light probe for synchronous placement. Call before taking the lease lock. */
+export function probeLoad(row: Machine, transport: Transport = transportFor(row)): Load | undefined {
+  try {
+    const { argv, env } = transport(row, LOAD_PROBE);
+    const result = Bun.spawnSync(argv, { stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: 5000,
+      env: { ...process.env, ...env } });
+    if (result.exitCode === 0) {
+      const load = parseLoad(result.stdout.toString());
+      return row.self ? selfLoad(load) : load;
+    }
+  } catch { /* Keep the refusal for the missing or stale reading. */ }
 }
 
 /** Seconds since the last keyboard or mouse input here, read live (ISC-54); null off macOS or when it cannot be read. */
@@ -169,12 +217,16 @@ export const AWAY_S = 15 * 60;
 /** Parses the probe's output into facts; the model server half is filled by the coordinator. */
 export function parseProbe(out: string): Omit<Facts, "modelServer"> {
   const kv = new Map<string, string>();
+  const toolCacheBytes: Record<string, number> = {};
+  const cloneSync: Record<string, number> = {};
   const gpus: { model: string; mib: number | null }[] = [];
   for (const l of out.split("\n")) {
     const i = l.indexOf("=");
     if (i <= 0) continue;
     const k = l.slice(0, i), v = l.slice(i + 1).trim();
-    if (k === "gpu") { const [model, mem] = v.split(",").map((x) => x.trim()); gpus.push({ model: model ?? "", mib: num(mem) }); }
+    if (/^clone\.[a-f0-9]{16}$/.test(k) && /^\d{1,12}$/.test(v)) cloneSync[k.slice(6)] = Number(v);
+    else if (/^toolcache\.[a-f0-9]{16}\/[A-Za-z0-9][\w.-]{0,63}$/.test(k) && /^\d+$/.test(v)) toolCacheBytes[k.slice(10)] = Number(v) * 1024;
+    else if (k === "gpu") { const [model, mem] = v.split(",").map((x) => x.trim()); gpus.push({ model: model ?? "", mib: num(mem) }); }
     else kv.set(k, v);
   }
   const v = (k: string) => kv.get(k) || undefined;
@@ -208,6 +260,8 @@ export function parseProbe(out: string): Omit<Facts, "modelServer"> {
     sandbox, leftoverBytes: num(v("leftover")) ?? 0,
     ...(privateTree.length ? { privateTree } : {}),
     ...(v("codex") ? { codexSandbox: kv.get("codexsbx") === "yes" ? { confines: true } : { confines: false, reason: v("codexsbxerr") ?? "codex sandbox did not run" } } : {}),
+    ...(Object.keys(toolCacheBytes).length ? { toolCacheBytes } : {}),
+    ...(Object.keys(cloneSync).length ? { cloneSync } : {}),
     ...(parseLoad(out) ? { load: parseLoad(out) } : {}), idleS: num(v("idle")),
     ...(pressureOf(kv) ? { pressure: pressureOf(kv) } : {}),
     ...(num(v("diskfree")) != null ? { diskFreeGb: Math.round((num(v("diskfree"))! / 1024 ** 3) * 10) / 10 } : {}),
@@ -324,10 +378,17 @@ export const modelBase = (alias: string, host: (a: string) => string | null = ss
 };
 
 /** Checks one machine end to end; an unreachable machine gets its own row and never stops the others (ISC-5). */
-export async function checkMachine(m: Machine, o: { transport?: Transport; deep: boolean; previous?: MachineState; fetcher?: Fetch; host?: (a: string) => string | null }): Promise<MachineState> {
+export async function checkMachine(m: Machine, o: { transport?: Transport; deep: boolean; previous?: MachineState; fetcher?: Fetch; host?: (a: string) => string | null; macHeld?: Facts["macHeld"]; pieces?: readonly Piece[] }): Promise<MachineState> {
   const at = new Date().toISOString();
+  let pieces = o.pieces ?? MANIFEST;
+  let warnings: string[] = [];
+  if (!o.pieces) {
+    try { ({ pieces, warnings } = await machineManifest(m, o.transport, "check")); }
+    catch { warnings.push("could not read fleet-repos.json prerequisites, checking the base manifest only"); }
+  }
+  const probe = m.self ? SELF_PROBE : pieces === MANIFEST ? PROBE : probeWith(pieces);
   let r: { code: number; out: string; err: string };
-  try { r = await runOn(o.transport ?? transportFor(m), m, m.self ? SELF_PROBE : PROBE, 30_000); }
+  try { r = await runOn(o.transport ?? transportFor(m), m, probe, 30_000); }
   catch (e) { r = { code: 255, out: "", err: String(e) }; }
   if (r.code !== 0 || !r.out.includes("os=")) {
     const error = r.err.trim().split("\n").pop() || `exit ${r.code}`;
@@ -336,8 +397,8 @@ export async function checkMachine(m: Machine, o: { transport?: Transport; deep:
   // The self machine's model server is this machine's own (ISC-52).
   const base = m.self ? `http://localhost:${MODEL_PORT}` : modelBase(m.ssh, o.host);
   const modelServer = await checkModelServer(base, { deep: o.deep, previous: o.previous?.facts?.modelServer ?? null, fetcher: o.fetcher });
-  const facts: Facts = withSelfReading({ ...parseProbe(r.out), modelServer }, !!m.self);
-  const install = installStatus(facts, { self: m.self });
+  const facts: Facts = withSelfReading({ ...parseProbe(r.out), modelServer, ...(o.macHeld && !m.self ? { macHeld: o.macHeld } : {}) }, !!m.self);
+  const install = installStatus(facts, { self: m.self, pieces });
   const trouble = deriveTrouble(facts);
-  return { name: m.name, at, reachable: true, facts, capabilities: deriveCapabilities(facts, { self: m.self }), ...(install ? { install } : {}), ...(trouble ? { trouble } : {}), ...(m.self ? { self: true as const } : {}) };
+  return { name: m.name, at, reachable: true, facts, capabilities: deriveCapabilities(facts, { self: m.self }), ...(install ? { install } : {}), ...(warnings.length ? { workflowDrift: warnings } : {}), ...(trouble ? { trouble } : {}), ...(m.self ? { self: true as const } : {}) };
 }

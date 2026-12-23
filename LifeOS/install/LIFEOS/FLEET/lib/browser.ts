@@ -25,6 +25,9 @@
  * one test profile (skills/Interceptor/Tests/OneBrowser.test.ts).
  */
 
+import { BROWSER_DIR, CFT_LINUX, CFT_LINUX_ARM, CFT_VERSION } from "../jobs/playwright";
+export { BROWSER_DIR, CFT_VERSION };
+
 /** One piece of the Fleet install, in the manifest's shape (lib/manifest.ts). */
 export interface BrowserPiece {
   id: string;
@@ -50,7 +53,6 @@ export const INTERCEPTOR_SHA256: Record<string, string> = {
   "linux-x64": "192358b191412c1145772ab503d1eb939af107d85c9478b83a1eec767f43baa3",
   "linux-arm64": "c26978ef1027cdccbaa2212de3494609834c991d1d0b8d730e46dad45d21db8c",
 };
-export const CFT_VERSION = "158.0.8127.88";
 /** sha256 of each Chrome for Testing zip, per platform; md5 cross-checked against the bucket's own etag (2026-11-29). */
 export const CFT_SHA256: Record<string, string> = {
   "mac-arm64": "6caf16b007aafaf6d4a4db252262be8ebbf0d91a2af005257e388996dbe463d6",
@@ -59,7 +61,6 @@ export const CFT_SHA256: Record<string, string> = {
 };
 /** Where the pieces live, in the login's own space. */
 export const INTERCEPTOR_DIR = "$HOME/.local/share/fleet/interceptor";
-export const BROWSER_DIR = "$HOME/.local/share/fleet/test-browser";
 /** The test browser's own profile: made by the first run, never signed in to anything (ISC-227). */
 export const PROFILE_DIR = "$HOME/.local/share/fleet/test-profile";
 /** The context name every fleet test browser's extension carries (Viewport.ts --host asks for it by this name). */
@@ -130,8 +131,6 @@ const interceptorInstall = [
 
 /** The browser's program inside its version folder, per system. */
 const CFT_MAC = "chrome-mac-arm64/Google Chrome for Testing.app/Contents";
-const CFT_LINUX = "chrome-linux64/chrome";
-const CFT_LINUX_ARM = "chrome-linux-arm64/chrome";
 
 const cftCheck = [
   'd="' + BROWSER_DIR + "/" + CFT_VERSION + "/" + CFT_MAC + '"',

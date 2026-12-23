@@ -9,7 +9,7 @@
  *   - an append opens the destination O_APPEND | O_NOFOLLOW, so a symlink there fails with ELOOP instead of writing.
  * When `root` is given, the destination's directory must resolve (realpathSync) inside the real root first.
  */
-import { closeSync, constants as FS, fchmodSync, fstatSync, lstatSync, openSync, realpathSync, renameSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, constants as FS, fchmodSync, fsyncSync, fstatSync, lstatSync, openSync, realpathSync, renameSync, unlinkSync, writeSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { basename, dirname, join, sep } from "node:path";
 
@@ -48,13 +48,25 @@ export function assertSafeDestination(target: string, root?: string): string {
 }
 
 /** Replace `target` with `content` through an exclusive no-follow temp file and a rename. */
-export function writeFileNoFollow(target: string, content: string | Uint8Array, opts: { root?: string; mode?: number } = {}): void {
+export function writeFileNoFollow(target: string, content: string | Uint8Array, opts: { root?: string; mode?: number; durable?: boolean } = {}): void {
   const real = assertSafeDestination(target, opts.root);
   const tmp = join(dirname(real), `.${basename(real)}.${process.pid}.${randomUUID()}.tmp`);
   const fd = openSync(tmp, FS.O_WRONLY | FS.O_CREAT | FS.O_EXCL | FS.O_NOFOLLOW, opts.mode ?? 0o644);
-  try { writeSync(fd, typeof content === "string" ? Buffer.from(content) : content); } catch (e) { closeSync(fd); try { unlinkSync(tmp); } catch { /* already gone */ } throw e; }
+  try {
+    const data = typeof content === "string" ? Buffer.from(content) : content;
+    for (let at = 0; at < data.length;) {
+      const n = writeSync(fd, data, at, data.length - at);
+      if (!n) throw new Error("short file write");
+      at += n;
+    }
+    if (opts.durable) fsyncSync(fd);
+  } catch (e) { closeSync(fd); try { unlinkSync(tmp); } catch { /* already gone */ } throw e; }
   closeSync(fd);
   try { renameSync(tmp, real); } catch (e) { try { unlinkSync(tmp); } catch { /* already gone */ } throw e; }
+  if (opts.durable) {
+    const dir = openSync(dirname(real), FS.O_RDONLY | FS.O_DIRECTORY);
+    try { fsyncSync(dir); } finally { closeSync(dir); }
+  }
 }
 
 /** Open `target` for appending without following a symlink at it. The caller closes the descriptor. */

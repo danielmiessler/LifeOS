@@ -13,6 +13,7 @@ import { dirname } from "node:path";
 
 type FlockFn = (fd: number, op: number) => number;
 let flockFn: FlockFn | null | undefined;
+const LOCK_SH = 1;
 const LOCK_EX = 2;
 const LOCK_NB = 4;
 
@@ -30,10 +31,10 @@ function flock(): FlockFn | null {
   return flockFn;
 }
 
-export type KernelLockTry = { status: "held"; release: () => void } | { status: "busy" } | { status: "unavailable" };
+export type KernelLockTry = { status: "held"; fd: number; release: () => void } | { status: "busy" } | { status: "unavailable" };
 
-/** One non-blocking attempt. "busy" means another live process holds the lock. */
-export function tryKernelLock(lockPath: string): KernelLockTry {
+/** One non-blocking attempt. Shared holders exclude only exclusive attempts. */
+export function tryKernelLock(lockPath: string, mode: "exclusive" | "shared" = "exclusive"): KernelLockTry {
   const fl = flock();
   if (!fl) return { status: "unavailable" };
   let fd: number;
@@ -43,13 +44,13 @@ export function tryKernelLock(lockPath: string): KernelLockTry {
   } catch {
     return { status: "unavailable" };
   }
-  if (fl(fd, LOCK_EX | LOCK_NB) !== 0) {
+  if (fl(fd, (mode === "shared" ? LOCK_SH : LOCK_EX) | LOCK_NB) !== 0) {
     try { closeSync(fd); } catch { /* ignore */ }
     return { status: "busy" };
   }
   let released = false;
   return {
-    status: "held",
+    status: "held", fd,
     release: () => {
       if (released) return;
       released = true;

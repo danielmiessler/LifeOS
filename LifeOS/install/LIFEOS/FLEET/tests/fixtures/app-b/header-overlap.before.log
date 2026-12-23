@@ -1,0 +1,35 @@
+Running 2 tests using 1 worker
+×F×F
+
+  1) [desktop-1536] › e2e/header-overlap.spec.ts:31:1 › no control or text overlaps another in the page header 
+
+    Error: browserType.launch: Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome
+    Run "npx playwright install chrome"
+
+    Error Context: test-results/header-overlap-no-control-or-text-desktop-1536/error-context.md
+
+    Retry #1 ───────────────────────────────────────────────────────────────────────────────────────
+
+    Error: browserType.launch: Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome
+    Run "npx playwright install chrome"
+
+    Error Context: test-results/header-overlap-no-control-or-text-desktop-1536-retry1/error-context.md
+
+  2) [desktop-1920] › e2e/header-overlap.spec.ts:31:1 › no control or text overlaps another in the page header 
+
+    Error: browserType.launch: Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome
+    Run "npx playwright install chrome"
+
+    Error Context: test-results/header-overlap-no-control-or-text-desktop-1920/error-context.md
+
+    Retry #1 ───────────────────────────────────────────────────────────────────────────────────────
+
+    Error: browserType.launch: Chromium distribution 'chrome' is not found at /opt/google/chrome/chrome
+    Run "npx playwright install chrome"
+
+    Error Context: test-results/header-overlap-no-control-or-text-desktop-1920-retry1/error-context.md
+
+  2 failed
+    [desktop-1536] › e2e/header-overlap.spec.ts:31:1 › no control or text overlaps another in the page header 
+    [desktop-1920] › e2e/header-overlap.spec.ts:31:1 › no control or text overlaps another in the page header 
+
