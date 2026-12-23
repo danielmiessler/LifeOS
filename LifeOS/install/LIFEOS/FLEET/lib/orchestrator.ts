@@ -15,13 +15,15 @@ import { defaultBranch } from "./second-look";
 import { type Brief, buildBrief } from "./brief";
 import { DEPLOY_HOLD_LIMIT, deployWalkLane, noDeployTarget, walksConfirmDeploy } from "./close-proof";
 import { digestDir, digestDue, digestPath, writeDigest } from "./digest";
+import { isMacLabel, MAC_WAIT_TIMEOUT_EXIT } from "./mac";
 import { openPrFiles } from "./open-prs";
 import { giveBack, heldForPrincipal, openPrsVia, type OpenPrsFor, overlapVerdict, releaseEnded, type StackOn, takeSlots } from "./dispatch-gates";
 import { type Git, questionId, slotsPath } from "./gates";
 import { backoffRunner, RateLimited, transientGitHub } from "./github-errors";
-import { canKeepVerification, keyedByPr, Ledger, ledgerFile, legacyClose, type Reconciled, type Reconciliation, type Route, type Unit, type Verdict, keepsProofForWalk } from "./ledger";
+import { canKeepVerification, keyedByPr, Ledger, ledgerFile, legacyClose, macClaimed, macDone, macLapsed, macPush,type Reconciled, type Reconciliation, type Route, type Unit, type Verdict, keepsProofForWalk } from "./ledger";
 import { durationMs, loadOrchestrate, RETRIAGE, secondLookLanes, type OrchestrateConfig, type RepoOrchestration } from "./orchestrate-config";
 import { closeInstructions } from "./policy";
+import { lostRun } from "./carry";
 import { reposFile } from "./repo";
 import { withRunEvidence } from "./pr-evidence";
 import { questionCommands } from "./question-commands";
@@ -93,16 +95,18 @@ const untargetedDue = (unit: Unit, repo: RepoOrchestration) => unit.triage.verdi
 /** A verification bound for a deployment walk because no deployment target maps to it, triaged again until the walk runs in case its change deploys nothing. */
 const deployWalkDue = (unit: Unit) => unit.triage.verdict === "verify" && !!unit.triage.evidence?.verifyPlan?.close?.untargeted &&
   !unit.walk && !unit.note?.needsOwner && ["triaged", "awaiting-deploy", "verified", "walk-queued", "held"].includes(unit.state);
-const holdOn = (issue: Pick<Issue, "labels"> | undefined, repo: RepoOrchestration) => issue?.labels.find(l => repo.hold.some(h => h.toLowerCase() === l.toLowerCase()));
+/** A `macLabels` label holds like a hold label, except on work the principal's machine finished (`mac`, see macDone). */
+const holdOn = (issue: Pick<Issue, "labels"> | undefined, repo: RepoOrchestration, mac?: boolean) => issue?.labels.find(l =>
+  mac && isMacLabel(l, repo) ? false : isMacLabel(l, repo) || repo.hold.some(h => h.toLowerCase() === l.toLowerCase()));
 
 type OpenPr = {
   number: number; url: string; headRefName: string; headRefOid: string; isCrossRepository: boolean;
   author: { login: string } | null; labels: { name: string }[]; changedFiles: number; files: { path: string; changeType?: string }[];
 };
-const openPrFields = "number,url,headRefName,headRefOid,isCrossRepository,author,labels,changedFiles,files";
+export const openPrFields = "number,url,headRefName,headRefOid,isCrossRepository,author,labels,changedFiles,files";
 
-/** The PR's changed paths and, when off-limits paths, a hold label or an unreadable file list stop Fleet, the reason. */
-async function adoptionGate(pr: OpenPr, repo: RepoOrchestration, runner: Runner, labels: string[]) {
+/** The PR's changed paths and, when off-limits paths, a hold label or an unreadable file list stop Fleet, the reason. `mac`: its `macOnly` files and labels were the point. */
+export async function adoptionGate(pr: OpenPr, repo: RepoOrchestration, runner: Runner, labels: string[], mac?: boolean) {
   let files: string[];
   try {
     files = await openPrFiles(pr, repo, runner);
@@ -110,12 +114,15 @@ async function adoptionGate(pr: OpenPr, repo: RepoOrchestration, runner: Runner,
     if (transientGitHub(error)) throw error;
     return { files: [], reason: `${pr.url} could not read changed paths: ${String(error).slice(0, 200)}` };
   }
-  const off = offLimitsIn(files, repo);
-  const label = holdOn({ labels }, repo);
+  const off = offLimitsIn(files, repo).filter(file => !(mac && repo.macOnly?.includes(file)));
+  const label = holdOn({ labels }, repo, mac);
   const reason = off.length ? `off-limits paths: ${off.join(", ")}` : label ? `hold label ${label}`
     : !files.length ? "incomplete PR file list" : undefined;
   return { files, reason: reason && `${pr.url} ${reason}` };
 }
+
+/** Claimed for the principal's machine, or a refused push still waiting for it. */
+const macOwned = (unit: Unit, ledger: Ledger) => macClaimed(unit, ledger.clock()) || macPush(unit);
 
 /**
  * Adopted PRs still open and clear of every gate, by lowercase unit key. The principal's adoptions are read again each
@@ -124,12 +131,13 @@ async function adoptionGate(pr: OpenPr, repo: RepoOrchestration, runner: Runner,
 async function adoptDependencies(repo: RepoOrchestration, runner: Runner, units: Map<string, Unit>, ledger: Ledger, report: PollReport, issues: Map<string, Issue>) {
   const eligible = new Set<string>();
   const adopt = async (pr: OpenPr, key: string, unit: Unit | undefined, labels: string[], principal: boolean) => {
-    const { files, reason } = await adoptionGate(pr, repo, runner, labels);
+    const mac = unit?.dependencyPr?.mac;
+    const { files, reason } = await adoptionGate(pr, repo, runner, labels, mac);
     if (reason) {
       report.held.push({ key, reason });
       return;
     }
-    const adoption = { prUrl: pr.url, head: pr.headRefOid, branch: pr.headRefName, files, ...(principal && { principal: true as const }) };
+    const adoption = { prUrl: pr.url, head: pr.headRefOid, branch: pr.headRefName, files, ...(principal && { principal: true as const }), ...(mac && { mac }) };
     if (!unit || unit.state === "held" || (unit.state === "pr-open" && !isDeepStrictEqual(unit.dependencyPr, adoption))) {
       await ledger.adoptDependencyPr(key, adoption);
       if (!unit) report.triaged.push({ key, verdict: "take", reason: `Adopted dependency update ${pr.url}` });
@@ -138,7 +146,7 @@ async function adoptDependencies(repo: RepoOrchestration, runner: Runner, units:
     eligible.add(key.toLowerCase());
   };
   for (const unit of units.values()) {
-    const prUrl = unit.dependencyPr?.principal && !terminal(unit) && repoOf(unit.key) === repo.repo.toLowerCase() && unit.dependencyPr.prUrl;
+    const prUrl = unit.dependencyPr?.principal && !terminal(unit) && !macOwned(unit, ledger) && repoOf(unit.key) === repo.repo.toLowerCase() && unit.dependencyPr.prUrl;
     if (!prUrl) continue;
     let pr: OpenPr & { state: string };
     try {
@@ -174,10 +182,17 @@ async function adoptDependencies(repo: RepoOrchestration, runner: Runner, units:
         (config.authors && !config.authors.some(login => login.toLowerCase() === pr.author?.login.toLowerCase()))) continue;
     const id = `${repo.repo}#${pr.number}`.toLowerCase();
     const unit = units.get(id);
-    if (eligible.has(id) || owned.has(pr.url.toLowerCase()) || (unit && (!unit.dependencyPr || terminal(unit)))) continue;
+    if (eligible.has(id) || owned.has(pr.url.toLowerCase()) || (unit && (!unit.dependencyPr || terminal(unit) || macOwned(unit, ledger)))) continue;
     await adopt(pr, unit?.key ?? `${repo.repo}#${pr.number}`, unit, pr.labels?.map(l => l.name) ?? [], false);
   }
   return eligible;
+}
+
+/** The unfinished unit that already follows this PR, if any. */
+export function trackerOf(units: Unit[], prUrl: string, except?: string) {
+  const plain = (url?: string) => url?.replace(/\/$/, "").toLowerCase(), same = (url?: string) => plain(url) === plain(prUrl);
+  return units.find(u => u.key !== except && !terminal(u) &&
+    (same(u.dependencyPr?.prUrl) || same(u.batch?.prUrl) || u.attempts.some(a => same(a.prUrl))));
 }
 
 /**
@@ -186,9 +201,7 @@ async function adoptDependencies(repo: RepoOrchestration, runner: Runner, units:
  */
 export async function adoptOpenPr(repo: RepoOrchestration, number: number, ledger: Ledger, runner: Runner, issue?: number): Promise<{ ok: boolean; message: string }> {
   const prUrl = `https://github.com/${repo.repo}/pull/${number}`;
-  const same = (url?: string) => url?.replace(/\/$/, "").toLowerCase() === prUrl.toLowerCase();
-  const tracked = (await ledger.list()).find(u => !terminal(u) &&
-    (same(u.dependencyPr?.prUrl) || same(u.batch?.prUrl) || u.attempts.some(a => same(a.prUrl))));
+  const tracked = trackerOf(await ledger.list(), prUrl);
   if (tracked) return { ok: true, message: `${prUrl} is already tracked as ${tracked.key} (${tracked.state}); nothing changed` };
   const pr: OpenPr & { state: string; body: string | null } =
     JSON.parse(await runner("gh", ["pr", "view", prUrl, "--json", `state,body,${openPrFields}`]));
@@ -252,7 +265,7 @@ async function askOffLimits(unit: Unit, ledger: Ledger) {
   // Parked locally, so the principal's ruling can go through `fleet orchestrate answer` without editing offLimits.
   const question = offLimitsQuestion(key, release.files, release.change);
   const ref = questionId(question);
-  return unit.answers?.[ref] || unit.parked?.some(p => p.ref === ref) ? unit : ledger.ask(key, ref, question, undefined, release);
+  return unit.answers?.[ref] || unit.parked?.some(p => p.ref === ref) || macClaimed(unit, ledger.clock()) ? unit : ledger.ask(key, ref, question, undefined, release);
 }
 
 type ReconcileOptions = { pending?: Map<string, PendingMove>; onPrEnded?: (unit: Unit) => Promise<void> };
@@ -339,7 +352,8 @@ async function reconcileUnit(unit: Unit, issue: Issue | undefined, repo: RepoOrc
         if (detail.state === "CLOSED") return move("merged", `PR merged ${pr.mergedAt ?? ""}`.trim(), merged);
         issue = readIssue(repo.repo, detail);
       }
-      if (holdOn(issue, repo)) return move("held", "hold label " + holdOn(issue, repo), merged);
+      const holding = holdOn(issue, repo, macDone(unit));
+      if (holding) return move("held", "hold label " + holding, merged);
       const search = await mergedPrs(issue, runner);
       search.refs = search.refs.filter(p => p.url === prUrl);
       if (!search.refs.length) return move("held", "Merged PR awaiting explicit issue link", merged);
@@ -371,7 +385,7 @@ async function reconcileUnit(unit: Unit, issue: Issue | undefined, repo: RepoOrc
     }
     if (seen.state === "CLOSED") return move("closed", `issue closed${seen.stateReason ? ` (${seen.stateReason.toLowerCase()})` : ""} ${seen.closedAt ?? ""}`.trim());
   }
-  const hold = holdOn(issue, repo);
+  const hold = holdOn(issue, repo, macDone(unit));
   if (hold && (unit.state !== "held" || unit.deployHolds !== undefined)) return move("held", `hold label ${hold}`, { prUrl: unit.batch?.prUrl });
   return undefined;
 }
@@ -380,6 +394,10 @@ async function reconcileUnit(unit: Unit, issue: Issue | undefined, repo: RepoOrc
 export async function poll(repo: RepoOrchestration, ledger: Ledger, { runner = defaultRunner, judge = defaultJudge, judgeModel, ...reconcile }: ReconcileOptions & {
   runner?: Runner; judge?: Judge; judgeModel?: string;
 } = {}): Promise<PollReport> {
+  // A claim that ran out puts back what it took before anything reads the units.
+  for (const unit of await ledger.list()) {
+    if (repoOf(unit.key) === repo.repo.toLowerCase() && macLapsed(unit, ledger.clock())) await ledger.macLapse(unit.key, unit.mac!.lease);
+  }
   const issues = await openIssues(repo.repo, runner);
   const byKey = new Map(issues.map(issue => [issueKey(issue).toLowerCase(), issue]));
   const units = new Map((await ledger.list()).map(u => [u.key.toLowerCase(), u]));
@@ -402,7 +420,7 @@ export async function poll(repo: RepoOrchestration, ledger: Ledger, { runner = d
   report.open = byKey.size;
   for (const [key, issue] of byKey) {
     const unit = units.get(key);
-    if (unit && terminal(unit)) continue;
+    if (unit && (terminal(unit) || macOwned(unit, ledger))) continue;
     if (unit?.state === "triaged" && unit.triage.verdict === "take") {
       const rank = rankOf(unit.triage.evidence?.files ?? [], repo.priority, issue.labels);
       if (unit.triage.rank !== rank) await ledger.priority(unit.key, rank);
@@ -413,14 +431,15 @@ export async function poll(repo: RepoOrchestration, ledger: Ledger, { runner = d
       && !unit.triage.override && unit.triage.reason === "the issue states no done condition";
     const close = unit?.triage.evidence?.verifyPlan?.close;
     const retry = !!close?.hold && unit?.deployHolds !== undefined && unit.deployHolds < DEPLOY_HOLD_LIMIT && !unit.parked?.length;
-    const released = unit?.state === "held" && !unit.note?.prUrl && !holdOn(issue, repo) &&
+    const labelled = !!holdOn(issue, repo, !!unit && macDone(unit));
+    const released = unit?.state === "held" && !unit.note?.prUrl && !labelled &&
       (retry || (unit.deployHolds === undefined && !close?.hold));
     const previous = unit && uncheckedVerify(unit) ? unit : undefined;
-    const asked = !previous && unit?.state === "held" && unit.deployHolds !== undefined && !holdOn(issue, repo) &&
+    const asked = !previous && unit?.state === "held" && unit.deployHolds !== undefined && !labelled &&
       unit.parked?.some(p => p.ref === unit.deployPrompt?.ref);
-    const untargeted = !previous && !asked && !!unit && untargetedDue(unit, repo) && !holdOn(issue, repo);
+    const untargeted = !previous && !asked && !!unit && untargetedDue(unit, repo) && !labelled;
     const fellBack = unit && fallbackDue(unit, repo) ? unit : undefined;
-    const replan = !previous && !asked && !untargeted && !fellBack && !!unit && deployWalkDue(unit) && !holdOn(issue, repo);
+    const replan = !previous && !asked && !untargeted && !fellBack && !!unit && deployWalkDue(unit) && !labelled;
     const ruled = unit?.state === "blocked" && !unit.parked?.length && newRuling(unit);
     const approved = unit && approval(unit);
     if (unit && !legacy && !needsDraft && !previous && !released && !ruled && !approved && !fellBack && !asked && !untargeted && !replan) continue;
@@ -471,7 +490,7 @@ export async function poll(repo: RepoOrchestration, ledger: Ledger, { runner = d
   const dependencies = await adoptDependencies(repo, runner, units, ledger, report, byKey);
   const prReads = new Map<string, string>();
   for (const unit of await ledger.list()) {
-    if (terminal(unit) || repoOf(unit.key) !== repo.repo.toLowerCase()) continue;
+    if (terminal(unit) || macClaimed(unit, ledger.clock()) || repoOf(unit.key) !== repo.repo.toLowerCase()) continue;
     if (keyedByPr(unit) && dependencies.has(unit.key.toLowerCase())) continue;
     const issue = byKey.get(unit.key.toLowerCase());
     if (!issue && report.errors.some(row => row.key === unit.key)) continue;
@@ -502,7 +521,7 @@ export async function retriageBlocked(repo: RepoOrchestration, ledger: Ledger, {
   runner?: Runner; judge?: Judge; judgeModel?: string; olderThanMs: number; max: number; now?: number; dryRun?: boolean; code?: string;
 }): Promise<RetriageReport> {
   const report: RetriageReport = { rows: [], errors: [] };
-  const eligible = (unit: Unit) => staleBlocked(unit, repo.repo, now, olderThanMs, code);
+  const eligible = (unit: Unit) => staleBlocked(unit, repo.repo, now, olderThanMs, code) && !macClaimed(unit, ledger.clock());
   const stale = (await ledger.list()).filter(eligible)
     .sort((a, b) => lastTriageAttempt(a) - lastTriageAttempt(b) ||
       Number(!!a.retriageFailure) - Number(!!b.retriageFailure) || a.key.localeCompare(b.key));
@@ -513,7 +532,7 @@ export async function retriageBlocked(repo: RepoOrchestration, ledger: Ledger, {
   for (const unit of stale) {
     if (report.rows.length - skipped + report.errors.length >= max) break;
     const issue = open.get(unit.key.toLowerCase());
-    if (!issue || holdOn(issue, repo)) continue;
+    if (!issue || holdOn(issue, repo, macDone(unit))) continue;
     const key = issueKey(issue);
     const unchanged = (current: Unit) => eligible(current) && isDeepStrictEqual(current.triage, unit.triage) &&
       isDeepStrictEqual(current.retriageFailure, unit.retriageFailure);
@@ -726,7 +745,7 @@ export function struckLanes(unit: Unit): string[] {
 function ownStruckLanes(unit: Partial<Pick<Unit, "attempts" | "attemptsAtTriage">>): string[] {
   const strikes = new Map<string, number>();
   for (const a of (unit.attempts ?? []).slice(unit.attemptsAtTriage)) {
-    if (a.transport && a.route) strikes.set(a.route.lane, (strikes.get(a.route.lane) ?? 0) + 1);
+    if (lostRun(a) && a.route) strikes.set(a.route.lane, (strikes.get(a.route.lane) ?? 0) + 1);
   }
   return [...strikes].filter(([, n]) => n >= TRANSPORT_STRIKES).map(([lane]) => lane);
 }
@@ -774,7 +793,7 @@ export async function dispatchReady(ledger: Ledger, slots: number, now: number, 
 }
 
 const VERDICTS: readonly string[] = ["take", "verify", "skip", "split", "blocked"];
-const USAGE = "usage: fleet orchestrate poll --dry [--repo owner/name] | sweep [--repo owner/name] [--dry-run] | retriage --repo owner/name [--older-than 3d] [--max N] [--dry-run] | run --repo owner/name [--once] [--max-units N] | walks | walk-claim <key> | walk-record <key> <slot> <json> | walk-release <key> <slot> [--not-visible <reason>] | questions | answer <id> [--option <letter>] <the principal's words> | waive <owner/name#N> fail-before <the principal's words> | adopt <owner/name#N | PR URL> [--issue <owner/name#M>] | digest [--force] | retry <owner/name#N> --reason <why> | triage <owner/name#N> <take|verify|skip|split|blocked> --reason <why> [--files a,b] [--done <check>] [--parts a|b] | accept-test <owner/name#N|all-not-visible> --by <the principal's words> [--deploy-accepted]";
+const USAGE = "usage: fleet orchestrate poll --dry [--repo owner/name] | sweep [--repo owner/name] [--dry-run] | retriage --repo owner/name [--older-than 3d] [--max N] [--dry-run] | run --repo owner/name [--once] [--max-units N] | walks | walk-claim <key> | walk-record <key> <slot> <json> | walk-release <key> <slot> [--not-visible <reason>] | mac-work [--repo owner/name] [--json] [--wait [--timeout-sec N]] | mac-claim <owner/name#N> | mac-finish <owner/name#N> <lease> --pr <url>|--release <reason> | questions | answer <id> [--option <letter>] <the principal's words> | waive <owner/name#N> fail-before <the principal's words> | adopt <owner/name#N | PR URL> [--issue <owner/name#M>] | digest [--force] | retry <owner/name#N> --reason <why> | triage <owner/name#N> <take|verify|skip|split|blocked> --reason <why> [--files a,b] [--done <check>] [--parts a|b] | accept-test <owner/name#N|all-not-visible> --by <the principal's words> [--deploy-accepted]";
 const UNIT_KEY = /^([\w-]+\/[\w.-]+)#([1-9]\d*)$/;
 const PR_URL = /^https:\/\/github\.com\/([\w-]+\/[\w.-]+)\/pull\/([1-9]\d*)\/?$/;
 
@@ -917,7 +936,7 @@ export async function orchestrateCli(args: string[], runner: Runner = defaultRun
           for (const r of [...report.poll.errors.map(e => ({ key: e.key, what: e.reason })), ...report.errors]) console.error(`  error     ${r.key}: ${r.what}`);
           failed = report.errors.length > 0;
           const at = new Date();
-          if (digestDue(config.digestAt, digestDir(), at)) console.log(`  digest    ${writeDigest(await ledger.list(), digestDir(), at)}`);
+          if (digestDue(config.digestAt, digestDir(), at)) console.log(`  digest    ${writeDigest(await ledger.list(), digestDir(), at, config.repos)}`);
         } catch (error) {
           failed = true;
           console.error(`${new Date().toISOString()} ${repo.repo}: pass failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -936,11 +955,50 @@ export async function orchestrateCli(args: string[], runner: Runner = defaultRun
       const [key, slot, json] = rest;
       const notVisible = sub === "walk-release" && rest[2] === "--not-visible" ? rest[3] : undefined;
       const arity = sub === "walk-claim" ? 1 : sub === "walk-record" ? 3 : notVisible === undefined ? 2 : 4;
-      if (!key || rest.length !== arity || notVisible?.trim() === "") throw new Error(USAGE);
+      if (!key || key.startsWith("-") || rest.length !== arity || notVisible?.trim() === "") throw new Error(USAGE);
       if (sub === "walk-claim") console.log(JSON.stringify(await claimWalk(ledger, key, runner)));
       else if (sub === "walk-release") await finishWalk(ledger, key, slot!, undefined, notVisible);
       else await finishWalk(ledger, key, slot!, JSON.parse(json!));
       return 0;
+    }
+    if (sub === "mac-work") {
+      const flags = new Set(["--json", "--wait", "--repo", "--timeout-sec"]);
+      const valued = new Set(["--repo", "--timeout-sec"]);
+      const known = rest.every((arg, i) => valued.has(rest[i - 1]!) || (flags.has(arg) && (!valued.has(arg) || rest[i + 1] !== undefined)));
+      const wait = rest.includes("--wait"), seconds = opt("--timeout-sec");
+      if (!known || (seconds !== undefined && (!wait || !/^\d+$/.test(seconds)))) { console.error(USAGE); return 2; }
+      const { macItems, waitMac } = await import("./mac");
+      const repos = pickRepos(config, opt("--repo"));
+      const read = async () => macItems(await ledger.list(), repos, ledger.clock());
+      const items = wait ? await waitMac(read, { ...(seconds !== undefined && { timeoutMs: Number(seconds) * 1000 }) }) : await read();
+      if (!items) {
+        console.error(`no unclaimed mac work within ${seconds}s`);
+        return MAC_WAIT_TIMEOUT_EXIT;
+      }
+      if (rest.includes("--json")) console.log(JSON.stringify(items, null, 2));
+      else if (!items.length) console.log("nothing waits for the principal's machine");
+      else for (const i of items) console.log(`${i.key}  ${i.kind}  ${i.reason}${i.files.length ? `  [${i.files.join(", ")}]` : ""}${i.head ? `  run ${i.runDir} head ${i.head} base ${i.base}` : ""}`);
+      return 0;
+    }
+    if (sub === "mac-claim") {
+      const [key] = rest;
+      if (rest.length !== 1 || !UNIT_KEY.test(key!)) { console.error(USAGE); return 2; }
+      const { claimMac } = await import("./mac");
+      console.log(JSON.stringify(await claimMac(ledger, config.repos, key!)));
+      return 0;
+    }
+    if (sub === "mac-finish") {
+      const [key, lease, flag, value] = rest;
+      if (rest.length !== 4 || !UNIT_KEY.test(key!) || (flag !== "--pr" && flag !== "--release") || !value!.trim()) { console.error(USAGE); return 2; }
+      const { finishMac, releaseMac } = await import("./mac");
+      if (flag === "--release") {
+        await releaseMac(ledger, key!, lease!, value!);
+        console.log(`${key} released: ${value}`);
+        return 0;
+      }
+      const done = await finishMac(ledger, config.repos, key!, lease!, value!, runner);
+      (done.ok ? console.log : console.error)(done.message);
+      return done.ok ? 0 : 1;
     }
     if (sub === "questions") {
       const { waitingOnPrincipal } = await import("./live");
@@ -949,6 +1007,7 @@ export async function orchestrateCli(args: string[], runner: Runner = defaultRun
       if (!waiting.length) console.log("nothing waits for the principal");
       for (const w of waiting) {
         console.log(`${w.id}  ${w.key}  ${w.kind === "question" ? "asks" : "refused"}: ${w.reason}`);
+        if (w.returned) console.log(`    returned by the principal's machine: ${w.returned}`);
         console.log(w.policy === "close" ? `    ${closeInstructions(w.id)}` : `    fleet orchestrate answer ${waiting.some(o => o !== w && o.id === w.id && w.kind === "question") ? `${w.key}:` : ""}${w.id}${/ How should Fleet proceed\? a\) /.test(w.reason) ? " [--option <letter>]" : ""} "<the principal's exact words from GitHub or Claude Code>"`);
       }
       for (const u of units) for (const q of terminal(u) ? [] : u.withdrawn ?? []) {
@@ -1001,7 +1060,7 @@ export async function orchestrateCli(args: string[], runner: Runner = defaultRun
         console.log(existsSync(path) ? `already written today: ${path}` : `not due until ${config.digestAt}`);
         return 0;
       }
-      console.log(writeDigest(await ledger.list(), dir, now));
+      console.log(writeDigest(await ledger.list(), dir, now, config.repos));
       return 0;
     }
     if (sub === "triage") {

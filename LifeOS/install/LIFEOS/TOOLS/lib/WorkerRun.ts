@@ -152,7 +152,7 @@ export type HeadRerun = { files: string[]; outcome: string; failing: string[]; m
  * names the failing files that passed alone on the base and on the change, and `head_rerun` what that rerun found.
  */
 export type CheckRun = { kind: "test" | "typecheck" | "lint" | "build"; command: string; exit: number | null; source?: "fleet" | "reported"; outcome?: string; partial?: boolean;
-  tail?: string; changed_scripts?: string[]; failing?: string[]; preexisting?: string[]; flaky?: string[]; base_rerun?: BaseRerun; head_rerun?: HeadRerun };
+  tail?: string; changed_scripts?: string[]; failing?: string[]; preexisting?: string[]; flaky?: string[]; base_rerun?: BaseRerun; head_rerun?: HeadRerun; test_data?: string };
 
 // The record refuses a credential shape or a 40+ hex run and would drop the whole row.
 const recordable = (text: string): string => redactSecretValues(text).replace(/[0-9a-fA-F]{40,}/g, (h) => h.slice(0, 12));
@@ -183,7 +183,7 @@ function headRerun(v: unknown): HeadRerun | undefined {
 export function fleetChecks(lines: string[], runId?: string, configured: { kind: CheckRun["kind"]; script: string }[] = [], requireFinal = false): CheckRun[] | null {
   const got = new Map<string, CheckRun>();
   let completed = false;
-  const take = (c: { applicable?: unknown; dir?: unknown; partial?: unknown; kind?: unknown; script?: unknown; outcome?: unknown; exit?: unknown; tail?: unknown; changedScripts?: unknown; failing?: unknown; preexisting?: unknown; flaky?: unknown; baseRerun?: unknown; headRerun?: unknown }) => {
+  const take = (c: { applicable?: unknown; dir?: unknown; partial?: unknown; kind?: unknown; script?: unknown; outcome?: unknown; exit?: unknown; tail?: unknown; changedScripts?: unknown; failing?: unknown; preexisting?: unknown; flaky?: unknown; baseRerun?: unknown; headRerun?: unknown; testData?: unknown }) => {
     if (!(c.kind === "test" || c.kind === "typecheck" || c.kind === "lint" || c.kind === "build") || typeof c.script !== "string" || typeof c.outcome !== "string") return;
     const name = typeof c.dir === "string" ? `${c.script} @ ${c.dir}` : c.script;
     const changed_scripts = paths(c.changedScripts);
@@ -192,7 +192,8 @@ export function fleetChecks(lines: string[], runId?: string, configured: { kind:
     got.set(name, { kind: c.kind, command: `fleet-check ${name}`, ...(c.partial === true && { partial: true }), exit: c.outcome === "pass" ? 0 : typeof c.exit === "number" && c.exit !== 0 ? c.exit : null, source: "fleet", outcome: c.outcome === "skipped" && c.applicable === false ? "not-applicable" : c.outcome,
       ...(failed && typeof c.tail === "string" && c.tail && { tail: recordable(c.tail.slice(-3000)) }),
       ...(changed_scripts && { changed_scripts }),
-      ...(failing && { failing }), ...(preexisting && { preexisting }), ...(flaky && { flaky }), ...(rerun && { base_rerun: rerun }), ...(again && { head_rerun: again }) });
+      ...(failing && { failing }), ...(preexisting && { preexisting }), ...(flaky && { flaky }), ...(rerun && { base_rerun: rerun }), ...(again && { head_rerun: again }),
+      ...(typeof c.testData === "string" && { test_data: recordable(c.testData.slice(0, 64)) }) });
   };
   for (const line of lines) {
     if (!line.includes('"fleet.check')) continue;

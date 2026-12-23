@@ -208,8 +208,8 @@ export function channelMounts(home: string, run: string, channels: Channel[], pl
   return mounts;
 }
 
-/** `app`: the repo's own config leaves the app unstarted, so no box can ever run its tests. */
-export type Missing = { what: string; where: string; how: string; byFleet?: boolean; app?: boolean };
+/** `app`: the repo's own config leaves the app unstarted, so no box can ever run its tests. `data`: the test data set the box lacks. */
+export type Missing = { what: string; where: string; how: string; byFleet?: boolean; app?: boolean; data?: string };
 
 /** The browser registry entry Playwright resolves for this package, from the playwright-core it imports. */
 function playwrightCore(dir: string, work: string) {

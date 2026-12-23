@@ -58,9 +58,9 @@ type Dispatch = { runId: string; host: string; files: string[]; leaseMs: number;
  * `queueChecks` names the repaired checks that failed in a merge queue run.
  */
 /** `mergeIn`: the base branch commit a repair merges into the PR head, and the files that merge conflicts in. */
-export type PrRepair = { prUrl: string; head: string; branch: string; threadIds: string[]; checks: string[]; queueChecks?: string[]; signatures?: string[];
+export type PrRepair = { prUrl: string; head: string; branch: string; threadIds: string[]; checks: string[]; queueChecks?: string[]; signatures?: string[]; /** The run whose blocking review this repairs. */ block?: string;
   mergeIn?: { tip: string; files: string[] } };
-export type PrDelta = Pick<PrRepair, "prUrl" | "head" | "branch"> & { name: string; reviewed: string[] };
+export type PrDelta = Pick<PrRepair, "prUrl" | "head" | "branch"> & { name: string; reviewed: string[]; model?: string };
 type RequestedReview = { prUrl: string; head: string; round: number; action: "comment" | "request-review" };
 /**
  * The one answer to a finding read from a review body or bot comment. `ref` is the rebuttal or follow-up issue URL.
@@ -68,7 +68,8 @@ type RequestedReview = { prUrl: string; head: string; round: number; action: "co
  */
 export type FindingAnswer = { prUrl: string; id: string; head: string; disposition: "fixed" | "rebutted" | "filed"; ref?: string; pending?: true };
 /** `principal`: adopted on the principal's word rather than matched by `dependencyPrs`. Its unit may be keyed by its issue. */
-export type DependencyPr = { prUrl: string; head: string; branch: string; files: string[]; principal?: true };
+/** `mac`: handed over by mac-finish. */
+export type DependencyPr = { prUrl: string; head: string; branch: string; files: string[]; principal?: true; mac?: true };
 /** A check that failed in a merge queue run. `notPr` is GitHub's evidence that the PR did not cause it. */
 export type QueueCheck = { name: string; link?: string; id?: number; notPr?: string };
 /** `checks` is set only when GitHub removed the head from the queue and lists the failing checks of that queue run. */
@@ -106,6 +107,8 @@ export type Attempt = Dispatch & {
   partialChecks?: boolean;
   reason?: string;
   transport?: boolean;
+  /** A delta review's answer when it blocked, kept whether or not its comment reached the PR. */
+  blocked?: string;
   /** Each failed check's command and output tail, kept with a failed build. */
   failedChecks?: Evidence[];
   headReruns?: HeadRerun[];
@@ -114,9 +117,42 @@ export type Attempt = Dispatch & {
 
 /** The change and off-limits files a release question asks about. Its answer releases nothing else. */
 export type ReleaseScope = { change: string; files: string[] };
-/** A refusal needs a permit. Only a replayed retry from an older ledger retires the replaced run's question. A walk question asks permission to retry a walk that could not run. */
-export type Park = { kind: "refusal" | "question"; ref: string; reason: string; at: number; policy?: "close"; release?: ReleaseScope; walk?: true };
-export type Refusal = { action: string; target?: string; repo?: string; reason: string; at: number; permit?: { at: number; quote: string; source: string } };
+/**
+ * `walk`: the question asks whether a walk that could not run may be retried.
+ * `returned`: why a claim for the principal's machine gave it back. Never part of `reason`, which keys the answer.
+ */
+export type Park = { kind: "refusal" | "question"; ref: string; reason: string; at: number; policy?: "close"; release?: ReleaseScope; walk?: true; returned?: string };
+/** The committed build behind a refused push. `files`: its off-limits paths, released ones included. `changed`: every path. */
+export type PushHeld = { runId: string; files: string[]; changed: string[]; runDir: string; head: string; base: string; baseBranch: string; branch: string; patch: string };
+/** `moved`: a mac-finish PR replaced the refused push. The action stays refused, but no longer holds the unit. */
+export type Refusal = { action: string; target?: string; repo?: string; reason: string; at: number; permit?: { at: number; quote: string; source: string };
+  held?: PushHeld; moved?: true };
+export type MacKind = "triage" | "push" | "label";
+/**
+ * The latest claim of a unit for the principal's machine. `files` are all it reserves while live.
+ * `asked` and `note`: what the claim took off the unit, put back when it ends without a PR.
+ */
+export type MacClaim = {
+  kind: MacKind; files: string[]; lease: string; by: string; at: number; until: number; push?: PushHeld; asked?: Park[]; note?: Note;
+  ended?: { at: number; how: "pr" | "released"; reason?: string; prUrl?: string };
+};
+export const macClaimed = (unit: Unit, at: number) => !!unit.mac && !unit.mac.ended && at < unit.mac.until;
+/** A claim whose lease ran out with nothing yet put back. */
+export const macLapsed = (unit: Unit, at: number) => !!unit.mac && !unit.mac.ended && at >= unit.mac.until;
+/**
+ * A refused build that waits for the principal's machine, claimed or lapsed. Fleet never re-triages or re-adopts it.
+ * An ended claim never counts: a later hold on the unit is an ordinary one.
+ */
+export const macPush = (unit: Unit) => {
+  const { mac } = unit;
+  if (unit.state !== "held" || mac?.kind !== "push" || mac.ended) return false;
+  const runId = mac.push!.runId;
+  return unit.attempts.at(-1)?.runId === runId &&
+    Object.values(unit.refusals ?? {}).some(r => r.action === "push" && !r.permit && r.held?.runId === runId);
+};
+/** Work the principal's machine finished: the PR it handed back, and the verification of that PR once it merges. */
+export const macDone = (unit: Unit) => !!unit.dependencyPr?.mac ||
+  (unit.mac?.ended?.how === "pr" && unit.triage.verifyPr === unit.mac.ended.prUrl);
 /** `choice`: the listed option the caller read the quote as, when the quote does not name one itself. */
 export type Answer = { quote: string; source: string; at: number; choice?: string; release?: ReleaseScope; walk?: true };
 /** A question Fleet closed itself because it no longer applies, with why. */
@@ -196,10 +232,11 @@ export type Unit = {
    */
   notVisible?: { pr: string; reason: string; at: number; accepted?: { quote: string; source: string; at: number; deploy?: true } };
   note?: Note;
+  mac?: MacClaim;
 };
 
 type Hold =
-  | { type: "refuse"; fingerprint: string; action: string; target?: string; repo?: string; reason: string }
+  | { type: "refuse"; fingerprint: string; action: string; target?: string; repo?: string; reason: string; held?: PushHeld }
   | { type: "permit"; fingerprint: string; quote: string; source: string }
   | { type: "ask"; ref: string; reason: string; policy?: "close"; release?: ReleaseScope; walk?: true }
   | { type: "resume"; ref: string; quote: string; source: string; choice?: string };
@@ -229,12 +266,29 @@ export function repairedOn(unit: Unit, prUrl: string, head: string) {
   return { threads, checks };
 }
 
-/** A delta blocks another placement unless all prior tries were transient and fewer than three ran. */
+/**
+ * A delta blocks another placement unless all prior tries were transient and fewer than three ran. One from before the
+ * block still open on this PR says nothing about that block, so it is left out.
+ */
 export function blockingDelta(unit: Unit, prUrl: string, head: string) {
-  const tries = unit.attempts.filter(a => a.prDelta?.prUrl === prUrl && a.prDelta.head === head &&
+  const from = openBlock(unit, prUrl, head)?.at ?? 0;
+  const tries = unit.attempts.slice(from).filter(a => a.prDelta?.prUrl === prUrl && a.prDelta.head === head &&
     a.outcome !== "parked" && a.outcome !== "failed");
   if (tries.length < 3 && tries.every(a => a.reason?.startsWith("retry:"))) return undefined;
   return tries.at(-1);
+}
+
+/**
+ * The delta review still blocking this PR at `head`. A new head does not clear a block; a later completed approval does,
+ * but only for the code it read. So a branch put back on a blocked head is blocked again, and stays so through any
+ * repair that starts there until a review approves the result.
+ */
+export function openBlock(unit: Unit, prUrl: string, head?: string) {
+  const verdicts = unit.attempts.filter(a => a.prDelta?.prUrl === prUrl && (a.blocked !== undefined || (a.outcome === "pr-open" && !a.reason)));
+  const last = verdicts.at(-1), on = (oid?: string) => verdicts.findLast(a => a.prDelta!.head === oid);
+  const repairs = last ? unit.attempts.slice(unit.attempts.indexOf(last)).filter(a => a.prRepair?.prUrl === prUrl) : [];
+  const block = [last, on(head), ...repairs.map(a => on(a.prRepair!.head))].find(a => a?.blocked !== undefined);
+  return block && { ...block.prDelta!, runId: block.runId, findings: block.blocked!, at: unit.attempts.indexOf(block) };
 }
 
 export const publishedRepair = (a: Attempt, prUrl: string) => !a.reason && !a.question && a.prRepair?.prUrl === prUrl &&
@@ -280,7 +334,7 @@ export function queueRepairHeads(unit: Unit, prUrl: string) {
 
 /** A comment and a GitHub reviewer request for the same head share one round. */
 export function countReviewCycles(unit: Unit, prUrl: string, includeStopped = false) {
-  const repairs = unit.attempts.filter(a => (includeStopped || (!a.reason && !a.question)) && a.prRepair?.prUrl === prUrl && a.prRepair.threadIds.length).length;
+  const repairs = unit.attempts.filter(a => (includeStopped || (!a.reason && !a.question)) && a.prRepair?.prUrl === prUrl && (a.prRepair.threadIds.length || a.prRepair.block)).length;
   const heads = new Set(unit.requestedReviews?.filter(r => r.prUrl === prUrl).map(r => r.head));
   return repairs + heads.size;
 }
@@ -291,6 +345,9 @@ type Change =
   | { type: "continue"; ref: string; reason: string; choice: "retry" | "skip" | "wait" }
   | { type: "waive-fail-before"; quote: string; source: "issue-comment" | "transcript" }
   | { type: "adopt"; pr: DependencyPr; held?: string }
+  | { type: "mac-claim"; kind: MacKind; files: string[]; lease: string; by: string; leaseMs: number; ref?: string }
+  | { type: "mac-release"; lease: string; reason: string; lapsed?: true }
+  | { type: "mac-finish"; lease: string; pr: DependencyPr; held?: string }
   | { type: "request-review"; request: RequestedReview }
   | { type: "pr-finding"; answer: FindingAnswer }
   | ({ type: "pr-queue" } & PrQueue)
@@ -315,7 +372,7 @@ type Change =
   | { type: "walk"; id: string; slotId: string; record: Walk }
   | { type: "confirm-link"; verifyPr: string; files: string[]; plan?: VerifyPlan }
   | ({ type: "dispatch"; clearOf?: string[] } & Dispatch)
-  | { type: "heartbeat" | "reclaim"; runId: string }
+  | { type: "heartbeat" | "reclaim"; runId: string; blocked?: string }
   | { type: "quality"; runId: string; previous?: string; next: QualityChange }
   | { type: "abandon"; runId: string; reason: string }
   | { type: "finish"; runId: string; outcome: Outcome; verifyFormat?: "digest" | "fail-before" | "assertions" }
@@ -458,6 +515,7 @@ function overlapping(units: Units, key: string, files: string[], at: number, sta
   const repo = repoOf(key);
   const paths = new Set(files);
   return [...units.values()].filter(unit => {
+    if (macClaimed(unit, at) && repoOf(unit.key) === repo) return unit.mac!.files.some(file => !paths.size || paths.has(file));
     if (!inFlight(unit) || unit.triage.verdict === "verify" || repoOf(unit.key) !== repo || parkedAndExpired(unit, at)) return false;
     const reservation = unit.dependencyPr ?? unit.attempts.at(-1)!;
     if (stackOn !== undefined && unit.state === "pr-open" && currentPrUrl(unit) === stackOn) return false;
@@ -522,7 +580,8 @@ function hold(unit: Unit, event: Hold & { at: number }, historical: boolean, rep
     required(event.action, "action");
     if (event.action === "close") retireCloseAsk(unit);
     park("refusal", event.fingerprint, event.reason);
-    unit.refusals = { ...unit.refusals, [event.fingerprint]: { action: event.action, ...(event.target && { target: event.target }), ...(event.repo && { repo: event.repo }), reason: event.reason, at } };
+    unit.refusals = { ...unit.refusals, [event.fingerprint]: { action: event.action, ...(event.target && { target: event.target }), ...(event.repo && { repo: event.repo }), reason: event.reason, at,
+      ...(event.held && { held: event.held }) } };
   } else if (event.type === "permit") {
     const refusal = unit.refusals?.[event.fingerprint];
     if (!refusal) throw new Error(`${unit.key} has no refusal ${event.fingerprint}`);
@@ -583,7 +642,10 @@ function apply(units: Units, event: Event, replay = false): Unit {
   const unit = applyChange(units, event, replay);
   if (event.type === "retry" || (event.type === "continue" && event.choice === "retry")) unit.lastRetryAt = event.at;
   if (!previous?.members || !previous.batch || previous.batch.prUrl) return unit;
-  if (unit.state === "pr-open") {
+  // A push claim keeps its batch, so a release resumes the same build.
+  if (unit.state === "held" && unit.mac?.kind === "push" && !unit.mac.ended) return unit;
+  // A PR handed back from the principal's machine does not carry the batch: its members start over.
+  if (unit.state === "pr-open" && event.type !== "mac-finish") {
     previous.batch.prUrl = currentPrUrl(unit);
   } else if (unit.state !== "dispatched" && unit.state !== "parked" && unit.state !== "escalated") {
     for (const { key } of previous.members) {
@@ -618,6 +680,72 @@ export function independentReviewer(builders: ReadonlySet<string | undefined>, l
     if (!builderId || builderId === reviewerId) return false;
   }
   return true;
+}
+
+const CLAIMED = "Claimed for the principal's machine. Nothing was permitted.";
+
+function claimForMac(unit: Unit, event: Extract<Event, { type: "mac-claim" }>): Unit {
+  const { at, kind, ref } = event;
+  if (macClaimed(unit, at)) throw new Error(`${unit.key} is claimed by ${unit.mac!.by} until ${new Date(unit.mac!.until).toISOString()}`);
+  required(event.lease, "lease");
+  required(event.by, "claimant");
+  const until = leaseEnd(at, event.leaseMs);
+  let push: PushHeld | undefined;
+  // A lapsed claim that nothing has put back yet hands what it took to this one.
+  const carried = unit.mac && !unit.mac.ended ? unit.mac : undefined;
+  let asked = carried?.asked ?? [];
+  let note = carried?.note;
+  const take = (park: Park) => {
+    asked = [...asked.filter(p => p.ref !== park.ref), park];
+    withdrawQuestion(unit, park, CLAIMED, at);
+  };
+  if (kind === "triage") {
+    if (unit.state !== "blocked" || !unit.triage.release) throw new Error(`${unit.key} holds no off-limits triage block`);
+    for (const park of unit.parked ?? []) if (park.release) take(park);
+  } else if (kind === "push") {
+    const attempt = unit.attempts.at(-1);
+    const held = ref === undefined ? undefined : unit.refusals?.[ref];
+    if (unit.state === "dispatched" && attempt && held?.held && !held.permit && held.held.runId === attempt.runId) {
+      push = held.held;
+      attempt.outcome = "abandoned";
+      attempt.finishedAt = at;
+      attempt.reason = CLAIMED;
+      unit.state = "held";
+      note = unit.note;
+      unit.note = { reason: "The refused push is claimed for the principal's machine", ...(attempt.prRepair && { prUrl: attempt.prRepair.prUrl }) };
+      const park = unit.parked?.find(p => p.ref === ref);
+      if (park) take(park);
+    } else if (macPush(unit)) push = unit.mac!.push;
+    else throw new Error(`${unit.key} holds no refused push`);
+  } else if (kind !== "label" || unit.state !== "held") throw new Error(`${unit.key} is not held by a label`);
+  unit.mac = { kind, files: normalizeFiles(event.files), lease: event.lease, by: event.by, at, until, ...(push && { push }),
+    ...(asked.length && { asked }), ...(note && { note }) };
+  unit.changedAt = at;
+  return unit;
+}
+
+/** Puts back what a claim took when it ends without a PR, so an answer does what it would have done without the claim. */
+function returnToFleet(unit: Unit, why: string, at: number) {
+  const { kind, push, note } = unit.mac!;
+  let asked = unit.mac!.asked ?? [];
+  if (kind === "push") {
+    const attempt = unit.attempts.at(-1);
+    if (unit.state !== "held" || !attempt || attempt.runId !== push?.runId || attempt.outcome !== "abandoned" || attempt.reason !== CLAIMED) return;
+    delete attempt.outcome;
+    delete attempt.finishedAt;
+    delete attempt.reason;
+    attempt.leaseUntil = leaseEnd(at, attempt.leaseMs);
+    unit.state = "dispatched";
+    if (note) unit.note = note;
+    else delete unit.note;
+  } else if (kind === "triage") {
+    if (unit.state !== "blocked") return;
+    asked = asked.filter(p => p.release?.change === unit.triage.release?.change);
+  }
+  for (const park of asked) {
+    unit.parked = [...(unit.parked ?? []).filter(p => p.ref !== park.ref), { ...park, returned: why }];
+    unit.withdrawn = unit.withdrawn?.filter(w => w.ref !== park.ref || w.why !== CLAIMED);
+  }
 }
 
 function applyChange(units: Units, event: Event, replay: boolean): Unit {
@@ -660,6 +788,8 @@ function applyChange(units: Units, event: Event, replay: boolean): Unit {
     return unit;
   }
   if (unit && terminal(unit.state)) throw new Error(`${key} is terminal`);
+  if (unit && macClaimed(unit, at) && (["triage", "dispatch", "retry", "continue", "escalate", "adopt"].includes(event.type) || (event.type === "ask" && event.release)))
+    throw new Error(`${key} is claimed for the principal's machine by ${unit.mac!.by} until ${new Date(unit.mac!.until).toISOString()}; fleet orchestrate mac-finish ends the claim`);
 
   if (event.type === "adopt") {
     const { prUrl, head, branch, files, principal } = event.pr;
@@ -680,7 +810,7 @@ function applyChange(units: Units, event: Event, replay: boolean): Unit {
       triage: (adopted || unit?.triage.verdict === "take") ? unit!.triage
         : { verdict: "take", at, reason: principal ? `Adopted ${prUrl} on the principal's word` : "Adopted dependency update" },
       ...(unit && !adopted && { attemptsAtTriage: unit.attempts.length }),
-      dependencyPr: { prUrl, head, branch, files: normalizeFiles(files), ...(principal && { principal: true as const }) },
+      dependencyPr: { prUrl, head, branch, files: normalizeFiles(files), ...(principal && { principal: true as const }), ...(adopted?.mac && { mac: true as const }) },
     };
     delete next.note;
     if (event.held) next.note = { reason: event.held, prUrl };
@@ -774,6 +904,7 @@ function applyChange(units: Units, event: Event, replay: boolean): Unit {
       ...(unit?.advisorRetryUsed && { advisorRetryUsed: true as const }),
       ...(unit?.failBeforeWaiver && { failBeforeWaiver: unit.failBeforeWaiver }),
       ...(unit?.notVisible && { notVisible: unit.notVisible }),
+      ...(unit?.mac && { mac: unit.mac }),
     };
     // A fresh verdict cannot lift an escalation that waits for the owner.
     if (unit?.note?.needsOwner) {
@@ -1151,6 +1282,33 @@ function applyChange(units: Units, event: Event, replay: boolean): Unit {
     unit.note = { reason, prUrl, attempt, ...(unit.note?.needsOwner && { needsOwner: true as const }) };
     return unit;
   }
+  if (event.type === "mac-claim") return claimForMac(unit, event);
+  if (event.type === "mac-release" || event.type === "mac-finish") {
+    const lapsed = event.type === "mac-release" && event.lapsed === true && macLapsed(unit, at);
+    if (!(macClaimed(unit, at) || lapsed) || unit.mac!.lease !== event.lease) throw new Error(`${key} has no live claim with lease ${event.lease}`);
+    unit.changedAt = at;
+    if (event.type === "mac-release") {
+      required(event.reason, "reason");
+      unit.mac!.ended = { at, how: "released", reason: event.reason };
+      returnToFleet(unit, event.reason, at);
+      return unit;
+    }
+    const { prUrl, head, branch, files } = event.pr;
+    const pr = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/[1-9]\d*$/i.exec(prUrl);
+    if (pr?.[1]!.toLowerCase() !== repoOf(key) || !/^[a-f0-9]{40}$/.test(head)) throw new Error("Invalid PR URL or head");
+    required(branch, "PR branch");
+    if (event.held !== undefined) required(event.held, "hold reason");
+    unit.state = event.held ? "held" : "pr-open";
+    if (unit.triage.verdict !== "take") unit.triage = { verdict: "take", at, reason: `Finished on the principal's machine: ${prUrl}` };
+    unit.attemptsAtTriage = unit.attempts.length;
+    unit.dependencyPr = { prUrl, head, branch, files: normalizeFiles(files), principal: true, mac: true };
+    unit.mac!.ended = { at, how: "pr", prUrl };
+    for (const refusal of Object.values(unit.refusals ?? {})) if (refusal.held) refusal.moved = true;
+    delete unit.deployHolds;
+    delete unit.note;
+    if (event.held) unit.note = { reason: event.held, prUrl };
+    return unit;
+  }
   const { runId } = event;
   required(runId, "runId");
   if (event.type === "dispatch") {
@@ -1178,8 +1336,9 @@ function applyChange(units: Units, event: Event, replay: boolean): Unit {
     }
     if (prRepair) {
       if (!Array.isArray(prRepair.threadIds) || !Array.isArray(prRepair.checks) ||
-          !(prRepair.threadIds.length || prRepair.checks.length || prRepair.mergeIn))
+          !(prRepair.threadIds.length || prRepair.checks.length || prRepair.mergeIn || prRepair.block))
         throw new Error("PR repair requires a head and findings");
+      if (prRepair.block !== undefined) required(prRepair.block, "blocking review run");
       prRepair.threadIds.forEach(id => required(id, "thread ID"));
       prRepair.checks.forEach(name => required(name, "check name"));
       if (prRepair.mergeIn !== undefined && (!/^[a-f0-9]{40}$/.test(prRepair.mergeIn.tip) || !Array.isArray(prRepair.mergeIn.files)))
@@ -1276,6 +1435,10 @@ function applyChange(units: Units, event: Event, replay: boolean): Unit {
           (next.baseMoves !== undefined && (!Number.isSafeInteger(next.baseMoves) || next.baseMoves < 1))) throw new Error("Invalid quality placement");
       attempt.quality = { ...next, ...(event.previous && { retried: true }) };
     }
+  }
+  if (event.type === "heartbeat" && event.blocked !== undefined) {
+    required(event.blocked, "blocking review");
+    attempt.blocked = event.blocked;
   }
   if (event.type === "heartbeat" || event.type === "reclaim" || event.type === "quality") {
     attempt.leaseUntil = Math.max(attempt.leaseUntil, leaseEnd(at, attempt.babysitLeaseMs ?? attempt.leaseMs));
@@ -1737,8 +1900,8 @@ export class Ledger {
     return this.record(key, { type: "look-unfiled", runId, findings });
   }
 
-  heartbeat(key: string, runId: string) {
-    return this.record(key, { type: "heartbeat", runId });
+  heartbeat(key: string, runId: string, blocked?: string) {
+    return this.record(key, { type: "heartbeat", runId, ...(blocked !== undefined && { blocked: failureSummary(blocked) }) });
   }
 
   /** Compare the previous run under the ledger lock before launching a child or consuming its result. */
@@ -1761,7 +1924,31 @@ export class Ledger {
     return this.record(key, { type: "finish", runId, outcome, verifyFormat: outcome.type === "verification" ? "assertions" : undefined });
   }
 
-  refuse(key: string, o: { fingerprint: string; action: string; target?: string; repo?: string; reason: string }) {
+  /** The clock lease liveness is read against. */
+  clock() {
+    return this.now();
+  }
+
+  /** `when` runs under the ledger lock; a false answer claims nothing. */
+  macClaim(key: string, claim: Omit<Extract<Change, { type: "mac-claim" }>, "type">, when: (unit: Unit) => boolean) {
+    return this.record(key, { type: "mac-claim", ...claim }, { when });
+  }
+
+  macRelease(key: string, lease: string, reason: string) {
+    return this.record(key, { type: "mac-release", lease, reason });
+  }
+
+  /** Ends a claim whose lease ran out, putting back what it took. Nothing to do when it was reclaimed or ended meanwhile. */
+  macLapse(key: string, lease: string) {
+    return this.record(key, { type: "mac-release", lease, reason: "the lease ran out", lapsed: true },
+      { when: unit => macLapsed(unit, this.now()) && unit.mac!.lease === lease && !terminal(unit.state) });
+  }
+
+  macFinish(key: string, lease: string, pr: DependencyPr, held?: string) {
+    return this.record(key, { type: "mac-finish", lease, pr, ...(held && { held }) });
+  }
+
+  refuse(key: string, o: { fingerprint: string; action: string; target?: string; repo?: string; reason: string; held?: PushHeld }) {
     return this.record(key, { type: "refuse", ...o });
   }
 

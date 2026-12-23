@@ -210,7 +210,8 @@ policy allows automatic closure.
 }
 ```
 
-A matching `hosted-walk` rule always wins, regardless of rule order, owner choice or labels.
+A matching `hosted-walk` rule always wins, regardless of rule order, owner choice or labels, unless the change touches only
+test files, which no walk can show.
 `paths` uses Bun globs on changed non-test files. `allPaths` requires coverage of every such file.
 `issue` searches the issue and linked PR titles and bodies. `signals` searches that text and changed
 non-test paths after splitting camel case and replacing separators, dots, underscores and hyphens
@@ -275,7 +276,7 @@ confirms the deployment. A repo that separates them lists only its production ho
 deployed production app serves the fix. It runs like any hosted walk, either through `hostedWalk.command` or a
 supervised claim. Its instructions start with that confirmation. The command input adds `"confirmDeploy": true`, with
 an empty `checks`. A passing record confirms the deployment only when its `url` is on one of `deploy.hosts` and it adds
-`"deployed": {"host": "<that host>", "commit": "<the input merge>"}`, naming the host walked and the merge it saw served.
+`"deployed": {"host": "<that host>", "commit": "<the input pin>"}`, naming the host walked and the pinned commit it saw served.
 A passing record on any other host, such as a staging host not listed in `deploy.hosts`, or without that evidence escalates the unit for the owner
 and leaves closure manual. A test proof still needs its own passing runs, and the walk counts as the
 hosted proof as well. A failing record blocks the issue, and an outage follows `unavailable`. The close ask names the
@@ -392,6 +393,52 @@ or unrecognized scripts and hooks reserve the run's full budget. A waiting reser
 new arrivals until it fits. Each run has a separate
 30-minute allowance for waiting on slots across all checks.
 
+### Test data folders
+
+A repo whose tests need files that are not in git declares them per origin URL, next to `checks`:
+
+```json
+{
+  "testData": {
+    "https://github.com/example/shop": [
+      {"name":"catalog","source":"~/fleet-data/shop-catalog","env":"SHOP_DATA_DIR","when":["apps/store"]}
+    ]
+  }
+}
+```
+
+- `name`: unique per repo; letters, digits, `.`, `_` and `-`.
+- `source`: a folder already on each box, absolute or `~/`, with no hidden segment, space or
+  quote. Fleet only reads it and never creates or syncs it.
+- `env`: the variable set to the run's copy. Not `PATH`, `HOME`, `TMPDIR` and the like, or `FLEET_*`.
+- `when`: package folders, or folders above them, whose tests need the data.
+
+A run whose package is under `when` gets its own writable copy, made just before it and removed
+after it: each full check, each of the gate's changed-test runs (before and after are separate),
+`fleet prime`, and each test-proof command at verification (the reversed run too). A root check
+gets the data when a `when` package or one of its dependencies changed. A run that matches no
+entry is the same as without `testData`.
+
+No sandbox mounts or reads the source, only a copy. A verification worker runs the tests itself,
+so the box's supervisor copies each data set into the run folder before the worker starts. The
+worker's sandbox holds that copy read-only, and each proof command makes its own writable copy
+from it. A builder's own agent sandbox gets neither; its post-run checks get the data.
+
+Briefs, recorded commands, errors, questions and issue comments name a data set by `name`, never
+by `source`. A missing source is an environment problem, never a test result: a full check
+reports `error` and the gate reports a missing prerequisite, both as `test data <name>`, and a
+test proof fails with `Test data <name> is missing on <host>`. `fleet check` lists a missing
+folder as a manual piece, which does not block the box.
+
+A box known to lack a data set, from `fleet check` or from a run since, is passed over for that
+repo's runs while another box that could take them is not known to. A build whose checks or gate
+met the gap takes no strike, keeps its code and runs again elsewhere. When no box may hold the
+data, the issue is asked of a person once, naming the data set; copy the folder to a box and run
+`fleet check` before answering.
+
+The copy counts against the run's disk and time, so keep the folder small. A killed run can leave
+its copy in the run folder or the sandbox's temporary folder.
+
 ### Test proof on a Linux box
 
 The live loop pins the fetched `origin/main` commit and runs one read-only `Worker.ts --host auto --worktree --mode ask`
@@ -442,7 +489,7 @@ supervising session, and `proof.unavailable` says what happens when a walk canno
 At the end of each live pass, after dispatch, Fleet runs at most one deployed walk this way. It claims the shared
 `chrome` slot and writes one JSON line to the command's stdin:
 `{version: 1, key, issueUrl, prUrl, merge, pin, checks, doneCheck, readOnly, walkWrites, signIn, instructions}`.
-`pin` is the commit the deployed app must contain: the merge, or the main commit a re-pinned walk proves. The
+`pin` is the commit the deployed app must contain: the merge, or the last main commit that changed the fix's paths. The
 supervised queue and claim show the same `pin`.
 A deployment walk adds `confirmDeploy: true` (see the deploy holds above).
 The command answers with an exit code:
@@ -456,9 +503,10 @@ The command answers with an exit code:
 A claim never leaves a walk stuck in the queue. Before it takes the slot, the claim checks the walk against GitHub's
 main and the recorded deployment:
 
-- If main changed the fix's production paths after the proof's pin, Fleet pins the proof to current main and proves it
-  again there. A walk unit goes back to waiting for its deployment check, then gets a fresh walk. Only a deployment
-  check on that main commit, or on a later first-parent commit, counts. The merge's own deployment no longer does,
+- If main changed the fix's production paths after the proof's pin, Fleet pins the proof to the last commit on main
+  that changed them and proves it again. A later commit that touches none of them never holds the proof, since it may build
+  nothing for the app. A walk unit goes back to waiting for its deployment check, then gets a fresh walk. Only a deployment
+  check on that commit, or on a later first-parent commit, counts. The merge's own deployment no longer does,
   and the close checks this again. A test-proof unit is triaged again, and its fail-before check runs at current main.
 - If the merge is no longer an ancestor of main, or main restored the fix's production paths to the commit before the
   merge, the unit is blocked with that reason. Triage and re-triage check the same at the main commit they pin, so a
@@ -483,7 +531,9 @@ described above, and its error says where the unit went. The shared `chrome` slo
 `instructions` before acting. Walks are read-only unless the repo explicitly sets `proof.walkWrites`.
 For example, `{"stagingHosts":["stage.google.com"],"forbidden":["billing.google.com","/sync"]}`
 allows HTTPS writes only to the listed staging host. Forbidden hosts include their subdomains.
-Forbidden path prefixes apply on all hosts. Check the destination before each action and stop
+Forbidden path prefixes apply on all hosts. An optional `appWrites` list names exact HTTPS addresses, without a query string,
+that the app posts to by itself, such as `https://login.example.org/api/session` for a session renewal. Nothing else on that
+host is allowed, and a forbidden entry still wins. Check the destination before each action and stop
 if uncertain. **Fleet cannot block requests in flight.** It relies on the supervisor to report
 all non-GET writes. A forbidden or unverifiable write causes Fleet to refuse the record, remove
 the issue from the walk queue and flag it for owner review under Escalated in the digest.
@@ -492,7 +542,7 @@ Confirm the behavior and inspect non-GET traffic. For schema and index changes, 
 database read in the observations. Submit `fleet orchestrate walk-record owner/name#N "$slot" "$json"`.
 Include the HTTPS staging `url`, numeric HTTP `status`, `rendered` observation, `cfRay` or `screenshot`
 path, numeric `nonGetWrites` and boolean `passed`. Supply one absolute URL in `writeUrls` per write.
-A deployment walk also supplies `deployed` with the production `host` and the merge `commit` (see the deploy holds above).
+A deployment walk also supplies `deployed` with the production `host` and the pinned `commit` (see the deploy holds above).
 Only a passing 2xx response with permitted writes qualifies. Keep sensitive data out of the record.
 Observations stay in the local ledger. The issue comment and close ask include the tool, HTTP status,
 slot ID and write count. A `passed: false` record blocks the issue for review. Recording releases
@@ -896,8 +946,14 @@ reviewed commit can also trigger this check early.
 Fleet starts with `lane` on each new PR head. After a rate limit or timeout, the next pass that
 places a review takes the next entry in `fallbacks`, in order. The ledger permits three attempts
 per head, so the list can contain up to two entries. With an omitted or empty list, Fleet retries
-the primary lane within the same limit. A verdict, invalid reply, permanent failure or exhausted
-list ends the sequence. Only an approval provides coverage.
+the primary lane within the same limit. A reply that is not a complete verdict is retried the same
+way. A verdict, permanent failure or exhausted list ends the sequence, and a sequence that ends
+without a verdict escalates with its reason. Only an approval provides coverage.
+
+An approval is the whole reply, one JSON object with nothing beside it that names every comparison
+the brief listed as complete:
+`{"verdict":"APPROVE","comparisons":[{"from":"<reviewed SHA>","to":"<head SHA>","complete":true}]}`.
+A reply whose first line starts with `BLOCK` blocks, whatever follows it.
 
 Each entry has exactly one field. A `lane` runs the same read-only Worker review at the full SHA.
 Claude lanes use a Fleet worktree. Other lanes read the detached checkout locally. A `model` names
@@ -913,7 +969,16 @@ recomputes the same selection when it collects the review.
 Under `comment` policy Fleet posts `<name> review at <full SHA> (via <route>)` followed by either
 `**APPROVE**` or `**BLOCK**`. Without fallbacks the first line omits `(via <route>)`. Each attempt
 records its route on the unit. An approval counts once under `name` and covers only the earlier commits
-in the run's reservation. A block holds that head. Fleet reads these labels automatically. When
+in the run's reservation. A block on the current head gets one repair briefed with its findings, counted as a review
+round. A repair that stops without a result is tried once more. Past `maxRounds`, a PR gets one
+block repair in all, and never more than three. If the block gives no reasons, the repair changes
+nothing, or a later review blocks again past the limit, the block holds that head and escalates once after `stalledPasses` polls, straight to the
+principal without asking the advisor. For a `lane`
+review it names the run whose final answer holds the reasons. The ledger keeps a block as soon as the
+review is collected, posted or not. A PR or merge repair gets its findings in the brief, and until a
+later delta review approves, each new head needs a fresh delta review of its own, whatever other reviewers comment there. A draft PR
+is held as a draft, because its skipped CI jobs prove nothing. The principal can still
+merge the PR himself. Fleet reads these labels automatically. When
 using an additional `verdicts` pattern for the same verdict, give it the same name to count it once.
 
 `queueDepth` is a positive integer and defaults to 8. For a queued base, Fleet counts the repository's queued open PRs
@@ -1316,6 +1381,76 @@ again. A unit carrying a release never joins a batch.
 A push permit for a committed change on off-limits paths is bound the same way: to those files and the hash of their
 diff. A later repair that changes those files or touches more of them parks again for a new permit.
 
+## Work for the principal's machine
+
+Some work can only be done on the principal's own machine: a deployed walk, or a change to a file that only that
+machine can build or sign. A session there finds it in the ledger, takes a lease on it, and ends the lease with a PR or
+a reason. Fleet's own handling of the unit waits while the lease is live.
+
+Name the work per entry in `orchestrate.repos`:
+
+```json
+"offLimits": ["apps/desktop"],
+"macOnly": ["apps/desktop/sign.ts"],
+"macLabels": ["needs-mac"]
+```
+
+Each `macOnly` entry is one exact repo-relative file that an `offLimits` entry covers. A folder, a pattern or an
+uncovered file is refused when the config loads. A `macLabels` label holds an issue the way a `hold` label does.
+With neither setting, Fleet behaves as before.
+
+`fleet orchestrate mac-work [--repo owner/name] [--json]` lists what is waiting and unclaimed:
+
+| Kind | What waits |
+|---|---|
+| `walk` | A deployed walk in the walk queue. Claim it with `walk-claim`, not `mac-claim`. |
+| `triage` | Triage blocked a take, and every off-limits file it asked about is in `macOnly`. |
+| `push` | A finished build's push was refused, and every off-limits file in its diff is in `macOnly`. The row names the run folder, head commit and base. |
+| `label` | An open unit held by a `macLabels` label. |
+
+A change that touches one `macOnly` file and any other off-limits file is never listed, including a file the
+principal released for Fleet. It keeps waiting for the principal. A push refused before `macOnly` was set is listed
+after the next live pass records its build.
+
+`mac-work --wait [--timeout-sec N]` blocks while nothing unclaimed is listed, reading the ledger every 10 seconds, then
+prints the items and exits 0. Work already waiting returns at once. After `N` seconds with none it exits 3. Without
+`--timeout-sec` it waits with no limit.
+
+`fleet orchestrate mac-claim owner/name#N` takes a 4 hour lease and prints one JSON brief: the lease, its end, the
+files, the issue and clone, and the two `mac-finish` commands. A second claim is refused while the lease is live.
+
+- For a `push` item the claim ends the build attempt, so it no longer counts as a run in flight. The brief adds the
+  committed `head`, its `base`, Fleet's branch and `patch`, a binary diff from base to head written in the run folder.
+  The refusal stays in force: Fleet and `fleet policy` still do not push that change or to that branch. Open the PR
+  from a branch of your own, or Fleet cannot push repairs to it. The claim takes the refusal off
+  `fleet orchestrate questions` until the claim ends without a PR. A batch stays with its build.
+- For a `triage` item the claim withdraws the release question and records why. It answers nothing and releases nothing.
+- A claimed unit is not dispatched, retried, re-triaged, adopted or reconciled. It reserves only its own files, so
+  other issues go on.
+
+End the lease with one of:
+
+```
+fleet orchestrate mac-finish owner/name#N <lease> --pr <url>
+fleet orchestrate mac-finish owner/name#N <lease> --release "<reason>"
+```
+
+With `--pr` (an open or merged PR in the same repo, not from a fork), Fleet follows it like an adopted PR: reviews,
+repairs, and the merged or closed result. Its `macOnly` files and `macLabels` labels do not hold it. Nor do the labels hold the verification of that PR after it merges. Any other
+off-limits file or hold label does. Fleet never merges or queues a handed-back PR while it touches an off-limits file.
+Merge it yourself. A batch's other issues start over on their own.
+
+A release, or a lease that runs out, returns the item to the list and puts back the question the claim withdrew.
+`fleet orchestrate questions` and the digest show it again with the reason. Answering it does what it would have done
+without the claim:
+
+- A `push` item becomes a running build again, holding the same commit. A yes makes the next live pass push it.
+- A `triage` item gets the same release question, for the same files.
+
+A lease that runs out is put back by the next poll, with `the lease ran out` as the reason. Until then the item is in
+`mac-work` and the digest, and its question is not in `questions`. A finish or release with an expired or replaced
+lease is refused. The ledger keeps who claimed each item and how the claim ended.
+
 ## Dispatch
 
 Set `priority` and `batching` on an individual entry in `orchestrate.repos` in `fleet-repos.json`.
@@ -1366,7 +1501,8 @@ Set `buildLanes` on an entry in `orchestrate.repos` to choose the ordered builde
 merge repair. The first lane not struck out is used, apart from the retry and repair rules above; it defaults to `["opus", "sonnet"]`. Any Claude or Codex lane in
 `WORKERS` (`TOOLS/lib/WorkerLanes.ts`) can build; Gemini lanes can't. Capacity is projected for the lane's runner, and a
 Codex lane whose model is reached by API key (Morph or SubQ) needs no Codex login on the box. Verification keeps the Claude lanes
-because `--verify-vite` is Claude only.
+because `--verify-vite` is Claude only. A PR or merge repair never takes a lane that would leave the PR
+without an independent reviewer; when every remaining lane would, the PR is held and says so.
 
 A failed build's code is not thrown away. When Fleet's checks, the quality gates or the time limit stop a build, the next
 one starts from its code, applied to the current base, with the reason and the failed checks' output in its brief. The
@@ -1433,8 +1569,10 @@ every one of these holds:
   findings appear in the PR body as advisory feedback.
   When a review fails a build, the repair brief lists its medium findings apart from the blocking ones.
 - When tests change, at least one changed case fails before and passes after, and all judged cases pass after
-  the change. Cases passing both ways are regression guards. File-level results alone cannot prove a named case; a
-  file whose changed cases come from a table counts when the whole file fails before and passes after.
+  the change. Cases passing both ways are regression guards. File-level results alone cannot prove a case.
+  Beside named cases, only a case from a table or loop can stand in. Where Vitest or Jest report several
+  cases under a name the file declares twice, the `describe` titles pick the changed one, and otherwise
+  all of them must have failed. A first run the app refused to be reached on proves nothing.
   Fail-before is not applicable to tests without an ancestor `package.json` in the checkout.
   Neither is it to a setup or fixture module in a test folder that declares no test.
 - Split or speed up a timing-out test. Fleet allows a timeout increase only for a test that starts a process
@@ -1531,7 +1669,9 @@ day's digest under `MEMORY/STATE/fleet/digests/`, from the ledger alone. The dig
 day, parked units with their question, blocked units with what was tried, queued walks the walker released as not
 visible with the walker's reason, escalated units, PRs under monitoring, units stalled on one PR hold with the hold and its
 age (see [Stalled PRs](#stalled-prs)), and once per area each deployable area no deployment target maps to, as
-`deployable area <area> has no production host configured` with its units. Read it and
+`deployable area <area> has no production host configured` with its units. For repos that set `macOnly` or
+`macLabels` it also shows how many items wait unclaimed for [the principal's machine](#work-for-the-principals-machine),
+and lists them. Read it and
 answer the parked questions. `--force` writes it now.
 
 ## The supervisor

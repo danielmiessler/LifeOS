@@ -376,6 +376,7 @@ export type RemoteSpec = {
   limits?: import("../jobs/check-recipe").CheckLimits; verifyVite?: { packageDir: string; dirs: string[] };
   model: string; effort: string; sandbox: string; net?: "off" | "local"; title?: string; group?: string;
   checks?: import("./repo").CheckSpec[]; git?: Pick<GitSource, "key" | "base" | "checkBase" | "defaultBranch">;
+  testData?: import("../jobs/check-recipe").TestData[];
   runId?: string; agentMs?: number; account?: string; accountHeld?: "mac"; credential?: import("./credentials").Credential;
   broker?: { port: number; grant: string; cfAccount?: string };
   mcpServers?: import("../jobs/claude-play").McpEndpoint[];

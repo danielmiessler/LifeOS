@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { invariant } from "../../TOOLS/Invariant";
 import { FLEET_PATH } from "./probe";
-import { bareDir, checkLimits, packageSizing, registeredProject, repoChecks, worktreeAddCommand, type GitSource } from "./repo";
+import { bareDir, checkLimits, packageSizing, registeredProject, repoChecks, repoTestData, worktreeAddCommand, type GitSource } from "./repo";
 import { sshTransport } from "./roster";
 import { DEPS_CACHE_BYTES } from "./retention";
 import { depsCommand, gcCommand, leaseCommand, setupCommand, toolchainCommand } from "./toolchain";
@@ -66,8 +66,8 @@ export async function primeChecks(host: WorkerHost, slug: string, transport: Tra
   const { key, url } = registeredProject(slug, file);
   const checks = repoChecks(url, file).filter(c => c.caches);
   invariant(checks.length, "No cached checks configured for " + slug);
-  const limits = checkLimits(url, host.name, file);
-  const read = await pipe(transport, host, `git -C ${bareDir(key)} rev-parse --verify 'refs/fleet/synced^{commit}'`);
+  const limits = checkLimits(url, host.name, file), testData = repoTestData(url, file);
+  const read =await pipe(transport, host, `git -C ${bareDir(key)} rev-parse --verify 'refs/fleet/synced^{commit}'`);
   must(read, "reading the synced base for " + slug);
   const base = new TextDecoder().decode(read.out).trim();
   invariant(/^[a-f0-9]{40}$/.test(base), "Invalid synced base");
@@ -119,7 +119,7 @@ export async function primeChecks(host: WorkerHost, slug: string, transport: Tra
       await prepareWorktree(transport, host, id);
       await stageClaudeSupervisor(host, id, transport);
       await stageCaps(host, id, transport);
-      const spec = { prime: true, checks: [check], git, limits, unit: true, caps, agentMs: workerWaitMs };
+      const spec = { prime: true, checks: [check], git, limits, unit: true, caps, agentMs: workerWaitMs, ...(testData.length && { testData }) };
       await writeRunSpec(host, id, Buffer.from(JSON.stringify(spec)), transport);
       const budget = executionBudgetMs(spec.checks);
       const launch = unitArgv(id, spec, budget, caps);

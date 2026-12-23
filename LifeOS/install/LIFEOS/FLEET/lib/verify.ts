@@ -5,6 +5,7 @@ import { PRINCIPAL_MACHINE, PROOF_VERSION, acceptedDeploy, confirmsDeploy, match
 import { assertionError, compactCommand, digestSummary } from "./verify-digest";
 import type { Evidence, Unit } from "./ledger";
 import { packageRunner, type TestRunner } from "./test-runner";
+import { safeDataName, testDataFor, type TestData } from "../jobs/check-recipe";
 
 export function testPath(path: string): boolean {
   return /^[\w@.-]+(?:\/[\w@.-]+)*\.[cm]?[jt]sx?$/i.test(path)
@@ -41,7 +42,7 @@ const verifyRunners: Record<VerifyRunner, string> = {
   vitest: "run --reporter=json",
   playwright: "test --reporter=json",
 };
-type Target = { dir: string; runner: VerifyRunner; packageDir?: string; localApp?: string[] };
+type Target = { dir: string; runner: VerifyRunner; packageDir?: string; localApp?: string[]; testData?: string[] };
 export type VerifyPlan = { sha: string; close?: ClosePlan; targets: Record<string, Target> };
 
 /** One package per worktree, in first-file order. Config directories can span package boundaries. */
@@ -96,7 +97,7 @@ function nearestDir(file: string, tree: Set<string>, names: string[]): string | 
 }
 
 /** Read only tracked blobs from the same commit as the tree. Never walk above the checkout. */
-export async function planTests(sha: string, files: string[], tree: Set<string>, read: (path: string) => Promise<string>, app?: ProofConfig["localApp"]): Promise<VerifyPlan> {
+export async function planTests(sha: string, files: string[], tree: Set<string>, read: (path: string) => Promise<string>, app?: ProofConfig["localApp"], testData?: TestData[]): Promise<VerifyPlan> {
   const targets: VerifyPlan["targets"] = {};
   const packages = new Map<string, VerifyRunner>();
   for (const file of files) {
@@ -114,6 +115,8 @@ export async function planTests(sha: string, files: string[], tree: Set<string>,
     targets[file] = dir === pkg ? { dir, runner } : { dir, runner, packageDir: pkg };
     const start = runner === "playwright" && localCommandFor(file, app);
     if (start && tree.has(start[0]!)) targets[file]!.localApp = start;
+    const data = testDataFor(testData, [pkg, file]);
+    if (data.length) targets[file]!.testData = data.map(d => d.name);
   }
   return { sha, targets };
 }
@@ -135,8 +138,27 @@ function localCommand({ dir, runner, packageDir = dir }: Target, args: string, d
     `echo '${missingRunner(runner)}'; exit 127)`;
 }
 
+const dataMissing = /^Test data \S+ (?:is missing|could not be copied) on \S+$/m;
+
+/** The command reaches briefs, records and public comments, so it names each data set and leaves the copying to the
+ *  script the box's supervisor wrote for it (jobs/claude-play.ts). Each invocation gets its own copy, so the main run
+ *  and the reversed run never share one. A missing set stops it before the test, with exit 127, which proves nothing. */
+function withTestData(data: Target["testData"], command: string): string {
+  if (!data?.length) return command;
+  const steps = data.map(name => {
+    if (!safeDataName(name)) throw new Error("Invalid test data in the verification plan");
+    const use = `"$FLEET_TEST_DATA/${name}/use"`;
+    return `[ -f ${use} ] || { echo "Test data ${name} is missing on $(uname -n)"; exit 127; }; . ${use};`;
+  });
+  return `(${steps.join(" ")} ${command})`;
+}
+
 /** Only replay of pre-digest ledger entries needs the old command spelling. */
 export function verifyCommand(file: string, plan: VerifyPlan, format: "digest" | "legacy" | "red" = "digest"): string {
+  return withTestData(plan.targets[file]?.testData, testCommand(file, plan, format));
+}
+
+function testCommand(file: string, plan: VerifyPlan, format: "digest" | "legacy" | "red"): string {
   const target = plan.targets[file];
   if (!testPath(file) || !target || !Object.hasOwn(verifyRunners, target.runner) ||
       [target.dir, target.packageDir ?? "."].some(dir => dir !== "." && !file.startsWith(`${dir}/`))) {
@@ -397,6 +419,8 @@ export function verification(events: string, files: string[], plan: VerifyPlan, 
       const target = plan.targets[call.file]!;
       const message = missingRunner(target.runner);
       if (text.split("\n").includes(message)) missing = `${call.file}: ${message}`;
+      const absent = target.testData && dataMissing.exec(text)?.[0];
+      if (absent) missing = `${call.file}: ${absent}`;
       const summary = summarize(call.red ? text.replace(/^Exit code 1\r?\n/, "") : text, call.file, target, call.red);
       if (call.red) {
         if (reversed.has(call.file) || tool?.interrupted) return { sha, checks: [], status: "fail", reason: "ambiguous reverse run" };

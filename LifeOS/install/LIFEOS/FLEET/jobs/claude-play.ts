@@ -26,17 +26,83 @@
  * token file is read only when the spec carries none, which the Mac sends only for an account it does not hold.
  */
 import { spawn, spawnSync } from "node:child_process";
-import { accessSync, appendFileSync, chmodSync, closeSync, constants, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, unlinkSync, writeSync, writeFileSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { accessSync, appendFileSync, chmodSync, closeSync, constants, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, unlinkSync, writeSync, writeFileSync } from "node:fs";
+import { homedir, hostname, tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { cachedBrowser, channelMounts, dependencyTrees, packageChannels, type ChannelMount } from "./playwright";
 export { browserGap, environmentFailure, packageConfig } from "./playwright";
 import { startInferenceEndpoint, type InferenceEndpoint } from "./inference-endpoint";
-import { acceptsCacheArgs, cacheArguments, checkSteps, failureScan, fullSteps, narrowSteps, REINSTALL_FILE, scanFailures, scanRan, scriptsAsWritten, withWorkers, workerWaitMs, type CheckLimits, type CheckSpec as Recipe, type Failing } from "./check-recipe";
+import { acceptsCacheArgs, cacheArguments, checkSteps, failureScan, fullSteps, narrowSteps, REINSTALL_FILE, scanFailures, scanRan, scriptsAsWritten, missingData, testDataFor, testDataPath, withWorkers, workerWaitMs, type CheckLimits, type CheckSpec as Recipe, type Failing, type TestData } from "./check-recipe";
+export { missingData, testDataFor, testDataPath };
 import { agentChecks, readManifest } from "./check-scope";
 import { takeCredential } from "./run-credential";
 
-export type Box = { os: "macos" | "linux"; realHome: string; run: string; work: string; audit: boolean; ro?: string[]; rw?: string[]; packages?: string[]; verifyVite?: string[]; vitestBin?: string; browser?: ReturnType<typeof cachedBrowser>; channels?: ChannelMount[] };
+export type Box = { os: "macos" | "linux"; realHome: string; run: string; work: string; audit: boolean; ro?: string[]; rw?: string[]; packages?: string[]; verifyVite?: string[]; vitestBin?: string; browser?: ReturnType<typeof cachedBrowser>; channels?: ChannelMount[]; testData?: TestData[] };
+
+export function testDataDir(source: string, home: string): boolean {
+  // A folder that cannot be looked at is no folder here; the fs error would name it.
+  try { return statSync(testDataPath(source, home)).isDirectory(); } catch { return false; }
+}
+
+/** Test data stays out of every message here: these reach briefs, records and public comments, so they carry its name. */
+class TestDataError extends Error {
+  constructor(readonly data: string, why: "is missing" | "could not be copied") { super(`Test data ${data} ${why} on ${hostname()}`); }
+}
+
+function copyTestData(home: string, { name, source }: TestData, to: string) {
+  if (!testDataDir(source, home)) throw new TestDataError(name, "is missing");
+  const r = spawnSync("/bin/sh", ["-c", 'mkdir "$2" && cp -R "$1/." "$2" && chmod -R u+rwX "$2"', "sh", testDataPath(source, home), to],
+    { stdio: "ignore", timeout: 600_000 });
+  if (r.status !== 0) throw new TestDataError(name, "could not be copied");
+}
+
+function removeCopies(root: string | undefined) {
+  if (!root) return;
+  // A test may leave folders it made read-only.
+  spawnSync("chmod", ["-R", "u+rwX", root]);
+  rmSync(root, { recursive: true, force: true });
+}
+
+/** Fresh writable copies for one run, made outside the sandbox: only a copy is ever mounted, never its source. */
+export function privateTestData(run: string, home: string, data: TestData[]) {
+  const root = data.length ? mkdtempSync(join(run, "test-data-")) : undefined;
+  const remove = () => removeCopies(root);
+  const args: string[] = [];
+  try {
+    for (const d of data) {
+      const copy = join(root!, d.name);
+      copyTestData(home, d, copy);
+      args.push("--bind", copy, copy, "--setenv", d.env, copy);
+    }
+  } catch (error) { remove(); throw error; }
+  return { args, remove };
+}
+
+const quoted = (value: string) => "'" + value.replace(/'/g, "'\\''") + "'";
+
+/** A verification run's agent runs the tests itself (lib/verify.ts) and can read no source, so the copies its commands
+ *  start from are made here, in the run folder, which its audit sandbox holds read-only. Each data set gets a `use`
+ *  script that gives one command its own writable copy. An absent one gets none, and the command says so. */
+export function verificationData(b: Box, data?: TestData[]): Record<string, string> {
+  if (!b.audit || !data?.length) return {};
+  const root = mkdtempSync(join(b.run, "test-data-"));
+  for (const d of data) {
+    if (!testDataDir(d.source, b.realHome)) continue;
+    const dir = join(root, d.name), copy = `"$fleet_data/${d.name}"`;
+    const failed = `{ echo "Test data ${d.name} could not be copied on $(uname -n)"; exit 127; }`;
+    mkdirSync(dir);
+    let use: string;
+    try {
+      copyTestData(b.realHome, d, join(dir, "data"));
+      use = `fleet_data=\${fleet_data:-$(mktemp -d "\${TMPDIR:-/tmp}/fleet-test-data.XXXXXXXX")} &&\n` +
+        `trap 'chmod -R u+rwX "$fleet_data" 2>/dev/null; rm -rf "$fleet_data"' EXIT &&\n` +
+        `mkdir ${copy} && cp -R ${quoted(join(dir, "data") + "/.")} ${copy} && chmod -R u+rwX ${copy} &&\n` +
+        `export ${d.env}=${copy} ||\n${failed}\n`;
+    } catch { use = failed + "\n"; }
+    writeFileSync(join(dir, "use"), use);
+  }
+  return { FLEET_TEST_DATA: root };
+}
 
 /**
  * What a run in a box worktree needs beyond its folder: the repo's cached Node and npm
@@ -362,7 +428,8 @@ export function claudeEnv(run: string, token: string, from: NodeJS.ProcessEnv = 
 
 const START = "fleet-check-started-7f3a";
 /** `only`: a rerun of just these test files, as the failed check's output named them. */
-export type CheckSpec = Recipe & { cacheDirs?: { path: string; env?: string[]; args?: string[] }[]; scripts?: Record<string, unknown>; workers?: number; only?: string[] };
+/** `touched`: paths besides the run's own folder that its tests cover, matched against testData `when`. */
+export type CheckSpec = Recipe & { cacheDirs?: { path: string; env?: string[]; args?: string[] }[]; scripts?: Record<string, unknown>; workers?: number; only?: string[]; touched?: string[] };
 /** What a base rerun found: the failing files it reran on the base commit and those that failed there too, or why none ran.
  *  `notRun`: the files its output did not show running. `declined`: why the narrowed command was not run at all. */
 export type BaseRerun = { commit: string; files: string[]; outcome: CheckResult["outcome"]; failing: string[]; ms: number; notRun?: string[]; declined?: string } | { skipped: string };
@@ -373,7 +440,7 @@ export type HeadRerun = { files: string[]; outcome: CheckResult["outcome"]; fail
  *  `flaky`: failing files that passed alone both on the base and on the change, so they failed only under load.
  *  In a rerun of `only`: `ran` names those of its files the output showed running, and `declined` why none ran. */
 export type CheckResult = { applicable?: false; kind: CheckSpec["kind"]; script: string; dir?: string; partial?: boolean; outcome: "partial" | "pass" | "fail" | "timeout" | "missing" | "error" | "unsupported" | "skipped"; exit: number | null; ms: number; tail: string;
-  changedScripts?: string[];
+  changedScripts?: string[]; testData?: string;
   failing?: string[]; failingComplete?: boolean; identities?: Failing["identities"]; ran?: string[]; declined?: string; preexisting?: string[]; flaky?: string[]; baseRerun?: BaseRerun; headRerun?: HeadRerun;
   packages?: { dir: string; outcome: CheckResult["outcome"]; exit: number | null; ms: number }[] };
 
@@ -461,7 +528,12 @@ export async function runChecks(b: Box, prefix: string[], sub: string, checks: C
       ...blank(c, "partial", "check unavailable: " + reason), partial: true, ms: Date.now() - t0,
     });
     const runSteps = async (steps: string[], command: string): Promise<CheckResult> => {
-      const r = await launch([...pre, ...mounts], bins, steps, c.timeoutMs);
+      let copies: ReturnType<typeof privateTestData>;
+      try { copies = privateTestData(b.run, b.realHome, testDataFor(b.testData, [sub, ...(c.touched ?? [])])); }
+      catch (error) { return { ...blank(c, "error", (error as Error).message), ms: Date.now() - t0, ...(error instanceof TestDataError && { testData: error.data }) }; }
+      let r: CheckRun;
+      try { r = await launch([...pre, ...mounts, ...copies.args], bins, steps, c.timeoutMs); }
+      finally { copies.remove(); }
       const started = r.started ?? r.out.includes(START);
       // Reported test failures count even at exit 0, which a pipe through tee can produce.
       const failing = r.failing ?? scanFailures(r.out);
@@ -623,7 +695,7 @@ export function basePrefix(prefix: string[], work: string, root: string): string
 }
 
 export type CheckJob = { prime?: boolean; git?: { key: string; base: string; checkBase?: string; defaultBranch?: string }; checks?: CheckSpec[]; limits?: CheckLimits;
-  unit?: boolean; caps?: import("../lib/run-caps").RunCaps; runId?: string };
+  unit?: boolean; caps?: import("../lib/run-caps").RunCaps; runId?: string; testData?: TestData[] };
 
 /** Installs the dependencies the agent's resolved manifests and lockfile name, outside the sandbox, as staging did. */
 export async function reinstallDeps(box: Box, timeout = 2_400_000) {
@@ -660,9 +732,10 @@ export async function postRunChecks(box: Box, prefix: string[], spec: CheckJob, 
     }
     await reinstallDeps(box);
     if (spec.prime && !runner) runner = (cmd, o) => spawnCheck(cmd, o, env, join(run, "check.log"));
-    await agentChecks({ run, realHome, prime: spec.prime, git: spec.git, checks: spec.checks, limits,
-      runIn: async (sub, c) => (await runChecks(box, prefix, sub, [c], env, runner, undefined, stop))[0]!,
-      onBase: async (root, sub, c) => (await runChecks(box, basePrefix(prefix, box.work, root), sub, [c], env, runner, undefined, stop))[0]!,
+    const checked = { ...box, testData: spec.testData };
+    await agentChecks({ run, realHome, prime: spec.prime, git: spec.git, checks: spec.checks, limits, testData: spec.testData,
+      runIn: async (sub, c) => (await runChecks(checked, prefix, sub, [c], env, runner, undefined, stop))[0]!,
+      onBase: async (root, sub, c) => (await runChecks(checked, basePrefix(prefix, box.work, root), sub, [c], env, runner, undefined, stop))[0]!,
       reserve: (slots, exclusive, launch) => {
         const queued = Date.now();
         return withWorkers(realHome, { ...limits, workers: slots }, tryKernelLock, queued + waitLeft, stop, async () => {
@@ -723,8 +796,10 @@ async function main() {
   const inference = box.os === "linux" ? startInferenceEndpoint(prefix, claudeEnv(run, token),
     spec.broker && { run, port: spec.broker.port, deadline: spec.unit ? agentDeadline : undefined }) : undefined;
   const mcpConfig = writeMcpConfig(run, spec.mcpServers, spec.broker && inference);
+  // Made before the agent starts and after every exit that would leave them behind.
+  const dataEnv = verificationData(box, spec.testData);
   const child = spawn(prefix[0]!, [...prefix.slice(1), "claude", ...claudeArgs({ model: spec.model, effort: spec.effort }, box.audit, mcpConfig)], {
-    cwd: work, env: claudeEnv(dir, token, process.env, spec.broker, inference), detached: true, stdio: [openSync(join(dir, "prompt.txt"), "r"), "pipe", "inherit"],
+    cwd: work, env: { ...claudeEnv(dir, token, process.env, spec.broker, inference), ...dataEnv }, detached: true, stdio: [openSync(join(dir, "prompt.txt"), "r"), "pipe", "inherit"],
   });
   child.once("exit", () => inference?.stop());
   let buf = "", final: string | null = null;
@@ -788,7 +863,7 @@ async function main() {
     if (final !== null && !lost) { try { writeFinal(dir, final); } catch (e) { console.error("claude-play: could not write the final message: " + String(e)); } }
     markEnded(code);
     killGroup("SIGTERM");
-    setTimeout(() => { killGroup("SIGKILL"); if (!removeRun) process.exit(exitCode); setTimeout(() => { removeRunDir(); process.exit(exitCode); }, LOST_GRACE_MS); }, 2000);
+    setTimeout(() => { killGroup("SIGKILL"); removeCopies(dataEnv.FLEET_TEST_DATA); if (!removeRun) process.exit(exitCode); setTimeout(() => { removeRunDir(); process.exit(exitCode); }, LOST_GRACE_MS); }, 2000);
   };
   if (!spec.unit) {
     process.stdin.on("end", () => end(137, true));

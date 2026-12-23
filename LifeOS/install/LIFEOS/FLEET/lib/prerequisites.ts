@@ -4,7 +4,7 @@ import { writeFileNoFollow } from "../../TOOLS/lib/NoFollowWrite";
 import { BROWSER_DIR, CFT_LINUX, CFT_LINUX_ARM, CFT_VERSION, channelPath, CHANNELS, PLAYWRIGHT_CACHE, playwrightConfigAt, readPlaywrightConfig,
   type Channel, type Missing, type PlaywrightConfig } from "../jobs/playwright";
 import { workspaceGlobs } from "../jobs/check-scope";
-import { packageChecks, scriptName, type CheckSpec } from "../jobs/check-recipe";
+import { packageChecks, scriptName, type CheckSpec, type TestData } from "../jobs/check-recipe";
 import taskRunner from "../jobs/task-runner.json";
 import { taskDrift, workflowReader } from "./ci-drift";
 import { aptPiece, CI_PACKAGES, MANIFEST, NEED_ROOT, type Piece } from "./manifest";
@@ -12,7 +12,7 @@ import { BROWSERS, repoPrerequisites, type Browser, type Prerequisites } from ".
 import { loadState, runOn, stateFile, transportFor } from "./roster";
 import { shQuote } from "./skiff";
 import { playwrightVersion, withLock } from "./toolchain";
-import type { Machine, Transport } from "./types";
+import type { Machine, MachineState, Transport } from "./types";
 
 /** Shipped as source to the box. Inspect only run steps, never evaluate the shell or Actions expressions. */
 export function workflowDrift(source: string, spec: Prerequisites, defaults: readonly Browser[]): string[] {
@@ -167,7 +167,7 @@ export async function machineManifest(m: Machine, transport: Transport = transpo
   if (!repos.length) return { pieces: MANIFEST, warnings };
   // The box already supplies these packages, even when a workflow asks for them explicitly.
   const standard = new Set(CI_PACKAGES.map(p => p.name));
-  const covered = repos.map(repo => ({ ...repo, packages: [...repo.packages, ...standard] }));
+  const covered = repos.map(({ testData: _folders, ...repo }) => ({ ...repo, packages: [...repo.packages, ...standard] }));
   const tasks = mode === "check" ? `, (${taskDrift}), checks => (${workflowReader})(${JSON.stringify(taskRunner)}, ${scriptName}, require("node:path").posix, checks), (${workspaceGlobs}), (${packageChecks})` : "";
   const script = `console.log(JSON.stringify((${inspect})(${JSON.stringify(covered)}, ${JSON.stringify(BROWSERS)}, (${playwrightVersion}), (${workflowDrift}), (${playwrightConfigAt}), (${readPlaywrightConfig})${tasks})))`;
   let readings: Inspection[] = [];
@@ -194,11 +194,26 @@ export async function machineManifest(m: Machine, transport: Transport = transpo
       extra.set(piece.id, piece);
     }
     for (const piece of configPieces(repo.key, version, reading?.configs, m.name)) if (!extra.has(piece.id)) extra.set(piece.id, piece);
+    for (const data of repo.testData ?? []) {
+      const piece = dataPiece(repo.key, data, m.name);
+      extra.set(piece.id, piece);
+    }
   }
   return { pieces: extra.size ? [...MANIFEST, ...extra.values()] : MANIFEST, warnings };
 }
 
-const LOCAL_URL = /^(https?):\/\/(localhost|127\.0\.0\.1|\[::1\])(?::(\d{1,5}))?(?:[/?#]|$)/;
+/** Manual, so a box without the folder is reported and still takes every other run. */
+function dataPiece(key: string, d: TestData, host: string): Piece {
+  const path = d.source.startsWith("~/") ? `"$HOME"/${shQuote(d.source.slice(2))}` : shQuote(d.source);
+  return {
+    id: `repo.${key}.data.${d.name}`, name: `test data ${d.name}`, purpose: `test data ${d.name} for ${d.when.join(", ")}`,
+    os: ["linux"], tier: "prereq", policy: "rolling", pin: { present: true }, check: { sh: `[ -d ${path} ] && echo present` },
+    // Reports and questions quote these, so only the check itself holds the folder.
+    install: { kind: "manual", how: `copy the folder that testData ${d.name} names to ${host}` },
+  };
+}
+
+const LOCAL_URL =/^(https?):\/\/(localhost|127\.0\.0\.1|\[::1\])(?::(\d{1,5}))?(?:[/?#]|$)/;
 
 /** What the repo's Playwright configs need on a box: Playwright's own browsers for the pinned version, Fleet's test browser
  *  behind each named channel, and the app a local baseURL points at when no webServer starts it. */
@@ -253,17 +268,34 @@ function readGaps(file: string): GapRecord[] {
 }
 
 export function recordGap(repo: string, gap: Gap, nowMs = Date.now(), file = gapsFile()) {
-  const rows = readGaps(file).filter(r => !(r.repo === repo && r.gap.host === gap.host));
+  const rows = readGaps(file).filter(r => !(r.repo === repo && r.gap.host === gap.host && r.gap.data === gap.data));
   writeFileNoFollow(file, JSON.stringify([...rows, { repo, at: new Date(nowMs).toISOString(), gap }]) + "\n", { mode: 0o600, durable: true });
 }
 
-/** The boxes a run found lacking a prerequisite of this repo, by name. A later `fleet check` of the box supersedes the record. */
-export function knownGaps(repo: string, state = loadState(), file = gapsFile()): Map<string, Gap> {
-  const checked = new Map((state?.machines ?? []).map(m => [m.name, Date.parse(m.at)]));
-  const gaps = new Map<string, Gap>();
-  for (const r of readGaps(file)) {
-    const at = checked.get(r.gap.host);
-    if (r.repo === repo && !(at !== undefined && at > Date.parse(r.at))) gaps.set(r.gap.host, r.gap);
-  }
-  return gaps;
+/** A repo's records that no later `fleet check` of their box has superseded. */
+function standingGaps(repo: string, machines: MachineState[], file: string): Gap[] {
+  const checked = new Map(machines.map(m => [m.name, Date.parse(m.at)]));
+  return readGaps(file).filter(r => r.repo === repo && !((checked.get(r.gap.host) ?? -Infinity) > Date.parse(r.at))).map(r => r.gap);
 }
+
+/** The boxes a run found lacking what the repo's browser tests need, by name. Missing test data is kept apart. */
+export function knownGaps(repo: string, state = loadState(), file = gapsFile()): Map<string, Gap> {
+  return new Map(standingGaps(repo, state?.machines ?? [], file).filter(g => !g.data).map(g => [g.host, g]));
+}
+
+/** The boxes known to lack one of a repo's test data sets, each with that set's name: from their last `fleet check`,
+ *  or found by a run since. */
+export function dataLacking(repo: string, machines: MachineState[], file = gapsFile()): Map<string, string> {
+  const prefix = `repo.${repo}.data.`;
+  const lacking = new Map<string, string>();
+  for (const m of machines) for (const p of m.install?.pieces ?? []) {
+    if (p.status === "missing" && p.id.startsWith(prefix)) lacking.set(m.name, p.id.slice(prefix.length));
+  }
+  for (const g of standingGaps(repo, machines, file)) if (g.data) lacking.set(g.host, g.data);
+  return lacking;
+}
+
+/** A gap line that says no box holds a data set; only a person can change that. */
+export const dataOnNoBox = (line: string) => line.startsWith(`${PREREQUISITE}${EVERY_BOX}: test data `);
+/** A run that stopped only because its box lacked test data: nothing it built is at fault. */
+export const stoppedForData = (reason = "") => /^prerequisite missing on [^:]+: test data /.test(reason);

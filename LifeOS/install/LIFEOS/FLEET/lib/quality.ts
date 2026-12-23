@@ -24,7 +24,7 @@ import { tryKernelLock } from "../../TOOLS/lib/KernelLockHandle";
 import { launchFile, launchWorker } from "./live-worker";
 import { FLEET_PATH } from "./probe";
 import { unitStateCommand } from "./unit";
-import { boxGap, boxTests, type BoxContext, type BoxResult, type BoxTests } from "./quality-box";
+import { boxGap, boxTests, withTestData, type BoxContext, type BoxResult, type BoxTests } from "./quality-box";
 import { knownGaps, PREREQUISITE, prerequisiteLine } from "./prerequisites";
 import { type Pair, type Sample, type TestCase, type TestFile, type TestPlan } from "../jobs/quality-checks";
 import { importedRunner } from "./verify";
@@ -240,7 +240,9 @@ export function parseReview(message: string): { verdict: DiffReview["verdict"]; 
       // An entry the reviewer wrote that cannot be read is still a finding: it is answered, never dropped.
       if (!f || typeof f === "string" || typeof f.summary !== "string" || !f.summary.trim()) return [{ id: `R${i + 1}`, severity: "high", summary: `unreadable finding: ${typeof f === "string" ? f : JSON.stringify(f).slice(0, 200)}`, status: "open" }];
       const level = String(f.severity).trim().toLowerCase();
-      const severity = /^(?:critical|blocker|high|p[01])$/.test(level) ? "high" : level === "low" ? "low" : "medium";
+      // A failed verdict stays blocking unless the reviewer plainly graded the finding below blocking.
+      const severity = /^(?:critical|blocker|high|p[01])$/.test(level) ? "high" : level === "low" ? "low"
+        : said === "fail" && !/^(?:medium|p[23])$/.test(level) ? "high" : "medium";
       return [{ id: `R${i + 1}`, severity, ...(typeof f.file === "string" ? { file: f.file } : {}), ...(Number.isInteger(f.line) ? { line: f.line as number } : {}), summary: f.summary.trim(), status: "open" }];
     });
     const verdict = said ? said as "pass" | "concerns" | "fail" : findings.length ? "concerns" : "pass";
@@ -363,12 +365,12 @@ function sourceCode(lines: string[], python: boolean): string[] {
   });
 }
 
-/** What runs on each added line: code for source files, the command or setting with `#` comments dropped for the rest. */
-function executable(f: DiffFile): Map<DiffLine, string> {
+/** What runs on each line of one side of the diff: code for source files, the command or setting with `#` comments dropped for the rest. */
+function executable(f: DiffFile, side: "add" | "del" = "add"): Map<DiffLine, string> {
   const run = new Map<DiffLine, string>();
   if (PROSE.test(f.path) || FIXTURE.test(f.path)) return run;
   for (const hunk of f.hunks) {
-    const lines = hunk.filter((l) => l.kind !== "del");
+    const lines = hunk.filter((l) => l.kind === side || l.kind === "ctx");
     const text = SOURCE.test(f.path) ? sourceCode(lines.map((l) => l.text), /\.py$/i.test(f.path))
       : lines.map((l) => l.text.replace(/(?:^|\s)#.*$/, ""));
     lines.forEach((l, i) => run.set(l, text[i]!.trim()));
@@ -387,14 +389,37 @@ function weakensTests(path: string, run: string): boolean {
   return passesWithNoTests(run) || SWALLOWED_TESTS.test(run);
 }
 
+/** A whole-line Playwright skip that compares a value with a fixed string, as in `test.skip(info.project.name !== 'wide', 'why');`. */
+const CONDITIONAL_SKIP = /^test\.skip\(\s*[A-Za-z_$][\w$]*(?:\.[\w$]+)+\s*[!=]==?\s*(?:''|""|``)\s*(?:,\s*(?:''|""|``)\s*)?\);?$/;
+
+/** Conditional skips on one side of a diff that open a test's own body. Under a hook or a loop the same line can skip other tests. */
+function openingSkips(f: DiffFile, side: "add" | "del"): DiffLine[] {
+  if (!isTestPath(f.path)) return [];
+  let above = "";
+  return [...executable(f, side)].filter(([l, run]) => {
+    const opens = l.kind === side && CONDITIONAL_SKIP.test(run) && /^test\(.*=>\s*\{$/.test(above);
+    above = run;
+    return opens;
+  }).map(([l]) => l);
+}
+
+/** Added skips that only moved: the same text left the top of another test body in this file, one for one. Deeper indentation can mean a new loop or condition around the test, so it counts as new. */
+function movedSkips(f: DiffFile): Set<DiffLine> {
+  const gone = openingSkips(f, "del"), indent = (l: DiffLine) => l.text.length - l.text.trimStart().length;
+  return new Set(openingSkips(f, "add").filter((l) => {
+    const at = gone.findIndex((old) => old.text.trim() === l.text.trim() && indent(l) <= indent(old));
+    return at >= 0 && gone.splice(at, 1).length;
+  }));
+}
+
 /** What a reviewer would ask to remove from the added lines of a diff: weakened or focused tests, leftover markers, debug output, commented-out code, repeated blocks. Pure. */
 export function simplifyPass(files: DiffFile[]): SimplifyFinding[] {
   const out: SimplifyFinding[] = [], windows = new Map<string, { file: string; line: number }[]>();
   for (const f of files.filter((x) => !x.binary && !x.isDeleted)) {
-    const test = isTestPath(f.path), adds = added(f), runs = executable(f);
+    const test = isTestPath(f.path), adds = added(f), runs = executable(f), moved = movedSkips(f);
     for (const l of adds) {
       const t = l.text.trim(), run = runs.get(l) ?? "", at = (kind: SimplifyFinding["kind"]) => out.push({ kind, file: f.path, line: l.no, text: t.slice(0, 120) });
-      if (weakensTests(f.path, run)) at("weakened-test");
+      if (weakensTests(f.path, run) && !moved.has(l)) at("weakened-test");
       else if (/\b(TODO|FIXME|XXX|HACK)\b/.test(t)) at("marker");
       else if (!test && /\bconsole\.log\(|^debugger\b/.test(t)) at("debug");
       else if (test && SOURCE.test(f.path) && /\b(?:test|it|describe)\.only\(/.test(run)) at("focused-test");
@@ -467,10 +492,37 @@ const DECLARATION = /\b(?:test|it)(?:\.(?:only|concurrent|serial|skip|todo|faili
 const PARAMETERIZED = /\b(?:test|it)(?:\.(?:only|concurrent|serial|sequential|skip|todo|failing))*\.(?:each|for)\b/;
 const declares = (line: string) => DECLARATION.test(line) || PARAMETERIZED.test(line);
 const INERT = /^\s*(?:$|import\b|\/\/|\/\*|\*)/;
+// A group's opening line or bare closers belong to no case, least of all the one above them.
+const FRAME = /^\s*(?:(?:test\.)?describe(?:\.(?:only|concurrent|serial|sequential|parallel|skip|todo|fixme))*\(\s*["'`].*\{|[)}\]]+;?)\s*$/;
 
 export function declaredTestName(line: string) {
   const m = !PARAMETERIZED.test(line) && DECLARATION.exec(line);
   if (m && !(m[1] === "`" && m[2]!.includes("${"))) return m[2]!.replace(/\\(.)/g, "$1");
+}
+
+/** Every literal case name the file declares, once per declaration, including one whose title sits on the next line. */
+function literalNames(text: string): string[] {
+  const code = text.replace(/^\s*(?:\/\/|\/?\*).*$/gm, "");
+  return [...code.matchAll(new RegExp(String.raw`(?<!\.)` + DECLARATION.source, "g"))]
+    .filter(m => !(m[1] === "`" && m[2]!.includes("${"))).map(m => m[2]!.replace(/\\(.)/g, "$1"));
+}
+
+const DESCRIBE = /\bdescribe(?:\.\w+)*\(\s*(["'`])((?:(?!\1)[^\\\n]|\\.)*)\1/;
+
+/** The `describe` titles around a line, followed by their call parentheses. Undefined where one of them has no literal title. */
+function suiteAt(lines: string[], line: number): string[] | undefined {
+  const bare = sourceCode(lines.slice(0, line), false), open: { title?: string; depth: number }[] = [];
+  let depth = 0;
+  for (const [i, code] of bare.entries()) {
+    if (/\bdescribe\b[.\w]*\(/.test(code)) {
+      const m = DESCRIBE.exec(lines[i]!);
+      open.push({ title: m && !(m[1] === "`" && m[2]!.includes("${")) ? m[2]!.replace(/\\(.)/g, "$1") : undefined, depth });
+    }
+    if (i === line - 1) break;
+    depth += code.split("(").length - code.split(")").length;
+    while (open.length && depth <= open.at(-1)!.depth) open.pop();
+  }
+  return open.every(s => s.title !== undefined) ? open.map(s => s.title!) : undefined;
 }
 
 /**
@@ -489,13 +541,15 @@ export function changedCases(f: DiffFile, text: string): { cases: TestCase[]; wh
     if (/\bfrom\s*["']/.test(line)) importing = false;
   }
   let whole = false, top = false;
+  const names = literalNames(text);
   for (const l of added(f)) {
-    if (imports.has(l.no) || INERT.test(l.text)) continue;
+    if (imports.has(l.no) || INERT.test(l.text) || FRAME.test(l.text)) continue;
     let at = l.no - 1;
     while (at >= 0 && !declares(lines[at] ?? "")) at--;
     const name = at >= 0 ? declaredTestName(lines[at]!) : undefined;
     if (name === undefined) { if (at < 0) top = true; else whole = true; continue; }
-    cases.set(at + 1, { name, line: at + 1 });
+    const shared = names.indexOf(name) !== names.lastIndexOf(name);
+    cases.set(at + 1, { name, line: at + 1, ...(shared && { shared, suite: suiteAt(lines, at + 1) }) });
   }
   return { cases: [...cases.values()], whole: whole || (top && (!cases.size || /\b(?:test|it|describe)(?:\.\w+)*\.(?:each|for)\b|\bfor\s*\(|\.forEach\(/.test(text))) };
 }
@@ -522,22 +576,30 @@ function proof(file: string, c: TestCase | undefined, index: number, pair: Pair 
   if (!pair?.before) return { ...id, proved: false, failedBefore: null, passedAfter: null, note: skip ?? unavailable };
   const { before: b, after: a } = pair;
   const before = b.outcomes[index], after = a.outcomes[index];
-  const failedBefore = c ? before == null ? null : before === "failed" && b.code === 1 : b.code === 1;
-  const passedAfter = c ? after == null ? null : after === "passed" && a.code === 0 : a.code === 0;
+  // A file's row has no outcome to read unless it stands for the file's generated cases.
+  const judged = index >= 0;
+  // A test that never reached the app checked nothing.
+  const down = judged ? before === "unreachable" : !!b.unreachable;
+  const unreached = "the app refused the connection without the change, so that run proves nothing";
+  const failedBefore = down || (judged && (before == null || before === "mixed")) ? null : judged ? before === "failed" && b.code === 1 : b.code === 1;
+  const passedAfter = judged ? after == null ? null : after === "passed" && a.code === 0 : a.code === 0;
   const base = { ...id, failedBefore, passedAfter, exitBefore: b.code, exitAfter: a.code };
   if (sabotage) {
     // An unrelated test or a load error can fail the file while the new assertion still passes.
     const note = !c ? "sabotage proof needs a named changed case. " + SABOTAGE_NAME
       : !passedAfter ? "the changed case did not pass after restoring the source"
+      : down ? unreached
       : !failedBefore ? "the changed case did not fail with sabotage applied" : undefined;
     return { ...base, proved: !!c && failedBefore === true && passedAfter === true, ...(note && { note }) };
   }
   // A new or reshaped test file has no single changed case; the owner accepts the file failing without the fix and passing with it.
   if (!c) return failedBefore && passedAfter ? { ...base, proved: true, note: "file-level: failed without the change, passed with it" }
-    : { ...base, proved: false, unproved: true, note: `unproved: file-level exit ${b.code} without the change, ${a.code} with it` };
+    : { ...base, proved: false, unproved: true, note: down ? unreached : `unproved: file-level exit ${b.code} without the change, ${a.code} with it` };
   const note = passedAfter === null ? `the runner did not report it with the change (exit ${a.code})`
     : !passedAfter ? `it failed with the change (exit ${a.code})`
+    : down ? unreached
     : failedBefore === null && b.code === 1 && b.outcomes.every(o => o == null) ? "no case ran without the change. If the file imports something the change adds, load it with `await import(...)` inside the test"
+    : before === "mixed" ? "tests that share this name disagree without the change, so none of them proves it. Give the case its own name"
     : failedBefore === null ? `the runner did not report it without the change (exit ${b.code})`
     : before === "flaky" ? "without the change it failed, then passed on a retry"
     : before === "failed" && !failedBefore ? `it failed without the change, but that run ended with exit ${b.code}`
@@ -553,8 +615,8 @@ const TEST_LIBRARY = /^(?!\s*import\s+type\b).*["'](?:vitest|bun:test|node:test|
 // A regular expression's .test(value) is no test; a test registered through an object takes a title and a body.
 const TEST_CALL = /(?<![.\w])(?:test|it|describe|suite|context|specify)(?:\s*(?:[.(<,;}]|$)|\s+as\b)|\.(?:test|it|describe)\s*\(\s*(["'`]).*?\1\s*,/m;
 /** A setup or fixture module in a test folder: a script the runners' default patterns don't collect, and that neither loads a
- *  test library nor names a test global, before the change or after it. Anything less certain still owes proof. */
-const testHelper = (f: DiffFile, text: string) => /\.[cm]?[jt]sx?$/i.test(f.path) && !!text && !TEST_NAME.test(f.path) && !/(?:^|\/)(?:__tests__|cypress)\//i.test(f.path) &&
+ *  test library nor names a test global, before the change or after it, or a Markdown document. Anything less certain still owes proof. */
+const testHelper = (f: DiffFile, text: string) => !TEST_NAME.test(f.path) && /\.md$/i.test(f.path) || /\.[cm]?[jt]sx?$/i.test(f.path) && !!text && !TEST_NAME.test(f.path) && !/(?:^|\/)(?:__tests__|cypress)\//i.test(f.path) &&
   ![text, f.hunks.flat().filter(l => l.kind === "del").map(l => l.text).join("\n")].some(code => TEST_LIBRARY.test(code) || TEST_CALL.test(code.replace(/\/\*[\s\S]*?\*\/|(?<=^|\s)\/\/.*/gm, "")));
 const removalOnly = (f: DiffFile) => f.hunks.some(h => h.some(l => l.kind === "del")) && !added(f).length;
 
@@ -584,7 +646,7 @@ export async function failBeforeProof(files: DiffFile[], work: string, deps: Tes
     const { dir, runner, packaged } = target;
     const cases: TestCase[] = [];
     if (change && helpers.has(file)) {
-      probes.push({ file, index: -1, notApplicable: "a helper that declares no test" });
+      probes.push({ file, index: -1, notApplicable: "a helper or document that declares no test" });
     } else if (change && !packaged) {
       probes.push({ file, index: -1, notApplicable: "no package.json above the test in this checkout" });
     } else if (change) {
@@ -592,7 +654,8 @@ export async function failBeforeProof(files: DiffFile[], work: string, deps: Tes
       for (const c of named.cases) probes.push({ file, c, index: cases.push(c) - 1 });
       if (!named.cases.length) probes.push({ file, index: -1 });
       // Changed lines outside the named cases, such as a test.each table, can only be judged through their file.
-      else if (named.whole && !sabotage) probes.push({ file, index: -1, beside: true });
+      // A file's exit code can come from an older test, so only a generated case can stand in here.
+      else if (named.whole && !sabotage) probes.push({ file, index: cases.push({ name: "", line: 0, generated: literalNames(text) }) - 1, beside: true });
     }
     if (marker) {
       for (const c of marker.cases) if (!cases.some(t => t.line === c.line)) cases.push(c);
@@ -617,7 +680,7 @@ export async function failBeforeProof(files: DiffFile[], work: string, deps: Tes
     if (!r) { t.note = missing ?? unavailable; continue; }
     const outcomes = marker.cases.map(m => r.outcomes[job.cases.findIndex(c => c.line === m.line)]);
     t.exit = r.code;
-    if (outcomes.includes("failed") || outcomes.includes("flaky") || (r.code !== 0 && outcomes.every(Boolean))) { t.status = "fail"; t.tail = r.tail; }
+    if (outcomes.includes("failed") || outcomes.includes("flaky") || outcomes.includes("mixed") || (r.code !== 0 && outcomes.every(Boolean))) { t.status = "fail"; t.tail = r.tail; }
     else if (outcomes.some(x => !x)) {
       t.note = `the runner's report does not show ${t.cases.filter((_, j) => !outcomes[j]).map(c => JSON.stringify(c)).join(", ")} as run (exit ${r.code})`;
       t.tail = r.tail;
@@ -1146,7 +1209,7 @@ function readResponses(runDir: string): Response[] {
 }
 
 /** The build location is in the lane's Fleet checkpoint, not the model's final message. */
-function buildLocation(runDir: string, agent: string) {
+export function buildLocation(runDir: string, agent: string) {
   for (const name of [`fleet-run-${agent}.json`, "fleet-run.json"]) {
     try {
       const record = JSON.parse(readFileSync(join(runDir, name), "utf8"));
@@ -1397,7 +1460,7 @@ function detachedTests({ host, runId }: BoxRun): BoxTests {
     try {
       await stage({ host: box, id: runId, cwd: checkout, git, runner: "claude", prompt: "Run pre-PR quality checks" });
       try {
-        return await runQualityService(runId, plan, checkLimits(git.url, host), remote, output => boxGap(output, host, git.key));
+        return await runQualityService(runId, withTestData(plan, git.url), checkLimits(git.url, host), remote, output => boxGap(output, host, git.key));
       } catch (error) {
         // A lost launch acknowledgement can leave the service using the worktree.
         await remote(`systemctl --user stop fleet-run-${runId}.service`).catch(() => {});

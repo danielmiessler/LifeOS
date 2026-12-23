@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { acceptsCacheArgs, checkSteps, scriptsAsWritten } from "../jobs/check-recipe";
+import { acceptsCacheArgs, checkSteps, scanFailures, scriptsAsWritten } from "../jobs/check-recipe";
 import { cancelCheck, checkPrefix, runChecks, spawnCheck, type CheckSpec } from "../jobs/claude-play";
 import { repoChecks } from "../lib/repo";
 import { checksStatus, fleetChecks } from "./worker-run";
@@ -377,6 +377,20 @@ describe("Fleet runs the checks itself", () => {
     const slow = await spawnCheck(["/bin/sh", "-c", "sleep 5"], { cwd: root, timeout: 300 });
     expect([slow.status, slow.timedOut]).toEqual([null, true]);
   }, 60_000); // 70 MiB through a pipe takes over 5 s on a loaded laptop
+
+  test("a failing file is named behind the task prefix Turbo prints", () => {
+    const log = ["app:test:web: \x1b[31m❯\x1b[39m web/src/cart.test.tsx (3 tests | 1 failed) 1034ms", "app:test:web:  FAIL  web/src/cart.test.tsx > cart > saves",
+      "app:test:web:  Test Files  1 failed | 9 passed (10)", "app:test:api:  ✓ api/src/order.test.ts (4 tests)", "app#test:web:  ERROR  command exited (1)"].join("\n");
+    expect(scanFailures(log)).toEqual({ files: ["web/src/cart.test.tsx"], complete: false, unaccounted: true });
+    const own = " FAIL  src/old.test.ts > old\n Test Files  1 failed (1)\n";
+    expect(scanFailures(own).complete).toBe(true);
+    expect(scanFailures(own + "app:test: ERROR: Coverage for lines (78%) does not meet global threshold (90%)\n").complete).toBe(false);
+    expect(scanFailures("app:test: FAIL |node| user settings/login.test.ts > login\n").files).toEqual(["user settings/login.test.ts"]);
+    expect(scanFailures("app:test: ❯ user settings/login.test.ts (3 tests | 1 failed)\n").files).toEqual(["user settings/login.test.ts"]);
+    expect(scanFailures("app:test: FAIL user settings/login.test.ts [ settings/login.test.ts ]\n").files).toEqual([]);
+    expect(scanFailures("app:test: FAIL web src/login.test.ts\n").files).toEqual(["src/login.test.ts"]);
+    expect(scanFailures("app:test:api:  ✓ api/src/order.test.ts (4 tests)\napp:test:api: ERROR: invalid password\napp:test:api: FAIL response\napp:test:api: Test Suites: 0 failed, 4 passed, 4 total\n")).toEqual({ files: [], complete: false });
+  });
 
   test("without the start signal even exit 0 is an error, and a stopped run starts no further check", async () => {
     const { w } = work();

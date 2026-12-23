@@ -7,6 +7,8 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { currentPrUrl, notVisibleWalk, stalledPr, type Unit } from "./ledger";
+import { macItems } from "./mac";
+import type { RepoOrchestration } from "./orchestrate-config";
 import { lifeosDir } from "./roster";
 
 const HOUR_MS = 60 * 60_000;
@@ -27,7 +29,7 @@ export const heldFor = (ms: number) => `${Math.floor(ms / HOUR_MS)}h ${String(Ma
 const closedQuestions = (units: Unit[], now: number) => units.flatMap(u =>
   (u.withdrawn ?? []).filter(w => w.at > now - DAY_MS).map(w => ({ key: u.key, ...w })));
 
-export function digest(units: Unit[], now: number): string {
+export function digest(units: Unit[], now: number, repos: RepoOrchestration[] = []): string {
   const since = now - DAY_MS;
   const section = (title: string, lines: string[]) => [`## ${title}`, ...(lines.length ? lines : ["- none"]), ""];
   const merged = units.filter(u => u.state === "merged" && u.changedAt > since)
@@ -35,7 +37,7 @@ export function digest(units: Unit[], now: number): string {
   // A unit waits for the principal when its run parked on a question, and whenever the ledger holds a park on it (a
   // question asked on the issue, a refused action), whatever its state.
   const parked = units.flatMap(u => {
-    const parks = (u.parked ?? []).map(p => `- ${u.key} ${p.kind === "question" ? `asks (${p.ref})` : `refused (${p.ref.slice(0, 12)})`}: ${oneLine(p.reason)}`);
+    const parks = (u.parked ?? []).map(p => `- ${u.key} ${p.kind === "question" ? `asks (${p.ref})` : `refused (${p.ref.slice(0, 12)})`}: ${oneLine(p.reason)}${p.returned ? ` [returned by the principal's machine: ${oneLine(p.returned)}]` : ""}`);
     const runAsked = u.state === "parked" && !u.parked?.some(p => p.kind === "question" && oneLine(p.reason) === oneLine(u.note?.question ?? ""));
     return runAsked ? [`- ${u.key} asks: ${oneLine(u.note?.question ?? "")}`, ...parks] : parks;
   });
@@ -70,10 +72,14 @@ export function digest(units: Unit[], now: number): string {
     }
   }
   const areas = [...unhosted.values()].map(a => `- deployable area ${a.area} has no production host configured (${a.keys.join(", ")})`);
+  const configured = repos.filter(r => r.macOnly?.length || r.macLabels?.length);
+  const mac = configured.length ? macItems(units, configured, now) : [];
   return [
     `# Fleet digest ${localDate(new Date(now))}`, "",
     ...section(`Merged since ${new Date(since).toISOString()}`, merged),
     ...section("Parked", parked),
+    ...configured.length ? section(`Waiting for the principal's machine (${mac.length} unclaimed)`,
+      mac.map(i => `- ${i.key} ${i.kind}: ${oneLine(i.reason)}${i.files.length ? ` (${i.files.join(", ")})` : ""}`)) : [],
     ...section("Blocked", blocked),
     ...section("Held out of the merge queue", queueHeld),
     ...section("Needs a walk with write access or seeded data", needsWalk),
@@ -92,9 +98,9 @@ export function digestDue(digestAt: string, dir: string, now: Date): boolean {
   return now.getHours() * 60 + now.getMinutes() >= hours * 60 + minutes && !existsSync(digestPath(dir, now));
 }
 
-export function writeDigest(units: Unit[], dir: string, now: Date): string {
+export function writeDigest(units: Unit[], dir: string, now: Date, repos?: RepoOrchestration[]): string {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const path = digestPath(dir, now);
-  writeFileSync(path, digest(units, now.getTime()), { mode: 0o600 });
+  writeFileSync(path, digest(units, now.getTime(), repos), { mode: 0o600 });
   return path;
 }

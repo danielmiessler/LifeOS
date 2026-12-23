@@ -3,10 +3,11 @@
  * failure, an escalation, the digest or a PR: which test files failed, the output each failed check ended with, which
  * failing files failed on the base commit too, and which passed alone both on the base and on the change. Pure.
  */
+import { safeDataName } from "../jobs/check-recipe";
 import type { Evidence, HeadRerun } from "./ledger";
 
 type Reported = { source?: unknown; command?: unknown; outcome?: unknown; tail?: unknown; failing?: unknown; preexisting?: unknown; flaky?: unknown;
-  changed_scripts?: unknown; base_rerun?: unknown; head_rerun?: unknown };
+  changed_scripts?: unknown; base_rerun?: unknown; head_rerun?: unknown; test_data?: unknown };
 
 const MAX_NAMED = 10;
 const strings = (v: unknown) => (Array.isArray(v) ? v.filter((s): s is string => typeof s === "string") : []);
@@ -22,6 +23,12 @@ export const fleetRan = (checks: unknown): Reported[] =>
 export function failingNamed(checks: Reported[]): string {
   const files = [...new Set(checks.filter(failed).flatMap(c => strings(c.failing)))];
   return files.length ? `; failing test files: ${listed(files)}` : "";
+}
+
+/** The data set the checks lacked, when that is all that kept them from passing. */
+export function lackedTestData(checks: Reported[]): string | undefined {
+  const unclean = checks.filter(c => c.outcome !== "pass" && c.outcome !== "partial" && c.outcome !== "not-applicable");
+  return unclean.length && unclean.every(c => safeDataName(c.test_data)) ? unclean[0]!.test_data as string : undefined;
 }
 
 /** Each failed check's output tail, as the ledger keeps it with the failed attempt. */

@@ -1,6 +1,6 @@
 import type { Runner } from "./act";
 import { loadOrchestrate, type RepoOrchestration } from "./orchestrate-config";
-import { DEPLOY_HOLD_LIMIT, PRINCIPAL_MACHINE, WALK_SLOT_MS, deployWalkLane, fixGone, pinLabel, policyId, proofPin, readDeploy, validWalkRecord, walkCurrent, walkTimeout, walkTool, writeViolation, type Walk } from "./close-proof";
+import { DEPLOY_HOLD_LIMIT, PRINCIPAL_MACHINE, WALK_SLOT_MS, deployWalkLane, fixGone, lastTouch, pinLabel, policyId, proofPin, readDeploy, validWalkRecord, walkCurrent, walkTimeout, walkTool, writeViolation, type Walk } from "./close-proof";
 import { acquireSlot, liveSlots, questionId, readSlots, releaseSlot, type Slot } from "./gates";
 import { notVisibleWalk, walkQuestion, type Ledger, type Unit } from "./ledger";
 import { idleSeconds } from "./probe";
@@ -21,7 +21,8 @@ function settings(u: Unit) {
     ? `No deployment check confirmed ${pinLabel(close)}. Confirm the deployed production app serves this fix at commit ${proofPin(close)}, and report passed only if it does. `
     : "";
   const instructions = confirm + (walkWrites
-    ? `Write only to HTTPS staging hosts ${JSON.stringify(walkWrites.stagingHosts)}. The forbidden hosts and path prefixes are ${JSON.stringify(walkWrites.forbidden)}. Never write there or to subdomains of forbidden hosts. Check before each action. Report every non-GET destination in writeUrls. Stop if uncertain.`
+    ? `Write only to HTTPS staging hosts ${JSON.stringify(walkWrites.stagingHosts)}. The forbidden hosts and path prefixes are ${JSON.stringify(walkWrites.forbidden)}. Never write there or to subdomains of forbidden hosts. ${walkWrites.appWrites?.length
+      ? `The app may post to ${JSON.stringify(walkWrites.appWrites)} by itself: list it in writeUrls and never send it yourself. ` : ""}Check before each action. Report every non-GET destination in writeUrls. Stop if uncertain.`
     : "Read only. Do not make any non-GET writes. Stop if an action could write.");
   return { ...walkHost(u), pin: proofPin(close), readOnly: !walkWrites, walkWrites, instructions };
 }
@@ -50,11 +51,17 @@ function currentRepo(u: Unit) {
 
 const heldSlot = () => liveSlots(readSlots(), Date.now()).find(s => s.name === "chrome");
 
-export function walkQueue(units: Unit[]) {
+/** The walks waiting to be done, each with the Chrome slot a walker holds for it. */
+export function walksQueued(units: Unit[]) {
   const active = heldSlot();
-  return units.filter(u => u.state === "walk-queued" && !u.parked?.length).map(u => ({
+  return units.filter(u => u.state === "walk-queued" && !u.parked?.length)
+    .map(unit => ({ unit, slot: active?.owner === owner(unit) ? active.id : undefined }));
+}
+
+export function walkQueue(units: Unit[]) {
+  return walksQueued(units).map(({ unit: u, slot }) => ({
     key: u.key, ...settings(u), pr: u.triage.verifyPr,
-    merge: u.deploy!.fix, checks: u.deploy!.checks, slot: active?.owner === owner(u) ? active.id : undefined,
+    merge: u.deploy!.fix, checks: u.deploy!.checks, slot,
   }));
 }
 
@@ -86,8 +93,9 @@ export async function repin(ledger: Ledger, u: Unit, { repo, clone }: Pick<RepoO
     await reverify(u, ledger);
     return `${moved}. Queued for the fail-before check at current main`;
   }
-  await ledger.triage(u.key, verdict, { ...triage, evidence: { ...triage.evidence!, verifyPlan: { ...plan, sha: main, close: { ...close, pin: main } } } });
-  return `${moved}. Walk re-pinned to main ${main}. It runs again once the deployment is confirmed`;
+  const pin = await lastTouch(close, { clone, main }, runner);
+  await ledger.triage(u.key, verdict, { ...triage, evidence: { ...triage.evidence!, verifyPlan: { ...plan, sha: main, close: { ...close, pin } } } });
+  return `${moved}. Walk re-pinned to main ${pin}. It runs again once the deployment is confirmed`;
 }
 
 type Claimed = { slot: Slot & ReturnType<typeof settings> } | { moved: string };

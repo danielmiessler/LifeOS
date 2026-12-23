@@ -25,6 +25,7 @@ const { dispatchReady, nextDispatches, openIssues, orchestrateCli, PLACE_WITHIN_
 const { evidenceFor, recordEvidence, withRunEvidence } = await import("../lib/pr-evidence");
 const { readSlots } = await import("../lib/gates");
 const { laneRouter } = await import("../lib/live");
+const { claimMac, finishMac, macItems, releaseMac } = await import("../lib/mac");
 
 const SLUG = "owner/name";
 const approve = async () => ({ take: true, reason: "one fix" });
@@ -3135,6 +3136,11 @@ test("a class records why it was chosen, and only a UI guess with a committed te
   expect(classify(["api/cart.ts"], "Wrong total", cfg, [], "remote")).toEqual({ name: "remote", from: "owner" });
   expect(classify(["api/cart.ts"], "Wrong total", cfg)).toEqual({ name: "remote", from: "default" });
   expect(classify(["api/cart.test.ts"], "Wrong total", cfg)).toEqual({ name: "logic", from: "tests" });
+  // Issue words can ask for a walk only when something the walk could show was changed.
+  expect(classify(["api/cart.test.ts"], "Check permissions", cfg)).toEqual({ name: "logic", from: "tests" });
+  expect(classify(["infra/entrypoint.test.sh"], "Check permissions", cfg)).toEqual({ name: "logic", from: "tests" });
+  expect(classify(["infra/entrypoint.sh", "infra/entrypoint.test.sh"], "Check permissions", cfg)).toEqual({ name: "remote", from: "rule" });
+  expect(classify(["api/cart.test.ts"], "Check permissions", cfg, ["remote"])).toEqual({ name: "remote", from: "label" });
   expect(classify(["api/cart.ts"], "Wrong total", shopProof)).toEqual({ name: "logic", from: "rule" });
 
   const tested = ["api/cart.ts", "api/cart.test.ts"];
@@ -3271,6 +3277,7 @@ test("the documented migration honors mandatory hosted signals even for backend 
     expect(proofClass(logic, signal, cfg, ["logic"]), signal).toBe("hosted");
   for (const path of ["src/index.ts", "ui/Cart.tsx", "deploy.jsonc"])
     expect(proofClass([...logic, path], "Team B", cfg), path).toBe("hosted");
+  expect(proofClass(["ui/Cart.test.tsx"], "Team B", cfg)).toBe("logic");
   for (const bad of [{ deploy: { ...cfg.deploy, production: "guess" } }, { deploy: { check: "preview", timeoutMs: 0 } }, { hostedLane: "" },
     { rules: [{ class: "logic", issue: "[" }] }, { localApp: { paths: ["**"], command: ["../other", ";"] } }]) {
     expect(() => checkedProof({ ...cfg, ...bad })).toThrow();
@@ -3440,6 +3447,25 @@ for (const phrase of ["Totals column renders blank", "Counter displays zero", "L
   });
 }
 
+test("a request the app sends by itself is allowed at its exact address only", () => {
+  const renewal = "https://login.google.com/api/session";
+  const policy = { stagingHosts: ["shop-staging.google.com"], forbidden: ["/sync", "billing.google.com"], appWrites: [renewal] };
+  const refused = (url: string, rules: object = policy) => writeViolation({ url: "https://shop-staging.google.com/", status: 200, rendered: "ok",
+    cfRay: "r", nonGetWrites: 1, writeUrls: [url], passed: true } as never, rules as never);
+  expect(refused(renewal)).toBe(false);
+  expect(refused(renewal, { ...policy, appWrites: undefined })).toBe(true);
+  for (const url of ["https://login.google.com/api/users", "https://login.google.com/api/session/1", "https://login.google.com/api/session?as=admin",
+    "https://login.google.com/api/session#x", "http://login.google.com/api/session", "https://login.google.com:8443/api/session",
+    "https://admin.login.google.com/api/session", "https://login.google.com/api/x/../session"])
+    expect(refused(url), url).toBe(true);
+  expect(refused(renewal, { ...policy, forbidden: ["login.google.com"] })).toBe(true);
+  expect(refused(renewal, { ...policy, forbidden: ["/api/session"] })).toBe(true);
+  expect(checkedProof({ ...shopProof, walkWrites: policy }).walkWrites).toEqual(policy);
+  for (const bad of ["login.google.com", "https://login.google.com", "https://login.google.com/", "https://login.google.com/api/*",
+    "https://login.google.com/api/session?x=1", "http://login.google.com/api/session", "https://login.google.com/api/../session", 1])
+    expect(() => checkedProof({ ...shopProof, walkWrites: { ...policy, appWrites: [bad] } }), String(bad)).toThrow();
+});
+
 test("a walk write with a query string on an allowed host and path is allowed; forbidden paths and fragments are not", () => {
   const policy = { stagingHosts: ["shop-staging.google.com"], forbidden: ["/sync"] };
   const walk = (url: string) => ({ url: "https://shop-staging.google.com/", status: 200, rendered: "ok", cfRay: "r", nonGetWrites: 1, writeUrls: [url], passed: true });
@@ -3447,4 +3473,92 @@ test("a walk write with a query string on an allowed host and path is allowed; f
   expect(writeViolation(walk("https://shop-staging.google.com/sync/run?x=1") as never, policy)).toBe(true);
   expect(writeViolation(walk("https://shop-staging.google.com/api/orders#x") as never, policy)).toBe(true);
   expect(writeViolation(walk("https://other.google.com/api/orders?event=1") as never, policy)).toBe(true);
+});
+
+test("a macLabels label holds an issue, and removing it under a live claim re-triages nothing", async () => {
+  repo = { ...repo, macLabels: ["needs-mac"] };
+  gh.issues = [issue(1, "Coupon", "`applyCoupon(0)` drops it.\n" + done, { labels: ["needs-mac"] })];
+  const run = () => poll(repo, ledger, { runner: gh.runner, judge: confirmed(defaultJudge, approve) });
+  await run();
+  await run();
+  expect(await ledger.get(key(1))).toMatchObject({ state: "held", note: { reason: "hold label needs-mac" } });
+  const { lease } = await claimMac(ledger, [repo], key(1));
+  gh.issues[0]!.labels = [];
+  const events = rows().length;
+  expect((await run()).triaged).toEqual([]);
+  expect(rows()).toHaveLength(events);
+  await releaseMac(ledger, key(1), lease, "not needed");
+  expect((await run()).triaged).toMatchObject([{ key: key(1), verdict: "take" }]);
+});
+
+async function claimedPush(n: number) {
+  repo = { ...repo, offLimits: ["apps/api"], macOnly: ["apps/api/orders.ts"] };
+  await ledger.triage(key(n), "take", { evidence: { prSearch: { command: "gh pr list", output: "[]" }, mainRead: { command: "git grep", output: "hit" }, files: ["apps/web/cart.ts"], doneCheck: "works" } });
+  await ledger.dispatch(key(n), { runId: "run-1", host: "box", files: ["apps/web/cart.ts"], leaseMs: 60_000 });
+  await ledger.refuse(key(n), { fingerprint: "fp", action: "push", target: "fleet/shop", repo: SLUG, reason: "the change touches off-limits paths: apps/api/orders.ts",
+    held: { runId: "run-1", files: ["apps/api/orders.ts"], changed: ["apps/api/orders.ts"], runDir: dir, head: SHA, base: SHA, baseBranch: "main", branch: "fleet/shop", patch: join(dir, "refused.patch") } });
+  return (await claimMac(ledger, [repo], key(n))).lease;
+}
+
+test("a refused push claimed for this machine is never re-triaged, claimed or given back", async () => {
+  gh.issues = [issue(1, "Coupon", "`applyCoupon(0)` drops it.\n" + done)];
+  const lease = await claimedPush(1);
+  const run = () => poll(repo, ledger, { runner: gh.runner, judge: confirmed(defaultJudge, approve) });
+  for (const release of [false, true]) {
+    if (release) await releaseMac(ledger, key(1), lease, "cannot sign here");
+    const events = rows().length;
+    expect((await run()).triaged).toEqual([]);
+    expect(rows()).toHaveLength(events);
+  }
+  expect(macItems(await ledger.list(), [repo], now).map(i => i.key)).toEqual([key(1)]);
+});
+
+test("a closed issue waits for the claim to end before Fleet closes its unit", async () => {
+  gh.issues = [];
+  gh.closed.set(1, { state: "CLOSED" });
+  const lease = await claimedPush(1);
+  const pending = new Map();
+  const run = () => poll(repo, ledger, { runner: gh.runner, pending });
+  await run();
+  expect((await ledger.get(key(1)))!.state).toBe("held");
+  expect(pending.size).toBe(0);
+  await releaseMac(ledger, key(1), lease, "closed upstream");
+  await run();
+  // A released push is a running unit again, so the live pass closes it when it collects the run.
+  expect(pending.get("run-1")).toMatchObject({ to: "closed" });
+});
+
+test("a claimed repair of an adopted PR is not adopted back into pr-open", async () => {
+  repo = { ...repo, offLimits: ["apps/api"], macOnly: ["apps/api/orders.ts"] };
+  const pr8 = openPr(8, "", ["apps/web/cart.ts"]);
+  await ledger.adoptDependencyPr(key(8), { prUrl: pr8.url, head: pr8.headRefOid, branch: pr8.headRefName, files: ["apps/web/cart.ts"], principal: true });
+  await ledger.dispatch(key(8), { runId: "repair", host: "box", files: [], leaseMs: 60_000,
+    prRepair: { prUrl: pr8.url, head: pr8.headRefOid, branch: pr8.headRefName, threadIds: ["t"], checks: [] } });
+  await ledger.refuse(key(8), { fingerprint: "fp", action: "push", target: pr8.headRefName, repo: SLUG, reason: "the change touches off-limits paths: apps/api/orders.ts",
+    held: { runId: "repair", files: ["apps/api/orders.ts"], changed: ["apps/api/orders.ts"], runDir: dir, head: SHA, base: SHA, baseBranch: "main", branch: pr8.headRefName, patch: join(dir, "refused.patch") } });
+  const brief = await claimMac(ledger, [repo], key(8));
+  expect(brief.prUrl).toBe(pr8.url);
+  const events = rows().length;
+  await poll(repo, ledger, { runner: gh.runner });
+  expect(rows()).toHaveLength(events);
+  expect((await ledger.get(key(8)))!.state).toBe("held");
+});
+
+test("a PR handed back keeps its macLabels label without being held, and another hold label still holds it", async () => {
+  repo = { ...repo, macLabels: ["needs-mac"] };
+  gh.issues = [issue(1, "Coupon", "`applyCoupon(0)` drops it.\n" + done, { labels: ["needs-mac"] })];
+  const run = () => poll(repo, ledger, { runner: gh.runner, judge: confirmed(defaultJudge, approve) });
+  await run();
+  await run();
+  const { lease } = await claimMac(ledger, [repo], key(1));
+  const pr = openPr(9, "Fixes #1", ["apps/web/cart.ts"], { labels: [{ name: "needs-mac" }] });
+  expect(await finishMac(ledger, [repo], key(1), lease, pr.url, gh.runner)).toMatchObject({ ok: true });
+  for (let i = 0; i < 2; i++) await run();
+  expect(await ledger.get(key(1))).toMatchObject({ state: "pr-open", dependencyPr: { mac: true } });
+  gh.issues[0]!.labels = ["needs-mac", "on-hold"];
+  await run();
+  expect(await ledger.get(key(1))).toMatchObject({ state: "held" });
+  gh.issues[0]!.labels = ["needs-mac"];
+  await run();
+  expect(await ledger.get(key(1))).toMatchObject({ state: "pr-open", dependencyPr: { mac: true } });
 });

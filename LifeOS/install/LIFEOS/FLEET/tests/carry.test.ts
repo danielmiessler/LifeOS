@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { avoidFor, carryBrief, carryFor, keptLane, reviewable } from "../lib/carry";
+import { avoidFor, carryBrief, carryFor, cutLane, keptLane, lostRun, reviewable } from "../lib/carry";
 import { earlierPatch } from "../lib/dispatch-gates";
 import type { Attempt, Unit } from "../lib/ledger";
 
@@ -60,6 +60,17 @@ test("a run stopped with no edits does not hide what the code before it still ne
     reason: "1 review finding not answered (R1)", findings, patches: [patchOf("r1", "sol")] } as never);
   const only = blank("r2");
   expect(carryFor(unit([only]), runDir)).toMatchObject({ runId: "r2", reason: "the run ended timeout" });
+});
+
+test("a build whose quality run was lost keeps its code and counts against no lane", () => {
+  const quality = { runId: "q1", head: "a".repeat(40) } as unknown as Attempt["quality"];
+  const lost = ran("r2", "deepseek", { patch: "two", transport: true, quality, reason: "quality workers were lost" });
+  const first = ran("r1", "deepseek", { patch: "one" });
+  expect(carryFor(unit([first, lost]), runDir)).toMatchObject({ runId: "r2", lane: "deepseek", failures: 1, reason: "quality workers were lost" });
+  expect([lostRun(lost), lostRun(ran("r3", "opus", { transport: true }))]).toEqual([false, true]);
+  // The finished build supersedes an older cut one; a lost worker says nothing about which run was last.
+  const cut = ran("r4", "opus", { reason: "the run ended timeout" });
+  expect([cutLane(unit([cut, lost])), cutLane(unit([cut, ran("r5", "astra", { transport: true })]))]).toEqual([undefined, "opus"]);
 });
 
 test("nothing is carried from an empty build, a PR's run, a verification, another batch or other files", () => {

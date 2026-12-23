@@ -7,7 +7,7 @@ import { basename, join } from "node:path";
 import { laneLab } from "./lane-placement";
 import type { GateVerdict } from "./quality";
 import { type Attempt, type Evidence, failureSummary, type Unit } from "./ledger";
-import { repoGap } from "./prerequisites";
+import { dataOnNoBox, repoGap, stoppedForData } from "./prerequisites";
 
 /** Why a finished build is dropped at the push: the base it was built and checked on is no longer the one its PR would open against. */
 export const BASE_CHANGED = { parent: "stack parent changed before push", main: "main changed before push" } as const;
@@ -31,6 +31,9 @@ export type Carry = {
   advisory?: ReviewFinding[];
 };
 
+/** The worker or its box lost the build. A finished build whose quality run was lost, or whose box lacked test data, is
+ *  not one: its code stands, and no lane failed. */
+export const lostRun = (a: Attempt) => !!a.transport && !a.quality && !stoppedForData(a.reason);
 const filled = (file: string) => existsSync(file) && statSync(file).size > 0;
 const outOfMemory = (a: Attempt) => /\bFleet unit failed: oom-kill\b/.test(a.reason ?? "");
 export const builderOf = (patch: string) => basename(patch).replace(/-run\.patch$/, "");
@@ -76,11 +79,11 @@ export function carryFor(unit: Unit, runDir: (runId: string) => string): Carry |
     if (!sameIssues(unit, attempt) || !files.every(f => attempt.files.includes(f))) break;
     const built = attempt.route?.lane;
     const stopped = attempt.outcome === "parked" && attempt.reason;
-    if (!built || attempt.transport || (attempt.outcome !== "failed" && attempt.outcome !== "retry-proof" && !stopped && !lostBase(attempt))) continue;
+    if (!built || lostRun(attempt) || (attempt.outcome !== "failed" && attempt.outcome !== "retry-proof" && !stopped && !lostBase(attempt))) continue;
     attempts.push({ attempt, built });
     lane ??= built;
     if (built !== lane) counting = false;
-    if (counting && attempt.outcome === "failed" && !outOfMemory(attempt)) failures++;
+    if (counting && attempt.outcome === "failed" && !attempt.transport && !outOfMemory(attempt)) failures++;
   }
   if (!lane) return null;
   let untouched: Carry | null = null;
@@ -106,6 +109,12 @@ export type Reviewers = (builders: ReadonlySet<string | undefined>) => boolean;
 export function reviewable(patches: string[], lane: string, reviewers: Reviewers = () => true): boolean {
   const builders = new Set([...patches.map(builderOf), lane]), labs = new Set([...builders].map(name => laneLab(name)));
   return !(labs.has("anthropic") && labs.has("openai")) && reviewers(builders);
+}
+
+/** The lane whose latest run used up its time. The same lane again nearly always runs out again, with or without its edits. */
+export function cutLane(unit: Unit): string | undefined {
+  const last = unit.attempts.findLast(a => a.route && !lostRun(a) && !a.prDelta && !a.verifySha);
+  return /^the run ended timeout\b/.test(last?.reason ?? "") ? last!.route!.lane : undefined;
 }
 
 /** The lane to keep for a retry of `carry`, or undefined once that lane has failed LANE_FAILURES times in a row. */
@@ -157,7 +166,8 @@ export function carryBrief(carry: Carry, commit: string): string {
     return `\n${c.command}:\n\n${fenced(output)}\n`;
   });
   const held = `\n## Code already in this checkout\n\nThis checkout already holds the change ${carry.runId} made, committed as ${commit.slice(0, 12)} on the current base. `;
-  if (repoGap(carry.reason)) return held + `Its review left nothing that blocks. It stopped only because its browser tests could not run: ${failureSummary(carry.reason)}\n\n` +
+  if (repoGap(carry.reason)) return held + (dataOnNoBox(carry.reason) ? "It stopped only because its tests had no test data: " :
+    "Its review left nothing that blocks. It stopped only because its browser tests could not run: ") + `${failureSummary(carry.reason)}\n\n` +
     "This build is here to get those tests run. Do not audit the change again. Check that it still fits the current base, run the checks that cover it, fix what they show, and finish. If nothing needs changing, leave it as it is and say so.\n";
   return held +
     `That run ended before its change was accepted: ${failureSummary(carry.reason)}\n\nRead it first. Keep, fix or replace it as the issue needs. ` +

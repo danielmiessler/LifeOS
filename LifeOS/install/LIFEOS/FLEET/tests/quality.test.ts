@@ -16,7 +16,7 @@ import type { BoxTests } from "../lib/quality-box";
 const { failBeforeRef, Ledger } = await import("../lib/ledger");
 const { answerFor } = await import("../lib/ruling");
 const { attribute } = await import("../../TOOLS/AgentComment");
-const { evidenceFor: savedEvidence, qualityProblems, recordEvidence, findingRow } = await import("../lib/pr-evidence");
+const { answerAdvisory, evidenceFor: savedEvidence, qualityProblems, recordEvidence, reviewProblems, findingRow } = await import("../lib/pr-evidence");
 const { launchWorker } = await import("../lib/live-worker");
 const {
   applyResponses, capacityLeft, changedCases, changedMarkers, failBeforeProof, markerCases, hasTimingTable, lineageOf, parsePatch, parseReview, prBody, qualityCli,
@@ -168,7 +168,19 @@ describe("review from another lineage", () => {
     expect(bad).toMatchObject({ status: "failed", reason: "the review reply carried no findings JSON block" });
     const timeout = await reviewDiff({ files: SMALL, work: "/w", builderModel: "claude", repo: "", repoUrl: "", slug: "s" }, fakeDeps({ workerOut: JSON.stringify({ verdict: "timeout" }) }));
     expect(timeout.status).toBe("failed"); expect(reviewOk(timeout)).toBe(false);
-    expect(parseReview("```json\n{\"verdict\":\"fail\",\"findings\":[{\"summary\":\"x\"}]}\n```")?.findings[0]).toMatchObject({ id: "R1", severity: "medium", status: "open" });
+    expect(parseReview("```json\n{\"verdict\":\"concerns\",\"findings\":[{\"summary\":\"x\"}]}\n```")?.findings[0]).toMatchObject({ id: "R1", severity: "medium", status: "open" });
+  });
+
+  test("a failed verdict blocks when a finding's severity is missing or cannot be read", async () => {
+    const graded = (verdict: string, severity: unknown) => parseReview(JSON.stringify({ verdict, findings: [{ severity, summary: "deletes live data" }] }))!.findings[0]!.severity;
+    for (const severity of [undefined, null, "", "P1 - high", "severe", "High.", 1]) {
+      expect(graded("fail", severity)).toBe("high");
+      expect(graded("concerns", severity)).toBe("medium");
+    }
+    for (const [severity, read] of [["medium", "medium"], ["P2", "medium"], ["low", "low"]] as const) expect(graded("fail", severity)).toBe(read);
+    const d = fakeDeps({ workerOut: reply("fail", [{ severity: "P1 - high", summary: "deletes live data" }]) });
+    const review = await reviewDiff({ files: SMALL, work: "/w", builderModel: "claude", repo: "", repoUrl: "", slug: "s" }, d);
+    expect(reviewProblems({ ...review, findings: review.findings.map(answerAdvisory) })).toEqual(["1 review finding not answered (R1)"]);
   });
 
   test("a findings list with broken JSON becomes one blocking finding that keeps all its text", () => {
@@ -1157,6 +1169,47 @@ describe("quality gates before publication", () => {
     expect(await quiet(() => qualityCli([dir], fakeDeps()))).toBe(1);
   });
 
+  test("an ordinary loop inside an older test doesn't let its failure prove a new guard", async () => {
+    const loop = 'test("adds", () => { for (const n of [2]) expect(add(n, 3)).toBe(5); });\n';
+    const guard = 'const zero = 0;\ntest("adds zero", () => { expect(add(2, zero)).toBe(2); });\n';
+    const dir = folder({ ...BUG, "tests/add.test.ts": spec() + loop }, { ...FIX, "tests/add.test.ts": spec() + guard + loop });
+    expect(await quiet(() => qualityCli([dir], fakeDeps()))).toBe(1);
+    expect(quality(dir).fail_before).toMatchObject([{ test: "adds zero", proved: false }]);
+  });
+
+  test("an unchanged table doesn't let an older failing test prove a new guard", async () => {
+    const rest = 'test.each([[0, 0]])("keeps %i and %i", (a, b) => { expect(a * b).toBe(0); });\ntest("adds", () => { expect(add(2, 3)).toBe(5); });\n';
+    const guard = 'const zero = 0;\ntest("adds zero", () => { expect(add(2, zero)).toBe(2); });\n';
+    const dir = folder({ ...BUG, "tests/add.test.ts": spec() + rest }, { ...FIX, "tests/add.test.ts": spec() + guard + rest });
+    expect(await quiet(() => qualityCli([dir], fakeDeps()))).toBe(1);
+  });
+
+  test("a new passing case can't borrow the failure of a same-titled case in another describe group", async () => {
+    const block = (name: string, value: number) => `describe("${name}", () => {\n  it("returns zero", () => { expect(total(${value})).toBe(0); });\n});\n`;
+    const text = 'import { describe, expect, it } from "vitest";\nimport { total } from "../src/total";\n' + block("cart", 0) + block("order", 1);
+    const work = temp("fleet-same-title-");
+    put(work, { "package.json": '{"devDependencies":{"vitest":"3"}}', "tests/total.test.ts": text });
+    const patch = files(hunk("src/total.ts", ["-const a = 1;", "+const a = 2;"]),
+      hunk("tests/total.test.ts", [...block("cart", 0).trimEnd().split("\n").map(l => " " + l), ...block("order", 1).trimEnd().split("\n").map(l => "+" + l)])
+        .replace("+1,6", "+3,6"));
+    const report = (suites: [string, string][], ancestry: boolean) => JSON.stringify({ testResults: [{ assertionResults: suites.map(([suite, status]) =>
+      ({ title: "returns zero", status, ...(ancestry && { ancestorTitles: [suite] }) })) }] });
+    const passing: [string, string][] = [["cart", "passed"], ["order", "passed"]];
+    const judged = async (before: [string, string][], ancestry = true) => (await failBeforeProof(patch, work, fakeDeps({ boxTests: async (_, plan) => plan.files.map(f => ({
+      before: { code: 1, outcomes: f.cases.map(c => caseOutcome("vitest", report(before, ancestry), c)), tail: "" },
+      after: { code: 0, outcomes: f.cases.map(c => caseOutcome("vitest", report(passing, ancestry), c)), tail: "" } })) })));
+    const old: [string, string][] = [["cart", "failed"], ["order", "passed"]], fresh: [string, string][] = [["cart", "passed"], ["order", "failed"]];
+    expect(await judged(old)).toMatchObject([{ test: "returns zero", proved: false }]);
+    expect(await judged(fresh)).toMatchObject([{ test: "returns zero", proved: true }]);
+    for (const before of [old, fresh]) expect(await judged(before, false)).toMatchObject([{ proved: false, note: expect.stringContaining("share this name") }]);
+  });
+
+  test("one declaration run for several groups is still one case", () => {
+    const c = { name: "returns zero", line: 3 };
+    const report = JSON.stringify({ testResults: [{ assertionResults: ["passed", "failed"].map(status => ({ title: c.name, status })) }] });
+    expect(caseOutcome("vitest", report, c)).toBe("failed");
+  });
+
   test("a table's cases beside a regression guard prove the change through their file", async () => {
     const guard = spec(["adds zero", "add(2, 0) === 2"]);
     const table = (rows: string, body: string) => `${rows}test.each(${rows ? "rows" : "[[2, 3], [4, 1]]"})("adds %i and %i", (a, b) => { expect(${body}).toBe(5); });\n`;
@@ -1193,6 +1246,14 @@ describe("quality gates before publication", () => {
     for (const plain of ['import { test } from "bun:test";\ntest("zero", () => {});\n', 'import { test as check } from "bun:test";\ncheck("zero", () => {});\n',
       'import * as t from "bun:test";\nt.test("zero", () => {});\n', 'const { test: check } = require("bun:test");\ncheck("zero", () => {});\n', 'test.each<[number]>([[1]])("is %i", () => {});\n', 'const check = test;\ncheck("zero", () => {});\n', 'globalThis.test("zero", () => {});\n'])
       expect(await quiet(() => qualityCli([folder(BUG, { ...BUG, "tests/plain.ts": plain })], fakeDeps()))).toBe(1);
+  });
+
+  test("a document kept beside the tests owes no proof", async () => {
+    const notes = { "e2e/walk.md": "# Walk\n\n1. test the order page\n" };
+    const beside = folder(BUG, { ...FIX, ...notes, "tests/add.test.ts": spec(["adds", "add(2, 3) === 5"]) });
+    expect(await quiet(() => qualityCli([beside], fakeDeps()))).toBe(0);
+    expect(await quiet(() => qualityCli([folder(BUG, { ...BUG, ...notes })], fakeDeps()))).toBe(0);
+    expect(await quiet(() => qualityCli([folder(BUG, { ...BUG, "src/cart.cy.md": "# Cart\n" })], fakeDeps()))).toBe(1);
   });
 
   test("a helper keeps its proof where a runner would pick it up, or when the change removes a test from it", async () => {
@@ -1945,6 +2006,28 @@ jobs:
       "apps/web/e2e/view.spec.ts": ["apps/web/serve.sh", "--"], "apps/site/e2e/view.spec.ts": undefined, "apps/web/unit.test.ts": undefined });
   });
 
+  test("a browser run that never reached the app proves no case and no file", async () => {
+    const work = temp("quality-refused-");
+    const named = 'import { test } from "@playwright/test";\ntest("opens", async () => {});';
+    const computed = 'import { test } from "@playwright/test";\ntest(String("opens"), async () => {});';
+    put(work, { "package.json": "{}", "e2e/named.spec.ts": named, "e2e/computed.spec.ts": computed });
+    const add = (file: string, text: string) => hunk(file, text.split("\n").map(l => "+" + l), { isNew: true });
+    const patch = parsePatch(Buffer.from(hunk("view.ts", ["-1", "+2"]) + add("e2e/named.spec.ts", named) + add("e2e/computed.spec.ts", computed)));
+    const report = (status: string, message?: string) => JSON.stringify({ suites: [{ specs: [{ title: "opens", line: 2,
+      tests: [{ status: status === "passed" ? "expected" : "unexpected", results: [{ status, ...(message && { error: { message } }) }] }] }] }] });
+    const proofs = async (message: string) => failBeforeProof(patch, work, fakeDeps({ boxTests: async (_, plan) => plan.files.map((f, i) => {
+      const path = join(work, `report-${i}`);
+      writeFileSync(path, report("failed", message));
+      const before = sample(f, path, 1, "", true);
+      writeFileSync(path, report("passed"));
+      return { before, after: sample(f, path, 0, "") };
+    }) }));
+    const down = await proofs("page.goto: net::ERR_CONNECTION_REFUSED at http://localhost:5173/");
+    expect(down.map(p => [p.proved, p.failedBefore])).toEqual([[false, null], [false, null]]);
+    expect(down.map(p => p.note)).toEqual([expect.stringContaining("refused the connection"), expect.stringContaining("refused the connection")]);
+    expect((await proofs("expect(locator).toBeVisible() failed")).map(p => p.proved)).toEqual([true, true]);
+  });
+
   test("a full quality run looks the local app up by the change's own repo", async () => {
     const asked: string[] = [];
     await runQuality({ ...fixture(), repo: "fleet/tools" }, fakeDeps({ boxTests: async () => null, localApp: repo => { asked.push(repo); return undefined; } }));
@@ -2049,4 +2132,20 @@ test("a missing installed runner returns unavailable before starting any check",
   expect(await checkFiles(run, {
     files: [{ file: "view.test.ts", dir: ".", runner: "vitest", before: true, cases: [] }], tests: "", source: "",
   }, await import("../jobs/claude-play"), () => { throw Error("no binary"); })).toBeNull();
+});
+
+test("a conditional skip that only moved within its file is not a new one", () => {
+  const skip = "test.skip(info.project.name !== 'wide', 'A wide-screen claim.');";
+  const weakened = (del: string[], add: string[]) => simplifyPass(files(hunk("e2e/a.spec.ts", [...del.map(l => "-" + l), ...add.map(l => "+" + l)]))).filter(x => x.kind === "weakened-test").map(x => x.line);
+  const open = "test('fits', async ({ page }, info) => {", loop = "  test(`fits ${tab}`, async ({ page }, info) => {";
+  expect(weakened([loop, "    " + skip], [open, "  " + skip])).toEqual([]);
+  expect(weakened([open, "  " + skip], ["for (const tab of tabs) {", loop, "    " + skip])).toEqual([3]);
+  expect(weakened([open, skip], [open, skip, open, skip])).toEqual([4]);
+  expect(weakened([open, skip], ["test.beforeEach(async ({}, info) => {", skip])).toEqual([2]);
+  expect(weakened([open, "if (narrow) {", skip], [open, skip])).toEqual([2]);
+  expect(weakened([open, "// " + skip], [open, skip])).toEqual([2]);
+  expect(weakened(["/*", open, skip, "*/"], [open, skip])).toEqual([2]);
+  expect(weakened([open, skip.replace("wide", "tall")], [open, skip])).toEqual([2]);
+  for (const always of ["test.skip();", "test.skip(true, 'Broken.');", "test.skip(true === true, 'Broken.');", "test.skip(reasons.broken);", "test.skip(row.name, run);", "test.skip(info.project.name !==",
+    "test.skip('adds an item', async () => {", "it.skip(name, () => {", "describe.skip('cart', () => {"]) expect(weakened([open, "  " + always], [open, always])).toEqual([2]);
 });

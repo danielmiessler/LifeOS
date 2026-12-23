@@ -3,44 +3,80 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import type { TestRunner } from "../lib/test-runner";
 import type { CheckLimits } from "./check-recipe";
 import type { CheckRunner } from "./claude-play";
 import type { Missing } from "./playwright";
 
-export type TestCase = { name: string; line: number };
+/** `shared`: the file declares this name more than once, and `suite` holds the describe titles around this one.
+ *  `generated`: not one case but every case titled with none of the file's literal names, as a table or loop makes them. */
+export type TestCase = { name: string; line: number; suite?: string[]; shared?: true; generated?: string[] };
 export type TestFile = { file: string; dir: string; runner: TestRunner; before: boolean; cases: TestCase[]; /** The repo's command that starts the app around a browser test, script path first. */ localApp?: string[] };
-export type TestPlan = { files: TestFile[]; tests: string; source: string; sabotage?: true };
-export type Sample = { code: number; outcomes: ReturnType<typeof caseOutcome>[]; tail: string; output?: string };
+export type TestPlan = { files: TestFile[]; tests: string; source: string; sabotage?: true; testData?: import("./check-recipe").TestData[] };
+/** `unreachable`: every failure of this first run was the app refusing to be reached. */
+export type Sample = { code: number; outcomes: ReturnType<typeof caseOutcome>[]; tail: string; output?: string; unreachable?: true };
 export type Pair = { before?: Sample; after: Sample };
 /** The box lacks what a browser test needs. The whole run stops there: it judges nothing about the change. */
 export type Prerequisite = { prerequisite: Missing };
 
 const xmlText = (s: string) => s.replace(/&quot;/g, "\"").replace(/&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n))).replace(/&amp;/g, "&");
 
-type PlaywrightSuite = { suites?: PlaywrightSuite[]; specs?: { title?: string; line?: number; tests?: { status?: string }[] }[] };
+type Attempt = { status?: string; error?: { message?: string }; errors?: { message?: string }[] };
+type PlaywrightSuite = { suites?: PlaywrightSuite[]; specs?: { title?: string; line?: number; tests?: { status?: string; results?: Attempt[] }[] }[] };
 const playwrightSpecs = (s: PlaywrightSuite): NonNullable<PlaywrightSuite["specs"]> => [...(s.specs ?? []), ...(s.suites ?? []).flatMap(playwrightSpecs)];
 
-/** What the runner's own report says this case did: failed, passed, or null when it did not run it (filtered, skipped, never reached). */
-export function caseOutcome(runner: TestRunner, report: string, c: TestCase): "failed" | "flaky" | "passed" | null {
+type Status = "failed" | "flaky" | "passed" | null;
+/** `down`: it failed only because the app refused the connection. */
+type Result = { title: string; line?: number; suite?: string[]; status: Status; down?: boolean };
+
+/** A refused connection or unstarted webServer thrown as the error itself, not an assertion that quotes one. */
+const REFUSED = /^(?:[\w.]*(?:Error)?:\s*)*(?:net::ERR_CONNECTION_REFUSED|NS_ERROR_CONNECTION_REFUSED|connect ECONNREFUSED|Could not connect to (?:the )?(?:server|localhost|127\.0\.0\.1)|Timed out waiting \d+ms from config\.webServer|Process from config\.webServer)/;
+const refused = (message = "") => REFUSED.test(stripVTControlCharacters(message).trim());
+const thrown = (attempts: Attempt[]) => attempts.filter(a => a.status && a.status !== "passed" && a.status !== "skipped").map(a => a.error?.message ?? a.errors?.[0]?.message);
+const allRefused = (messages: (string | undefined)[]) => messages.length > 0 && messages.every(refused);
+
+/** A run whose every failure was the app being out of reach, including one before any case. */
+function unreached(report: string, output: string): boolean {
+  let json: PlaywrightSuite & { errors?: { message?: string }[] };
+  try { json = JSON.parse(report); } catch { return output.split("\n").some(line => refused(line)); }
+  return allRefused([...(json.errors ?? []).map(e => e.message),
+    ...playwrightSpecs(json).flatMap(x => thrown((x.tests ?? []).flatMap(t => t.results ?? [])))]);
+}
+
+// A flaky case failed before it passed: not a pass, and no proof of a failure either.
+const combined = (all: Status[]): Status => all.includes("failed") ? "failed" : all.includes("flaky") ? "flaky" : all.length && all.every(s => s === "passed") ? "passed" : null;
+
+function results(runner: TestRunner, report: string): Result[] {
   if (runner === "bun") {
-    for (const m of report.matchAll(/<testcase\b([^>]*?)(\/>|>([\s\S]*?)<\/testcase>)/g)) {
+    return [...report.matchAll(/<testcase\b([^>]*?)(\/>|>([\s\S]*?)<\/testcase>)/g)].map(m => {
       const attr = (k: string) => new RegExp(`\\b${k}="([^"]*)"`).exec(m[1]!)?.[1];
-      if (Number(attr("line")) !== c.line || xmlText(attr("name") ?? "") !== c.name) continue;
       const body = m[3] ?? "";
-      return /<(?:failure|error)\b/.test(body) ? "failed" : /<skipped\b/.test(body) ? null : "passed";
-    }
-    return null;
+      const status: Status = /<(?:failure|error)\b/.test(body) ? "failed" : /<skipped\b/.test(body) ? null : "passed";
+      return { title: xmlText(attr("name") ?? ""), line: Number(attr("line")), status };
+    });
   }
-  let json: { testResults?: { assertionResults?: { title?: string; status?: string }[] }[] } & PlaywrightSuite;
-  try { json = JSON.parse(report); } catch { return null; }
+  let json: { testResults?: { assertionResults?: { title?: string; status?: string; ancestorTitles?: string[] }[] }[] } & PlaywrightSuite;
+  try { json = JSON.parse(report); } catch { return []; }
   if (runner === "playwright") {
-    // A flaky case failed before it passed: not a pass, and no proof of a failure either.
-    const tests = playwrightSpecs(json).filter((x) => x.title === c.name && x.line === c.line).flatMap((x) => x.tests ?? []);
-    return tests.some((t) => t.status === "unexpected") ? "failed" : tests.some((t) => t.status === "flaky") ? "flaky" : tests.length && tests.every((t) => t.status === "expected") ? "passed" : null;
+    return playwrightSpecs(json).map(x => ({ title: x.title ?? "", line: x.line, down: allRefused(thrown((x.tests ?? []).flatMap(t => t.results ?? []))),
+      status: combined((x.tests ?? []).map(t => t.status === "unexpected" ? "failed" : t.status === "flaky" ? "flaky" : t.status === "expected" ? "passed" : null)) }));
   }
-  const runs = (json.testResults ?? []).flatMap((r) => r.assertionResults ?? []).filter((a) => a.title === c.name);
-  return runs.some((a) => a.status === "failed") ? "failed" : runs.length && runs.every((a) => a.status === "passed") ? "passed" : null;
+  return (json.testResults ?? []).flatMap(r => r.assertionResults ?? []).map(a => ({ title: a.title ?? "",
+    suite: a.ancestorTitles?.filter(Boolean), status: a.status === "failed" ? "failed" : a.status === "passed" ? "passed" : null }));
+}
+
+/** What the runner's own report says this case did: failed, passed, or null when it did not run it (filtered, skipped, never reached).
+ *  `mixed`: tests that can't be told apart disagree. `unreachable`: in the `first` run, only a refused connection failed it. */
+export function caseOutcome(runner: TestRunner, report: string, c: TestCase, first = false): Status | "mixed" | "unreachable" {
+  const byLine = runner === "bun" || runner === "playwright";
+  let mine = results(runner, report).filter(r => c.generated ? !c.generated.includes(r.title) : r.title === c.name && (!byLine || r.line === c.line));
+  const inSuite = mine.filter(r => c.suite && r.suite && r.suite.length === c.suite.length && r.suite.every((title, i) => title === c.suite![i]));
+  if (inSuite.length) mine = inSuite;
+  // Vitest and Jest report no line, so a failure among same-named tests may be another declaration's.
+  if (c.shared && !byLine && mine.some(r => r.status === "failed") && !mine.every(r => r.status === "failed")) return "mixed";
+  if (first && mine.some(r => r.down) && mine.every(r => r.down || r.status === "passed")) return "unreachable";
+  return combined(mine.map(r => r.status));
 }
 
 function reportOptions(runner: TestRunner | undefined, report: string): { flags: string[]; env: Record<string, string> } {
@@ -66,10 +102,11 @@ export function reportCommand(runner: TestRunner, file: string, report: string) 
   return { argv, env };
 }
 
-export function sample(file: TestFile, report: string, code: number, output: string): Sample {
+export function sample(file: TestFile, report: string, code: number, output: string, first = false): Sample {
   let written = "";
   try { written = readFileSync(report, "utf8"); } catch { /* The runner never produced a report. */ }
-  return { code, output, tail: output.trim().slice(-600), outcomes: file.cases.map(c => caseOutcome(file.runner, written, c)) };
+  return { code, output, tail: output.trim().slice(-600), outcomes: file.cases.map(c => caseOutcome(file.runner, written, c, first)),
+    ...(first && code !== 0 && file.runner === "playwright" && unreached(written, output) && { unreachable: true as const }) };
 }
 
 /** Run by the repo's start command in place of the runner. The file exists once the runner starts and then holds the runner's own
@@ -87,6 +124,9 @@ function emptyModules(source: string) {
 /** Start from the build base with only the test edits. Each file runs once per side, even when both gates need it. */
 export async function checkFiles(run: string, plan: TestPlan, supervisor: typeof import("./claude-play"), runner?: CheckRunner): Promise<Pair[] | Prerequisite | null> {
   const realHome = realpathSync(homedir()), work = join(run, "work");
+  const absent = plan.testData && supervisor.testDataFor(plan.testData, plan.files.flatMap(f => [f.dir, f.file]))
+    .find(d => !supervisor.testDataDir(d.source, realHome));
+  if (absent) return { prerequisite: supervisor.missingData(absent.name, `testData ${absent.name} for ${absent.when.join(", ")}`) };
   const apply = (patch: string, reverse = false) => {
     if (!patch) return;
     const result = spawnSync("git", ["apply", "--whitespace=nowarn", ...(reverse ? ["--reverse"] : []), "-"], { cwd: work, input: patch });
@@ -97,7 +137,7 @@ export async function checkFiles(run: string, plan: TestPlan, supervisor: typeof
   // Read per run: the change under test can add the script or a webServer of its own. A checkout without the script gets the plain missing-app answer.
   const starts = (f: TestFile) => f.runner === "playwright" && f.localApp && existsSync(join(work, f.localApp[0]!))
     && !supervisor.packageConfig(join(work, f.dir), undefined, env)?.config.webServer ? f.localApp : undefined;
-  const box = { os: "linux" as const, realHome, work, run, audit: false, ...extra };
+  const box = { os: "linux" as const, realHome, work, run, audit: false, ...extra, testData: plan.testData };
   supervisor.prepareViteMounts(box);
   const prefix = supervisor.sandboxPrefix(box, true);
   const env = { PATH: [...path, process.env.PATH ?? "/usr/bin:/bin"].join(":"), HOME: join(run, "home"),
@@ -116,7 +156,7 @@ export async function checkFiles(run: string, plan: TestPlan, supervisor: typeof
       registry: box.browser?.env.PLAYWRIGHT_BROWSERS_PATH, channels: box.channels ?? [], appStarts: !!starts(f) });
     if (prerequisite) return { prerequisite };
   }
-  const check = async (f: TestFile, unchanged = false): Promise<Sample | Prerequisite | null> => {
+  const check = async (f: TestFile, unchanged = false, first = false): Promise<Sample | Prerequisite | null> => {
     const report = join(run, "tmp", crypto.randomUUID() + ".report");
     const file = relative(f.dir, f.file);
     const { flags, env: reportEnv } = reportOptions(f.runner, report);
@@ -131,14 +171,14 @@ export async function checkFiles(run: string, plan: TestPlan, supervisor: typeof
     const test = `${body} > ${quote(log)} 2>&1`;
     const envForFile = { ...env, ...reportEnv };
     const [result] = await supervisor.runChecks(box, prefix, f.dir, [
-      { kind: "test", script: "quality", timeoutMs: 600_000, scripts: { quality: test } },
+      { kind: "test", script: "quality", timeoutMs: 600_000, scripts: { quality: test }, touched: [f.file] },
     ], envForFile, runner);
     const started = app && existsSync(exit);
     const own = started && result?.outcome !== "timeout" ? readFileSync(exit, "utf8").trim() : "";
     // A command the box lacks judges nothing, except inside the start command, whose own words say what is missing.
     const code = own ? Number(own) : result?.exit ?? 124, stopped = app && unchanged && !started;
     if (!result || result.outcome === "error" || (!stopped && (code === 127 || code === 126 || (!own && result.outcome === "partial")))) return null;
-    const seen = sample(f, report, code, existsSync(log) ? readFileSync(log, "utf8") : result.tail);
+    const seen = sample(f, report, code, existsSync(log) ? readFileSync(log, "utf8") : result.tail, first);
     if (f.runner !== "playwright" || seen.code === 0) return seen;
     let written = "";
     try { written = readFileSync(report, "utf8"); } catch { /* The runner never produced a report. */ }
@@ -153,11 +193,11 @@ export async function checkFiles(run: string, plan: TestPlan, supervisor: typeof
   const before = new Map<TestFile, Sample>();
   if (plan.sabotage) apply(plan.source);
   for (const f of plan.files) if (f.before) {
-    let seen = await check(f, !plan.sabotage);
+    let seen = await check(f, !plan.sabotage, true);
     const empty = !plan.sabotage && (f.runner === "vitest" || f.runner === "jest") && emptyModules(plan.source);
     if (empty && seen && !("prerequisite" in seen) && seen.code === 1 && seen.outcomes.length && seen.outcomes.every(o => o === null)) {
       apply(empty);
-      seen = await check(f, true);
+      seen = await check(f, true, true);
       apply(empty, true);
     }
     if (!seen) return null;

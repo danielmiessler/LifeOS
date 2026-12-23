@@ -1,7 +1,7 @@
 /** Coordinator-only orchestration settings in fleet-repos.json. See ORCHESTRATOR.md for the migration example. */
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute } from "node:path";
+import { isAbsolute, posix } from "node:path";
 import { invariant } from "../../TOOLS/Invariant";
 import { WORKERS } from "../../TOOLS/lib/WorkerLanes";
 import { expandPathFrom } from "../../TOOLS/Paths";
@@ -44,7 +44,7 @@ export const WORKTREE_LANES = DEFAULT_BUILD_LANES;
 export const SECOND_LOOK_LANES = ["opus", "sonnet", "astra", "sol"] as const;
 export type RepoOrchestration = {
   repo: string; proof?: ProofConfig; clone: string; priority: string[]; batching?: boolean; hold: string[]; slots: string[];
-  rulesFile?: string; offLimits?: string[]; contextOnly?: string[]; dependencyPrs?: DependencyPrs; mergeGate?: MergeGate;
+  rulesFile?: string; offLimits?: string[]; macOnly?: string[]; macLabels?: string[]; contextOnly?: string[]; dependencyPrs?: DependencyPrs; mergeGate?: MergeGate;
   advisor?: string[] | string[][]; advisorTimeoutMs?: number; memorySearch?: string[];
   secondLook?: false | { lanes: string[] }; buildLanes?: string[]; retriage?: Retriage; feedback?: Feedback; areas?: string[];
   /** Hours one hold may stand on one PR head before the unit is reported stalled. */
@@ -62,6 +62,17 @@ export const SLOT_NAME = /^[a-z0-9][a-z0-9:._-]*$/;
 function strings(value: unknown, label: string): string[] {
   invariant(Array.isArray(value) && value.every(v => typeof v === "string" && v.trim()), `${label} must be a list of names`);
   return value as string[];
+}
+
+/** Exact files only: a pattern or a folder could hand this machine a change the principal did not name. */
+function macOnly(value: unknown, offLimits: unknown, label: string): string[] {
+  const prefixes = Array.isArray(offLimits) ? strings(offLimits, label).map(p => p.replace(/\/+$/, "")) : [];
+  return strings(value, label).map(file => {
+    invariant(!/[*?[\]{}\\\0]/.test(file) && !file.startsWith("/") && !file.endsWith("/") && file !== "." && file !== ".." &&
+      posix.normalize(file) === file && !file.startsWith("../"), `${label} entries must be exact repo-relative file paths, got ${file}`);
+    invariant(prefixes.some(prefix => file === prefix || file.startsWith(`${prefix}/`)), `${label} entry ${file} is not covered by an offLimits entry`);
+    return file;
+  });
 }
 
 function command(value: unknown, label: string): string[] {
@@ -302,6 +313,8 @@ export function parseOrchestrate(block: unknown, home: string): OrchestrateConfi
         slots,
         ...(entry.rulesFile !== undefined && { rulesFile: path(entry.rulesFile, `${at} rulesFile`, home) }),
         ...(entry.offLimits !== undefined && { offLimits: strings(entry.offLimits, `${at} offLimits`).map(p => p.replace(/\/+$/, "")) }),
+        ...(entry.macOnly !== undefined && { macOnly: macOnly(entry.macOnly, entry.offLimits, `${at} macOnly`) }),
+        ...(entry.macLabels !== undefined && { macLabels: strings(entry.macLabels, `${at} macLabels`) }),
         ...(entry.contextOnly !== undefined && { contextOnly: strings(entry.contextOnly, `${at} contextOnly`).map(p => p.replace(/\/+$/, "")) }),
       };
     }),

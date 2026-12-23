@@ -12,9 +12,10 @@ import type { Runner } from "./act";
 import type { Infer } from "./judge-model";
 import type { Evidence, Triage, Unit, Verdict } from "./ledger";
 import { DEFAULT_AREAS, type Feedback, type RepoOrchestration } from "./orchestrate-config";
-import { type ClassFrom, classify, type ClosePlan, fixGone, hygieneOnly, NO_DEPLOY_TARGET, policyId, PROOF_VERSION, type ProofConfig, proofHost, walkCurrent, walkTool, walksConfirmDeploy, workersFor } from "./close-proof";
+import { type ClassFrom, classify, type ClosePlan, fixGone, lastTouch, hygieneOnly, NO_DEPLOY_TARGET, policyId, PROOF_VERSION, proofClass, type ProofConfig, proofHost, walkCurrent, walkTool, walksConfirmDeploy, workersFor } from "./close-proof";
 import { RateLimited, transientGitHub } from "./github-errors";
 import { RELEASE_GRAMMAR } from "./release";
+import { cloneOrigin, repoTestData } from "./repo";
 import { shQuote } from "./skiff";
 import { isTestPath, supportPath } from "./test-path";
 import { namedTests, planTests, resolveTests, testPath, type VerifyPlan } from "./verify";
@@ -659,8 +660,8 @@ export async function gather(issue: Issue, repo: RepoOrchestration, runner: Runn
       try {
         const history = { clone: repo.clone, main: local };
         verificationBlock = await fixGone(close, history, runner, issue.repo);
-        // Main changed the fix's production paths after the merge, so only a deployment of main can prove it.
-        if (!verificationBlock && !await walkCurrent(close, history, runner, issue.repo)) close.pin = local;
+        // Main changed the fix's production paths after the merge, so only a deployment of that change can prove it.
+        if (!verificationBlock && !await walkCurrent(close, history, runner, issue.repo)) close.pin = await lastTouch(close, history, runner);
       }
       catch (error) {
         if (transientGitHub(error)) throw error;
@@ -737,7 +738,7 @@ export async function gather(issue: Issue, repo: RepoOrchestration, runner: Runn
         close!.locations[path] = { line: line || 1, mocks: mocks.slice(0, 8) };
       }
       return source;
-    }, repo.proof?.localApp) : undefined;
+    }, repo.proof?.localApp, repoTestData(cloneOrigin(repo.clone))) : undefined;
   if (verifyPlan && close) {
     verifyPlan.close = close;
     if (!close.hold && close.need === "local-app" && !Object.values(verifyPlan.targets).some(t => t.localApp))

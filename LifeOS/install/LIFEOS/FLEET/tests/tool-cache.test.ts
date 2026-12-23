@@ -439,6 +439,20 @@ test("prime binds private runner caches over root and covered dependencies", () 
   expectRunnerCaches(args, dirname(work));
 });
 
+test("prime runs a covered check on a private copy of the repo's test data", () => {
+  const { run } = primeFixture('cat "$SHOP_DATA_DIR/db"');
+  write(join(home, "fleet-data/shop/db"), "seed\n");
+  const config = JSON.parse(readFileSync(file, "utf8"));
+  write(file, JSON.stringify({ ...config, testData: { [origin]: [{ name: "shop-data", source: "~/fleet-data/shop", env: "SHOP_DATA_DIR", when: ["apps/site"] }] } }));
+  const result = run();
+  expect(result.stderr.toString()).toBe("");
+  expect(result.exitCode).toBe(0);
+  const args = boxFile("check-args").split("\n");
+  const copy = args[args.indexOf("SHOP_DATA_DIR") + 1]!;
+  expect(copy).toMatch(/\/test-data-[^/]+\/shop-data$/);
+  expect(existsSync(copy)).toBe(false);
+}, 20000);
+
 test("prime reconnects to one detached unit after SSH resets during polling", () => {
   const { result } = primeBox("sleep 1; echo connected", false, true);
   expect(result.exitCode).toBe(0);

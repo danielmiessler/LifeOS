@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { safeDataName } from "../jobs/check-recipe";
 import type { Pair, TestPlan } from "../jobs/quality-checks";
+import { reportDataGap } from "./placement";
 import { everyBox, knownGaps, recordGap, type Gap } from "./prerequisites";
 import { FLEET_PATH } from "./probe";
-import { checkLimits, gitSource } from "./repo";
+import { checkLimits, gitSource, repoTestData } from "./repo";
 import { loadRoster, runOn, sshTransport } from "./roster";
 import { cleanup, pickWorkerHost, remoteDir, stage } from "./worker";
 
@@ -11,13 +13,25 @@ export type BoxContext = { checkout: string; base?: string; host?: string };
 export type BoxResult = Pair[] | { prerequisite: Gap };
 export type BoxTests = (context: BoxContext, plan: TestPlan) => Promise<BoxResult | null>;
 
-/** A box's report that it lacks a browser prerequisite, named after the box and kept so placement avoids it for this repo.
- *  An app the repo never starts is no box's fault: recording it would stop quality for every other change too. */
+/** The plan as a box gets it, with the repo's test data folders when it declares any. */
+export function withTestData(plan: TestPlan, repoUrl: string): TestPlan {
+  const testData = repoTestData(repoUrl);
+  return testData.length ? { ...plan, testData } : plan;
+}
+
+/** A box's report that it lacks a browser prerequisite or test data, named after the box and kept so placement avoids it
+ *  for this repo. An app the repo never starts is no box's fault: recording it would stop quality for every other change too. */
 export function boxGap(output: unknown, host: string, repo: string): { prerequisite: Gap } | undefined {
   const p = (output as { prerequisite?: Record<string, unknown> } | null)?.prerequisite;
   if (!p || Array.isArray(output) || !["what", "where", "how"].every(k => typeof p[k] === "string" && p[k])) return;
-  const gap: Gap = { host, what: String(p.what), where: String(p.where), how: String(p.how), ...(p.byFleet === true && { byFleet: true }) };
+  const gap: Gap = { host, what: String(p.what), where: String(p.where), how: String(p.how), ...(p.byFleet === true && { byFleet: true }),
+    ...(safeDataName(p.data) && { data: String(p.data) }) };
   if (p.app === true) return { prerequisite: everyBox(gap) };
+  if (gap.data) {
+    // Quality runs also skip boxes short of a browser, so those cannot be the ones that hold the data.
+    const skipped = new Map([...knownGaps(repo)].map(([name, g]) => [name, g.what]));
+    return { prerequisite: reportDataGap(gap, repo, { runner: "claude", skipped }) };
+  }
   recordGap(repo, gap);
   return { prerequisite: gap };
 }
@@ -56,7 +70,7 @@ async function runOnBox({ checkout, base, host }: BoxContext, plan: TestPlan): P
         if (put.code !== 0) continue;
         const limits = checkLimits(git.url, box.name);
         const r = await runOn(sshTransport, box, `export PATH=${FLEET_PATH}; bun ${dir}/quality-checks.ts ${dir}`,
-          7_200_000, new Blob([JSON.stringify({ plan, limits })]));
+          7_200_000, new Blob([JSON.stringify({ plan: withTestData(plan, git.url), limits })]));
         if (r.code !== 0) continue;
         const pairs = JSON.parse(r.out);
         const missing = boxGap(pairs, box.name, git.key);

@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { attribute } from "../../TOOLS/AgentComment";
 import type { Operation } from "./act";
-import { Ledger, ledgerFile, type Unit } from "./ledger";
+import { Ledger, ledgerFile, type PushHeld, type Unit } from "./ledger";
 
 const url = (value: unknown) => String(value).replace(/\/$/, "").toLowerCase();
 const numbered = (value: unknown) => /^https:\/\/github\.com\/([^/]+\/[^/]+)\/(?:issues|pull)\/([1-9]\d*)\/?$/i.exec(String(value));
@@ -61,9 +61,9 @@ export async function standingRefusal(op: Operation, path = ledgerFile()) {
 }
 
 /** Record that `op` was refused for unit `key`: the unit parks, and act refuses the action for everyone until a permit. */
-export async function recordRefusal(ledger: Ledger, key: string, op: Operation, reason: string): Promise<string> {
+export async function recordRefusal(ledger: Ledger, key: string, op: Operation, reason: string, held?: PushHeld): Promise<string> {
   const fp = fingerprint(op), repo = actionRepo(op);
-  await ledger.refuse(key, { fingerprint: fp, action: op.action, target: actionTarget(op), ...(repo && { repo }), reason });
+  await ledger.refuse(key, { fingerprint: fp, action: op.action, target: actionTarget(op), ...(repo && { repo }), reason, ...(held && { held }) });
   return fp;
 }
 
@@ -71,7 +71,7 @@ export async function recordRefusal(ledger: Ledger, key: string, op: Operation, 
 export function heldForPrincipal(unit: Unit): string | null {
   const park = unit.parked?.[0];
   if (park) return `parked on a ${park.kind}: ${park.reason}`;
-  const refused = Object.values(unit.refusals ?? {}).find((r) => !r.permit);
+  const refused = Object.values(unit.refusals ?? {}).find((r) => !r.permit && !r.moved);
   return refused ? `refused ${refused.action}: ${refused.reason}` : null;
 }
 

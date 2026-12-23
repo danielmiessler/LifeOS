@@ -15,7 +15,8 @@ type DeployConfig = {
   /** Production hosts. A deployment walk counts only on one of them. */
   hosts?: string[];
 };
-type WalkWrites = { stagingHosts: string[]; forbidden: string[] };
+/** `appWrites`: exact addresses the app posts to by itself, such as a session renewal. */
+type WalkWrites = { stagingHosts: string[]; forbidden: string[]; appWrites?: string[] };
 /** The machine running `fleet orchestrate`. */
 export const PRINCIPAL_MACHINE = "principal-machine";
 type HostedWalk = { command?: string[]; tool?: string; signIn?: "none" | "principal-session"; timeoutMs?: number; minIdleSec?: number };
@@ -75,10 +76,12 @@ export function checkedProof(value: unknown): ProofConfig {
   const host = (v: unknown) => typeof v === "string" && /^(?:[a-z0-9-]+\.)+[a-z0-9-]+$/i.test(v);
   const writes = cfg.walkWrites;
   if (writes !== undefined) {
-    invariant(map(writes, ["stagingHosts", "forbidden"]) && Array.isArray(writes.stagingHosts) &&
+    invariant(map(writes, ["stagingHosts", "forbidden", "appWrites"]) && Array.isArray(writes.stagingHosts) &&
       writes.stagingHosts.length && writes.stagingHosts.every(host) && Array.isArray(writes.forbidden) &&
       writes.forbidden.every(v => host(v) || (typeof v === "string" && /^\/[\w./-]*$/.test(v) &&
-        !v.includes("//") && !v.split("/").some(p => p === "." || p === ".."))), "Invalid walk write settings");
+        !v.includes("//") && !v.split("/").some(p => p === "." || p === ".."))) &&
+      (writes.appWrites === undefined || (Array.isArray(writes.appWrites) && writes.appWrites.every(v => typeof v === "string" &&
+        /^https:\/\/[a-z0-9.-]+\/[\w./-]+$/.test(v) && new URL(v).href === v))), "Invalid walk write settings");
   }
   const d = cfg.deploy;
   if (d !== undefined) {
@@ -156,7 +159,7 @@ export type ClosePlan = {
 /** Shared by triage and the worker, which reads the full, unrenamed merge diff. */
 export function testAsset(path: string): boolean {
   return /(?:^|\/)(?:__(?:tests|snapshots|fixtures|mocks|helpers|test[-_]?utils)__|tests?|e2e|testing|mocks?|fixtures?|test[-_.]?(?:utils?|helpers?|support|fixtures?|mocks?|setup|data))\//i.test(path)
-    || /[._-](?:test|spec)\.[cm]?[jt]sx?$|\.snap$/i.test(path)
+    || /[._-](?:test|spec)\.(?:[cm]?[jt]sx?|(?:ba)?sh)$|\.snap$/i.test(path)
     || /(?:^|\/)(?:(?:vitest|jest|playwright|vite|cypress|bun)[.-](?:config|setup|teardown|workspace|projects|global[-_.]?(?:setup|teardown))|(?:global[-_.]?)?(?:setup|teardown)(?:[-_.]?tests?)?|test[-_.]?(?:utils?|helpers?|support|fixtures?|mocks?|setup|config)|mocks?|fixtures?)(?:[.-]|$)/i.test(path)
     || /(?:^|\/)(?:tsconfig[.-](?:tests?|spec)|setupFiles(?:AfterEnv)?|(?:jest|vitest|playwright)[.-].+[.-]config)\./i.test(path)
     || /[.-](?:mocks?|fixtures?|test-utils|test-helpers|setup)\.[cm]?[jt]sx?$/i.test(path);
@@ -189,7 +192,7 @@ export function classify(paths: string[], issue: string, cfg?: ProofConfig, labe
     ? cfg.defaultClass : names.find(k => cfg.classes[k] === need);
   const hosted = find("hosted-walk");
   const covers = (patterns: string[]) => production.length > 0 && production.every(p => matches(patterns, p));
-  const mandatory = cfg.rules.find(r => cfg.classes[r.class] === "hosted-walk" && (
+  const mandatory = production.length > 0 && cfg.rules.find(r => cfg.classes[r.class] === "hosted-walk" && (
     (r.paths && (r.allPaths ? covers(r.paths) : production.some(p => matches(r.paths!, p)))) ||
     (r.issue && new RegExp(r.issue, "i").test(issue)) || (r.signals && new RegExp(r.signals, "i").test(signals))));
   if (mandatory) return { name: mandatory.class, from: "rule" };
@@ -463,6 +466,24 @@ export async function walkCurrent(plan: ClosePlan, { clone, main }: History, run
   return await coversInterval(repo, clone, plan.fix, main, runner) && coversInterval(repo, clone, pin, main, runner, paths);
 }
 
+/**
+ * The commit a deployment must contain once main has changed the fix's paths: the last one on main to touch them. A later
+ * commit may build nothing for the app, so pinning to main itself could wait forever. Main stands in only with no clone to ask; a clone that cannot say throws.
+ */
+export async function lastTouch(plan: ClosePlan, { clone, main }: History, runner: Runner) {
+  const log = async () => {
+    const sha = (await runner("git", ["-C", clone, "--literal-pathspecs", "log", "--first-parent", "--diff-merges=first-parent", "-1", "--format=%H",
+      plan.fix + ".." + main, "--", ...walkPaths(plan)])).trim();
+    return commit.test(sha) && await coversInterval("", clone, sha, main, runner, walkPaths(plan)) ? sha : main;
+  };
+  try { return await log(); } catch { /* the clone may not have main's newest commits yet */ }
+  try { await runner("git", ["-C", clone, "rev-parse", "--git-dir"]); } catch { return main; }
+  try {
+    await runner("git", ["-C", clone, "fetch", "--quiet", "origin", "main"]);
+    return await log();
+  } catch (error) { throw new Error(`Cannot tell which commit last changed the fix's files: ${error instanceof Error ? error.message : String(error)}`); }
+}
+
 /** Whether any watched path differs between the merge's first parent and main, read from GitHub. */
 async function remoteChanged(repo: string, fix: string, main: string, paths: string[], runner: Runner) {
   const parent = (await runner("gh", ["api", `repos/${repo}/commits/${fix}`, "--jq", ".parents[0].sha"])).trim();
@@ -506,7 +527,8 @@ function allowedWrite(value: string, policy: WalkWrites) {
   const u = new URL(value);
   const host = u.hostname.toLowerCase();
   const path = u.pathname.toLowerCase().replace(/\/+/g, "/");
-  if (u.username || u.password || u.port || !policy.stagingHosts.some(h => h.toLowerCase() === host)) return false;
+  if (u.username || u.password || u.port ||
+      !(policy.appWrites?.includes(value) || policy.stagingHosts.some(h => h.toLowerCase() === host))) return false;
   return !policy.forbidden.some(entry => {
     const rule = entry.toLowerCase();
     return rule.startsWith("/") ? path.startsWith(rule.replace(/\/$/, "")) : host === rule || host.endsWith("." + rule);

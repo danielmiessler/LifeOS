@@ -1,6 +1,7 @@
 import { STATE_STALE_S } from "./check";
 import { OVERLOAD_PER_CORE, probeLoad } from "./probe";
 import { assertFits, defaultSize, machineSizing, usableRamGb, packageSize, RUN_SIZE, type RunCaps, type RunSize } from "./run-caps";
+import { dataLacking, everyBox, recordGap, type Gap } from "./prerequisites";
 import { checkedLimits, loadRoster, loadState } from "./roster";
 import type { AdmissionLimits, FleetState, Machine, MachineState, Roster, Transport } from "./types";
 
@@ -175,6 +176,29 @@ export interface WorkerOptions extends PlacementOptions {
   keyed?: boolean;
 }
 
+/** A Linux box that could take the run once it has room. Load and the age of a reading are left out: both pass. */
+function couldRun(m: MachineState | undefined, o: WorkerOptions) {
+  if (!m?.reachable || !m.capabilities.jobs || m.facts?.os !== "linux") return false;
+  if (o.runner === "claude") return claudeRefusal(m) === null;
+  return !!m.facts.tools.codex && (!!o.keyed || !!m.facts.logins.codex || !!m.facts.macHeld?.codex);
+}
+
+/** Which boxes are known to lack the repo's test data, and whether another that could take the run is not. */
+function testDataBoxes(repo: string, o: WorkerOptions, config: Roster, byName: ReadonlyMap<string, MachineState>) {
+  const lacking = dataLacking(repo, [...byName.values()]);
+  const held = config.machines.some(r => !r.self && r.prefer !== "manual" && !lacking.has(r.name) && !config.exclude?.includes(r.name)
+    && !o.skipped?.has(r.name) && couldRun(byName.get(r.name), o));
+  return { lacking, held };
+}
+
+/** Records that a box lacks a repo's test data. The gap is every box's once no other box may hold it, which only a
+ *  person can change. Placement reads the same rule, so a box's gap means the next run really goes elsewhere. */
+export function reportDataGap(gap: Gap, repo: string, o: WorkerOptions): Gap {
+  recordGap(repo, gap);
+  const byName = new Map((loadState()?.machines ?? []).map(m => [m.name, m]));
+  return testDataBoxes(repo, o, loadRoster(), byName).held ? gap : everyBox(gap);
+}
+
 /** Automatic placement ranks eligible machines by requested clone freshness, preference, spread and room. */
 export function pickWorkerHost(want: string, o: WorkerOptions & { placed?: PlacedRun[] } = {}, snapshot = workerSnapshot(want, o)): HostPick {
   const { config, stateAt, byName } = snapshot;
@@ -214,15 +238,18 @@ export function pickWorkerHost(want: string, o: WorkerOptions & { placed?: Place
     const { size, loadUnits } = reservationFor(config, r, o);
     return workerRefusal(r, r ? byName.get(r.name) : undefined, stateAt, nowMs, runner, r ? on(r) : [], r && limitsFor(config, r.name), o.keyed, { ...size, loadUnits }, o.worktree) ?? linux(r);
   };
+  // With no box that may hold the data none is passed over, so the run that needs it can report it is nowhere.
+  const data = o.repoKey && runner !== "prime" ? testDataBoxes(o.repoKey, { ...o, runner }, config, byName) : undefined;
+  const lacks = (r: Machine) => data?.held && data.lacking.has(r.name) ? `lacks test data ${data.lacking.get(r.name)} for this repo` : null;
   if (want !== "auto") {
     const row = roster.find((r) => r.name === want);
-    const why = refusal(row) ?? full(row!);
+    const why = refusal(row) ?? lacks(row!) ?? full(row!);
     return why ? { ok: false, reason: `${want} ${why}` } : { ok: true, host: host(row!), why: `${want} as named` };
   }
   // A manual-only machine is used only when named (ISC-263).
   // A run that must see the coordinator's own OS (Fleet ISC-1509) skips machines on another one.
   const osWhy = (r: Machine) => (o.os && byName.get(r.name)?.facts?.os !== o.os ? `is not ${o.os}` : null);
-  const why = (r: Machine) => refusal(r) ?? osWhy(r) ?? (r.prefer === "manual" ? "is manual-only; name it to use it" : null) ?? full(r);
+  const why = (r: Machine) => refusal(r) ?? osWhy(r) ?? (r.prefer === "manual" ? "is manual-only; name it to use it" : null) ?? lacks(r) ?? full(r);
   // Equal or unknown clone times keep the normal spread and preference rules.
   const less = (r: Machine) => (r.prefer === "less" ? 1 : 0);
   const pref = (r: Machine) => (r.prefer === "prefer" ? 0 : 1);

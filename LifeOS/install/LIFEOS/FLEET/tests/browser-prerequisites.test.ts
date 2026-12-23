@@ -356,3 +356,40 @@ test("fleet check lists the browser prerequisites of the repo's Playwright confi
     else process.env.FLEET_REPOS = previous;
   }
 });
+
+/** The two runs on any platform: the sandbox and the browser are stood in for, the start script and the reports are real files. */
+async function phases(before: unknown, after: unknown, wrapped: boolean) {
+  const { run, work, box } = appB({ config: wrapped ? undefined : WEB_SERVER });
+  put(work, { [START]: SERVE() });
+  chmodSync(join(work, START), 0o755);
+  const stand = { ...box, runExtras: () => ({ ro: [], rw: [], path: [], packages: [], browser: undefined, channels: [] }),
+    prepareViteMounts: () => {}, sandboxPrefix: () => ["bwrap", "--chdir", work], browserGap: () => undefined } as typeof box;
+  const bin = join(work, "node_modules/.bin/playwright"), answer = join(run, "answer"), base = plan(), answers = [before, after];
+  chmodSync(bin, 0o755);
+  let n = 0;
+  const result = await checkFiles(run, { ...base, files: base.files.map(f => ({ ...f, ...(wrapped && { localApp: [START, "--"] }) })) }, stand, (cmd) => {
+    const body = cmd.at(-1)!, out = / > '([^']+)\.log' 2>&1$/.exec(body)![1]!, next = answers[n++] as { exit: number; json: string };
+    writeFileSync(answer, next.json);
+    writeFileSync(bin, `#!/bin/sh\ncp '${answer}' '${out}'\nexit ${next.exit}\n`);
+    const r = Bun.spawnSync(["/bin/sh", "-c", body], { cwd: join(work, "apps/app-b/web"), env: { PATH: dirname(bin) + ":/usr/bin:/bin" } });
+    return { started: true, out: "", status: r.exitCode, timedOut: false };
+  });
+  if (!Array.isArray(result)) return result;
+  return result.map(p => ({ before: p.before!.outcomes, down: !!p.before!.unreachable, after: p.after.outcomes }));
+}
+const failing = (...messages: string[]) => ({ exit: 1, json: report(messages.map(message => ({ status: "failed", message }))) });
+const green = { exit: 0, json: report([{ status: "passed" }]) };
+
+for (const wrapped of [true, false]) test(`an app the first run could not reach proves nothing, a failed assertion does (start script: ${wrapped})`, async () => {
+  // Without a start script the config's own port is already a prerequisite, so the refusal is on another.
+  const port = wrapped ? 5173 : 8787;
+  for (const message of [`page.goto: net::ERR_CONNECTION_REFUSED at http://localhost:${port}/`, `Error: apiRequestContext.post: connect ECONNREFUSED 127.0.0.1:${port}`,
+    "\u001b[31mError: page.goto: NS_ERROR_CONNECTION_REFUSED\u001b[39m"])
+    expect(await phases(failing(message), green, wrapped)).toEqual([{ before: ["unreachable"], down: true, after: ["passed"] }]);
+  const setup = { exit: 1, json: JSON.stringify({ suites: [], errors: [{ message: "Error: connect ECONNREFUSED ::1:" + port }] }) };
+  expect(await phases(setup, green, wrapped)).toEqual([{ before: [null], down: true, after: ["passed"] }]);
+  const assertion = "Error: expect(received).toContain(expected)\n\nReceived: \"net::ERR_CONNECTION_REFUSED\"";
+  expect(await phases(failing(assertion), green, wrapped)).toEqual([{ before: ["failed"], down: false, after: ["passed"] }]);
+  expect(await phases(green, failing(`page.goto: net::ERR_CONNECTION_REFUSED at http://localhost:${port}/`), wrapped))
+    .toEqual([{ before: ["passed"], down: false, after: ["failed"] }]);
+});

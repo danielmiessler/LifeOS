@@ -10,6 +10,7 @@ import { isAttributed } from "../../TOOLS/AgentComment";
 import { invariant } from "../../TOOLS/Invariant";
 import { RELEASE_GRAMMAR } from "./release";
 import { lifeosDir } from "./roster";
+import { CUT } from "./transcript";
 
 /** Where a ruling can be found verbatim. A transcript line counts only from the principal's side; an issue comment only from their login. */
 export type RulingSource =
@@ -32,8 +33,8 @@ export function principalLogin(path = principalFile()): string {
 
 export const sameLogin = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
-/** Agent comments can use the principal's login. Check the header before dropping blockquotes. */
-export const ownWords = (text: string) => isAttributed(text) ? "" : text.split("\n").filter((l) => !/^\s*>/.test(l)).join("\n");
+/** Agent comments can use the principal's login, so the header is checked first. A quoted line leaves a cut, or the words around it would read as one sentence. */
+export const ownWords = (text: string) => isAttributed(text) ? "" : text.split("\n").map((l) => /^\s*>/.test(l) ? CUT : l).join("\n").replace(new RegExp(`^[\\s${CUT}]+|[\\s${CUT}]+$`, "g"), "");
 
 /** Spans the principal put in double quotes, as [open, close] indexes of the quote marks. */
 function quotedSpans(text: string): [number, number][] {
@@ -73,6 +74,7 @@ type Found = { verified: true; source: RulingSource["kind"]; where?: string; sai
 function findRuling(quote: string, sources: RulingSource[], principal?: string, whole = false): Found {
   const q = squash(quote);
   if (q === "") return { verified: false, reason: "the ruling quotes nothing" };
+  if (q.includes(CUT)) return { verified: false, reason: "the quote spans text that was cut from the message" };
   for (const s of sources) {
     if (s.kind === "transcript" && s.role !== "user") continue;
     if (s.kind === "issue-comment" && !sameLogin(s.author, (principal ??= principalLogin()))) continue;

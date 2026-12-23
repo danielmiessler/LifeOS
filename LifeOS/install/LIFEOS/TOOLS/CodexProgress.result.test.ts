@@ -41,7 +41,7 @@ async function runFixture(mode: string, root: string, resumeId?: string) {
   mock.module("../FLEET/lib/repo", () => ({
     gitSource: () => ({ ok: true, src: { root, key: "a".repeat(16), base: "b".repeat(40), url: "git@h:o/r", sub: packaged ? "pkg" : "." },
       packageSize: resumeId ? undefined : packageSize, packageCap: resumeId ? undefined : packageCap }),
-    repoChecks: () => [], repoMcpServers: () => [], checkLimits: () => ({}),
+    repoChecks: () => [], repoMcpServers: () => [], checkLimits: () => ({}), repoTestData: () => [],
   }));
   mock.module("../FLEET/lib/leases", () => ({
     reserveHost: (_host: string, options: { size?: unknown; packageCaps?: unknown; exclusive?: boolean }) => {

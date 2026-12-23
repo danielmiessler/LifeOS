@@ -25,6 +25,16 @@ function recentSessions(): string[] {
   return files.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(0, MAX_FILES).map(f => f.path);
 }
 
+const LEFTOVER = /<\/?(?:system-reminder|pasted[_-]content|task-notification|[\w-]*hook|tool[_-]result)\b/i;
+/** Stands where a block was cut out, so words on either side of it never read as one statement. */
+export const CUT = "\uFFFC";
+/** What was typed: pasted blocks, reminders and a relayed agent note are not the principal's words. */
+const typed = (text: string) => text
+  .replace(/<(system-reminder|pasted[_-]content)\b[^>]*>[\s\S]*?<\/\1\b[^>]*>/gi, CUT)
+  .replace(/^[\s\uFFFC]+|[\s\uFFFC]+$/g, "")
+  .replace(/^\s*Here is a note offered by a side agent:\s*\n(?:[ \t]*(?:>.*)?(?:\n|$))*/, "")
+  .trim();
+
 /** Older prompts lack origin fields. When present, the origin must agree with a typed user message. */
 function promptTexts(line: string): string[] {
   let row;
@@ -33,8 +43,8 @@ function promptTexts(line: string): string[] {
   const q = row?.type === "attachment" ? row.attachment : undefined;
   if (q?.type === "queued_command") {
     if (q.origin?.kind !== "human" || q.commandMode !== "prompt" || q.isMeta || typeof q.prompt !== "string") return [];
-    const t = q.prompt.trim();
-    return t && !isInjected(t) && !/<\/?(?:system-reminder|pasted[_-]content|task-notification|[\w-]*hook|tool[_-]result)\b/i.test(t) ? [t] : [];
+    const t = typed(q.prompt);
+    return t && !isInjected(t) && !LEFTOVER.test(t) ? [t] : [];
   }
   if (row?.type !== "user" || row.isMeta || row.isCompactSummary || row.isSidechain || row.isVisibleInTranscriptOnly) return [];
   if ((row.message?.role ?? "user") !== "user" || (row.role ?? "user") !== "user") return [];
@@ -48,9 +58,9 @@ function promptTexts(line: string): string[] {
   if (row.toolUseResult !== undefined || !Array.isArray(blocks) || blocks.some(b => b?.type === "tool_result")) return [];
   const texts: string[] = blocks
     .filter(b => b?.type === "text" && typeof b.text === "string" && !b.isMeta && !b.isPasted)
-    .map(b => b.text.replace(/<(system-reminder|pasted[_-]content)\b[^>]*>[\s\S]*?<\/\1>/gi, " ").trim());
+    .map(b => typed(b.text));
   // A leftover tag can enclose other text blocks. Discard the whole row in that case.
-  if (texts.some(t => /<\/?(?:system-reminder|pasted[_-]content|task-notification|[\w-]*hook|tool[_-]result)\b/i.test(t))) return [];
+  if (texts.some(t => LEFTOVER.test(t))) return [];
   return texts.filter(t => t && !isInjected(t) && !/^(?:This session is being continued|Caveat: The messages below)/i.test(t));
 }
 

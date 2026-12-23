@@ -15,7 +15,7 @@ import { invariant } from "../../TOOLS/Invariant";
 import { configKeys, lifeosDir, loadRoster, workerCount } from "./roster";
 import { toolchainPins } from "./toolchain";
 import { assertFits, checkedCaps, checkedSize, type RunCaps, type RunSize } from "./run-caps";
-import { scriptName, type CheckCache, type CheckSpec } from "../jobs/check-recipe";
+import { RESERVED_ENV, safeTestData, scriptName, type CheckCache, type CheckSpec, type TestData } from "../jobs/check-recipe";
 import { AGENT_PATCH } from "../jobs/check-scope";
 
 /** `checkBase`: the clean commit the box's checks judge the run's change against when `base` is not one (check-scope.ts). */
@@ -85,11 +85,29 @@ function checkedPrerequisites(value: unknown): Prerequisites {
     playwright: { browsers, deps: pw.deps === undefined ? browsers : list<Browser>(pw.deps, browser) } };
 }
 
+function checkedTestData(url: string, value: unknown): TestData[] {
+  invariant(Array.isArray(value) && value.length > 0, `fleet-repos.json testData for ${url} must be a nonempty list`);
+  const names = new Set<string>(), variables = new Set<string>();
+  return value.map((item, i) => {
+    const label = `fleet-repos.json testData[${i}] for ${url}`;
+    invariant(item && typeof item === "object" && Object.keys(item).every(k => ["name", "source", "env", "when"].includes(k)),
+      label + " takes name, source, env and when only");
+    invariant(safeTestData(item), label + " needs a plain name, a source that is an absolute or ~/ folder with no hidden part, spaces or quotes, " +
+      "and an env variable name other than PATH, HOME, TMPDIR and the like or FLEET_*");
+    const { name, source, env, when } = item;
+    invariant(Array.isArray(when) && when.length > 0 && when.every(packagePath) && new Set(when).size === when.length,
+      label + " needs when, a list of unique package paths");
+    invariant(!names.has(name) && !variables.has(env), label + " lists a name or env variable twice");
+    names.add(name); variables.add(env);
+    return { name, source, env, when };
+  });
+}
+
 /** Like checks, packageCaps is keyed by origin URL. Validate all folders before using any of them. */
 function repoConfig(file = reposFile(), warnings?: string[]) {
-  const j: { repos?: unknown; checkWorkers?: unknown; checkBudget?: unknown; prerequisites?: unknown; packageCaps?: unknown; packageSizes?: unknown; checks?: Record<string, unknown>; quality?: Record<string, unknown>; mcpServers?: Record<string, unknown> } =
+  const j: { repos?: unknown; checkWorkers?: unknown; checkBudget?: unknown; prerequisites?: unknown; packageCaps?: unknown; packageSizes?: unknown; testData?: unknown; checks?: Record<string, unknown>; quality?: Record<string, unknown>; mcpServers?: Record<string, unknown> } =
     existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
-  configKeys(j, ["repos", "checks", "checkWorkers", "checkBudget", "prerequisites", "packageCaps", "packageSizes", "quality", "mcpServers", "orchestrate"], "fleet-repos.json");
+  configKeys(j, ["repos", "checks", "checkWorkers", "checkBudget", "prerequisites", "packageCaps", "packageSizes", "quality", "mcpServers", "orchestrate", "testData"], "fleet-repos.json");
   const repos = Array.isArray(j.repos) ? j.repos.filter((r): r is string => typeof r === "string").map(normUrl) : [];
   const entries = (value: unknown, label: string) => {
     invariant(value !== null && typeof value === "object" && !Array.isArray(value), `fleet-repos.json ${label} must be a map`);
@@ -138,6 +156,13 @@ function repoConfig(file = reposFile(), warnings?: string[]) {
     }
     return map;
   }
+  const testData: Record<string, TestData[]> = {};
+  if (j.testData !== undefined) for (const [origin, list] of entries(j.testData, "testData by origin")) {
+    const url = normUrl(origin);
+    invariant(url && repos.includes(url), "fleet-repos.json testData names an unregistered origin: " + origin);
+    invariant(!Object.hasOwn(testData, url), "fleet-repos.json testData lists " + url + " twice");
+    testData[url] = checkedTestData(url, list);
+  }
   const packageCaps = packageRules("packageCaps", checkedCaps);
   const packageSizes = packageRules("packageSizes", checkedSize);
   if (packageSizes.size || packageCaps.size) {
@@ -158,7 +183,7 @@ function repoConfig(file = reposFile(), warnings?: string[]) {
       }
     }
   }
-  return { repos, checkWorkers, checkBudget, prerequisites, packageCaps, packageSizes, checks: j.checks ?? {}, quality: j.quality ?? {}, mcpServers: j.mcpServers };
+  return { repos, checkWorkers, checkBudget, prerequisites, packageCaps, packageSizes, testData, checks: j.checks ?? {}, quality: j.quality ?? {}, mcpServers: j.mcpServers };
 }
 
 export type McpServer = { name: string; url: string; key?: string; codeGraph?: boolean };
@@ -193,10 +218,11 @@ export function repoMcpServers(cwd: string, source?: Pick<GitSource, "key">, fil
 
 /** Include undeclared repos too, so the first CI requirement can drift. Identify origins by opaque keys. */
 export function repoPrerequisites(file = reposFile(), warnings?: string[]) {
-  const { repos, prerequisites, checks } = repoConfig(file, warnings);
+  const { repos, prerequisites, checks, testData } = repoConfig(file, warnings);
   return [...new Set(repos)].filter(url => prerequisites.get(url) !== null)
     .map(url => {
-      const repo = { key: keyOf(url), ...(prerequisites.get(url) ?? checkedPrerequisites({})) };
+      const data = entryFor(testData, url) as TestData[] | undefined;
+      const repo = { key: keyOf(url), ...(prerequisites.get(url) ?? checkedPrerequisites({})), ...(data && { testData: data }) };
       if (warnings) {
         try { return { ...repo, checks: checkedScripts(url, checks) }; }
         catch { warnings.push(repo.key + " could not compare invalid checks"); }
@@ -210,6 +236,11 @@ function sizingFor(config: Pick<ReturnType<typeof repoConfig>, "packageSizes" | 
   const cap = matchPackage(config.packageCaps.get(url), sub);
   const packageDir = (size?.prefix.length ?? 0) > (cap?.prefix.length ?? 0) ? size?.prefix : cap?.prefix;
   return { size: size?.value, cap, packageDir };
+}
+
+/** `"testData": { "<origin url>": [{ name, source, env, when }] }`: box folders the repo's tests read as private copies. */
+export function repoTestData(url: string, file = reposFile()): TestData[] {
+  return (entryFor(repoConfig(file).testData, url) as TestData[] | undefined) ?? [];
 }
 
 export function packageSizing(url: string, file = reposFile()) {
@@ -265,7 +296,7 @@ function checkCaches(value: unknown): CheckCache[] {
     invariant(env === undefined || Array.isArray(env), "cache env must be a list");
     for (const key of env ?? []) {
       invariant(typeof key === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && !variables.has(key) &&
-        !/^(?:HOME|PATH|TMPDIR|PWD|SHELL|CI|BUN_OPTIONS|NODE_OPTIONS|LD_.*|DYLD_.*)$/.test(key), "Invalid or duplicate cache variable");
+        !RESERVED_ENV.test(key), "Invalid or duplicate cache variable");
       variables.add(key);
     }
     invariant(args === undefined || Array.isArray(args), "cache args must be a list");

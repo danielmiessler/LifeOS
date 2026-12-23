@@ -10,7 +10,7 @@ import { spawn } from "node:child_process";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, opendirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import type { BaseRerun, CheckResult, CheckSpec, HeadRerun } from "./claude-play";
-import { checkSteps, executionBudgetMs, needsFullBudget, perPackageChecks, packageChecks, runBudget, singleProcess, type CheckLimits } from "./check-recipe";
+import { checkSteps, executionBudgetMs, needsFullBudget, perPackageChecks, packageChecks, runBudget, singleProcess, type CheckLimits, type TestData } from "./check-recipe";
 
 /** The run-folder file lib/repo.ts handbackCommand reads. */
 export const AGENT_PATCH = "agent.patch";
@@ -318,6 +318,8 @@ function combine(c: CheckSpec, parts: (CheckResult & { dir: string })[]): CheckR
     ...(failing.length && { failing }), ...(preexisting.length && { preexisting }), ...(flaky.length && { flaky }),
     ...(baseRerun && { baseRerun }), ...(headRerun && { headRerun }),
     ...(parts.some(p => p.partial || p.outcome === "partial") && { partial: true }),
+    // Kept only while missing test data is all that went wrong.
+    ...(shown.every(p => p.testData) && { testData: shown[0]?.testData }),
     ms: parts.reduce((a, p) => a + p.ms, 0), tail: tail.slice(Math.max(0, tail.length - TAIL_CHARS + summary.length)) + summary,
     packages: parts.map((p) => ({ dir: p.dir, outcome: p.outcome, exit: p.exit, ms: p.ms })) };
 }
@@ -399,7 +401,7 @@ function* waves(checks: CheckSpec[], budget: number, mode: (check: CheckSpec) =>
  * that pass there too failed only under the full run's load and do not fail the change either.
  */
 export async function agentChecks(o: { run: string; realHome: string; git?: Git; prime?: boolean; checks: CheckSpec[]; runIn: ScopedRun;
-  limits?: CheckLimits; reserve?: Reserve; emit?: (r: CheckResult) => void;
+  limits?: CheckLimits; reserve?: Reserve; emit?: (r: CheckResult) => void; testData?: TestData[];
   onBase?: (root: string, dir: string, check: CheckSpec) => Promise<CheckResult> }): Promise<CheckResult[]> {
   if (!o.git) throw new Error("the run has no base commit to take the agent's patch against, so no check ran");
   const patched = o.prime ? [] : await saveAgentPatch(o.run, o.realHome, o.git);
@@ -469,6 +471,8 @@ async function changeChecks(o: Parameters<typeof agentChecks>[0], g: Git, change
   const packages = new Map([[".", root]]);
   for (const dir of dirs) if (dir !== ".") packages.set(dir, await manifest(dir));
   const covered = o.checks.flatMap(c => c.when ?? []);
+  // A root check runs every package's tests, so it needs the data when a dependency of a `when` package changes.
+  if (o.checks.some(c => c.scope === "root")) covered.push(...(o.testData ?? []).flatMap(d => d.when));
   const affected = new Set(dirs);
   if (covered.length) {
     if (o.prime || rootChanged || dirs.includes(".")) {
@@ -572,7 +576,7 @@ async function changeChecks(o: Parameters<typeof agentChecks>[0], g: Git, change
       const share = Math.floor(budget / group.length);
       const workers = kind === "single" ? 1 : Math.min(limits.workers ?? share, share);
       const pinned: ScopedRun = async (d, c) => {
-        const check = { ...c, workers, scripts: packages.get(d)!.scripts };
+        const check = { ...c, workers, scripts: packages.get(d)!.scripts, ...(d === "." && o.testData && { touched: [...affected] }) };
         const r = await onBase(`${c.kind}:${c.script}@${dir ?? "*"}`, d, check, await o.runIn(d, check));
         return r.outcome === "timeout" ? { ...r, tail: `${r.tail}\n${c.script} ran out of time after ${Math.round(c.timeoutMs / 1000)}s` } : r;
       };

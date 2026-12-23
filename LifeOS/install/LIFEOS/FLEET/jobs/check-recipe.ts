@@ -9,7 +9,24 @@ export type CheckLimits = { workers?: number; budget?: number; repoBudget?: numb
  *  with `{cache}` replaced by the folder, for tools that take the location as a command-line flag. */
 export type CheckCache = { name: string; env?: string[]; args?: string[] };
 export type CheckSpec = { when?: string[]; caches?: CheckCache[]; coldTimeoutMs?: number; kind: "test" | "typecheck" | "lint" | "build"; script: string; timeoutMs: number; scope?: "root"; package?: string };
-export const perPackageChecks = (checks: CheckSpec[]) => !checks.length || checks.some(c => c.package !== undefined);
+/** A folder on a box that tests under `when` read through `env`, always as a private copy. */
+export type TestData = { name: string; source: string; env: string; when: string[] };
+export const RESERVED_ENV = /^(?:HOME|PATH|TMPDIR|PWD|SHELL|CI|BUN_OPTIONS|NODE_OPTIONS|LD_.*|DYLD_.*)$/;
+export const safeDataName = (name: unknown): boolean => typeof name === "string" && /^[A-Za-z0-9][\w.-]{0,63}$/.test(name);
+/** `source` goes into shell commands, so its characters are limited. No segment starts with a dot: no `..`, no sign-in folders. */
+export function safeTestData(d: Pick<TestData, "name" | "source" | "env">): boolean {
+  return safeDataName(d.name)
+    && typeof d.source === "string" && /^~?(?:\/[\w@+-][\w@.+-]*)+\/?$/.test(d.source)
+    && typeof d.env === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(d.env) && !RESERVED_ENV.test(d.env) && !d.env.startsWith("FLEET_");
+}
+export const testDataFor = (data: TestData[] | undefined, paths: string[]) =>
+  (data ?? []).filter(d => d.when.some(w => paths.some(p => p === w || p.startsWith(w + "/"))));
+export const testDataPath = (source: string, home: string) => source.startsWith("~/") ? join(home, source.slice(2)) : source;
+/** A box without a data set, as a gap a person reads: by name, never by folder. */
+export const missingData = (name: string, where: string) => ({
+  what: `test data ${name}`, where, how: `copy the folder that testData ${name} names to that box, then run fleet check`, data: name,
+});
+export const perPackageChecks =(checks: CheckSpec[]) => !checks.length || checks.some(c => c.package !== undefined);
 export const automaticBudgetMs = 3 * 1_800_000;
 export const workerWaitMs = 1_800_000;
 export const executionBudgetMs = (checks: CheckSpec[]) =>
@@ -363,6 +380,8 @@ const FAILED_FILE = [
 ];
 // Vitest marks each file that passed with a check mark, and Jest puts PASS before it.
 const PASSED_FILE = new RegExp("^\\s*(?:✓|PASS)\\s+" + TEST_FILE + "(?:\\s+\\(|\\s+\\d+ms|\\s*$)", "u");
+/** Turbo puts `package:task: ` before each line. Tasks can interleave, so such a line names its file and never accounts for the whole failure. */
+const TASK_PREFIX = /^\s*(?:[\w@./-]+:){2,} ?/;
 const FAILED_COUNT = [/^\s*Test Files\s+(\d+) failed\b/, /^\s*Test Suites:\s+(\d+) failed\b/];
 // Where a whole-file error ends: the next test, a Vitest section rule, or the run's summary.
 const SECTION = /^\s*(?:●|⎯|(?:Test Files|Tests|Duration)\s{2,}|(?:Tests|Test Suites|Snapshots|Time):\s)/;
@@ -430,6 +449,15 @@ export function failureScan() {
         diagnostic.update(line.trim() + "\n");
         described = true;
       }
+    }
+    const task = line.replace(TASK_PREFIX, "");
+    if (task !== line && !/\b0 (?:failed|errors?)\b/.test(task) && [...FAILED_FILE, ...FAILED_COUNT, ...UNTIED].some(re => re.test(task))) {
+      untied = true;
+      const match = FAILED_FILE.map(re => re.exec(task)).find(Boolean);
+      // Vitest marks a project with |name|, so only a Jest heading can hold a bare project name before the path.
+      const file = !match ? "" : match[1] || match[4] || /❯| > /.test(task) ? match[2]! : named(match[2]!).file;
+      if (file && safeFile(file) && !(match![4] && match![4] !== file) && files.size < MAX_FAILING) files.add(file);
+      return;
     }
     if (raw.length > MAX_LINE) {
       if (/^\s*(?:FAIL|❯|●|Test Files|Test Suites:)/.test(line)) untied = true;

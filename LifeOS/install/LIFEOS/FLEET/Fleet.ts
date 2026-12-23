@@ -50,6 +50,10 @@
  *                                                Worker.ts, gate and publish their patches through fleet policy (lib/live.ts)
  *   fleet orchestrate supervise --repo <owner/name> [--interval S]   live passes with no cap, one supervisor per repo,
  *                                                the top-rung model judging errors and escalations (lib/supervise.ts)
+ *   fleet orchestrate mac-work [--repo <owner/name>] [--json] [--wait [--timeout-sec N]]   work only the principal's
+ *                                                machine can do; --wait blocks until there is some
+ *   fleet orchestrate mac-claim <owner/name#N>   lease one of those items (4 h) and print its brief as JSON
+ *   fleet orchestrate mac-finish <owner/name#N> <lease> --pr <url> | --release <reason>   end the lease
  *   fleet orchestrate questions                  what waits for the principal: questions and refused actions, and questions Fleet closed itself
  *   fleet orchestrate answer <id> <words>        the principal's answer or yes, verified verbatim on GitHub or in Claude Code
  *                                                add --option <letter> before the words when they mean a listed option
@@ -59,7 +63,7 @@
  *   fleet orchestrate accept-test <owner/name#N|all-not-visible> --by <words>   the principal's ruling that a walk-queued
  *                                                unit closes on its merged PR's test instead of the walk
  *
- * Exit codes: 0 ok · 1 refused or failed · 2 usage.
+ * Exit codes: 0 ok · 1 refused or failed · 2 usage · 3 `mac-work --wait` timed out.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -378,7 +382,7 @@ async function main(): Promise<number> {
     for (const [h, n] of by) console.log(`  ${h.padEnd(8)} ${n}`);
     return 0;
   }
-  console.error("usage: fleet reattach <runId> | enroll <name> --ssh <alias> --owned | remove <name> | list [--json] | prefer [<name> prefer|normal|less|manual] | prime <box> <owner/repo> | check [<name>] [--deep] [--json] | patch [<name>] [--json] | install <name…> [--json] | manifest [--json] | signin <name…> [--code <code> [--box]] | accounts [--held] | account add|import … | quality <run-dir> | clean | run <adapter.ts> [--local N] | report --run <log> | orchestrate poll --dry|sweep [--repo owner/name] [--dry-run]|retriage --repo owner/name [--older-than 3d] [--max N] [--dry-run]|run|questions|answer|digest|triage|adopt|accept-test");
+  console.error("usage: fleet reattach <runId> | enroll <name> --ssh <alias> --owned | remove <name> | list [--json] | prefer [<name> prefer|normal|less|manual] | prime <box> <owner/repo> | check [<name>] [--deep] [--json] | patch [<name>] [--json] | install <name…> [--json] | manifest [--json] | signin <name…> [--code <code> [--box]] | accounts [--held] | account add|import … | quality <run-dir> | clean | run <adapter.ts> [--local N] | report --run <log> | orchestrate poll --dry|sweep [--repo owner/name] [--dry-run]|retriage --repo owner/name [--older-than 3d] [--max N] [--dry-run]|run|mac-work|mac-claim|mac-finish|questions|answer|digest|triage|adopt|accept-test");
   return 2;
 }
 

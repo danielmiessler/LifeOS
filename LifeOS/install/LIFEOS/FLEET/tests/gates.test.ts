@@ -300,6 +300,15 @@ test("a ruling found verbatim in the principal's issue comment, transcript line 
   expect(verifyRuling(said, [{ kind: "isa", text: `- ruling: "${said}"`, path: "ISA.md" }])).toEqual({ verified: true, source: "isa", where: "ISA.md" });
 });
 
+test("words on both sides of a quoted line are not one ruling, and a reply under a quote still is", () => {
+  const from = (text: string): Source[] => [{ kind: "transcript", role: "user", text }, { ...principalComment, text } as Source];
+  for (const source of from("Yes\n> should I wait?\nmerge shop#12")) {
+    expect(verifyRuling("Yes merge shop#12", [source])).toMatchObject({ verified: false });
+    expect(verifyRuling("merge shop#12", [source])).toMatchObject({ verified: true });
+  }
+  for (const source of from("> may I merge?\n\nYes merge shop#12\n> thanks")) expect(verifyRuling("Yes merge shop#12", [source])).toMatchObject({ verified: true });
+});
+
 test("a summarized or relayed ruling is not verified", () => {
   const sources: Source[] = [
     principalComment,
@@ -514,6 +523,19 @@ test("the principal's reply on the issue resumes the unit, with the answer on re
   expect(await askPrincipal(KEY, question, {}, w.deps)).toEqual({ status: "answered", via: "ledger", answer: "Yes, allow it, but warn." });
   expect(w.posts).toHaveLength(1);
   expect(questionLines()).toHaveLength(1);
+});
+
+test("a reply with quoted text in the middle is asked again once, and a clean one after it counts", async () => {
+  await triaged(KEY);
+  const w = world();
+  await askPrincipal(KEY, question, {}, w.deps);
+  const ref = questionId(question);
+  principalSays(w, `answer ${ref}: Yes, allow it\n> with a warning?\nand log it.`);
+  for (let i = 0; i < 2; i++) expect((await answerQuestion(KEY, question, {}, w.deps)).status).not.toBe("resumed");
+  expect(w.posts).toHaveLength(2);
+  expect(JSON.stringify(w.posts[1])).toContain("quoted text in the middle");
+  principalSays(w, `answer ${ref}: Yes, allow it and log it.`);
+  expect(await answerQuestion(KEY, question, {}, w.deps)).toEqual({ status: "resumed", quote: "Yes, allow it and log it." });
 });
 
 test("an agent comment under the principal's login cannot supply or stand in for a ruling", async () => {

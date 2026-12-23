@@ -18,6 +18,7 @@ import { withLeaseLock, pidAlive, type Alive } from "./leases";
 import { SLOT_NAME } from "./orchestrate-config";
 import { recordRefusal } from "./refusal";
 import { lifeosDir } from "./roster";
+import { CUT } from "./transcript";
 import { answerFor, approvalFor, ownWords, releaseFor, type RulingSource, sameLogin, squash, verifyRuling, type Verified } from "./ruling";
 import { LOCKFILE } from "./triage";
 
@@ -363,11 +364,15 @@ async function replyTo(ref: string, question: string, comments: IssueComment[], 
     if (!tagged && !(asked >= 0 && questions.some(q => quotedPart(c.body).includes(q)))) continue;
     const answer = tagged ? words.replace(answerTag(ref), "").trim() : words;
     if (!answer) continue;
-    if (!options || listedChoice(answer, options)) return { answer, unmatched };
+    // Words on both sides of a quote are not one answer, so a clear reply further down still counts.
+    const split = answer.includes(CUT);
+    if (!split && (!options || listedChoice(answer, options))) return { answer, unmatched };
     unmatched = true;
     const marker = `<!-- fleet-unmatched:${ref}:${questionId(c.url || String(i))} -->`;
     if (!comments.some(comment => comment.body.includes(marker))) {
-      const body = `That reply matched no option. Please reply with the option letter, starting with \`answer ${ref}:\`.\n\n${marker}`;
+      const why = split ? "That reply has quoted text in the middle, so it can't be read as one answer. Please reply again without the quote"
+        : "That reply matched no option. Please reply with the option letter";
+      const body = `${why}, starting with \`answer ${ref}:\`.\n\n${marker}`;
       await d.post({ action: "comment", issueUrl: d.issueUrl, body });
     }
   }

@@ -110,13 +110,15 @@ export function claudeMcp(servers: import("../FLEET/lib/repo").McpServer[], comm
 }
 
 export async function remoteBuildSpec(staged: Pick<import("../FLEET/lib/worker").Staged, "host" | "git" | "id">,
-  spec: import("../FLEET/lib/worker").RemoteSpec, agentMs: number) {
+  spec: import("../FLEET/lib/worker").RemoteSpec, agentMs: number, verify = false) {
   const g = staged.git;
   if (!g) return spec;
   const git = { key: g.key, base: g.base, defaultBranch: g.defaultBranch };
-  if (spec.sandbox !== "workspace-write") return { ...spec, git };
+  if (spec.sandbox !== "workspace-write" && !verify) return { ...spec, git };
   const registry = await import("../FLEET/lib/repo");
-  return { ...spec, checks: registry.repoChecks(g.url), limits: registry.checkLimits(g.url, staged.host.name),
+  const testData = registry.repoTestData(g.url), data = testData.length ? { testData } : {};
+  if (spec.sandbox !== "workspace-write") return { ...spec, ...data, git };
+  return { ...spec, ...data, checks: registry.repoChecks(g.url), limits: registry.checkLimits(g.url, staged.host.name),
     git: { ...git, ...(g.checkBase && { checkBase: g.checkBase }) }, runId: staged.id, agentMs };
 }
 
@@ -1575,7 +1577,7 @@ export default async function main(argv: string[], recovery?: Recovery & { args:
         model: args.model, effort: args.effort, sandbox: args.sandbox, net: args.net, title: `${args.agent} · ${args.slug}`,
         ...(!vendor && account ? { account: account.slug, ...(account.held === "mac" ? { accountHeld: "mac" as const } : {}) } : {}),
         ...(credential ? { credential } : {}),
-      }, args.timeoutMs);
+      }, args.timeoutMs, !!args.verifyVite);
       let staged: import("../FLEET/lib/worker").Staged;
       try {
         if (!saved && picked.host.linux) {
