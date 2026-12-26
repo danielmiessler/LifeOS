@@ -256,8 +256,10 @@ const RECLAIM_BACKUP_DIR = join(STATE_DIR, 'reclaimed-shadow-backups');
 
 // macOS gates these per-app behind a consent prompt. A diagnostic that walks
 // $HOME crosses every one of them, so a read-only probe made the OS ask the
-// user to grant the terminal access to their Photos and Desktop.
-const TCC_PROTECTED = ['Desktop', 'Documents', 'Downloads', 'Movies', 'Pictures', 'Music'];
+// user to grant the terminal access to their Photos and Desktop. No other
+// platform has that prompt, so elsewhere these are searched like any folder.
+const TCC_PROTECTED = process.platform === 'darwin'
+  ? ['Desktop', 'Documents', 'Downloads', 'Movies', 'Pictures', 'Music'] : [];
 
 // Conventional code roots. Shadow trees are born where sessions run, which is
 // inside project directories — never in the media folders above.
