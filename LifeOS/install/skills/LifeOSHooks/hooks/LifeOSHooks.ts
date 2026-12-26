@@ -1216,6 +1216,44 @@ export function bareGitCommit(command: string, cwd: string, claudeDir: string, e
     "Fix: bun LIFEOS/TOOLS/CommitOwn.ts -m \"subject\" -- <your paths> (it commits only those paths and leaves other sessions' staged files where they are).";
 }
 
+const GH_API_PATH = /\/(?:comments|reviews)\b/;
+const GH_API_VALUE_FLAGS = /^(?:-[XfFHqtp]|--(?:method|field|raw-field|input|header|jq|template|preview|hostname|cache))$/;
+const GH_API_BOOL_FLAGS = /^(?:-i|--(?:include|paginate|slurp|silent|verbose))$/;
+
+/**
+ * True when one `gh api` call writes to a comments or reviews path. Only the endpoint and the method flag of that call
+ * count, not text inside a field value. Anything that cannot be read (a variable endpoint, an unknown flag) stays refused.
+ */
+function ghApiPostsComment(args: string[], command: string): boolean {
+  let method = "", endpoint: string | undefined, fields = false, unknown = false;
+  for (let i = 0; i < args.length; i++) {
+    let flag = args[i]!, value: string | undefined;
+    if (!flag.startsWith("-") || flag === "-") { endpoint ??= flag; continue; }
+    const attached = flag.match(/^(--[\w-]+)=([\s\S]*)$/) ?? flag.match(/^(-[XfFHqtp])=?([\s\S]+)$/);
+    if (attached) [, flag, value] = attached as unknown as [string, string, string];
+    if (GH_API_VALUE_FLAGS.test(flag)) value ??= args[++i] ?? "";
+    else if (!GH_API_BOOL_FLAGS.test(flag)) unknown = true;
+    if (flag === "-X" || flag === "--method") method = (value ?? "").toUpperCase();
+    if (/^(?:-[fF]|--(?:raw-)?field|--input)$/.test(flag)) fields = true;
+  }
+  const unreadable = unknown || endpoint === undefined || /[$\x60]/.test(endpoint);
+  if (!GH_API_PATH.test(unreadable ? command : endpoint!)) return false;
+  if (method === "GET" || method === "HEAD") return false;
+  return /^(?:POST|PATCH|PUT)$/.test(method) || /[$\x60]/.test(method) || fields || unknown;
+}
+
+/** Every `gh api` call on the line is judged on its own. A call the shell parser cannot isolate keeps the whole-line rule. */
+function ghApiCommentWrite(command: string, code: string): boolean {
+  const calls = runWords(command).flatMap((words) => {
+    const at = words.findIndex((w, i) => w === "gh" && words[i + 1] === "api");
+    const prefix = words.slice(0, Math.max(at, 0)).every((w) => /^(\w+=.*|if|then|else|elif|do|while|until|time|sudo|command|env|!|\{)$/.test(w));
+    return at >= 0 && prefix ? [words.slice(at + 2)] : [];
+  });
+  const written = [...code.matchAll(new RegExp(AT_COMMAND + String.raw`gh\s+api\b`, "g"))].length;
+  if (written > calls.length) return GH_API_PATH.test(command) && /\s(?:-f|-F|--field|--raw-field|--input|-X\s*(?:POST|PATCH))\b/.test(code);
+  return calls.some((args) => ghApiPostsComment(args, command));
+}
+
 /**
  * Comments posted through the installation's account carry agent attribution from AgentComment.ts.
  * The hook requires the 🤖 header or AgentComment.ts in a `gh` call that posts a comment,
@@ -1228,7 +1266,7 @@ export function unattributedGhComment(command: string): string | null {
     at(String.raw`gh\s+(?:issue|pr)\s+comment\b`).test(code) ||
     (at(String.raw`gh\s+(?:issue|pr)\s+close\b`).test(code) && /\s(?:-c|--comment)\b/.test(code)) ||
     (at(String.raw`gh\s+pr\s+review\b`).test(code) && /\s(?:-b|--body|-F|--body-file)\b/.test(code)) ||
-    (at(String.raw`gh\s+api\b`).test(code) && /\/(?:comments|reviews)\b/.test(command) && /\s(?:-f|-F|--field|--raw-field|--input|-X\s*(?:POST|PATCH))\b/.test(code));
+    ghApiCommentWrite(command, code);
   if (!posts) return null;
   if (command.includes("🤖") || /AgentComment\.ts\s+(?:wrap|header)\b/.test(code)) return null;
   return "LifeOS: refused: this GitHub comment goes out under the principal's account with no agent attribution. " +
