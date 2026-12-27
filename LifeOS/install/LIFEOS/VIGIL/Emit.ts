@@ -6,7 +6,6 @@
  * `envKeys` lives in TOOLS/lib/EnvKeys.ts. The env file is the install's own (getEnvPath, honours CLAUDE_CONFIG_DIR).
  * @version 0.0.4.1
  */
-import { existsSync, readFileSync } from "node:fs";
 // Replay comes in as static imports, never a module-scope require(), which raced the top-level-await imports of
 // Emit.ts's importers (public issue #2658, @rain77-work). Every engine copy links LIFEOS/REPLAY now
 // (missing-adapter.test.ts), so the old no-Replay outbox fallback is gone.
@@ -15,7 +14,7 @@ import { append as appendLegacy, appendNotification } from "../REPLAY/lib/legacy
 import { invariant } from "../TOOLS/Invariant";
 import { envFileValues } from "../TOOLS/lib/EnvKeys";
 import { validateEvent, type VigilEvent } from "./Schema";
-import { appendJson, readJson, statePath, writeJson } from "./State";
+import { appendJson, readJson, readJsonl, statePath, writeJson } from "./State";
 export { envKeys } from "../TOOLS/lib/EnvKeys";
 
 export function emit(event: VigilEvent): VigilEvent {
@@ -76,7 +75,7 @@ const overloaded = async (res: Response): Promise<boolean> => res.status === 503
 /** `rows`: the outbox already parsed by the caller (the tick), so the 14-day outbox is not parsed again here. */
 export async function forward(opts: { url?: string; token?: string; batch?: number; fetchImpl?: typeof fetch; rows?: VigilEvent[] } = {}): Promise<ForwardResult> {
   const credentials = vigilCredentials(), url = opts.url ?? credentials?.url, token = opts.token ?? credentials?.token;
-  const rows: VigilEvent[] = opts.rows ?? (existsSync(statePath("outbox.jsonl")) ? readFileSync(statePath("outbox.jsonl"), "utf8").split("\n").filter(Boolean).map((x) => JSON.parse(x)) : []);
+  const rows: VigilEvent[] = opts.rows ?? readJsonl<VigilEvent>(statePath("outbox.jsonl"));
   const saved = readJson<Array<string | { id: string; dedup_key: string }>>(statePath("sent.json"), []); const sentIds = new Set(saved.map((x) => typeof x === "string" ? x : x.id)), sentKeys = new Set(saved.flatMap((x) => typeof x === "string" ? [] : [x.dedup_key])); const unsent = rows.filter(isPendingWith(saved));
   const pending = unsent.filter(forwardable), withheld = unsent.length - pending.length;
   const result = (r: ForwardResult): ForwardResult => withheld > 0 ? { ...r, withheld } : r;

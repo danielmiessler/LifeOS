@@ -2,7 +2,7 @@
 /** Vigil five-minute collect, forward, and route loop. @version 0.0.9.0 */
 import { appendFileSync, chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs"; import { basename, dirname, join } from "node:path"; import { createHash, randomUUID } from "node:crypto";
 import { recordNudge } from "./Nudge";
-import { invariant } from "../TOOLS/Invariant"; import { isOwnLine } from "../TOOLS/lib/SendGate"; import { emit, envKeys, forward, vigilCredentials } from "./Emit"; import { loadPolicy, type VigilPolicy } from "./Policy"; import { BUDGET_REASON, RELEASE_MAX_AGE_MS, RELEASE_STALE_REASON, RESERVE_REASON, SOURCE_CAP_REASON, kindRank, releasable, WATCH_CAP_REASON, budgetUsedAt, separateLane, withoutSeparateSends, sentBySource, sourceTextCap, fixedJob, isJobEvent, jobRoute, route, shadowRoute, storyKeyOf, type Decision, type SentStory, type ShadowDecision, type TextBudget } from "./Route"; import { inQuietHours } from "../TOOLS/QuietHours"; import { ceiling } from "../TOOLS/Interruptions"; import { getClaudeDir, lifeosPath } from "../TOOLS/Paths"; import type { StateInput, VigilEvent } from "./Schema"; import { appendJson, readJson, statePath, writeJson } from "./State";
+import { invariant } from "../TOOLS/Invariant"; import { isOwnLine } from "../TOOLS/lib/SendGate"; import { emit, envKeys, forward, vigilCredentials } from "./Emit"; import { loadPolicy, type VigilPolicy } from "./Policy"; import { BUDGET_REASON, RELEASE_MAX_AGE_MS, RELEASE_STALE_REASON, RESERVE_REASON, SOURCE_CAP_REASON, kindRank, releasable, WATCH_CAP_REASON, budgetUsedAt, separateLane, withoutSeparateSends, sentBySource, sourceTextCap, fixedJob, isJobEvent, jobRoute, route, shadowRoute, storyKeyOf, type Decision, type SentStory, type ShadowDecision, type TextBudget } from "./Route"; import { inQuietHours } from "../TOOLS/QuietHours"; import { ceiling } from "../TOOLS/Interruptions"; import { getClaudeDir, lifeosPath } from "../TOOLS/Paths"; import type { StateInput, VigilEvent } from "./Schema"; import { appendJson, parseJsonl, readJson, readJsonl, statePath, writeJson } from "./State";
 import { ADAPTER_READERS, REGISTERED_ADAPTERS } from "./adapters";
 import { hasLiveness, loadLiveness, type LivenessHook } from "./Liveness";
 import { abandoned } from "./adapters/common";
@@ -73,7 +73,6 @@ type OutboxCache = { path: string; ino: number; size: number; head: Buffer; edge
 let outboxCache: OutboxCache | null = null;
 const CHECK_BYTES = 256;
 function bytesAt(fd: number, pos: number, len: number): Buffer { const b = Buffer.alloc(Math.max(0, len)); let got = 0; while (got < b.length) { const n = readSync(fd, b, got, b.length - got, pos + got); if (n <= 0) break; got += n; } return b.subarray(0, got); }
-function parseLines(text: string): VigilEvent[] { return text.split("\n").filter(Boolean).map((x) => JSON.parse(x)); }
 export function outbox(): VigilEvent[] {
   const path = statePath("outbox.jsonl");
   if (!existsSync(path)) { outboxCache = null; return []; }
@@ -85,7 +84,7 @@ export function outbox(): VigilEvent[] {
       && bytesAt(fd, Math.max(0, c.size - CHECK_BYTES), Math.min(CHECK_BYTES, c.size)).equals(c.edge);
     const from = fits ? c!.size : 0, tail = bytesAt(fd, from, size - from);
     // Only whole lines are parsed; a line still being written is left for the next call.
-    const end = tail.lastIndexOf(10) + 1, added = end > 0 ? parseLines(tail.subarray(0, end).toString("utf8")) : [];
+    const end = tail.lastIndexOf(10) + 1, added = end > 0 ? parseJsonl<VigilEvent>(tail.subarray(0, end).toString("utf8"), path) : [];
     const parsed = from + end, rows = fits ? c!.rows.concat(added) : added;
     outboxCache = { path, ino: st.ino, size: parsed, head: bytesAt(fd, 0, Math.min(CHECK_BYTES, parsed)), edge: bytesAt(fd, Math.max(0, parsed - CHECK_BYTES), Math.min(CHECK_BYTES, parsed)), rows };
     // A copy, so a caller that sorts or trims its rows can never change the cache the next caller reads.
@@ -312,7 +311,7 @@ async function pullStore(local: VigilEvent[], fetchImpl: typeof fetch = fetch, n
     const futureRows = body.events.filter((row) => row.ts > cap);
     if (futureRows.length > 0) console.log(`Vigil store pull skipped ${futureRows.length} future-dated rows`);
     const localIds = new Set(local.map((event) => event.id));
-    const pulledIds = new Set(existsSync(statePath("pulled.jsonl")) ? readFileSync(statePath("pulled.jsonl"), "utf8").split("\n").filter(Boolean).map((line) => (JSON.parse(line) as VigilEvent).id) : []);
+    const pulledIds = new Set(readJsonl<VigilEvent>(statePath("pulled.jsonl")).map((row) => row.id));
     const rows = body.events.filter((row) => row.ts <= cap && !localIds.has(row.id) && !pulledIds.has(row.id) && row.source !== "vigil"), events = rows.map(({ emitter, ...row }) => ({ ...row, ...(typeof row.meta === "string" ? { meta: JSON.parse(row.meta) as VigilEvent["meta"] } : row.meta === null ? { meta: undefined } : {}) } as VigilEvent));
     // Advance only to timestamps at or before now. Future rows cannot push the cursor past later arrivals.
     // The pulled ledger prevents duplicate handling when rows are read again.
