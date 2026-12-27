@@ -9,6 +9,7 @@ import { collectPulse } from "./sources/pulse.ts";
 import { collectCloud } from "./sources/cloud.ts";
 import { collectProjects, collectSkills, collectSops } from "./sources/other.ts";
 import { collectV2 } from "./sources/v2.ts";
+import { collectCrontab, crontabText } from "./sources/crontab.ts";
 import { card, lateSeverity } from "./sources/shared.ts";
 import { workflowStats } from "./sources/stats.ts";
 import { invariant } from "../TOOLS/Invariant.ts";
@@ -31,6 +32,8 @@ export interface Sources {
   workflowDefs: string; workflowLedger: string;
   /** Linux only: the systemd --user unit directory and `systemctl --user show` for the LifeOS units in it. */
   systemdUnits?: string; systemctlShow?: string;
+  /** Linux only: `crontab -l` text; absent or "" lists no crontab jobs (issue #2845). */
+  crontab?: string;
 }
 /**
  * Every skill customization's SOP directory (`<customizations>/<skill>/SOPs`), sorted. Discovered, never named:
@@ -52,7 +55,7 @@ export function defaultSources(platform: NodeJS.Platform = process.platform): So
   }
   // public PR #2870, @MatiasBarboza: on Linux the registry's services are systemd --user units (SystemdUser UNIT_DIR).
   const systemdUnits = join(home, ".config", "systemd", "user");
-  const linux = platform === "linux" ? { systemdUnits, systemctlShow: systemctlShow(unitFiles(systemdUnits)) } : {};
+  const linux = platform === "linux" ? { systemdUnits, systemctlShow: systemctlShow(unitFiles(systemdUnits)), crontab: crontabText() } : {};
   return { ...linux, home, platform, launchAgents: join(home, "Library/LaunchAgents"), launchctlList, registry: allServices(), servicesConfig: join(root, "LIFEOS/USER/CONFIG/services.json"),
     agentJobs: join(root, "LIFEOS/USER/CONFIG/agent-jobs.json"), agentRuns: join(root, "LIFEOS/USER/MEMORY/STATE/agent-jobs/runs.json"),
     pulseSystem: join(root, "LIFEOS/PULSE/PULSE.toml"), pulseUser: join(root, "LIFEOS/USER/CONFIG/PULSE.user.toml"), pulseState: join(root, "LIFEOS/PULSE/state/state.json"),
@@ -134,6 +137,7 @@ export function buildInventory(opts: Partial<Sources> = {}): Inventory {
     ...launch.records.filter(r => !absorbed.has(r.id)), ...agents, ...systemd,
     ...collectPulse([s.pulseSystem, s.pulseUser], s.pulseState, shown, error),
     ...collectCloud(s.cloudFleet, shown, error), ...collectProjects(projectRoots, shown, error),
+    ...collectCrontab(s.crontab ?? "", error),
     ...collectSkills(s.skills, shown, error), ...typed,
   ].sort((a, b) => a.id.localeCompare(b.id));
   // ISC-89: the installed plist's hash against the definition on disk. A plist with no hash key proves nothing either way.
