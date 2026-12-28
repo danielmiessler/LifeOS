@@ -17,7 +17,6 @@
 
 import { readFileSync, existsSync } from 'fs';
 import { join } from 'path';
-import { parse as parseYaml } from 'yaml';
 import {
   loadLifeosConfig,
   type LifeosDa,
@@ -130,12 +129,18 @@ let cachedDaFm: Record<string, any> | null = null;
 let cachedPrincipalFm: Record<string, any> | null = null;
 
 function loadFrontmatter(path: string): Record<string, any> | null {
+  let header: string | undefined;
   try {
     if (!existsSync(path)) return null;
-    const content = readFileSync(path, 'utf-8');
-    const match = content.match(/^---\n([\s\S]*?)\n---/);
-    if (!match) return null;
-    return parseYaml(match[1]) || null;
+    header = readFileSync(path, 'utf-8').match(/^---\n([\s\S]*?)\n---/)?.[1];
+  } catch {
+    return null;
+  }
+  if (header === undefined) return null;
+  // Loaded only when there is a header to parse, and outside the try, so a missing package throws.
+  const { parse: parseYaml } = require('yaml') as typeof import('yaml');
+  try {
+    return parseYaml(header) || null;
   } catch {
     return null;
   }
