@@ -14,7 +14,9 @@
  *
  * Idempotent BY RECOMPUTATION: it rebuilds the whole store from source each run, so
  * re-running never double-counts. Cross-source de-dup: any sessionId already counted
- * from session-costs.jsonl is skipped when scanning raw transcripts.
+ * from session-costs.jsonl is skipped when scanning raw transcripts. The exception is a transcript that shares
+ * a request with another one (a resumed session copies earlier replies): its row would count the copies again,
+ * so all of it is counted from the transcripts.
  *
  * SOURCES:
  *   1. MEMORY/OBSERVABILITY/session-costs.jsonl  — historical per-session rollup with recorded costs
@@ -40,7 +42,7 @@
  * subagents/workflows/<wf>/agent-*.jsonl is counted and journal.jsonl is not.
  */
 import { existsSync, readFileSync, readdirSync, writeFileSync, statSync, mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { CURRENT, pricingFor } from "./models";
 import { dayKey, principalTimezone } from "./lib/Timezone"; // public PR #2294, @jacobo-ortiz
@@ -99,6 +101,7 @@ interface DayAgg {
 
 const byDay = new Map<string, DayAgg>();
 const countedSessions = new Set<string>();
+const sharing = new Set<string>(); // transcripts (by file name, the id a session-costs row carries) that share a request with another
 const AUTO = automaticSessions();
 const autoSeenByDay = new Map<string, Set<string>>(); // date → automatic session ids already counted
 
@@ -129,6 +132,7 @@ function ingestSessionCosts(): number {
     try { r = JSON.parse(line); } catch { continue; }
     const date = dayOf(r.firstTimestamp);
     if (!date) continue;
+    if (r.sessionId && sharing.has(r.sessionId)) continue; // counted from its transcript
     if (r.sessionId) countedSessions.add(r.sessionId);
     sessions++;
     const d = ensureDay(date);
@@ -199,12 +203,9 @@ function agentFiles(dir: string): string[] {
   return out;
 }
 
-/** Fold live raw transcripts into byDay (skipping sessions already counted). */
-function ingestTranscripts(): { files: number; messages: number; automaticSessions: number } {
-  let msgs = 0;
+/** Read live raw transcripts: one line per request, and in `sharing` the transcripts that hold a copy of another's request. */
+function readTranscripts(): { files: number; lines: any[] } {
   const files = transcriptFiles();
-  const auto = AUTO;
-  const autoSeen = autoSeenByDay;
   // Streamed chunks repeat the usage block: keep one line per request, the one with the largest output_tokens.
   // The map spans every file, so a reply copied into a resumed session's transcript counts once (public issue #2594, @xmasyx).
   const byRequest = new Map<string, any>();
@@ -221,15 +222,26 @@ function ingestTranscripts(): { files: number; messages: number; automaticSessio
       if (r.type !== "assistant" || !r.message?.usage) continue;
       if (r.message.model === "<synthetic>") continue;
       r.__parentSession = parentSession;
+      r.__file = basename(f, ".jsonl");
       const rid: string | undefined = r.requestId ?? r.message.id;
       if (!rid) { unkeyed.push(r); continue; }
       const prev = byRequest.get(rid);
+      if (prev && prev.__file !== r.__file) { sharing.add(prev.__file); sharing.add(r.__file); }
       if (!prev || (r.message.usage.output_tokens || 0) >= (prev.message.usage.output_tokens || 0)) byRequest.set(rid, r);
     }
   }
-  for (const r of [...byRequest.values(), ...unkeyed]) {
+  return { files: files.length, lines: [...byRequest.values(), ...unkeyed] };
+}
+
+/** Fold those lines into byDay (skipping sessions already counted). */
+function ingestTranscripts({ files, lines }: { files: number; lines: any[] }): { files: number; messages: number; automaticSessions: number } {
+  let msgs = 0;
+  const auto = AUTO;
+  const autoSeen = autoSeenByDay;
+  for (const r of lines) {
     const parentSession: string | undefined = r.__parentSession;
-    if (r.sessionId && countedSessions.has(r.sessionId)) continue; // de-dup vs session-costs
+    // De-dup vs session-costs, by file as well: a subagent file has its own row, and its session may be one that shares.
+    if (!sharing.has(r.__file) && (countedSessions.has(r.__file) || countedSessions.has(r.sessionId))) continue;
     const date = dayOf(r.timestamp);
     if (!date) continue;
     const model: string = r.message.model || "unknown";
@@ -260,7 +272,7 @@ function ingestTranscripts(): { files: number; messages: number; automaticSessio
     m.costUsd += cost;
     msgs++;
   }
-  return { files: files.length, messages: msgs, automaticSessions: auto.size };
+  return { files, messages: msgs, automaticSessions: auto.size };
 }
 
 function round(d: DayAgg): DayAgg {
@@ -272,8 +284,9 @@ function round(d: DayAgg): DayAgg {
 
 function main() {
   const dryRun = process.argv.includes("--dry-run");
+  const read = readTranscripts(); // first: it says which session-costs rows would count a copy
   const sc = ingestSessionCosts();
-  const tr = ingestTranscripts();
+  const tr = ingestTranscripts(read);
   const days = [...byDay.values()].sort((a, b) => a.date.localeCompare(b.date)).map(round);
   const totalCost = days.reduce((s, d) => s + d.costUsd, 0);
   const totalTokens = days.reduce((s, d) => s + d.totalTokens, 0);
