@@ -10,6 +10,7 @@ const root = mkdtempSync(join(tmpdir(), "climb-history-"))
 afterAll(() => rmSync(root, { recursive: true, force: true }))
 
 // Every test has its own STATE folder and loads its own Pulse, so none depends on another.
+const configDir = process.env.CLAUDE_CONFIG_DIR
 let LOG = "", SNAPSHOT = "", ARCHIVE = ""
 beforeEach(() => {
   process.env.CLAUDE_CONFIG_DIR = mkdtempSync(join(root, "install-"))
@@ -22,6 +23,8 @@ beforeEach(() => {
 afterEach(() => {
   jest.useRealTimers()
   mock.restore()
+  if (configDir === undefined) delete process.env.CLAUDE_CONFIG_DIR
+  else process.env.CLAUDE_CONFIG_DIR = configDir
 })
 let loads = 0
 async function startPulse() {
@@ -118,6 +121,22 @@ test("a long archive is folded in steps of 100 ms, one at a time, and no poll is
   jest.runOnlyPendingTimers()
   expect(climb()).toEqual([1, 2, 3, 4, 5, 6, 7])
   expect(jest.getTimerCount()).toBe(0)
+})
+
+test("a long archive keeps to the 500 newest climbs between its steps too", async () => {
+  appendWorkEvents(Array.from({ length: 510 }, (_, i) => ({ ...event(1), slug: `old-${i}`, ts: new Date(T0 + i).toISOString() })), LOG)
+  compact()
+  closeAndCompact(2, 3)
+  const { climb, getClimbData } = await startPulse()
+  slowClock()
+  expect(climb()).toEqual([2])
+  expect(jest.getTimerCount()).toBe(1) // the fold is not done yet
+  expect(getClimbData().size).toBe(500)
+  expect(getClimbData().has("old-10")).toBe(false)
+  expect(getClimbData().has("old-11")).toBe(true)
+  jest.runOnlyPendingTimers()
+  expect(climb()).toEqual([2, 3])
+  expect(getClimbData().size).toBe(500)
 })
 
 test("a compaction while a long archive is being folded starts no second run", async () => {

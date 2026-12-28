@@ -403,6 +403,8 @@ function foldClimbArchives(): number | null {
       climbArchive.tries = 0
       for (const line of lines) if (!climbArchive.lines.has(line)) foldClimbLine(climbArchive.data, line)
       climbArchive.lines = new Set(lines)
+      // After every archive, as a Pulse that saw each compaction happen would have done.
+      evictSeriesByCount(climbArchive.data, CLIMB_SERIES_CAP)
     }
   } catch (e) {
     // The newer archives wait for this one, so the points stay in order. After the last
@@ -416,7 +418,6 @@ function foldClimbArchives(): number | null {
       return 0
     }
   }
-  evictSeriesByCount(climbArchive.data, CLIMB_SERIES_CAP)
   return null
 }
 
