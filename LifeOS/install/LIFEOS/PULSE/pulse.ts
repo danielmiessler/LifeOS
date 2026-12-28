@@ -190,6 +190,7 @@ async function bannerOnlyNotify(req: Request, pathname: string): Promise<Respons
     title: personality ? "LifeOS Notification" : data.title,
     message: data.message ?? (personality ? "Notification" : undefined),
     voice_enabled: false,
+    desktop_banner: data.desktop_banner,
   }
   const headers: Record<string, string> = { "Content-Type": "application/json" }
   const fwd = req.headers.get("x-forwarded-for")

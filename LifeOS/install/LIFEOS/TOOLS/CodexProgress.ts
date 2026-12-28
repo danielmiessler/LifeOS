@@ -941,10 +941,14 @@ function startProgressPoller(ring: RingEntry[], args: Args): () => void {
       const summary = buildSummary(entry);
       if (!summary || summary.message === lastSummary) return;
       lastSummary = summary.message;
-      void sendNotify(args.pulseUrl, { message: summary.message, voice_enabled: false, agent: args.agent, slug: args.slug, phase: args.agent.toUpperCase(), item_type: summary.itemType });
+      void sendNotify(args.pulseUrl, progressBody(summary, args.agent, args.slug));
     } catch (error: unknown) { console.error(`CodexProgress: progress poller failed: ${String(error)}`); }
   }, 8000);
   return () => { if (cleaned) return; cleaned = true; clearInterval(timer); };
+}
+/** One step's post to Pulse: logged there, no desktop banner. The start, finish and time-limit posts still show one. */
+export function progressBody(summary: { message: string; itemType: string }, agent: string, slug: string): JsonRecord {
+  return { message: summary.message, voice_enabled: false, desktop_banner: false, agent, slug, phase: agent.toUpperCase(), item_type: summary.itemType };
 }
 function buildSummary(entry: RingEntry): { message: string; itemType: string } | null {
   if (entry.type !== "item.completed") return null;

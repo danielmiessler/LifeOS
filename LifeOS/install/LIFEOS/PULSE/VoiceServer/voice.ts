@@ -724,6 +724,8 @@ async function sendNotification(
   bypassMute = false,
   // Voice mode: barge-in watch on, and the caller is answered once playback is queued.
   interruptible = false,
+  // False for progress steps: logged, no desktop banner.
+  desktopBanner = true,
 ): Promise<{ voicePlayed: boolean; voiceError?: string }> {
   const gen = playGen
   const titleValidation = validateInput(title)
@@ -778,7 +780,7 @@ async function sendNotification(
   }
 
   // Desktop banner. Pausing the voice pauses the banner too (Pulse ISA ISC-6.2).
-  if (!muted) await showDesktopNotification(safeTitle, stripVoiceTags(safeMessage))
+  if (!muted && desktopBanner) await showDesktopNotification(safeTitle, stripVoiceTags(safeMessage))
 
   return { voicePlayed, voiceError }
 }
@@ -959,9 +961,10 @@ export async function handleVoiceRequest(req: Request, peerAddress?: string | nu
       log("info", `Voice: notification "${title}" - "${message}"`, {
         voiceEnabled,
         voiceId: voiceId || defaultVoiceId,
+        desktopBanner: data.desktop_banner !== false,
       })
 
-      const result = await sendNotification(title, message, voiceEnabled, voiceId, volume, false, data.interruptible === true)
+      const result = await sendNotification(title, message, voiceEnabled, voiceId, volume, false, data.interruptible === true, data.desktop_banner !== false)
 
       if (result.voicePlayed) {
         try { recordInterruption({ kind: "voice", source: "pulse/voice", summary: message }) } catch {}
