@@ -419,6 +419,7 @@ Located in `hooks/lib/`:
 | `output-validators.ts` | Tab title + voice output validation | PromptProcessing, TabState, VoiceNotification |
 | `isa-utils.ts` | ISA / work.json manipulation | PromptProcessing, ISASync |
 | `hook-io.ts` | Shared stdin reader + transcript parser | All Stop hooks |
+| `transcript-cache.ts` | One read and one parse of a transcript, shared by the readers of a hook process | `hook-io.ts`, `transcript-evidence.ts`, VoiceDraftGate |
 | `answer-state-core.ts` | Reads where a final answer says the work stands (first-line state mark and the VERIFY and OPEN sections); the RichFormat mod carries a byte-identical copy | FormatGate, PlainLead, `lead-facts.ts` |
 | `hook-notice.ts` | The `HookNotice` shape for display-only hook notes; StopGates hands them to the LifeOSHooks module to draw in the band | StopGates, `HookBridge.ts` |
 | `learning-utils.ts` | Learning categorization | Rating hooks, WorkCompletion |

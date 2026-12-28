@@ -37,7 +37,8 @@
  */
 
 import { normalize as posixNormalize } from "node:path/posix";
-import { readFileSync, existsSync, statSync } from "fs";
+import { existsSync, statSync } from "fs";
+import { transcriptBytes, transcriptLines, wholeText, type TranscriptLine } from "./transcript-cache";
 import { parseShell } from "./shell-parse";
 
 export type EventKind =
@@ -112,7 +113,7 @@ interface TranscriptView { text: string; cut: boolean }
 function readTranscriptBytes(path: string): Buffer | null {
   try {
     if (!existsSync(path) || !statSync(path).isFile()) return null;
-    return readFileSync(path);
+    return transcriptBytes(path);
   } catch {
     return null;
   }
@@ -121,7 +122,7 @@ function readTranscriptBytes(path: string): Buffer | null {
 /** The whole transcript, or only its tail when huge: recent events are what matter. */
 function viewOf(buf: Buffer, whole = false): TranscriptView {
   if (!whole && buf.length > CAP_BYTES) return { text: buf.subarray(buf.length - CAP_BYTES).toString("utf-8"), cut: true };
-  return { text: buf.toString("utf-8"), cut: false };
+  return { text: wholeText(buf), cut: false };
 }
 
 function safeRead(path: string): string | null {
@@ -320,11 +321,7 @@ function openerMs(rows: readonly (RawEntry | null)[], index: number): number | n
 export interface TurnStart { line: number; ms: number | null; marked: boolean; uuid: string | null; promptId: string | null }
 
 function parseRows(text: string): (RawEntry | null)[] {
-  return text.split("\n").map((l) => {
-    const s = l.trim();
-    if (!s) return null;
-    try { const v = JSON.parse(s); return v && typeof v === "object" && !Array.isArray(v) ? (v as RawEntry) : null; } catch { return null; }
-  });
+  return transcriptLines(text).map((e) => (e as RawEntry | null | undefined) ?? null);
 }
 
 /**
@@ -434,6 +431,7 @@ interface PairedResult {
 /** Every transcript entry in a view, with the tool results by id and (strict) the lines that are not entries. */
 function scanLines(read: TranscriptView, strict: boolean): Scan {
   const lines = read.text.split("\n");
+  const entries = transcriptLines(read.text);
   const results = new Map<string, PairedResult>();
   const parsed: { i: number; entry: RawEntry }[] = [];
   const malformed: number[] = [];
@@ -442,12 +440,8 @@ function scanLines(read: TranscriptView, strict: boolean): Scan {
     if (!line) continue;
     const relevant = line.includes("tool_use") || line.includes("tool_result") || line.includes('"user"') || line.includes('"human"') || line.includes('"turnPosition"');
     if (!relevant && !strict) continue;
-    let entry: RawEntry;
-    try {
-      const v: unknown = JSON.parse(line);
-      if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("not an object");
-      entry = v as RawEntry;
-    } catch {
+    const entry = entries[i] as RawEntry | null | undefined;
+    if (!entry) {
       if (strict && !(i === 0 && read.cut)) malformed.push(i);
       continue;
     }
@@ -788,39 +782,30 @@ export function transcriptToolCalls(path: unknown, scope: TurnScope | "session",
   let buf: Buffer;
   try {
     if (!statSync(path).isFile()) return { ok: false, reason: "the transcript is not a regular file" };
-    buf = readFileSync(path);
+    buf = transcriptBytes(path);
   } catch {
     return { ok: false, reason: "the transcript could not be read" };
   }
-  const rowsOf = (text: string) => {
+  const rowsOf = (lines: readonly TranscriptLine[]) => {
     const rows: { line: number; entry: Record<string, any> | null }[] = [];
-    const lines = text.split("\n");
-    for (let i = 0; i < lines.length; i++) {
-      const s = lines[i]!.trim();
-      if (!s) continue;
-      let entry: Record<string, any> | null = null;
-      try {
-        const v = JSON.parse(s);
-        entry = v && typeof v === "object" && !Array.isArray(v) ? v : null;
-      } catch { entry = null; }
-      rows.push({ line: i + 1, entry });
-    }
+    lines.forEach((entry, i) => { if (entry !== undefined) rows.push({ line: i + 1, entry }); });
     return rows;
   };
   let rows: { line: number; entry: Record<string, any> | null }[];
   let start = 0;
   let openedMs: number | null = null;
   if (scope === "session") {
-    rows = rowsOf(buf.toString("utf-8"));
+    rows = rowsOf(transcriptLines(wholeText(buf)));
   } else {
     const cut = buf.length > CAP_BYTES;
     if (cut) {
-      const tail = buf.subarray(buf.length - CAP_BYTES).toString("utf-8");
-      rows = rowsOf(tail.slice(tail.indexOf("\n") + 1));
-    } else rows = rowsOf(buf.toString("utf-8"));
+      // The first line of the tail is a fragment, unless the tail is one line.
+      const tail = transcriptLines(viewOf(buf).text);
+      rows = rowsOf(tail.length > 1 ? tail.slice(1) : tail);
+    } else rows = rowsOf(transcriptLines(wholeText(buf)));
     let b = turnBoundary(rows.map((r) => r.entry as RawEntry | null), scope, !cut);
     // The opener lies before the tail (one result can be larger than the cap): read the whole file back to it.
-    if (!b.certain) { rows = rowsOf(buf.toString("utf-8")); b = turnBoundary(rows.map((r) => r.entry as RawEntry | null), scope, true); }
+    if (!b.certain) { rows = rowsOf(transcriptLines(wholeText(buf))); b = turnBoundary(rows.map((r) => r.entry as RawEntry | null), scope, true); }
     start = Math.max(0, b.index);
     openedMs = openerMs(rows.map((r) => r.entry as RawEntry | null), b.index);
   }

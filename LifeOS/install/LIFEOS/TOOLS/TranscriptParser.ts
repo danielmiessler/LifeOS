@@ -97,30 +97,32 @@ export function contentToText(content: unknown): string {
 }
 
 /**
+ * The last assistant entry with content that `accept` takes, or null. Read from the end, one line at a time, so a long
+ * session costs its last few lines.
+ */
+function lastAssistantEntry(transcriptContent: string, accept: (entry: any) => boolean): any {
+  for (let end = transcriptContent.length; end > 0; ) {
+    const nl = transcriptContent.lastIndexOf('\n', end - 1);
+    const line = transcriptContent.slice(nl + 1, end);
+    end = nl;
+    if (!line.trim()) continue;
+    try {
+      const entry = JSON.parse(line) as any;
+      if (entry.type === 'assistant' && entry.message?.content && accept(entry)) return entry;
+    } catch {
+      // Skip invalid JSON lines
+    }
+  }
+  return null;
+}
+
+/**
  * Parse last assistant message from transcript content.
  * Takes raw content string to avoid re-reading file.
  */
 export function parseLastAssistantMessage(transcriptContent: string): string {
-  const lines = transcriptContent.trim().split('\n');
-  let lastAssistantMessage = '';
-
-  for (const line of lines) {
-    if (line.trim()) {
-      try {
-        const entry = JSON.parse(line) as any;
-        if (entry.type === 'assistant' && entry.message?.content) {
-          const text = contentToText(entry.message.content);
-          if (text) {
-            lastAssistantMessage = text;
-          }
-        }
-      } catch {
-        // Skip invalid JSON lines
-      }
-    }
-  }
-
-  return lastAssistantMessage;
+  const entry = lastAssistantEntry(transcriptContent.trim(), (e) => contentToText(e.message.content) !== '');
+  return entry ? contentToText(entry.message.content) : '';
 }
 
 /**
@@ -298,22 +300,10 @@ export function extractStructuredSections(text: string): StructuredResponse {
 export function detectResponseState(lastMessage: string, transcriptContent: string): ResponseState {
   try {
     // Check if the LAST assistant message used AskUserQuestion
-    const lines = transcriptContent.trim().split('\n');
-    let lastAssistantEntry: any = null;
+    const last = lastAssistantEntry(transcriptContent.trim(), () => true);
 
-    for (const line of lines) {
-      try {
-        const entry = JSON.parse(line);
-        if (entry.type === 'assistant' && entry.message?.content) {
-          lastAssistantEntry = entry;
-        }
-      } catch {}
-    }
-
-    if (lastAssistantEntry?.message?.content) {
-      const content = Array.isArray(lastAssistantEntry.message.content)
-        ? lastAssistantEntry.message.content
-        : [];
+    if (last) {
+      const content = Array.isArray(last.message.content) ? last.message.content : [];
       for (const block of content) {
         if (block.type === 'tool_use' && block.name === 'AskUserQuestion') {
           return 'awaitingInput';
@@ -344,11 +334,11 @@ export function detectResponseState(lastMessage: string, transcriptContent: stri
 
 /**
  * Parse transcript and extract all relevant data in one pass.
- * This is the main function for the orchestrator pattern.
+ * This is the main function for the orchestrator pattern. `read` lets a hook hand over text it already holds.
  */
-export function parseTranscript(transcriptPath: string): ParsedTranscript {
+export function parseTranscript(transcriptPath: string, read: (path: string) => string = (p) => readFileSync(p, 'utf-8')): ParsedTranscript {
   try {
-    const raw = readFileSync(transcriptPath, 'utf-8');
+    const raw = read(transcriptPath);
     const lastMessage = parseLastAssistantMessage(raw);
     // Collect assistant text from CURRENT response turn only.
     // This prevents stale voice lines from previous turns being read
