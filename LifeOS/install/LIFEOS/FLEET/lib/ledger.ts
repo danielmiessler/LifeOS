@@ -459,10 +459,10 @@ export function keepsProofForWalk(unit: Unit, plan: VerifyPlan): boolean {
 }
 
 /** Leave the full diagnostic in the run folder. Also used for briefs replaying older ledger rows. */
-export function failureSummary(reason: string): string {
-  if (Buffer.byteLength(reason) <= MAX_OUTPUT_BYTES) return reason;
+export function failureSummary(reason: string, max = MAX_OUTPUT_BYTES): string {
+  if (Buffer.byteLength(reason) <= max) return reason;
   const suffix = "… (see run notes)";
-  const bytes = Buffer.alloc(MAX_OUTPUT_BYTES - Buffer.byteLength(suffix));
+  const bytes = Buffer.alloc(max - Buffer.byteLength(suffix));
   const length = bytes.write(reason, "utf8");
   return bytes.toString("utf8", 0, length) + suffix;
 }

@@ -1,22 +1,23 @@
 import "./offline";
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { TOOL_CACHE_BYTES } from "../lib/retention";
 import { checksStatus, fleetChecks } from "./worker-run";
 import { agentChecks } from "../jobs/check-scope";
-import { postRunChecks, runExtras, sandboxPrefix, spawnCheck, type CheckResult, type CheckRunner } from "../jobs/claude-play";
+import { judgeBranch, postRunChecks, runChecks, runExtras, sandboxPrefix, spawnCheck, type CheckResult, type CheckRunner } from "../jobs/claude-play";
 import * as recipe from "../jobs/check-recipe";
 import * as registry from "../lib/repo";
 import * as probe from "../lib/probe";
 import { machineLine } from "../lib/line";
 import { gcCommand } from "../lib/toolchain";
+import { tryKernelLock } from "../../TOOLS/lib/KernelLockHandle";
 
 const origin = "git@forge:group/project.git";
 const cache = { name: "build", env: ["BUILD_STORE"] };
 type TestCache = { name: string; env?: string[]; args?: string[] };
 const gate = { kind: "test", script: "test:cached", scope: "root", when: ["apps/site"],
-  timeoutMs: 10000, coldTimeoutMs: 20000, caches: [cache] } as const;
+  timeoutMs: 10000, coldTimeoutMs: 20000, caches: [cache] } satisfies recipe.CheckSpec;
 let home: string, file: string;
 beforeEach(() => {
   home = realpathSync(mkdtempSync(join(import.meta.dir, ".cache-test-")));
@@ -32,7 +33,8 @@ function write(path: string, value = "") {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, value);
 }
-function fixture(key = "a".repeat(16), script = "exit 0", options: { lockfile?: string; scripts?: Record<string, string> } = {}) {
+function fixture(key = "a".repeat(16), script = "exit 0", options: { lockfile?: string; scripts?: Record<string, string>; turbo?: string; packageTurbo?: string; siteTest?: string;
+  workspaceScripts?: Record<string, Record<string, string>>; jsonc?: boolean } = {}) {
   const run = mkdtempSync(join(home, "run-")), work = join(run, "work"), bare = join(home, "fleet-repos", key + ".git");
   const git = (args: string[], input = "") => {
     const r = Bun.spawnSync(["git", "--git-dir=" + bare, ...args], { stdin: Buffer.from(input) });
@@ -43,6 +45,12 @@ function fixture(key = "a".repeat(16), script = "exit 0", options: { lockfile?: 
   git(["init", "--bare", "-q"]);
   const tree = (dir: string, manifest: object | null, children: Record<string, string> = {}) => {
     const rows = Object.entries(children).map(([name, oid]) => "040000 tree " + oid + "\t" + name);
+    const config = dir === "." ? options.turbo : dir === "apps/site" ? options.packageTurbo : undefined;
+    if (config !== undefined) {
+      const file = options.jsonc && dir !== "." ? "turbo.jsonc" : "turbo.json";
+      write(join(work, dir, file), config);
+      rows.push("100644 blob " + git(["hash-object", "-w", "--stdin"], config) + "\t" + file);
+    }
     if (dir === "." && options.lockfile !== undefined) {
       write(join(work, "bun.lock"), options.lockfile);
       rows.push("100644 blob " + git(["hash-object", "-w", "--stdin"], options.lockfile) + "\tbun.lock");
@@ -54,14 +62,15 @@ function fixture(key = "a".repeat(16), script = "exit 0", options: { lockfile?: 
       rows.push("100644 blob " + git(["hash-object", "-w", "--stdin"], source) + "\t" + name);
     }
     if (manifest) {
-      const text = JSON.stringify(manifest);
+      const scripts = options.workspaceScripts?.[dir];
+      const text = JSON.stringify(scripts ? { ...manifest, scripts } : manifest);
       write(join(work, dir, "package.json"), text);
       rows.push("100644 blob " + git(["hash-object", "-w", "--stdin"], text) + "\tpackage.json");
     }
     return git(["mktree"], rows.join("\n") + "\n");
   };
   const base = tree(".", { workspaces: ["apps/*", "libs/*"], scripts: { [gate.script]: script, ...options.scripts } }, {
-    apps: tree("", null, { site: tree("apps/site", { name: "site", dependencies: { shared: "*" }, scripts: { lint: "exit 0" } }),
+    apps: tree("", null, { site: tree("apps/site", { name: "site", dependencies: { shared: "*" }, scripts: { lint: "exit 0", ...(options.turbo && { test: options.siteTest ?? "vitest run" }) } }),
       docs: tree("apps/docs", { name: "docs" }) }),
     libs: tree("", null, { shared: tree("libs/shared", { name: "shared", dependencies: { core: "*" } }), core: tree("libs/core", { name: "core" }) }),
   });
@@ -276,7 +285,7 @@ test("GC protects only the cache a live check holds and reports an unmet ceiling
   const second = fixture();
   write(join(second.box.work, "apps/site/edit"));
   const checks = config(gate);
-  let during, shared = false;
+  let during: { status: number | null; error: string; protected: boolean; idle: boolean } | undefined, shared = false;
   await agentChecks({ ...box, git, checks, runIn: async () => {
     await agentChecks({ ...second.box, git, checks, runIn: async (_, c) => {
       shared = c.cacheDirs?.[0]?.path === active;
@@ -308,13 +317,18 @@ test("cold and warm timeouts follow the last successfully cached base across loc
   expect(budgets).toEqual([20000, 10000, 20000, 20000, 10000]);
 });
 
+function cacheLine(facts: ReturnType<typeof probe.parseProbe>) {
+  return machineLine({ name: "box", at: new Date().toISOString(), reachable: true,
+    facts: { ...facts, modelServer: { up: false, installed: [], loaded: [], answers: null, answeredAt: null } },
+    capabilities: { jobs: false, sandbox: false, inference: false, slots: 0, why: {} } });
+}
+
 test("fleet check reports separate measured cache sizes", () => {
   const key = "a".repeat(16);
   for (const name of ["build", "task"]) write(join(home, "fleet-cache", key, name, "data"), "result");
   const raw = Bun.spawnSync(["/bin/sh", "-c", probe.TOOL_CACHE_PROBE], { env: { ...process.env, HOME: home } });
   const facts = probe.parseProbe(raw.stdout.toString());
-  const line = machineLine({ name: "box", reachable: true, facts: { ...facts, modelServer: { installed: [], loaded: [] } },
-    capabilities: { why: {} } } as Parameters<typeof machineLine>[0]);
+  const line = cacheLine(facts);
   for (const name of ["build", "task"]) {
     expect(facts.toolCacheBytes?.[key + "/" + name]).toBeGreaterThan(0);
     expect(line).toContain(key + "/" + name);
@@ -322,10 +336,8 @@ test("fleet check reports separate measured cache sizes", () => {
 });
 
 test("fleet check flags the combined tool cache ceiling only when exceeded", () => {
-  const line = (extra: number) => machineLine({ name: "box", reachable: true, facts: {
-    toolCacheBytes: { "a/build": TOOL_CACHE_BYTES / 2, "b/build": TOOL_CACHE_BYTES / 2 + extra },
-    modelServer: { installed: [], loaded: [] }, tools: {}, logins: {},
-  }, capabilities: { why: {} } } as Parameters<typeof machineLine>[0]);
+  const line = (extra: number) => cacheLine({ ...probe.parseProbe(""),
+    toolCacheBytes: { "a/build": TOOL_CACHE_BYTES / 2, "b/build": TOOL_CACHE_BYTES / 2 + extra } });
   expect(line(0)).not.toContain("over");
   expect(line(1024)).toMatch(/tool caches.*over.*20 GiB/);
 });
@@ -655,4 +667,335 @@ test("an unrelated change keeps its checks and adding a covered change adds just
 test("a gated root also replaces an explicit package override of its kind", async () => {
   const { calls } = await gatedChange(["apps/site/edit"], gate, { ...suite, package: "apps/site" }, { ...lint, package: "apps/site" });
   expect(calls).toEqual([". test:cached", "apps/site lint"]);
+});
+
+const turbo = { kind: "test", script: "test", turbo: true, caches: [{ name: "tasks" }], timeoutMs: 10000 } satisfies recipe.CheckSpec;
+test("Turbo package checks have exactly one plain cache and a runnable local command", () => {
+  expect(config(turbo)).toEqual([turbo]);
+  expect(config({ ...turbo, scope: "packages" })).toEqual([turbo]);
+  const targeted = { ...turbo, package: "apps/site" };
+  expect(config(targeted)).toEqual([targeted]);
+  for (const change of [{ scope: "root" }, { turbo: "true" }, { turbo: false }, { caches: undefined }, { caches: [] },
+    { caches: [cache] }, { caches: [{ name: "tasks", args: [] }] }, { caches: [...turbo.caches, { name: "two" }] }])
+    expect(() => config({ ...turbo, ...change })).toThrow(/turbo/i);
+  const brief = recipe.checkBrief(config(targeted));
+  expect(brief).toContain("node_modules/.bin/turbo run test --filter=");
+  expect(brief).toContain("apps/site/package.json");
+  expect(brief).toContain('--cache=local:rw --cache-dir="$TMPDIR/tasks" --log-prefix=task --output-logs=full');
+});
+
+function turboProject(config = '{"tasks":{"test":{}}}', packageTurbo?: string, siteTest?: string, jsonc = false) {
+  const { box, git } = fixture(undefined, undefined, { turbo: config, packageTurbo, siteTest, jsonc });
+  const bin = join(box.work, "node_modules/.bin/turbo"), pkg = join(box.work, "apps/site");
+  write(join(pkg, "edit"));
+  write(join(box.work, ".gitignore"), "node_modules\n");
+  write(bin, `#!/bin/sh
+set -eu
+test -f turbo.json
+test "$VITEST_MAX_WORKERS" = "$VITEST_MAX_THREADS"
+test "$VITEST_MAX_WORKERS" = "$VITEST_MAX_FORKS"
+test "$1 $2 $3 $4 $6 $7" = "run test --filter=site --cache=local:rw --log-prefix=task --output-logs=full"
+dir="\${5#--cache-dir=}"
+if test -f "$dir/hit"; then echo '${hit}'; cat "$dir/hit"; exit 0; fi
+echo '${miss}'
+echo ran >> "$dir/runs"
+if test -f fail; then echo 'site:test: FAIL src/test.ts'; exit 1; fi
+echo 'site:test: PASS src/test.ts' | tee "$dir/hit"
+`);
+  chmodSync(bin, 0o755);
+  async function check(runner: CheckRunner, workers = 2) {
+    const events: { checks?: CheckResult[] }[] = [];
+    await postRunChecks(box, sandboxPrefix(box, true), { git, checks: [turbo], limits: { workers, budget: 4 } },
+      () => false, e => events.push(e), runner);
+    return events.at(-1)!.checks![0]!;
+  }
+  return { box, git, pkg, bin, check, path: join(home, "fleet-cache", git.key, "tasks") };
+}
+
+const miss = "site:test: cache miss, executing 1234567890abcdef";
+const hit = "site:test: cache hit, replaying logs 1234567890abcdef";
+
+test("Turbo passes the Vitest pool limits outside the task arguments, including in the brief", async () => {
+  const { check } = turboProject();
+  const commands = [recipe.checkBrief([turbo])];
+  for (const workers of [2, 3]) {
+    await check(argv => {
+      commands.push(argv.at(-1)!);
+      return { status: 0, started: true, timedOut: false, out: miss };
+    }, workers);
+  }
+  expect(commands).toHaveLength(3);
+  for (const [i, command] of commands.entries()) {
+    for (const pool of ["WORKERS", "THREADS", "FORKS"]) expect(command).toContain("VITEST_MAX_" + pool + "=" + (i + 1));
+    expect(command).toContain("--env-mode=loose");
+    expect(command).toContain("--concurrency=1");
+  }
+  expect(commands[1]!.slice(commands[1]!.indexOf("./node_modules"))).toBe(commands[2]!.slice(commands[2]!.indexOf("./node_modules")));
+});
+
+test("Turbo shares single tools and capped Vitest, reserving the box for uncapped pools", async () => {
+  const dependencies = '{"tasks":{"test":{"dependsOn":["^build"]},"build":{}}}';
+  for (const [body, slots, exclusive, root, local] of [
+    ["tsc --noEmit", 1, false], ["vitest run", 2, false], ["jest", 2, true], ["bun run all", 2, true],
+    ["tsc --noEmit", 1, false, dependencies], ["vitest run", 2, false, undefined, dependencies],
+    ["tsc", 2, true, '{"tasks":{"test":{"with":["serve"]}}}'],
+    ["tsc", 2, true, undefined, '{"tasks":{"test":{"dependsOn":["test"]}}}'],
+    ["tsc", 2, true, '{"tasks":{"test":{"dependsOn":["missing#build"]}}}'],
+    ["tsc", 1, false, '{"tasks":{"test":{"dependsOn":["shared#build"]},"build":{}}}'],
+  ] as const) {
+    const { box, git } = turboProject(root, local, body);
+    const reservations: [number, boolean][] = [];
+    await agentChecks({ ...box, git, checks: [turbo], limits: { workers: 2, budget: 4 },
+      reserve: async (n, full, run) => { reservations.push([n, full]); await run(); },
+      runIn: async () => ({ ...turbo, outcome: "pass", exit: 0, tail: "", ms: 1 }) });
+    expect(reservations).toEqual([[slots, exclusive]]);
+  }
+});
+
+test("Turbo sizes serial ^transit checks by the largest reachable step", async () => {
+  const transit = "node ../../scripts/turbo-transit.mjs";
+  const task = { dependsOn: ["^transit"] };
+  const config = JSON.stringify({ tasks: { test: task, typecheck: task, lint: task, transit: task } });
+  const checks = (["typecheck", "lint", "test"] as const).map(kind => ({ ...turbo, kind, script: kind }));
+  for (const [shared, core, expected] of [
+    [transit, transit, [[1, false], [1, false], [2, false]]],
+    [undefined, "vitest run", [[2, false], [2, false], [2, false]]],
+    [transit, "jest", [[2, true], [2, true], [2, true]]],
+  ] as const) {
+    const { box, git } = fixture(undefined, undefined, { turbo: config, workspaceScripts: {
+      "apps/site": { typecheck: "tsc", lint: "eslint .", test: "vitest run", transit },
+      "libs/shared": shared ? { transit: shared } : {}, "libs/core": { transit: core }, "apps/docs": { transit: "jest" },
+    } });
+    write(join(box.work, "apps/site/edit"));
+    const reservations: [number, boolean][] = [];
+    await agentChecks({ ...box, git, checks, limits: { workers: 2, budget: 4 },
+      reserve: async (n, full, run) => { reservations.push([n, full]); await run(); },
+      runIn: async () => ({ ...turbo, outcome: "pass", exit: 0, tail: "", ms: 1 }) });
+    expect(reservations).toEqual(expected);
+  }
+});
+
+test("a busy Turbo cache runs directly without waiting for its writer or spending execution time", async () => {
+  const { check, path, pkg } = turboProject();
+  const lock = tryKernelLock(join(dirname(path), ".tasks.lock"));
+  if (lock.status !== "held") throw Error("cannot hold cache");
+  const timer = setTimeout(lock.release, 1000);
+  const calls: string[] = [];
+  try {
+    const result = await check((argv, opts) => {
+      calls.push(opts.cwd);
+      expect(argv).not.toContain(path);
+      expect(argv.at(-1)).toBe("vitest --maxWorkers=2 run");
+      expect(opts.timeout).toBe(turbo.timeoutMs);
+      return { status: 0, started: true, timedOut: false, out: miss };
+    });
+    expect(calls).toEqual([pkg]);
+    expect(result).toMatchObject({ outcome: "pass", packages: [{ runner: "direct" }] });
+  } finally { clearTimeout(timer); lock.release(); }
+});
+
+test("Turbo locks its own cache against other writers and releases it after the run", async () => {
+  const { check, path } = turboProject();
+  const probeLock = (name: string) => {
+    const lock = tryKernelLock(join(dirname(path), "." + name + ".lock"), "shared");
+    if (lock.status === "held") lock.release();
+    return lock.status;
+  };
+  const locks: string[] = [];
+  await check(() => {
+    locks.push(probeLock("tasks"), probeLock("other"));
+    return { status: 0, started: true, timedOut: false, out: miss };
+  });
+  expect([...locks, probeLock("tasks")]).toEqual(["busy", "held", "held"]);
+});
+
+test("Turbo needs execution or replay evidence for this package and task before a pass", async () => {
+  for (const out of ["", "No tasks were executed", "Tasks: 1 successful, 1 total", "other:" + miss, hit.replace("site:", "other:"),
+    miss.replace(":test:", ":test:unit:"), "site:test: PASS index.ts", miss, hit]) {
+    const { box, pkg, path, check } = turboProject();
+    const calls: string[] = [];
+    const result = await check((argv, opts) => {
+      calls.push(opts.cwd);
+      if (calls.length === 1) return { status: 0, started: true, timedOut: false, out };
+      expect(argv).not.toContain(path);
+      expect(argv.at(-1)).toBe("vitest --maxWorkers=2 run");
+      return { status: 1, started: true, timedOut: false, out: "direct failed" };
+    });
+    const proven = out === miss || out === hit;
+    expect(calls).toEqual(proven ? [box.work] : [box.work, pkg]);
+    expect(result).toMatchObject({ outcome: proven ? "pass" : "fail", packages: [{ runner: proven ? "turbo" : "direct" }] });
+  }
+});
+
+test("a nonzero Turbo exit retries only when the named task never ran", async () => {
+  for (const out of ["invalid configuration", miss.replace("site:test", "shared:transit"), miss]) {
+    const { box, check, pkg, path } = turboProject();
+    const calls: string[] = [];
+    const result = await check((argv, opts) => {
+      calls.push(opts.cwd);
+      if (calls.length === 1) return { status: 1, started: true, timedOut: false, out };
+      expect(argv).not.toContain(path);
+      expect(argv.at(-1)).toBe("vitest --maxWorkers=2 run");
+      return { status: 0, started: true, timedOut: false, out: "" };
+    });
+    expect(calls).toEqual(out === miss ? [box.work] : [box.work, pkg]);
+    expect(result).toMatchObject({ outcome: out === miss ? "fail" : "pass", packages: [{ runner: out === miss ? "turbo" : "direct" }] });
+  }
+});
+
+test("a branch check never replays a saved Turbo result or runs the script without the steps before it", async () => {
+  const cold = { ...turbo, coldTimeoutMs: 20_000 };
+  for (const [status, out, outcome] of [[0, miss, "pass"], [1, miss, "fail"], [1, miss.replace("site:test", "site:types"), "error"], [0, "", "error"]] as const) {
+    const { box, git } = turboProject();
+    const calls: [string, string, number][] = [];
+    const { checks } = await judgeBranch(box, sandboxPrefix(box, true), { git, checks: [cold], limits: { workers: 2, budget: 4 } }, (argv, opts) => {
+      calls.push([opts.cwd, String(argv.at(-1)), opts.timeout]);
+      return { status, started: true, timedOut: false, out };
+    });
+    expect(calls).toEqual([[box.work, expect.stringContaining(" --cache=local:w --cache-dir="), 20_000]]);
+    expect(checks![0]).toMatchObject({ outcome, packages: [{ runner: "turbo" }] });
+  }
+  const { box, git, path } = turboProject(), shared = dirname(path);
+  const lock = tryKernelLock(join(shared, ".tasks.lock"));
+  if (lock.status !== "held") throw Error("cannot hold cache");
+  try {
+    const before = readdirSync(shared).sort();
+    const { checks } = await judgeBranch(box, sandboxPrefix(box, true), { git, checks: [cold], limits: { workers: 2, budget: 4 } }, argv => {
+      const own = /--cache-dir='?([^' ]+)/.exec(String(argv.at(-1)))![1]!;
+      expect(own.startsWith(realpathSync(box.run) + "/")).toBe(true);
+      expect(readdirSync(own)).toEqual([]);
+      return { status: 0, started: true, timedOut: false, out: miss };
+    });
+    expect(checks![0]).toMatchObject({ outcome: "pass" });
+    expect(readdirSync(shared).sort()).toEqual(before);
+    expect(readdirSync(box.run).filter(name => name.startsWith("fresh-cache-"))).toEqual([]);
+  } finally { lock.release(); }
+  const bare = turboProject();
+  rmSync(bare.bin);
+  const { checks } = await judgeBranch(bare.box, sandboxPrefix(bare.box, true), { git: bare.git, checks: [cold], limits: { workers: 2, budget: 4 } }, () => { throw Error("ran without Turbo"); });
+  expect(checks![0]).toMatchObject({ outcome: "error", exit: null, tail: expect.stringContaining("Turbo could not run this check") });
+});
+
+test("a branch check runs a package's own tests beside the root check that covers it, from an empty cache", async () => {
+  const { box, git } = fixture(undefined, undefined, { workspaceScripts: { "apps/site": { test: "exit 0" } } });
+  const checks = config(suite, { ...gate, caches: [{ name: "tasks", env: ["TASK_CACHE"] }] });
+  write(join(box.work, "apps/site/edit"));
+  const calls: string[] = [];
+  await judgeBranch(box, sandboxPrefix(box, true), { git, checks, limits: { workers: 2, budget: 4 } }, (argv, opts) => {
+    const at = argv.indexOf("TASK_CACHE");
+    if (at > 0) expect(readdirSync(argv[at + 1]!)).toEqual([]);
+    calls.push((opts.cwd === box.work ? "." : opts.cwd.slice(box.work.length + 1)) + (at > 0 ? " cached" : ""));
+    return { status: 0, started: true, timedOut: false, out: "" };
+  });
+  expect(calls.sort()).toEqual([". cached", "apps/site"]);
+});
+
+test("Turbo timeouts and sandbox launch errors never start a second command", async () => {
+  const { check } = turboProject();
+  for (const timedOut of [false, true]) {
+    let calls = 0;
+    const result = await check(() => {
+      calls++;
+      return { status: timedOut ? null : 1, started: timedOut, timedOut, out: "" };
+    });
+    expect(result.outcome).toBe(timedOut ? "timeout" : "error");
+    expect(calls).toBe(1);
+  }
+});
+
+test("Turbo recognizes the named task even when its status scrolls out of the captured log", async () => {
+  const { check, bin } = turboProject();
+  write(bin, `#!/bin/sh
+printf '%3500s\\n%s\\n%3500s\\n' "" '${miss}' ""
+`);
+  const result = await check((argv, options) => spawnCheck(argv.slice(argv.indexOf("/bin/sh")), options));
+  expect(result).toMatchObject({ outcome: "pass", packages: [{ runner: "turbo" }] });
+  expect(result.tail).not.toContain(miss);
+});
+
+test("Turbo pins additions, edits and removals of the package configuration", async () => {
+  const config = '{"extends":["//"],"tasks":{"test":{}}}';
+  for (const jsonc of [false, true]) for (const change of ["added", "edited", "removed", "same"]) {
+    const { pkg, check, box } = turboProject(undefined, change === "added" ? undefined : config, undefined, jsonc);
+    const file = join(pkg, jsonc ? "turbo.jsonc" : "turbo.json");
+    if (change === "removed") rmSync(file);
+    else if (change !== "same") write(file, '{"extends":["//"],"tasks":{"test":{"inputs":[]}}}');
+    const result = await check((argv, opts) => {
+      expect(opts.cwd).toBe(change === "same" ? box.work : pkg);
+      return { status: 0, started: true, timedOut: false, out: miss };
+    });
+    expect(result).toMatchObject({ outcome: "pass", packages: [{ runner: change === "same" ? "turbo" : "direct" }] });
+  }
+});
+
+test("Turbo output keeps test identities and missing commands on live and replayed logs", async () => {
+  const { box, path } = turboProject();
+  const check = { ...turbo, cacheDirs: [{ path }], scripts: { test: "vitest run" },
+    turboPin: { name: "site", config: readFileSync(join(box.work, "turbo.json"), "utf8") } };
+  for (const header of [miss, hit]) {
+    const parse = async (out: string, status: number) => (await runChecks(box, sandboxPrefix(box, true), "apps/site", [check], {},
+      () => ({ out: header + "\n" + out.replace(/^/gm, "site:test: "), status, started: true, timedOut: false })))[0]!;
+    const out = "PASS src/a.test.ts\n FAIL  |node| src/b.test.ts > updates\n Test Files  1 failed | 1 passed (2)\n";
+    expect(await parse(out, 0)).toMatchObject({ runner: "turbo", outcome: "fail", failingComplete: true,
+      failing: ["src/b.test.ts"], identities: recipe.scanFailures(out).identities, ran: ["src/a.test.ts", "src/b.test.ts"] });
+    expect(await parse("sh: vitest: command not found\n", 1)).toMatchObject({ outcome: "partial", tail: "check unavailable: vitest not found" });
+  }
+});
+
+test("a Turbo failure is rerun directly on the base and only matching failures are discounted", async () => {
+  for (const same of [true, false]) {
+    const { check, pkg, path } = turboProject();
+    let calls = 0;
+    const result = await check((argv, opts) => {
+      if (++calls === 1) expect(argv.at(-1)).toContain("turbo run test");
+      else {
+        expect(opts.cwd).toBe(pkg);
+        expect(argv).not.toContain(path);
+        expect(argv.at(-1)).toMatch(/^vitest --maxWorkers=\d+ run index.ts /);
+      }
+      const name = calls === 1 || same ? "applies discount" : "rounds cents";
+      return { status: 1, started: true, timedOut: false, out: (calls === 1 ? miss + "\n" : "") + " FAIL  index.ts > " + name + "\n Test Files  1 failed (1)\n" };
+    });
+    expect(result.outcome).toBe(same ? "pass" : "fail");
+    expect(result.preexisting).toEqual(same ? ["apps/site/index.ts"] : undefined);
+    expect(calls).toBe(2);
+  }
+});
+
+test("Turbo runs again after failure and replays only a successful package task", async () => {
+  const { box, check, path } = turboProject();
+  const runner: CheckRunner = (argv, opts) => {
+    expect(opts.cwd).toBe(box.work);
+    expect(argv[argv.indexOf("--chdir") + 1]).toBe(box.work);
+    expect(argv).toContain(path);
+    return spawnCheck(argv.slice(argv.indexOf("/bin/sh")), opts, { PATH: "/usr/bin:/bin" });
+  };
+  const fail = join(box.work, "fail");
+  write(fail);
+  for (let i = 0; i < 2; i++) expect(await check(runner)).toMatchObject({ outcome: "fail", failing: ["apps/site/src/test.ts"], packages: [{ runner: "turbo" }] });
+  rmSync(fail);
+  expect(await check(runner)).toMatchObject({ outcome: "pass", tail: expect.stringContaining("PASS src/test.ts") });
+  expect(await check(runner, 3)).toMatchObject({ outcome: "pass", tail: expect.stringContaining(hit + "\nsite:test: PASS src/test.ts") });
+  expect(readFileSync(join(path, "runs"), "utf8")).toBe("ran\nran\nran\n");
+});
+
+test("Turbo falls back to the uncached pinned command on missing setup or changed pins", async () => {
+  for (const change of ["test", "pretest", "posttest", "binary", "missing", "edited", "task"]) {
+    const { box, pkg, bin, check, path } = turboProject(change === "task" ? '{"tasks":{"lint":{}}}' : undefined);
+    const manifest = join(pkg, "package.json"), config = join(box.work, "turbo.json");
+    if (change === "binary") rmSync(bin);
+    else if (change === "missing") rmSync(config);
+    else if (change === "edited") write(config, '{"tasks":{"test":{"cache":false}}}');
+    else if (change !== "task") {
+      const data = JSON.parse(readFileSync(manifest, "utf8"));
+      data.scripts[change] = "exit 0";
+      write(manifest, JSON.stringify(data));
+    }
+    expect(await check((argv, opts) => {
+      expect(opts.cwd).toBe(pkg);
+      expect(argv).not.toContain(path);
+      expect(argv.at(-1)).toMatch(/^vitest --maxWorkers=\d+ run$/);
+      return { status: 0, started: true, out: "", timedOut: false };
+    })).toMatchObject({ outcome: "pass", packages: [{ runner: "direct" }] });
+  }
 });

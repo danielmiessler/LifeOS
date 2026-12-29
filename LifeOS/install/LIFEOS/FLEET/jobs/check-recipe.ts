@@ -8,7 +8,8 @@ export type CheckLimits = { workers?: number; budget?: number; repoBudget?: numb
 /** A named per-repo tool cache. `env` points environment variables at the folder; `args` appends flag templates
  *  with `{cache}` replaced by the folder, for tools that take the location as a command-line flag. */
 export type CheckCache = { name: string; env?: string[]; args?: string[] };
-export type CheckSpec = { when?: string[]; caches?: CheckCache[]; coldTimeoutMs?: number; kind: "test" | "typecheck" | "lint" | "build"; script: string; timeoutMs: number; scope?: "root"; package?: string };
+/** `fresh`: nothing saved is replayed. The check gets empty caches of its own, and Turbo runs the task and everything before it. */
+export type CheckSpec = { when?: string[]; turbo?: true; fresh?: true; caches?: CheckCache[]; coldTimeoutMs?: number; kind: "test" | "typecheck" | "lint" | "build"; script: string; timeoutMs: number; scope?: "root"; package?: string };
 /** A folder on a box that tests under `when` read through `env`, always as a private copy. */
 export type TestData = { name: string; source: string; env: string; when: string[] };
 export const RESERVED_ENV = /^(?:HOME|PATH|TMPDIR|PWD|SHELL|CI|BUN_OPTIONS|NODE_OPTIONS|LD_.*|DYLD_.*)$/;
@@ -39,14 +40,66 @@ export function cacheArguments(caches: { path: string; args?: string[] }[]): str
   return caches.flatMap(({ path, args }) => (args ?? []).map(arg => shellQuote(arg.replaceAll("{cache}", () => path))));
 }
 
+export const turboBin = "./node_modules/.bin/" + taskRunner.command;
+type TurboTask = { dependsOn?: string[]; with?: string[] };
+export function turboTasks(config: string, name: string, script: string): TurboTask[] | undefined {
+  try {
+    const { tasks, pipeline } = Bun.JSONC.parse(config) as { tasks?: Record<string, TurboTask>; pipeline?: Record<string, TurboTask> };
+    const definitions = tasks ?? pipeline ?? {};
+    if (typeof definitions !== "object" || Array.isArray(definitions)) return;
+    return [name + "#" + script, script].filter(key => Object.hasOwn(definitions, key)).map(key => definitions[key]!);
+  } catch { return; }
+}
+
+export function turboPrerequisites(configs: (string | undefined)[], name: string, script: string) {
+  const deps = new Set<string>();
+  for (const config of configs) {
+    if (config === undefined) continue;
+    const tasks = turboTasks(config, name, script);
+    if (!tasks) return;
+    for (const task of tasks) {
+      if (!task || typeof task !== "object" || Array.isArray(task)) return;
+      if (task.with !== undefined && (!Array.isArray(task.with) || task.with.length)) return;
+      if (task.dependsOn === undefined) continue;
+      if (!Array.isArray(task.dependsOn)) return;
+      for (const dep of task.dependsOn) {
+        if (typeof dep !== "string") return;
+        deps.add(dep);
+      }
+    }
+  }
+  return deps;
+}
+
+const vitestLimits = (workers: number) =>
+  `VITEST_MAX_WORKERS=${workers} VITEST_MAX_THREADS=${workers} VITEST_MAX_FORKS=${workers} VITEST_MIN_THREADS=1 VITEST_MIN_FORKS=1 `;
+
+function turboCommand(script: string, name: string, cache: string, workers: number, fresh = false) {
+  // Vitest 2 and 3 size each pool separately. Forward the limits without hashing task arguments.
+  return vitestLimits(workers) + turboBin + " run " + script + " --filter=" + name +
+    " --cache=local:" + (fresh ? "w" : "rw") + " --cache-dir=" + cache + " --log-prefix=task --output-logs=full --ui=stream --env-mode=loose --concurrency=1";
+}
+
+export function turboStep(script: string, name: string, path: string, workers = 1, fresh = false) {
+  return turboCommand(script, name, shellQuote(path), workers, fresh);
+}
+
 export function checkBrief(checks?: CheckSpec[]) {
   if (!checks?.length) return "";
   const lines = checks.map(c => {
     const where = c.scope === "root" || c.package === "." ? "at the repo root" : c.package ? "in " + c.package : "in each changed package";
+    const label = c.kind === "test" ? "- Fleet: `" : "- You: `";
+    if (c.turbo) {
+      const manifest = (c.package ?? "$pkg") + "/package.json";
+      const name = '"$(bun -p \'require("./" + process.argv[1]).name\' "' + manifest + '")"';
+      const command = turboCommand(c.script, name, '"$TMPDIR/' + c.caches![0]!.name + '"', 1);
+      return label + command + "` at the repo root" + (c.package ? "." : " for each changed package. Set pkg to its relative directory first.") +
+        " If Turbo is missing or shows no execution or cache replay for that package and task, run `" + vitestLimits(1) + "bun run " + c.script + "` " + where + ".";
+    }
     const when = c.when ? " for changes to " + c.when.join(", ") + " or their dependencies" : "";
     const env = (c.caches ?? []).flatMap(cache => (cache.env ?? []).map(key => key + '="$TMPDIR/' + cache.name + '" ')).join("");
     const args = (c.caches ?? []).flatMap(cache => (cache.args ?? []).map(arg => arg.replaceAll("{cache}", '"$TMPDIR/' + cache.name + '"')));
-    return (c.kind === "test" ? "- Fleet: `" : "- You: `") + env + "bun run " + c.script + (args.length ? " -- " + args.join(" ") : "") + "` " + where + when + ".";
+    return label + env + "bun run " + c.script + (args.length ? " -- " + args.join(" ") : "") + "` " + where + when + ".";
   });
   return ["## Fleet checks", "",
     "Your time limit is for the change. While you build, run only the tests that cover your change, never a full suite, and do not wait on one.",
@@ -84,11 +137,12 @@ export function singleProcess(steps: string[]) {
 }
 
 /** Only simple direct runners may share the box. Even a capped task scheduler can start nested pools. */
-export function needsFullBudget(steps: string[]) {
+export function needsFullBudget(steps: string[], turbo = false) {
   return steps.some(step => {
     if (singleProcess([step])) return false;
     const match = runner.exec(step.trim());
-    return !match || match[1]!.endsWith("run") || /[^\w@./:=+% \t-]/.test(step);
+    // Turbo runs scripts as written, so only Vitest gets a pool cap through the environment.
+    return !match || (turbo ? match[1] !== "vitest" : match[1]!.endsWith("run")) || /[^\w@./:=+% \t-]/.test(step);
   });
 }
 
@@ -284,8 +338,9 @@ function recordScript(names: Set<string>, command: string) {
 
 /** The scripts a full run takes from the checkout's own package.json rather than the pin: nested calls it runs as
  *  written, with their hooks, and every script those pinned bodies call in turn. */
-export function scriptsAsWritten(scripts: Scripts, script: string, args = ""): string[] {
-  const names = rewriteSteps(scripts, checkSteps(scripts, script, args), 1).written, read = new Set<string>();
+export function scriptsAsWritten(scripts: Scripts, script: string, args = "", turbo = false): string[] {
+  const names = turbo ? new Set([script]) : rewriteSteps(scripts, checkSteps(scripts, script, args), 1).written;
+  const read = new Set<string>();
   for (const name of names) for (const key of ["pre" + name, name, "post" + name]) {
     const body = scripts[key];
     read.add(key);
@@ -380,7 +435,7 @@ const FAILED_FILE = [
 ];
 // Vitest marks each file that passed with a check mark, and Jest puts PASS before it.
 const PASSED_FILE = new RegExp("^\\s*(?:✓|PASS)\\s+" + TEST_FILE + "(?:\\s+\\(|\\s+\\d+ms|\\s*$)", "u");
-/** Turbo puts `package:task: ` before each line. Tasks can interleave, so such a line names its file and never accounts for the whole failure. */
+/** Unmatched Turbo tasks can interleave, so their lines cannot account for the whole failure. */
 const TASK_PREFIX = /^\s*(?:[\w@./-]+:){2,} ?/;
 const FAILED_COUNT = [/^\s*Test Files\s+(\d+) failed\b/, /^\s*Test Suites:\s+(\d+) failed\b/];
 // Where a whole-file error ends: the next test, a Vitest section rule, or the run's summary.
@@ -406,7 +461,8 @@ export type Failing = { files: string[]; complete: boolean; unaccounted?: boolea
 /** Reads a check's output line by line as it streams and names the test files that failed. `complete` only when the
  *  runners' own failed-file counts match the files found and no failure is left that no file accounts for. `ran` names
  *  the test files the output shows running, passed or failed. */
-export function failureScan() {
+export function failureScan(turboPrefix?: string) {
+  let turboRan = false;
   const files = new Set<string>(), ran = new Set<string>();
   const identities = new Map<string, Identity>();
   let counted = 0, untied = false, partial = "", names = 0, current = "";
@@ -440,7 +496,11 @@ export function failureScan() {
     identities.set(file, identity);
   };
   const read = (raw: string) => {
-    const line = raw.replace(ANSI, "");
+    let line = raw.replace(ANSI, "");
+    if (turboPrefix && line.startsWith(turboPrefix)) {
+      line = line.slice(turboPrefix.length);
+      if (/^cache (?:miss, executing|hit, replaying logs|bypass, force executing) [a-f0-9]+\s*$/.test(line)) turboRan = true;
+    }
     if (awaiting.length) {
       const file = FAILED_FILE.some(re => re.test(line));
       if (file || PASSED_FILE.test(line) || SECTION.test(line) || FAILED_COUNT.some(re => re.test(line))) {
@@ -512,6 +572,10 @@ export function failureScan() {
       const complete = !untied && counted > 0 && counted === files.size;
       return { files: [...files], complete, ...(!complete && (untied || counted > 0) && { unaccounted: true }),
         ...(identities.size && { identities: Object.fromEntries(identities) }) };
+    },
+    turboRan() {
+      flush();
+      return turboRan;
     },
     ran(): string[] {
       flush();

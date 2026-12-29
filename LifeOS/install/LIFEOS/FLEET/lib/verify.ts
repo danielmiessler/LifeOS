@@ -1,9 +1,11 @@
 /** Only test paths travel from issue/PR prose into the read-only worker's instructions. */
 import { existsSync, readFileSync } from "node:fs";
 import { posix } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { PRINCIPAL_MACHINE, PROOF_VERSION, acceptedDeploy, confirmsDeploy, matchesDeploy, pinLabel, testAsset, validWalk, walkDeploy, localCommandFor, type ProofConfig, type ClosePlan } from "./close-proof";
-import { assertionError, compactCommand, digestSummary } from "./verify-digest";
-import type { Evidence, Unit } from "./ledger";
+import { assertionError, assertionMessage, compactCommand, digestSummary, type Reversed } from "./verify-digest";
+import { redactSecretValues } from "../../../hooks/lib/egress-shapes";
+import { failureSummary, type Evidence, type Unit } from "./ledger";
 import { packageRunner, type TestRunner } from "./test-runner";
 import { safeDataName, testDataFor, type TestData } from "../jobs/check-recipe";
 
@@ -11,6 +13,15 @@ export function testPath(path: string): boolean {
   return /^[\w@.-]+(?:\/[\w@.-]+)*\.[cm]?[jt]sx?$/i.test(path)
     && !path.split("/").some(part => part === "." || part === "..")
     && /[._-](?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)(?:__tests__|tests?|e2e)\//i.test(path);
+}
+
+/** The tests a merged PR committed: the ones it names, else its test files. A helper beside them proves nothing alone. */
+export function committedTests(paths: string[], named: string[] = []): string[] {
+  const tests = paths.filter(testPath);
+  const chosen = tests.filter(path => named.some(name => path === name || path.endsWith(`/${name}`)));
+  if (chosen.length) return chosen;
+  const files = tests.filter(path => /[._-](?:test|spec)\.[cm]?[jt]sx?$/i.test(path));
+  return files.length ? files : tests;
 }
 
 export function namedTests(text: string): string[] {
@@ -125,7 +136,7 @@ const missingRunner = (runner: VerifyRunner) => `No executable ${runner} in pack
 
 /** Dependencies exist on the worker, not in the tracked tree. Check both the executable
  * and its symlink destination there. Only a missing binary permits trying the root. */
-function localCommand({ dir, runner, packageDir = dir }: Target, args: string, digest: boolean, requireAssertions: boolean, red: boolean): string {
+function localCommand({ dir, runner, packageDir = dir }: Target, args: string, digest: boolean, requireAssertions: boolean, red: Reversed): string {
   const modules = packageDir === "." ? ["node_modules"] : [`${packageDir}/node_modules`, "node_modules"];
   const bins = modules.map(path => `"$root"/${path}/.bin/${runner}`).join(" ");
   const allowed = modules.map(path => `"$root"/${path}/*`).join("|");
@@ -153,12 +164,13 @@ function withTestData(data: Target["testData"], command: string): string {
   return `(${steps.join(" ")} ${command})`;
 }
 
-/** Only replay of pre-digest ledger entries needs the old command spelling. */
-export function verifyCommand(file: string, plan: VerifyPlan, format: "digest" | "legacy" | "red" = "digest"): string {
+/** "legacy" (before digests) and "every" (a reversed run judged on all its failures) are spellings only replay reads. */
+export type CommandFormat = "digest" | "legacy" | "red" | "every";
+export function verifyCommand(file: string, plan: VerifyPlan, format: CommandFormat = "digest"): string {
   return withTestData(plan.targets[file]?.testData, testCommand(file, plan, format));
 }
 
-function testCommand(file: string, plan: VerifyPlan, format: "digest" | "legacy" | "red"): string {
+function testCommand(file: string, plan: VerifyPlan, format: CommandFormat): string {
   const target = plan.targets[file];
   if (!testPath(file) || !target || !Object.hasOwn(verifyRunners, target.runner) ||
       [target.dir, target.packageDir ?? "."].some(dir => dir !== "." && !file.startsWith(`${dir}/`))) {
@@ -167,44 +179,86 @@ function testCommand(file: string, plan: VerifyPlan, format: "digest" | "legacy"
   const { dir, runner } = target;
   const relative = dir === "." ? file : file.slice(dir.length + 1);
   const digest = format !== "legacy" && runner !== "playwright" && runner !== "bun";
-  const run = `${digest && runner === "jest" ? "--json " : ""}${verifyRunners[runner]} ./${relative}`;
+  const red: Reversed = format === "red" ? (runner === "vitest" ? "vitest" : true) : format === "every" && "every";
+  const run = `${digest && runner === "jest" ? "--json " : ""}${verifyRunners[runner]}${red === "vitest" ? " --reporter=dot" : ""} ./${relative}`;
   if (runner !== "bun" && runner !== "node") {
-    const command = localCommand(target, run, digest, !!plan.close, format === "red");
+    const command = localCommand(target, run, digest, !!plan.close, red);
     if (target.localApp?.some(arg => !/^[\w@./=-]+$/.test(arg))) throw new Error("Invalid local app command");
     const wrapper = target.localApp?.join(" ");
     return wrapper ? `(${target.localApp![0]!.includes("/") ? "" : "./"}${wrapper} bash -c '${command.replaceAll("'", "'\\''")}')` : command;
   }
   // Keep cd and pipefail local to this invocation. The worker reuses its shell.
   const cd = dir === "." ? "" : `cd ${dir.startsWith("-") ? "./" : ""}${dir} && `;
-  if (runner === "node" && digest) return `(${cd}${compactCommand(`node --test --test-reporter=tap ./${relative}`, file, format === "red")})`;
+  if (runner === "node" && digest) return `(${cd}${compactCommand(`node --test --test-reporter=tap ./${relative}`, file, !!red, red)})`;
   return cd ? `(${cd}${run})` : run;
 }
 
+// What git prints when a patch no longer fits the files. Any other failure says nothing about the fix.
+const applyConflict = "^error: (patch failed: .*:[0-9]+|.*: (patch does not apply|No such file or directory|already exists in working directory)|" +
+  "the patch applies to .*, which does not match the current contents\\.|removal patch leaves file contents)$";
+
 /** Run during box setup. Both checkouts and the success marker are read-only to the agent.
- * Use the first parent for merge commits and literal pathspecs even for renamed paths. */
-export function reverseSetup(sha: string, fix: string, changed: string[]): string {
+ * Use the first parent for merge commits and literal pathspecs even for renamed paths.
+ * With `fallback`, a fix that conflicts on main leaves `before` at the merge itself, with main's version of every path
+ * staging listed in ../main-tests, and the marker pending: the box's supervisor (controlRun) proves the tests pass there,
+ * then takes the fix out. */
+export function reverseSetup(sha: string, fix: string, changed: string[], fallback = false): string {
   const paths = changed.filter(p => !testAsset(p));
   if (![sha, fix].every(s => /^[a-f0-9]{40}$/.test(s)) || !paths.length ||
       paths.some(p => !/^[\w@./ +()[\]-]+$/.test(p) || p.split("/").some(s => !s || [".", "..", ".git", "node_modules"].includes(s)))) {
     throw new Error("No safe non-test change to reverse");
   }
+  const atMerge = !fallback ? "false" : [
+    `test $code = 1`,
+    "grep -q '^error: ' ../apply-error",
+    `! grep '^error: ' ../apply-error | grep -qvE '${applyConflict}'`,
+    `git -C ../before checkout -q --detach ${fix}`,
+    // Unlike checkout, restore also deletes what main no longer has.
+    "test -f ../main-tests",
+    `{ test ! -s ../main-tests || git -C ../before --literal-pathspecs restore -q --source=${sha} --staged --worktree --pathspec-from-file=../main-tests --pathspec-file-nul; }`,
+    "pending=control:",
+  ].join(" && ");
   return [
     `test "$(git rev-parse HEAD)" = ${sha}`,
     `git merge-base --is-ancestor ${fix} ${sha}`,
     `git worktree add -q --detach ../before ${sha}`,
     `git --literal-pathspecs show --first-parent --no-renames --binary --format= ${fix} -- ${paths.map(p => "'" + p + "'").join(" ")} > ../fix.patch`,
-    "git -C ../before apply -R < ../fix.patch",
-    'test -n "$(git -C ../before status --porcelain)"',
+    "pending=",
+    `{ LC_ALL=C git -C ../before apply -R < ../fix.patch 2> ../apply-error || { code=$?; cat ../apply-error >&2; ${atMerge}; }; }`,
+    'test -n "$pending$(git -C ../before status --porcelain)"',
     // Same package-local bins and workspace links as the green run, including nested packages.
     'find . -name node_modules -type d -prune -exec cp -al --parents -t ../before -- {} +',
-    `printf '%s\\n' ${sha}:${fix} > ../reverse-ok`,
+    `printf '%s\\n' "$pending"${sha}:${fix} > ../reverse-ok`,
   ].join(" && ");
 }
 
-export function beforeCommand(file: string, plan: VerifyPlan, legacy = false) {
+export function beforeCommand(file: string, plan: VerifyPlan, format: "red" | "every" | "digest" = "red") {
   const fix = plan.close!.fix;
   if (![plan.sha, fix].every(s => /^[a-f0-9]{40}$/.test(s))) throw new Error("Invalid reverse pin");
-  return `(test "$(cat ../reverse-ok)" = ${plan.sha}:${fix} && cd ../before && ${verifyCommand(file, plan, legacy ? "digest" : "red")})`;
+  return `(test "$(cat ../reverse-ok)" = ${plan.sha}:${fix} && cd ../before && ${verifyCommand(file, plan, format)})`;
+}
+
+/** Staging's note to the run's log, on this machine and ahead of anything the box sends, so the agent can neither write
+ * nor remove it. verification() looks for this exact text. */
+export const mergeComparison = (fix: string) => `The fix no longer comes out of main cleanly. Comparing at merge ${fix}.`;
+
+/** The main run's own command, at the fix's merge commit before the fix comes out. */
+export function controlCommand(file: string, plan: VerifyPlan) {
+  return `(cd ../before && ${verifyCommand(file, plan)})`;
+}
+
+/** The controls a brief's reversed runs need, read back from verifyBrief: staging gets the brief, never the plan.
+ * A command it cannot read leaves none, so a conflicting fix stays blocked. */
+export function controlRuns(brief: string, sha: string, fix: string): { file: string; command: string }[] {
+  const lines = brief.split("\n"), red = `(test "$(cat ../reverse-ok)" = ${sha}:${fix} && `;
+  const first = lines.findIndex(line => line.startsWith(red)), count = lines.filter(line => line.startsWith(red)).length;
+  if (first < 0) return [];
+  // The main runs come first in the same order, then one line of prose.
+  const runs = lines.slice(Math.max(0, first - 1 - count), first - 1).map(command => {
+    const [, dir = ".", path] = /(?:\bcd (?:\.\/)?([\w@./-]+) && .*?)?(?:bun test|--test-reporter=tap|--runTestsByPath|--reporter=json) \.\/([\w@./-]+)/.exec(command) ?? [];
+    return { file: posix.join(dir, path ?? ""), command: `(cd ../before && ${command})` };
+  });
+  return runs.length === count && runs.every(run => testPath(run.file)) ? runs : [];
 }
 
 export function verifyBrief(unit: Unit, index = 0): string {
@@ -226,7 +280,8 @@ export function verifyBrief(unit: Unit, index = 0): string {
   ].join("\n");
 }
 
-type Check = Evidence & { exit: number | null; reportedFile?: string; assertions?: number; before?: Check };
+/** `control`: the same test at the fix's merge commit with the fix in, when `before` could not be made from main. */
+type Check = Evidence & { exit: number | null; reportedFile?: string; assertions?: number; before?: Check; control?: Check };
 export type Verification = { sha: string; status: "pass" | "fail"; checks: Check[]; reason?: string };
 
 export function readyToClose(unit: Unit): boolean {
@@ -268,13 +323,17 @@ export function verificationReport(unit: Unit): string {
       `Non-GET write check found ${nonGetWrites} ${nonGetWrites === 1 ? "write" : "writes"}. Observations are in the local walk record.`].join("\n");
   }
   const attempt = unit.attempts.at(-1)!;
+  const unproved = (b: Check) => b.exit === 0 ? " It still passed without the fix, so it is no part of the proof."
+    : b.assertions === 0 ? " None of those failures was an assertion, so it is no part of the proof." : "";
   const runs = attempt.packageRuns ?? [{ ...attempt.verification!, runId: attempt.runId, packageDir: undefined }];
   return [
     ...header,
     ...Object.entries(close.locations).map(([file, loc]) => `- ${file}:${loc.line}. Mock review — ${loc.mocks.length ? "possible test doubles at lines " + loc.mocks.join(", ") : "no inline mock detected"}.`),
     ...runs.flatMap(run => [
       `Fleet verified origin/main at ${run.sha} in run ${run.runId}${run.packageDir ? ` (\`${run.packageDir}\`)` : ""}.`,
-      ...run.checks.map(c => `- \`${c.command}\` exited ${c.exit} with ${c.output}. Sabotage after clean reverse-apply exited ${c.before!.exit} with ${c.before!.output}.`),
+      ...run.checks.map(c => `- \`${c.command}\` exited ${c.exit} with ${c.output}. ` + (c.before!.control
+        ? `The fix no longer comes out of main cleanly, so Fleet compared at merge ${close.fix}, with main's test files. It exited ${c.before!.control.exit} with ${c.before!.control.output} there with the fix in, and exited ${c.before!.exit} with ${c.before!.output} with the fix taken out.` + unproved(c.before!)
+        : `Sabotage after clean reverse-apply exited ${c.before!.exit} with ${c.before!.output}.` + unproved(c.before!))),
     ]),
   ].join("\n");
 }
@@ -287,27 +346,29 @@ type PlaywrightSuite = {
   specs: { file: string; tests: { status: string; results: { status: string; errors?: { message?: string }[] }[] }[] }[];
 };
 
-/** Playwright reports locations relative to config.rootDir at both suite and spec level. */
-function playwrightPasses(text: string, file: string, red: boolean): number {
+/** Playwright reports locations relative to config.rootDir at both suite and spec level. `failed` counts the tests a
+ *  reversed run failed or timed out, of which `assertions` had a plain assertion among their errors. */
+function playwrightCounts(text: string, file: string, red: boolean): { passed: number; failed: number; assertions: number } | undefined {
   const newline = text.indexOf("\n");
   const checkout = text.slice(0, newline).trimEnd();
-  if (newline < 0 || !posix.isAbsolute(checkout)) return 0;
+  if (newline < 0 || !posix.isAbsolute(checkout)) return;
   const expected = posix.join(checkout, file);
   try {
     const report = JSON.parse(text.slice(newline + 1));
     const { rootDir } = report.config;
     const { expected: count, unexpected, skipped, flaky } = report.stats;
-    if (!posix.isAbsolute(rootDir) || report.errors.length || (!red && unexpected !== 0) || skipped !== 0 || flaky !== 0) return 0;
+    if (!posix.isAbsolute(rootDir) || report.errors.length || (!red && unexpected !== 0) || skipped !== 0 || flaky !== 0) return;
     const matches = (path: string) => posix.resolve(rootDir, path) === expected;
-    let passed = 0, failed = 0;
+    let passed = 0, failed = 0, assertions = 0;
     function clean(suite: PlaywrightSuite): boolean {
       if (!matches(suite.file)) return false;
       for (const spec of suite.specs) {
         if (!matches(spec.file) || !spec.tests.length) return false;
         for (const test of spec.tests) {
-          if (red && test.status === "unexpected" && test.results.length === 1 && test.results[0]!.status === "failed") {
-            const errors = test.results[0]!.errors;
-            if (!errors?.length || !errors.every(e => assertionError.test(e.message ?? ""))) return false;
+          // One result per attempt: a retried test asserts only when every attempt did.
+          if (red && test.status === "unexpected" && test.results.length && test.results.every(r => ["failed", "timedOut"].includes(r.status))) {
+            // Playwright colors its messages even when piped.
+            if (test.results.every(r => r.status === "failed" && r.errors?.some(e => assertionMessage.test(stripVTControlCharacters(e.message ?? ""))))) assertions++;
             failed++;
             continue;
           }
@@ -317,26 +378,46 @@ function playwrightPasses(text: string, file: string, red: boolean): number {
       }
       return (suite.suites ?? []).every(clean);
     }
-    return report.suites.every(clean) && passed === count && failed === unexpected ? (red ? failed : passed) : 0;
-  } catch { return 0; } // Missing fields, truncation and multiple reports are not proof.
+    return report.suites.every(clean) && passed === count && failed === unexpected && passed + failed > 0 ? { passed, failed, assertions } : undefined;
+  } catch { return; } // Missing fields, truncation and multiple reports are not proof.
 }
+
+/** A value as Bun prints it: one line, or an object or array whose further lines are indented or close a bracket. */
+const bunValue = String.raw`[^\n]*\n(?:[ \]}][^\n]*\n)*`;
+/** A matcher's own layout, for a custom message that took the `expect(` header's place: a blank line, then its paired,
+ *  negated or diff lines. A thrown error can say "Expected" too, so nothing looser counts. */
+const bunMatcher = new RegExp(String.raw`\n\n(?:` + [
+  String.raw`Expected[^\n:]*: ${bunValue}\n?(?:Received\b|But it was|Unable to find property)`,
+  String.raw`Expected[^\n:]*: not `,
+  String.raw`Received(?: [a-z]+)?: ${bunValue}\n {6}at `,
+  String.raw`- Expected +- \d+\n\+ Received +\+ \d+`,
+  String.raw`Received function did not throw\n`,
+].join("|") + ")");
+
+const bunAsserted = (block: string) =>
+  (block.match(/^(?:error|AssertionError): .*$/gm) ?? []).some(line => assertionError.test(line)) ||
+  bunMatcher.test(block.slice(block.search(/^error: /m) >>> 0)) || /^\s*code: "ERR_ASSERTION"/m.test(block);
 
 function summarize(text: string, file: string, target: Target, red: boolean): Pick<Check, "output" | "reportedFile" | "assertions"> {
   const { runner } = target;
   if (runner === "node" || runner === "vitest" || runner === "jest") return digestSummary(text, file, runner === "node", red);
   if (runner === "playwright") {
-    const count = playwrightPasses(text, file, red);
-    return count ? { reportedFile: file, ...(red && { assertions: count }), output: `${count} ${red ? "failed" : "passed"}` } : { output: "no clean single-file test report" };
+    const counts = playwrightCounts(text, file, red);
+    if (!counts) return { output: "no clean single-file test report" };
+    const { passed, failed, assertions } = counts;
+    return { reportedFile: file, ...(red && { assertions }), output: failed ? `${failed} failed` : `${passed} passed` };
   }
   if (red) {
     const failures = [...text.matchAll(/^\s*(\d+) fail\s*$/gm)];
+    // One block of output per failed test; a count that disagrees with the summary means output is missing.
     const diagnostics = text.split(/^\(fail\) .+$/gm).slice(0, -1);
-    if (failures.length !== 1 || !diagnostics.length || diagnostics.length !== Number(failures[0]![1]) ||
-        !diagnostics.every(block => assertionError.test(block.match(/^(?:error|AssertionError): .*$/m)?.[0] ?? "")) ||
-        /Unhandled error|Cannot find module|SyntaxError|TypeError|ReferenceError|\b[1-9]\d* (?:skip|todo|error)/i.test(text)) {
+    // "(unnamed)" is a beforeAll or afterAll hook failing, outside any test.
+    if (failures.length !== 1 || diagnostics.length !== Number(failures[0]![1]) ||
+        /^# Unhandled error|^\(fail\) (?:.* > )?\(unnamed\)|^\s*[1-9]\d* (?:skip|todo|errors?)\s*$/m.test(text)) {
       return { output: "no clean assertion failure" };
     }
-    return { assertions: diagnostics.length, output: diagnostics.length + " fail" };
+    const passes = /^\s*(\d+) pass\s*$/m.exec(text)?.[1] ?? "0";
+    return { assertions: diagnostics.filter(bunAsserted).length, output: diagnostics.length ? diagnostics.length + " fail" : `${passes} pass, 0 fail` };
   }
   const counts = (text.match(/\b\d+ (?:pass(?:ed)?|fail(?:ed)?|skip(?:ped)?|todo|pending|errors?)\b/gi) ?? []).join(", ");
   return { output: counts.length > 4096 ? "ambiguous test summary" : counts || "no test counts reported" };
@@ -352,9 +433,49 @@ function testExit(text: string, failed: boolean, ...statuses: unknown[]): number
   return error ? Number(error[1]) : failed ? null : 0;
 }
 
-/** Also checked on ledger replay. No subset, unknown exit, or empty suite is a pass. */
+type Cases = { passed: string[]; failed: string[]; total?: number };
+
+/** How many tests a run counts, and the cases it names: the digests name none, and Bun can leave out the passing ones. */
+function testCases(text: string, { runner }: Target): Cases {
+  const passed: string[] = [], failed: string[] = [];
+  let total: number | undefined;
+  try {
+    if (runner === "playwright") {
+      type Suite = { title?: string; suites?: Suite[]; specs?: { title?: string; tests?: { projectName?: string; status?: string }[] }[] };
+      const walk = (suite: Suite, path: unknown[]) => {
+        const at = [...path, suite.title];
+        for (const spec of suite.specs ?? []) for (const test of spec.tests ?? []) {
+          (test.status === "expected" ? passed : failed).push(JSON.stringify([...at, spec.title, test.projectName]));
+        }
+        for (const inner of suite.suites ?? []) walk(inner, at);
+      };
+      for (const suite of JSON.parse(text.slice(text.indexOf("\n") + 1)).suites) walk(suite, []);
+      total = passed.length + failed.length;
+    } else if (runner === "bun") {
+      for (const [, how, name] of text.matchAll(/^\((pass|fail)\) (.+?)(?: \[[\d.]+m?s\])?$/gm)) (how === "pass" ? passed : failed).push(name!);
+      total = [...text.matchAll(/^\s*(\d+) (?:pass|fail)\s*$/gm)].reduce((sum, m) => sum + Number(m[1]), 0);
+    } else total = JSON.parse(text).total;
+  } catch { /* summarize() already refuses a report it cannot read */ }
+  return { passed: passed.sort(), failed, total };
+}
+
+/** The control and main passed the same cases, and the reversed run ran as many and failed only cases that passed in both. */
+function sameCases(control: Cases, main?: Cases, reversed?: Cases): boolean {
+  const named = [control.passed, main?.passed ?? []].filter(names => names.length);
+  return named.every(names => names.join("\n") === named[0]!.join("\n")) &&
+    (!reversed || (reversed.total === main?.total && reversed.failed.every(name => named.every(names => names.includes(name)))));
+}
+
+const controlled = (file: string, control: Check, green: Check, plan: VerifyPlan, needsFile: boolean) =>
+  control.command === controlCommand(file, plan) && control.exit === 0 && passed(control.output) && control.output === green.output &&
+  (!needsFile || control.reportedFile === file);
+
+const asserted = (checks: Check[]) => checks.some(c => (c.before?.assertions ?? 0) > 0);
+
+/** Also checked on ledger replay. No subset, unknown exit, or empty suite is a pass. A package's own run, short of the
+ *  plan's files, is not asked for the assertion: another package can carry it. */
 export function proves(files: string[], checks: Check[], plan?: VerifyPlan, allowLegacy = false, legacyRed = false): boolean {
-  return files.length > 0 && checks.length === files.length && files.every((file, i) => {
+  const each = files.length > 0 && checks.length === files.length && files.every((file, i) => {
     const c = checks[i]!;
     // Legacy checkout-root commands can only prove a literal test path.
     const legacy = allowLegacy && plan && !plan.close && c.command === verifyCommand(file, plan, "legacy");
@@ -367,19 +488,24 @@ export function proves(files: string[], checks: Check[], plan?: VerifyPlan, allo
       const b = c.before;
       const testProof = plan.close.need === "fail-before" ||
         (plan.close.need === "local-app" && Object.values(plan.targets).some(t => t.localApp));
-      if (!testProof || plan.close.hold || (!legacyRed && !plan.close.paths.some(p => !testAsset(p))) ||
-          !b || b.command !== beforeCommand(file, plan, legacyRed) ||
-          (!legacyRed && b.assertions !== Number(/\b([1-9]\d*) fail(?:ed)?\b/i.exec(b.output)?.[1])) ||
-          b.exit !== 1 || (needsFile && b.reportedFile !== file) || !/\b[1-9]\d* fail(?:ed)?\b/i.test(b.output) ||
-          /\b[1-9]\d* (?:skip(?:ped)?|todo|cancelled|pending|errors?)\b/i.test(b.output)) return false;
+      if (!testProof || plan.close.hold || (!legacyRed && !plan.close.paths.some(p => !testAsset(p))) || !b) return false;
+      const spellings = legacyRed ? [beforeCommand(file, plan, "digest")] : [beforeCommand(file, plan), beforeCommand(file, plan, "every")];
+      const failures = Number(/\b(\d+) fail(?:ed)?\b/i.exec(b.output)?.[1] ?? 0);
+      const failed = b.exit === 1 && /\b[1-9]\d* (?:fail(?:ed)?|cancelled)\b/i.test(b.output) &&
+        !/\b[1-9]\d* (?:skip(?:ped)?|todo|pending|errors?)\b/i.test(b.output);
+      const stillPassed = !legacyRed && b.exit === 0 && b.assertions === 0 && passed(b.output);
+      if (!spellings.includes(b.command) || !(failed || stillPassed) || (!legacyRed && !(b.assertions! >= 0 && b.assertions! <= failures)) ||
+          (needsFile && b.reportedFile !== file) || (b.control && !controlled(file, b.control, c, plan, needsFile))) return false;
     }
     return matches && c.exit === 0 && passed(c.output);
   });
+  return each && (!plan?.close || legacyRed || files.length < Object.keys(plan.targets).length || asserted(checks));
 }
 
 /** Match Claude's Bash calls to their tool results. A final message, even a successful one, is never proof.
- * Keep only counts from the runner, never arbitrary test output in a public comment. */
-export function verification(events: string, files: string[], plan: VerifyPlan, result: Record<string, unknown>): Verification {
+ * Keep only counts from the runner, never arbitrary test output in a public comment. `earlier` holds the checks of
+ * the packages already verified. */
+export function verification(events: string, files: string[], plan: VerifyPlan, result: Record<string, unknown>, earlier: Check[] = []): Verification {
   const { sha } = plan;
   const commands = new Map<string, { file: string; red: boolean }>();
   for (const file of files) {
@@ -390,11 +516,25 @@ export function verification(events: string, files: string[], plan: VerifyPlan, 
   const other = new Set(Object.keys(plan.targets).filter(file => !selected.has(file)).flatMap(file => [verifyCommand(file, plan), ...(plan.close ? [beforeCommand(file, plan)] : [])]));
   const pending = new Map<string, { file: string; command: string; red: boolean }>();
   const reversed = new Map<string, Check>();
+  const controls: { file?: string; check: Check; cases?: Cases }[] = [];
   const seen = new Map<string, Check>();
-  let missing: string | undefined;
+  const seenCases = new Map<string, Cases>(), reversedCases = new Map<string, Cases>();
+  let missing: string | undefined, atMerge = false, started = false;
   for (const line of existsSync(events) ? readFileSync(events, "utf8").split("\n") : []) {
     let event;
     try { event = JSON.parse(line); } catch { continue; }
+    // The box forwards the agent's stdout unchanged, so its lines can claim any type. Fleet's own count only before its first.
+    started ||= !/^(?:fleet|forge)\./.test(event?.type);
+    if (!started && event.type === "fleet.worker.toolchain" && plan.close && event.note === mergeComparison(plan.close.fix)) {
+      atMerge = true;
+      controls.length = 0; // staged again, so its controls run again
+    }
+    if (!started && event.type === "fleet.control") {
+      const file = files.find(f => controlCommand(f, plan) === event.command);
+      const text = String(event.output).replace(/\x1b\[[0-9;]*m/g, "");
+      controls.push({ file, check: { command: event.command, exit: event.exit, ...(file ? summarize(text, file, plan.targets[file]!, false) : { output: "" }) },
+        cases: file ? testCases(text, plan.targets[file]!) : undefined });
+    }
     const blocks = event?.message?.content;
     if (!Array.isArray(blocks)) continue;
     for (const block of blocks) {
@@ -421,26 +561,45 @@ export function verification(events: string, files: string[], plan: VerifyPlan, 
       if (text.split("\n").includes(message)) missing = `${call.file}: ${message}`;
       const absent = target.testData && dataMissing.exec(text)?.[0];
       if (absent) missing = `${call.file}: ${absent}`;
-      const summary = summarize(call.red ? text.replace(/^Exit code 1\r?\n/, "") : text, call.file, target, call.red);
+      const report = call.red ? text.replace(/^Exit code 1\r?\n/, "") : text;
+      const summary = summarize(report, call.file, target, call.red);
       if (call.red) {
         if (reversed.has(call.file) || tool?.interrupted) return { sha, checks: [], status: "fail", reason: "ambiguous reverse run" };
         reversed.set(call.file, { command: call.command, exit, ...summary });
+        reversedCases.set(call.file, testCases(report, target));
         continue;
       }
       // A later retry cannot erase a failure or skipped suite from the same run.
       const prior = seen.get(call.file);
-      if (!prior || (prior.exit === 0 && passed(prior.output))) seen.set(call.file, { command: call.command, exit, ...summary });
+      if (!prior || (prior.exit === 0 && passed(prior.output))) {
+        seen.set(call.file, { command: call.command, exit, ...summary });
+        seenCases.set(call.file, testCases(report, target));
+      }
     }
   }
   const checks = files.flatMap(file => seen.get(file) ?? []);
   for (const [file, before] of reversed) {
     const green = seen.get(file);
+    const control = atMerge && controls.find(c => c.file === file);
+    if (control) before.control = control.check;
     if (green) green.before = before;
   }
+  const uncontrolled = !atMerge ? (controls.length ? "a run at the fix's merge commit that staging did not ask for" : undefined)
+    : controls.length !== files.length || !files.every(file => controls.some(c => c.file === file)) ? "not exactly one run of each test at the fix's merge commit before the worker started"
+    : controls.some(c => c.check.exit !== 0 || !passed(c.check.output)) ? "the test did not pass at the fix's merge commit with the fix in"
+    : controls.some(({ file, check, cases }) => seen.get(file!)?.output !== check.output || !sameCases(cases!, seenCases.get(file!), reversedCases.get(file!)))
+      ? "the runs at the fix's merge commit and on main did not cover the same cases" : undefined;
+  const noProof = "no test proof: expected pass on main and failure with the fix reversed";
+  const uncovered = () => !!plan.close && files.some(file => !sameCases(seenCases.get(file)!, seenCases.get(file), reversedCases.get(file)));
+  const lastUnasserted = !!plan.close && earlier.length > 0 &&
+    earlier.length + files.length === Object.keys(plan.targets).length && !asserted([...earlier, ...checks]);
   const reason = missing ?? (result.verdict !== "success" || result.partial || (result.exit_code !== undefined && result.exit_code !== 0) ||
     (result.checks_status !== undefined && result.checks_status !== "pass")
-    ? `worker did not finish cleanly (${result.verdict})`
+    ? `worker did not finish cleanly (${result.verdict})${typeof result.reason === "string" ? `: ${failureSummary(redactSecretValues(result.reason), 500)}` : ""}`
     : checks.length !== files.length ? `missing test evidence for ${files.filter(f => !seen.has(f)).join(", ")}`
-    : !proves(files, checks, plan) ? (plan.close ? "no test proof: expected pass on main and failure with the fix reversed" : "regression tests did not all pass") : undefined);
+    : uncontrolled ? `no test proof: ${uncontrolled}`
+    : !proves(files, checks, plan) ? (plan.close ? noProof : "regression tests did not all pass")
+    : uncovered() ? "no test proof: the run with the fix reversed did not cover the same cases as the run on main"
+    : lastUnasserted ? noProof : undefined);
   return reason ? { sha, checks, status: "fail", reason } : { sha, checks, status: "pass" };
 }

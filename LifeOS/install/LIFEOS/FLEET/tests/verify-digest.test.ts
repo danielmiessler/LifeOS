@@ -123,7 +123,7 @@ test("reverse JSON needs real failed assertions and internally consistent counts
   }
   expect(collect(report)).toEqual({ reportedFile: file, output: "0 pass, 1 fail", assertions: 1 });
   for (const failure of ["TypeError: getQty is not a function", "Cannot find module cart", "SyntaxError: unexpected token"]) {
-    expect(collect({ ...report, testResults: [{ ...suite, assertionResults: [{ status: "failed", failureMessages: [failure] }] }] }).reportedFile).toBeUndefined();
+    expect(collect({ ...report, testResults: [{ ...suite, assertionResults: [{ status: "failed", failureMessages: [failure] }] }] })).toMatchObject({ assertions: 0 });
   }
   for (const change of [{ success: true }, { numTotalTests: 2 }, { numPendingTests: 1 }, { testResults: [] },
     { testResults: [{ ...suite, assertionResults: [] }] }, { testResults: [{ ...suite, status: "passed" }] },
@@ -133,7 +133,7 @@ test("reverse JSON needs real failed assertions and internally consistent counts
   }
 });
 
-test("node:test rejects a file load and a runtime exception, accepts a real assertion", async () => {
+test("node:test rejects a file load and counts only a real assertion, never a runtime exception", async () => {
   const { digestSummary } = await import("../lib/verify-digest");
   const command = compactCommand("node --test --test-reporter=tap ./" + file, file, true);
   const collect = (source: string) => {
@@ -147,9 +147,9 @@ test("node:test rejects a file load and a runtime exception, accepts a real asse
   const assertion = 'test("total", () => assert.equal(1, 2));';
   const runtime = 'test("mock", () => ({}).getQty());';
   expect(collect(imports + assertion)).toMatchObject({ reportedFile: file, assertions: 1 });
-  for (const code of ['import "./removed.mjs";', runtime, assertion + runtime]) {
-    expect(collect(imports + code).reportedFile).toBeUndefined();
-  }
+  expect(collect(imports + assertion + runtime)).toMatchObject({ reportedFile: file, assertions: 1 });
+  expect(collect(imports + runtime)).toMatchObject({ reportedFile: file, assertions: 0 });
+  expect(collect(imports + 'import "./removed.mjs";').reportedFile).toBeUndefined();
   const counts = { file, success: false, total: 1, passed: 0, failed: 1, skipped: 0, todo: 0, cancelled: 0 };
   expect(digestSummary(JSON.stringify(counts), file, true, true).reportedFile).toBeUndefined();
   // With process isolation, a module-load error appears as a failed file with a complete TAP summary.

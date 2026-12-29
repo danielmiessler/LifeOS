@@ -11,7 +11,7 @@ import { workflowDrift } from "../lib/prerequisites";
 
 import { loadRoster, saveRoster } from "../lib/roster";
 import { agentChecks } from "../jobs/check-scope";
-import { capRunner, checkSteps, hostBudget, needsFullBudget, withWorkers, scriptName } from "../jobs/check-recipe";
+import { capRunner, checkSteps, hostBudget, needsFullBudget, withWorkers, scriptName, turboStep } from "../jobs/check-recipe";
 import { postRunChecks, runChecks, type CheckResult } from "../jobs/claude-play";
 import { tryKernelLock } from "../../TOOLS/lib/KernelLockHandle";
 import { checksStatus, fleetChecks } from "./worker-run";
@@ -853,4 +853,12 @@ jobs:
       - run: bun run lint
 `, [{ kind: "test", script: "test" }]);
   expect(warnings).toEqual([label + " apps/shop CI runs lint, uncovered by Fleet"]);
+});
+
+test("CI drift credits a filtered Turbo check to its package and still notices missing tasks", async () => {
+  const command = turboStep("test:unit", "@fruit/shop", ".turbo", 2);
+  const { warnings, label } = await syncedWarnings(`on: push\njobs: {verify: {steps: [{run: "${command}"}]}}`,
+    [{ package: "apps/shop", script: "test:unit", kind: "test", turbo: true, caches: [{ name: "tasks" }] },
+      { package: "apps/shop", script: "lint", kind: "lint" }]);
+  expect(warnings).toEqual([label + " apps/shop Fleet runs lint, absent from CI"]);
 });

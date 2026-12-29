@@ -20,6 +20,10 @@ export const vendorResponsesPath = (id: VendorId): string => new URL(VENDORS[id]
 export const vendorTurnMs = (id: VendorId): number => VENDORS[id].turnMs;
 export const vendorGrantEnv = (id: VendorId): string => `FLEET_${id.toUpperCase()}_GRANT`;
 
+/** Sent to the vendor. One per process, which is one run, so every turn shares it. Keep it random: a value derived from
+ *  the run or its work would tell the vendor what that is. */
+const SESSION_ID = crypto.randomUUID();
+
 /** Codex provider arguments: straight to the vendor, or through the box's relay when `relay` names one. */
 export function vendorCodexConfig(id: VendorId, relay?: string): readonly string[] {
   const v = VENDORS[id];
@@ -27,7 +31,7 @@ export function vendorCodexConfig(id: VendorId, relay?: string): readonly string
   const auth = relay ? `env_http_headers={"x-fleet-grant"="${vendorGrantEnv(id)}"}` : `env_key="${v.key}"`;
   return [
     "-c", `model_provider="${id}"`,
-    "-c", `model_providers.${id}={name="${v.name}",base_url="${base}",${auth},wire_api="responses",stream_idle_timeout_ms=${v.turnMs}}`,
+    "-c", `model_providers.${id}={name="${v.name}",base_url="${base}",${auth},http_headers={"x-session-id"="${SESSION_ID}"},wire_api="responses",stream_idle_timeout_ms=${v.turnMs}}`,
     "-c", `model_context_window=${v.window}`,
     "-c", `model_auto_compact_token_limit=${v.compactAt}`,
     ...(relay ? ["-c", `shell_environment_policy.exclude=["${vendorGrantEnv(id)}"]`] : []),

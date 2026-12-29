@@ -1,6 +1,6 @@
 import "./offline";
 import { afterAll, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { codexArgv, codexResumeArgv, parseArgs, placementOptions, vendorApiKey, withVendorKey } from "../../TOOLS/CodexProgress";
@@ -55,8 +55,39 @@ for (const id of VENDOR_IDS) {
   });
 }
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const sessionOf = (argv: readonly string[], id: string) => (provider(argv).model_providers![id]!.http_headers as Record<string, string> | undefined)?.["x-session-id"];
+const sessionsNamed = (argv: readonly string[]) => argv.join(" ").split("x-session-id").length - 1;
+
+for (const id of VENDOR_IDS) {
+  test(`${id}: the first and closing turns, direct or relayed, carry one and the same random session id`, () => {
+    const model = MODELS[id];
+    const first = codexArgv("codex", { model, effort: "high", sandbox: "read-only" }, join(dir, "f"), dir, dir, dir, dir, []);
+    const closing = codexResumeArgv("codex", { model, sandbox: "read-only" }, "01a29a42-2fa3-7a90-bcd8-8659ded1c1e0", join(dir, "f"), dir, dir, dir, dir, []);
+    const relayed = vendorCodexConfig(id, "http://127.0.0.1:1");
+    const session = sessionOf(first, id)!;
+    expect(session).toMatch(UUID);
+    for (const argv of [first, closing, relayed]) {
+      expect(sessionOf(argv, id)).toBe(session);
+      expect(sessionsNamed(argv)).toBe(1);
+      expect(argv.join(" ")).not.toContain("prompt_cache_key");
+    }
+  });
+}
+
+test("each run makes its own session id, whatever it is asked for", () => {
+  const script = join(dir, "session.ts");
+  writeFileSync(script, `import { vendorCodexConfig } from ${JSON.stringify(join(import.meta.dir, "../jobs/codex-vendor"))};\nconsole.log(JSON.stringify(vendorCodexConfig("morph")));\n`);
+  const session = () => sessionOf(JSON.parse(Bun.spawnSync([process.execPath, script]).stdout.toString()), "morph")!;
+  const [one, two] = [session(), session()];
+  expect(one).toMatch(UUID);
+  expect(two).not.toBe(one);
+});
+
 test("an OpenAI model gets no vendor, key or keyed placement", () => {
   expect(vendorOf(OPENAI)).toBeUndefined();
+  expect(sessionsNamed(codexArgv("codex", { model: OPENAI, effort: "high", sandbox: "read-only" }, join(dir, "f"), dir, dir, dir, dir, []))).toBe(0);
+  expect(sessionsNamed(codexResumeArgv("codex", { model: OPENAI, sandbox: "read-only" }, "01a29a42-2fa3-7a90-bcd8-8659ded1c1e0", join(dir, "f"), dir, dir, dir, dir, []))).toBe(0);
   expect(withVendorKey({}, OPENAI, keys)).toEqual({});
   expect(provider(codexArgv("codex", { model: OPENAI, effort: "high", sandbox: "read-only" }, join(dir, "f"), dir, dir, dir, dir, [])).model_provider).toBeUndefined();
   expect(placementOptions(parseArgs(["--slug", "s", "--cwd", dir, "--model", OPENAI, "--host", "auto"])).keyed).toBe(false);

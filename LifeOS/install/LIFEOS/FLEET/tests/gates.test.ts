@@ -172,6 +172,24 @@ test("conflicts with two PRs, or with a PR that is not a Fleet branch, hold the 
   expect(await checkOverlap({ files: ["a.txt"], patch: patch4 }, { repoDir: r.root, base: "main", openPrs: reader([human]) })).toMatchObject({ decision: "hold", prs: [{ number: 3 }] });
 });
 
+test("a unit never stacks on a PR whose branch lacks main's newer changes to its files", async () => {
+  const r = scratch();
+  const pr1 = r.pr(1, "fleet/one", { "a.txt": "3=pr one", "x.txt": "1=pr x" });
+  const check = (files: string[], pr = pr1, patch?: string) => checkOverlap({ files, patch }, { repoDir: r.root, base: "main", openPrs: reader([pr]) });
+  r.git("merge", "-q", "--ff-only", r.pr(2, "merged-b", { "b.txt": "1=landed" }).headSha);
+  expect(await check(["a.txt"])).toMatchObject({ decision: "stack", base: pr1.headSha });
+  r.git("merge", "-q", "--ff-only", r.pr(3, "merged-a", { "a.txt": "18=landed" }).headSha);
+  expect(await check(["x.txt"])).toMatchObject({ decision: "stack", base: pr1.headSha });
+  const waits = { decision: "hold", prs: [{ number: 1 }], reason: expect.stringMatching(/a\.txt.*#1.*lacks/) };
+  expect(await check(["./a.txt"])).toMatchObject(waits);
+  expect(await check(["a.txt"], pr1, r.patch("cand", { "a.txt": "3=candidate" }))).toMatchObject(waits);
+  r.git("checkout", "-q", "fleet/one");
+  r.git("merge", "-q", "--no-edit", "main");
+  const updated = { ...pr1, headSha: r.git("rev-parse", "HEAD") };
+  r.git("checkout", "-q", "main");
+  expect(await check(["a.txt"], updated)).toMatchObject({ decision: "stack", base: updated.headSha });
+});
+
 test("the head is read live: the same candidate builds, then stacks once the PR moves onto its lines", async () => {
   const r = scratch();
   const early = r.pr(1, "fleet/one", { "a.txt": "10=elsewhere" });
@@ -561,6 +579,29 @@ test("an answer given outside the issue is quoted verbatim on the issue before t
   expect(w.posts[1]).toMatchObject({ action: "comment", body: expect.stringContaining("> no trailing commas, ever.") });
   expect(w.seen.parkedAtPost).toEqual([true, true]);
   expect((await ledger.get(KEY))?.parked).toBeUndefined();
+});
+
+test("a reply that repeats the question before answering is read by its answer", async () => {
+  const retryOptions = ["retry the build", "skip the issue", "ask the principal"];
+  let n = 0;
+  const reads = async (text: string, option: string) => {
+    const key = `o/r#${900 + n++}`;
+    await triaged(key);
+    const w = world(), asked = `2 builds failed. How should Fleet proceed? ${retryOptions.map((o, i) => `${"abc"[i]}) ${o}`).join(" ")}`;
+    await askPrincipal(key, asked, { judgment: true, options: retryOptions }, w.deps);
+    w.transcript.push({ kind: "transcript", role: "user", text });
+    return (await answerQuestion(key, asked, { quote: text, option }, w.deps)).status;
+  };
+  expect(await reads("q: Retry #12, #13 and #14 on the other lane? A: yes", "a")).toBe("resumed");
+  expect(await reads("Question: retry it? Answer: option b", "b")).toBe("resumed");
+  expect(await reads("q: Retry it? A: option b", "a")).toBe("held");
+  expect(await reads("q: Retry it? A: yes q: Skip it? A: no", "a")).toBe("held");
+  expect(await reads("q: Retry it?", "a")).toBe("held");
+  expect(await reads("Q: Retry #1? No. Q: Retry #2? A: yes", "a")).toBe("held");
+  expect(await reads("Q: Retry #1\nA: no\nQ: Retry #2?\nA: yes", "a")).toBe("held");
+  expect(await reads("q: Retry it? A: Retry the build.", "a")).toBe("resumed");
+  for (const other of ["go with B.", "skip the issue. It's stale.", "B or C", "yes, but skip it", "skip the issue?", "yes.\nSkip #13? A: no"])
+    for (const option of ["a", "b"]) expect(await reads(`q: Retry it? A: ${other}`, option)).toBe("held");
 });
 
 test("a paraphrased or unquotable answer never resumes the unit", async () => {

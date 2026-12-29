@@ -71,6 +71,9 @@ const splitVerification = (unit: Unit) => unit.state === "blocked" && unit.triag
   unit.triage.reason?.startsWith("Split verification across multiple packages: ");
 const legacyMergedPr = (unit: Unit) => /^merged (\S+) refs this issue: check whether it fixed it before building$/.exec(unit.triage.reason ?? "")?.[1];
 
+/** The closing lines of an issue Fleet files for a deferred review finding (written in live.ts, its marker in act.ts). */
+const FOLLOW_UP = /\nFrom (https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/\d+) at [0-9a-f]{40} \([^\n]*\)\.\s*<!-- fleet-follow-up:[\w-]+ -->\s*$/;
+
 async function searchForTriage(issue: Issue, runner: Runner, unit?: Unit) {
   const blocked = unit?.triage.verdict === "blocked" ? unit : undefined;
   // A new ruling on a merged PR's change judges that PR first. A ruling on a take's change names no PR.
@@ -81,6 +84,12 @@ async function searchForTriage(issue: Issue, runner: Runner, unit?: Unit) {
   const search = await mergedPrs(issue, runner, recorded, !!ruled);
   if (!search.refs.length && blocked && (url || splitVerification(blocked))) {
     return `Skipped re-triage because no merged PR link could be confirmed${url ? ` (${url})` : ""}`;
+  }
+  // A follow-up deferred from a review is about code that reaches main only when its PR merges.
+  const source = !search.refs.length && FOLLOW_UP.exec(issue.body);
+  if (source && source[2]!.toLowerCase() === issue.repo.toLowerCase()) {
+    const { state } = JSON.parse(await runner("gh", ["pr", "view", source[1]!, "--json", "state"]));
+    if (state === "OPEN") return `waits for ${source[1]}, the PR it follows up, to merge`;
   }
   return search;
 }
@@ -268,13 +277,21 @@ async function askOffLimits(unit: Unit, ledger: Ledger) {
   return unit.answers?.[ref] || unit.parked?.some(p => p.ref === ref) || macClaimed(unit, ledger.clock()) ? unit : ledger.ask(key, ref, question, undefined, release);
 }
 
-type ReconcileOptions = { pending?: Map<string, PendingMove>; onPrEnded?: (unit: Unit) => Promise<void> };
+type ReconcileOptions = { pending?: Map<string, PendingMove>; onPrEnded?: (unit: Unit) => Promise<void>;
+  stopRepair?: (unit: Unit, ended: () => Promise<boolean>) => Promise<Unit> };
 
 /** Move one non-terminal unit to the state GitHub shows. Returns the change made, if any. */
-async function reconcileUnit(unit: Unit, issue: Issue | undefined, repo: RepoOrchestration, ledger: Ledger, runner: Runner, { pending, onPrEnded }: ReconcileOptions, held: Row[], prReads: Map<string, string>): Promise<ReconcileRow | undefined> {
+async function reconcileUnit(unit: Unit, issue: Issue | undefined, repo: RepoOrchestration, ledger: Ledger, runner: Runner, { pending, onPrEnded, stopRepair }: ReconcileOptions, held: Row[], prReads: Map<string, string>): Promise<ReconcileRow | undefined> {
   const secondLook = secondLookLanes(repo).length > 0 && (!unit.batch || unit.batch.leader === unit.key) && !unit.secondLookJob;
   const prFields = "state,mergedAt,closedAt,mergeCommit,baseRefName";
   type PrState = { state: string; mergedAt?: string; mergeCommit?: { oid: string }; baseRefName?: string };
+  const repair = unit.state === "dispatched" && unit.attempts.at(-1)?.prRepair;
+  if (repair && stopRepair) unit = await stopRepair(unit, async () => {
+    const output = prReads.get(repair.prUrl) ?? await runner("gh", ["pr", "view", repair.prUrl, "--json", prFields]);
+    prReads.set(repair.prUrl, output);
+    const { state }: PrState = JSON.parse(output);
+    return state === "MERGED" || state === "CLOSED";
+  });
   const mergedPr = async (prUrl: string, pr: PrState) => {
     const primary = await defaultBranch(repo.repo, runner);
     const branch = pr.baseRefName || primary;
@@ -316,7 +333,7 @@ async function reconcileUnit(unit: Unit, issue: Issue | undefined, repo: RepoOrc
     const { prUrl } = unit.dependencyPr;
     let reason = adoptedHold;
     if (!reason) {
-      const pr: PrState = JSON.parse(await runner("gh", ["pr", "view", prUrl, "--json", prFields]));
+      const pr: PrState = JSON.parse(prReads.get(prUrl) ?? await runner("gh", ["pr", "view", prUrl, "--json", prFields]));
       const { state } = pr;
       if (state === "MERGED" || state === "CLOSED") {
         const evidence = state === "MERGED" ? await mergedPr(prUrl, pr) : { prUrl };
@@ -470,7 +487,8 @@ export async function poll(repo: RepoOrchestration, ledger: Ledger, { runner = d
       // Triage withdraws the question when the fresh plan maps no deployment target or deploys nothing. Any other plan withdraws it first.
       else if (untargeted && unit!.parked?.some(p => p.ref === unit!.deployPrompt?.ref) && !plan?.close?.untargeted && !plan?.close?.noDeploy && !noDeployTarget(plan?.close))
         await ledger.withdrawDeploy(unit!.key, "The plan this question was asked under had no deployment target. The fresh plan replaces it.");
-      if (previous && recorded?.tests && !released && !gathered.verificationBlock && plan &&
+      // Without tests there is nothing to keep, so the unit takes the fresh plan.
+      if (previous && recorded?.tests?.length && !released && !gathered.verificationBlock && plan &&
           isDeepStrictEqual(recorded.tests, previous.triage.evidence?.files) &&
           (previous.state === "blocked" || canKeepVerification(previous, plan))) {
         await ledger.confirmLink(previous.key, recorded.url, recorded.tests, previous.state === "blocked" ? undefined : plan);

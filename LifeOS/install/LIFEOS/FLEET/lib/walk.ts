@@ -22,7 +22,7 @@ function settings(u: Unit) {
     : "";
   const instructions = confirm + (walkWrites
     ? `Write only to HTTPS staging hosts ${JSON.stringify(walkWrites.stagingHosts)}. The forbidden hosts and path prefixes are ${JSON.stringify(walkWrites.forbidden)}. Never write there or to subdomains of forbidden hosts. ${walkWrites.appWrites?.length
-      ? `The app may post to ${JSON.stringify(walkWrites.appWrites)} by itself: list it in writeUrls and never send it yourself. ` : ""}Check before each action. Report every non-GET destination in writeUrls. Stop if uncertain.`
+      ? `The app may post to ${JSON.stringify(walkWrites.appWrites)} by itself, or under one ending in a slash: list it in writeUrls and never send it yourself. ` : ""}Check before each action. Report every non-GET destination in writeUrls. Stop if uncertain.`
     : "Read only. Do not make any non-GET writes. Stop if an action could write.");
   return { ...walkHost(u), pin: proofPin(close), readOnly: !walkWrites, walkWrites, instructions };
 }

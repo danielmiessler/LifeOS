@@ -113,30 +113,30 @@ test("package validation covers unused paths, nested caps and inherited reservat
   expect(() => registeredRepos()).toThrow(/apps.*exceeds/);
 });
 
-test("a newly reachable box with a small computed cap refuses only its own oversized placements", async () => {
+test("a newly reachable box too small for one run refuses only its own oversized placements", async () => {
   const automatic = { ...row, runCaps: undefined };
   const elm = { ...automatic, name: "elm", ssh: "elm", runCaps: { cpuQuota: "600%", memoryMax: "10G" } };
   const runSize = { ...large, ramGb: 8 };
   saveRoster({ machines: [automatic, elm], runSize });
   const save = (reachable: boolean) => writeFileSync(process.env.FLEET_STATE!, JSON.stringify({ at, machines: [
-    { ...machine, reachable, capabilities: { jobs: reachable, slots: reachable ? 4 : 0 } }, { ...machine, name: "elm" }] }));
+    { ...machine, reachable, capabilities: { jobs: reachable, slots: reachable ? 1 : 0 }, facts: { ...machine.facts!, ramGb: 8 } }, { ...machine, name: "elm" }] }));
   save(false);
   expect(loadRoster().runSize).toEqual(runSize);
   save(true);
   expect(loadRoster().runSize).toEqual(runSize);
   const request = { runner: "claude" as const, nowMs };
-  expect(pickWorkerHost("oak", request)).toMatchObject({ ok: false, reason: expect.stringMatching(/oak.*runSize.*exceeds burst cap/) });
+  expect(pickWorkerHost("oak", request)).toMatchObject({ ok: false, reason: expect.stringMatching(/oak.*memory.*8 GiB reserved/) });
   expect((await reserveHost("auto", { ...request, item: "build" })).lease?.host).toBe("elm");
   expect(unitCeiling(new Set(), undefined, request).boxes[0]?.additional).toBe(0);
 });
 
-test("package size validation ignores live caps while placement enforces them", () => {
+test("package size validation ignores live readings while placement refuses a size the box cannot hold", () => {
   saveRoster({ machines: [{ ...row, runCaps: undefined }] });
   writeFileSync(process.env.FLEET_STATE!, JSON.stringify(opts.state));
-  const size = { ...large, cores: 5 };
+  const size = { ...large, cores: 17 };
   writeFileSync(process.env.FLEET_REPOS!, JSON.stringify({ repos: [origin], packageSizes: { [origin]: { "apps/web": size } } }));
   expect(registeredRepos()).toContain(origin);
-  expect(pickWorkerHost("oak", { ...opts, size })).toMatchObject({ ok: false, reason: expect.stringContaining("exceeds burst cap") });
+  expect(pickWorkerHost("oak", { ...opts, size })).toMatchObject({ ok: false, reason: expect.stringContaining("17 reserved") });
 });
 
 test("legacy caps clamp each default dimension without changing configured sizes", async () => {
@@ -189,6 +189,52 @@ test("the unit ceiling never projects a Codex run on a Linux box whose bubblewra
   const ceiling = unitCeiling(new Set(), undefined, { state: { at, machines: [box] }, nowMs, runner: "codex" });
   expect(ceiling.boxes[0]).toMatchObject({ additional: 0, reason: expect.stringContaining("bubblewrap") });
   expect(ceiling.project({ runner: "codex" })).toBeUndefined();
+});
+
+test("a box without burst caps lends its spare cores to every run and divides its memory by the runs that fit", async () => {
+  const bare = { ...row, runCaps: undefined };
+  const box = { ...machine, capabilities: { ...machine.capabilities, slots: 5 }, facts: { ...machine.facts!, ramGb: 30 } } as MachineState;
+  const state = { at, machines: [box] };
+  const third = { cpuQuota: "800%", memoryMax: String(Math.floor(9 * 1024 ** 3)) };
+  saveRoster({ machines: [bare], runSize: large });
+  expect(sizing.machineSizing(loadRoster(), bare, box)).toEqual({ runSize: large, runCaps: third });
+  expect(await pickWorkerHost("oak", { ...opts, state })).toMatchObject({ ok: true, host: { linux: { caps: third } } });
+  const wide = { cores: 8, ramGb: 12 };
+  expect(await pickWorkerHost("oak", { ...opts, state, size: wide })).toMatchObject({ ok: true, host: { linux: { caps: { cpuQuota: "800%", memoryMax: String(Math.floor(13.5 * 1024 ** 3)) } } } });
+});
+
+test("a small configured size bursts into the cores its slot count leaves spare", () => {
+  const bare = { ...row, runCaps: undefined };
+  const { memoryMax } = sizing.runCaps(undefined, machine);
+  const cores = 16 - (machine.capabilities.slots - 1) * small.cores;
+  expect(sizing.machineSizing({ machines: [bare], runSize: small }, bare, machine).runCaps).toEqual({ memoryMax, cpuQuota: `${cores * 100}%` });
+});
+
+test("a size that divides the box exactly is not refused for the bytes rounding took off", () => {
+  const bare = { ...row, runCaps: undefined };
+  const box = { ...machine, facts: { ...machine.facts!, ramGb: 32 } } as MachineState;
+  const size = { cores: 4, ramGb: 7.2 };
+  const caps = sizing.machineSizing({ machines: [bare], runSize: size }, bare, box).runCaps!;
+  expect(sizing.runsThatFit(size, box)).toBe(4);
+  expect(() => sizing.assertFits(size, caps, "oak")).not.toThrow();
+  expect(() => sizing.assertFits({ ...size, ramGb: 7.21 }, caps, "oak")).toThrow(/exceeds burst cap/);
+  expect(() => sizing.assertFits({ ...size, cores: 4.01 }, caps, "oak")).toThrow(/exceeds burst cap/);
+});
+
+test("a decimal size that divides the box exactly counts every run", () => {
+  const bare = { ...row, runCaps: undefined };
+  const box = { ...machine, capabilities: { ...machine.capabilities, slots: 3 }, facts: { ...machine.facts!, cores: 8, ramGb: 18 } } as MachineState;
+  const size = { cores: 2.5, ramGb: 5.4 };
+  expect(sizing.runsThatFit(size, box)).toBe(3);
+  expect(sizing.machineSizing({ machines: [bare], runSize: size }, bare, box).runCaps!.cpuQuota).toBe("300%");
+  expect(sizing.runsThatFit({ ...size, ramGb: 5.41 }, box)).toBe(2);
+});
+
+test("placement itself refuses a run its burst cap cannot hold", () => {
+  const roomy = { ...row, maxLoad: 32, maxMemoryPct: 99, runCaps: { cpuQuota: "400%", memoryMax: "8G" } };
+  saveRoster({ machines: [roomy] });
+  expect(pickWorkerHost("oak", { ...opts, size: { cores: 4, ramGb: 8 } })).toMatchObject({ ok: true });
+  expect(pickWorkerHost("oak", { ...opts, size: { cores: 5, ramGb: 8 } })).toMatchObject({ ok: false, reason: expect.stringContaining("exceeds burst cap") });
 });
 
 test("machine status reports inherited reservations with explicit or calculated burst caps", () => {

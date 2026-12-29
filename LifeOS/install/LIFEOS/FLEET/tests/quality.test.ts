@@ -9,7 +9,8 @@ import type { AccountRow, AccountsState } from "../lib/accounts";
 import type { QualityDeps, Exec } from "../lib/quality";
 import type { Runner } from "../lib/act";
 import { repoQuality } from "../lib/repo";
-import { caseOutcome, checkFiles, reportCommand, sample, type TestFile } from "../jobs/quality-checks";
+import { namedTests } from "../lib/verify";
+import { caseOff, caseOutcome, checkFiles, reportCommand, sample, type TestFile } from "../jobs/quality-checks";
 import type { BoxTests } from "../lib/quality-box";
 
 // Install the offline mocks before loading modules that depend on the surrounding hooks.
@@ -683,6 +684,37 @@ describe("tests that use what the diff changes", () => {
     expect(result.tests[1]).toMatchObject({ cases: ["renders"], status: "pass" });
   });
 
+  test("code words in a render file select only tests that quote them, and compared words, types and button types select none", async () => {
+    const work = temp("fleet-code-words-");
+    put(work, {
+      "types.test.ts": 'const autoid: number = 1; const base = order.jobname;\ntest("renders", () => screen.getByRole("button", { name: "Go" }));',
+      "quoted.test.ts": 'test("sorts", () => sortBy("jobname"));',
+      "copy.test.ts": 'test("renders", () => screen.getByText("Sort jobs"));',
+    });
+    const markers = changedMarkers(files(hunk("Report.tsx", [
+      '-  if (key === "autoid" || typeof a === "number") return "Sort jobs";',
+      "-  return a.localeCompare(b, undefined, { sensitivity: 'base' });",
+      '-  const [column] = useState("jobname");',
+      '-  <button',
+      '-    type="button"',
+      '-  />',
+    ])));
+    expect(markers.map((m) => [m.value, m.quoted ?? false])).toEqual([["Sort jobs", false], ["base", true], ["jobname", true]]);
+    const found = await testsUsingMarkers(markers, work, fakeDeps(), { run: false });
+    expect(found.tests.map((t) => t.file)).toEqual(["copy.test.ts", "quoted.test.ts"]);
+  });
+
+  test("text a render file shows keeps its loose match beside code words", () => {
+    const seen = (...lines: string[]) => changedMarkers(files(hunk("View.tsx", lines))).map((m) => [m.kind, m.value, m.quoted ?? false]);
+    expect(seen('-<input name="email" aria-label="email" />')).toEqual([["aria", "email", false]]);
+    expect(seen('-<input aria-label="email" name="email" />')).toEqual([["aria", "email", false]]);
+    expect(seen('-  const type = "email";', '+  const type = "text";')).toEqual([["string", "email", true], ["string", "text", true]]);
+    expect(seen('-<button type="button">Save</button>', '+<button type={isForm ? "submit" : "button"}>Save</button>', '-<input type="time" />')).toEqual([]);
+    expect(seen("-<span>{count}{' items'}</span>")).toEqual([["string", "items", false]]);
+    expect(seen('-<Badge text="iOS" />')).toEqual([["string", "iOS", false]]);
+    expect(seen('-  if (tag === "button") go();', '+  if ("button" === tag) go();')).toEqual([]);
+  });
+
   test("data attributes require the attribute context and only test ids count on additions", async () => {
     const work = temp("fleet-data-");
     put(work, {
@@ -939,6 +971,62 @@ describe("tests that use what the diff changes", () => {
     ]);
   });
 
+  test("a marker inside a table or loop test passes only when the tests that table or loop made ran and passed", async () => {
+    const work = temp("fleet-computed-");
+    const plain = 'import { expect, test } from "bun:test";\ntest("plain", () => {});\n';
+    put(work, {
+      "package.json": "{}",
+      "table.test.ts": `${plain}test.each([1, 2])("saves %i", (n) => { expect("Send invoice").toBeTruthy(); });`,
+      "loop.test.ts": `${plain}for (const n of [1, 2]) test(\`saves \${n}\`, () => { expect("Send invoice").toBeTruthy(); });`,
+      "failing.test.ts": `${plain}test.each([1, 2])("saves %i", (n) => { expect("Send invoice" && n).toBe(1); });`,
+      "skipped.test.ts": `${plain}for (const n of [1]) test.skip(\`saves \${n}\`, () => { expect("Send invoice").toBeTruthy(); });`,
+      "other.test.ts": `${plain}for (const n of [] as number[]) test(\`saves \${n}\`, () => { expect("Send invoice").toBeTruthy(); });\nfor (const n of [1]) test(\`loads \${n}\`, () => {});`,
+      "neighbour.test.ts": `${plain}for (const n of [1]) test.skip(\`loads \${n}\`, () => {});\ntest.each([\n  ["a (b)", 1],\n  ["c", 2],\n])("saves %s ($)", (n) => { expect("Send invoice").toBeTruthy(); });`,
+      "variable.test.ts": `${plain}const title = "saves";\ntest.each([1])(title, () => { expect("Send invoice").toBeTruthy(); });`,
+      "empty.test.ts": `${plain}test.each([] as number[])("saves %i", () => { expect("Send invoice").toBeTruthy(); });`,
+    });
+    const found = await testsUsingMarkers(changedMarkers(files(hunk("view.tsx", ["-<b>Send invoice</b>"]))), work, fakeDeps(), { run: true });
+    expect(Object.fromEntries(found.tests.map((t) => [t.file, t.status]))).toEqual({
+      "table.test.ts": "pass", "loop.test.ts": "pass", "failing.test.ts": "fail", "skipped.test.ts": "not-run", "empty.test.ts": "not-run",
+      "other.test.ts": "not-run", "neighbour.test.ts": "pass", "variable.test.ts": "pass",
+    });
+    expect(found.tests.find((t) => t.file === "skipped.test.ts")!.note).toContain("saves ${n}");
+  });
+
+  test("a marker in a helper runs the tests that import it, through other helpers and path aliases", async () => {
+    const work = temp("fleet-helper-");
+    const spec = (from: string, value = '"Send invoice"') =>
+      `import { expect, test } from "bun:test";\nimport { label } from "${from}";\ntest("shows it", () => { expect(label).toBe(${value}); });`;
+    put(work, {
+      "package.json": "{}",
+      "tsconfig.json": JSON.stringify({ compilerOptions: { paths: { "@/*": ["./src/*"], "@/help/*": ["./tests/helpers/*"] } } }),
+      "tests/helpers/label.ts": 'export const label = "Send invoice";',
+      "tests/helpers/again.ts": 'export { label } from "./label";',
+      "tests/direct.test.ts": spec("./helpers/label"),
+      "tests/through.test.ts": spec("./helpers/again"),
+      "tests/alias.test.ts": spec("@/help/label"),
+      "tests/vitest.setup.ts": 'import { label } from "./helpers/label";\nexport const seeded = label;',
+      "tests/helpers/fixture.ts": 'import { adminTest } from "../fixtures";\nexport const title = "Send invoice";\nadminTest.skip("checkout", () => {});',
+      "tests/uses-fixture.test.ts": 'import { test } from "bun:test";\nimport { title } from "./helpers/fixture";\ntest("smoke", () => { title; });',
+      "tests/helpers/unclear.ts": 'export const heading = "Send invoice";',
+      "tests/uses-unclear.test.ts": 'import { test } from "bun:test";\nimport { heading } from "./helpers/unclear";\ntest("smoke", () => { heading; });',
+      "tests/checkout.ts": 'import { test } from "bun:test";\nimport { heading } from "./helpers/unclear";\ntest("checkout", () => { heading; });',
+      "tests/wrong.test.ts": spec("./helpers/label", '"Send" + " bill"'),
+      "tests/unrelated.test.ts": 'import { test } from "bun:test";\ntest("other", () => {});',
+      "tests/helpers/unused.ts": 'export const title = "Send invoice";',
+      "tests/helpers/declares.ts": 'import { test } from "bun:test";\nexport const check = (name: string) => test(name, () => "Send invoice");',
+      "tests/uses-declares.test.ts": 'import { check } from "./helpers/declares";\ncheck("made elsewhere");',
+    });
+    const markers = changedMarkers(files(hunk("view.tsx", ["-<b>Send invoice</b>"])));
+    const found = await testsUsingMarkers(markers, work, fakeDeps(), { run: true });
+    expect(Object.fromEntries(found.tests.map((t) => [t.file, t.status]))).toEqual({
+      "tests/alias.test.ts": "pass", "tests/direct.test.ts": "pass", "tests/through.test.ts": "pass", "tests/wrong.test.ts": "fail",
+      "tests/helpers/unused.ts": "not-run", "tests/uses-declares.test.ts": "pass",
+      "tests/helpers/fixture.ts": "not-run", "tests/helpers/unclear.ts": "not-run",
+    });
+    expect(found.tests.find((t) => t.file === "tests/through.test.ts")).toMatchObject({ markers: ["Send invoice"], cases: ["shows it"] });
+  });
+
   test("every matching file runs past 50, including the component's own test sorted last", async () => {
     const work = temp("fleet-partial-");
     const patch = Buffer.from(hunk("packages/ui/view.tsx", ["-<b>Send message</b>"]));
@@ -1000,6 +1088,33 @@ describe("tests that use what the diff changes", () => {
     const body = prBody({ review: { status: "off", builder: "anthropic", changedLines: 2, findings: [], counts_as_post_pr_review: false, reason: "x" }, simplify: [], fail_before: [], timeouts: { raises: [], violations: [] }, markers: { changed: found.markers, tests: found.tests } });
     expect(found.tests.map((t) => t.cases)).toEqual([["save"], ["tabs"]]);
     expect(body).toContain("| e2e/save.spec.ts | `save-btn` | `bun test ./e2e/save.spec.ts` | fail (exit 1); cases save |");
+  });
+
+  test("a long list of passing marker tests is named without its cases, so the PR body stays inside GitHub's limit", () => {
+    const row = (file: string, status: "pass" | "fail" | "left-for-mac") => ({ file, status, markers: ["save-btn"], command: ["bun", "test", file, "-t", "saves the order".repeat(20)], cases: ["saves", "saves twice"] });
+    const body = (count: number) => prBody({ review: { status: "off", builder: "anthropic", changedLines: 2, findings: [], counts_as_post_pr_review: false, reason: "x" }, simplify: [], fail_before: [],
+      timeouts: { raises: [], violations: [] },
+      markers: { changed: [], tests: [...Array.from({ length: count }, (_, i) => row(`tests/pass-${i}.test.ts`, "pass")), row("tests/broken.test.ts", "fail"),
+        { ...row("tests/partly-off.test.ts", "pass"), note: "already off on main: saves" }] } });
+
+    const long = body(400);
+    expect(long.length).toBeLessThan(25_000);
+    expect(long).toContain("400 more test files pass:");
+    // The post-merge check picks its tests from the names in the body.
+    expect(namedTests(long)).toHaveLength(402);
+    expect(long).toContain("| tests/broken.test.ts |");
+    expect(long).toContain("already off on main: saves");
+
+    const noted = prBody({ review: { status: "off", builder: "anthropic", changedLines: 2, findings: [], counts_as_post_pr_review: false, reason: "x" }, simplify: [], fail_before: [],
+      timeouts: { raises: [], violations: [] },
+      markers: { changed: [], tests: Array.from({ length: 200 }, (_, i) => ({ ...row(`tests/mac-${i}.test.ts`, "left-for-mac"), command: ["bun", "test", `tests/mac-${i}.test.ts`],
+        cases: Array.from({ length: 15 }, () => "saves the order once"), note: "not run here, run it on the Mac" })) } });
+    expect(noted.length).toBeLessThan(40_000);
+    expect(noted).toContain("| tests/mac-199.test.ts | `save-btn` | `bun test tests/mac-199.test.ts` | left-for-mac: not run here, run it on the Mac |");
+
+    const short = body(3);
+    expect(short).toContain("| tests/pass-0.test.ts |");
+    expect(short).not.toContain("more test files pass");
   });
 
   test("picks the runner from package.json and finds rg", async () => {
@@ -1103,6 +1218,13 @@ describe("fleet quality <run-dir>", () => {
     expect(quality(dir).pr_body).toContain("rebutted");
     await quiet(() => qualityCli([dir, "--rereview"], d));
     expect(d.calls).toHaveLength(2);
+  });
+
+  test("the summary counts a marker test left for the Mac apart from those not passing", async () => {
+    const dir = runDir({ ui: true }), out: string[] = [], log = console.log;
+    console.log = (line: string) => { out.push(line); };
+    try { expect(await qualityCli([dir], fakeDeps({ macTests: () => ["e2e/*.spec.ts"] }))).toBe(0); } finally { console.log = log; }
+    expect(out.join("\n")).toContain("0 marker tests not passing, 1 left for the Mac (e2e/save.spec.ts)");
   });
 
   test("a failing marker test fails the run and lands in the PR body", async () => {
@@ -1248,12 +1370,72 @@ describe("quality gates before publication", () => {
       expect(await quiet(() => qualityCli([folder(BUG, { ...BUG, "tests/plain.ts": plain })], fakeDeps()))).toBe(1);
   });
 
+  test("a Playwright helper that declares no test owes no proof, and one that can declare a test still does", async () => {
+    const from = 'from "@playwright/test";\n';
+    const owes = async (text: string) => {
+      const dir = folder(BUG, { ...BUG, "e2e/helpers/page.ts": text });
+      await quiet(() => qualityCli([dir], fakeDeps()));
+      return !quality(dir).fail_before[0].notApplicable;
+    };
+    for (const helper of [
+      `import { test } ${from}// Skips the test when the API is down.\nexport const url = () => test.info().project.use.baseURL;\nexport const off = (why: string) => test.skip(true, why);\n`,
+      `import { expect, type Page } ${from}export const open = async (page: Page) => { await expect(page.locator("h1")).toBeVisible(); };\n`,
+      `import { test as base, chromium, type Page } ${from}export function signedIn(url: string) {\n  return base.extend<{ page: Page }>({ page: async ({}, provide) => provide(await (await chromium.launch()).newPage()) });\n}\n`,
+      `import {\n  expect,\n  test,\n} ${from}export const step = (name: string) => test.step(name, async () => { expect(name).toBeTruthy(); });\n`,
+      `import { type Page } ${from}export const open = async (page: Page) => { const context = page.context(); await context.newPage(); };\n`,
+      `import type { Page } ${from}export const tab = (page: Page) => { const { context } = { context: page.context() }; return context.pages(); };\n`,
+      `import { test } ${from}export const skipMobile = () => test.skip(/mobile/i.test(test.info().project.name));\n`,
+      `import { expect } ${from}import { getLatest } from "./api";\nexport const checkStatus = async () => expect(await getLatest()).toBeDefined();\n`,
+    ]) expect(await owes(helper)).toBe(false);
+    for (const suite of [
+      `import { test } ${from}test("zero", () => {});\n`,
+      `import { test as check } ${from}check("zero", () => {});\n`,
+      `import { test } ${from}test.skip("zero", () => {});\n`,
+      `import { test } ${from}test.describe("cart", () => {});\n`,
+      `import { test } ${from}const check = test;\ncheck("zero", () => {});\n`,
+      `import { test as base } ${from}const check = base.extend({});\ncheck("zero", () => {});\n`,
+      `import * as t ${from}t.test("zero", () => {});\n`,
+      `import { test } ${from}export const url = () => test.info().project.use.baseURL;\ntest("zero", () => {});\n`,
+      `import { expect } ${from}import { adminTest } from "./fixtures";\nadminTest("zero", async ({ page }) => { await expect(page).toHaveURL("/"); });\n`,
+      `import { expect } ${from}import { adminTest } from "./fixtures";\nfor (const n of [1, 2]) adminTest("case " + n, () => { expect(n).toBe(n); });\n`,
+      `import { test, type Page } ${from}const stub = (page: Page) => page.route("**/*", r => r.abort());\ntest("zero", () => {});\nconst rest = "**/*";\n`,
+      `import { test } ${from}import { it } from "vitest";\nexport const url = () => test.info().title;\nit("zero", () => {});\n`,
+      `import { type Page } ${from}export const cart = (page: Page) => { context("cart", () => { it("zero", () => {}); }); };\n`,
+      `import { type Page } ${from}export const cart = (page: Page) => { it("zero", () => {}); };\n`,
+      `import { expect } ${from}import { adminTest } from "./fixtures";\nexport function cartSuite() {\n  adminTest("cart", async ({ page }) => { await expect(page).toHaveTitle("Cart"); });\n}\n`,
+      `import { expect } ${from}import { adminTest } from "./fixtures";\nexport const cases = ["cart"].map(n => adminTest(n, async ({ page }) => { await expect(page).toHaveTitle(n); }));\n`,
+      `import { test } ${from}import * as admin from "./fixtures";\nexport const cases = ["cart"].map(n => admin.test(n, async ({ page }) => { await test.step(n, () => page.goto(n)); }));\n`,
+    ]) expect(await owes(suite)).toBe(true);
+    const step = (label: string) => `import { test } ${from}export const save = () =>\n  test.step("${label}", async () => {});\n`;
+    const edited = async (before: string, after: string) => {
+      const dir = folder({ ...BUG, "e2e/helpers/page.ts": before }, { ...BUG, "e2e/helpers/page.ts": after });
+      await quiet(() => qualityCli([dir], fakeDeps()));
+      return !quality(dir).fail_before[0].notApplicable;
+    };
+    expect(await edited(step("save"), step("save the order"))).toBe(false);
+    expect(await edited(step("save") + 'test("zero", () => {});\n', step("save"))).toBe(true);
+    const aliased = `import { test as check } ${from}export const title = () => check.info().title;\n`;
+    expect(await edited(aliased + 'check("cart", async ({ page }) => { await page.goto("/cart"); });\n', aliased)).toBe(true);
+  });
+
   test("a document kept beside the tests owes no proof", async () => {
     const notes = { "e2e/walk.md": "# Walk\n\n1. test the order page\n" };
     const beside = folder(BUG, { ...FIX, ...notes, "tests/add.test.ts": spec(["adds", "add(2, 3) === 5"]) });
     expect(await quiet(() => qualityCli([beside], fakeDeps()))).toBe(0);
     expect(await quiet(() => qualityCli([folder(BUG, { ...BUG, ...notes })], fakeDeps()))).toBe(0);
     expect(await quiet(() => qualityCli([folder(BUG, { ...BUG, "src/cart.cy.md": "# Cart\n" })], fakeDeps()))).toBe(1);
+  });
+
+  test("a data file kept beside the tests owes no proof, and one a runner reads as its own settings still does", async () => {
+    const spec2 = spec(["adds", "add(2, 3) === 5"]);
+    for (const name of ["tests/fixtures/branches.json", "tests/fixtures/customer-settings.json", "tests/fixtures/majestic.json", "tests/tsconfig.md", "tests/fixtures/orders.csv", "tests/fixtures/orders.tsv", "tests/seed.sql", "tests/fixtures/reply.xml"]) {
+      const beside = folder({ ...BUG, [name]: '{"timeout": 1000}\n' }, { ...FIX, [name]: '{"timeout": 2000}\n', "tests/add.test.ts": spec2 });
+      expect(await quiet(() => qualityCli([beside], fakeDeps()))).toBe(0);
+      const row = quality(beside).fail_before.find((r: { file: string }) => r.file === name);
+      expect(row.notApplicable).toBe(true);
+    }
+    for (const name of ["tests/package.json", "tests/tsconfig.json", "tests/tsconfig.node.json", "tests/jest.config.json", "tests/jest.json", "tests/jest-integration.json", "tests/vitest.workspace.json", "tests/vitest.projects.json", "tests/.mocharc.json", "tests/cart.spec.json"])
+      expect(await quiet(() => qualityCli([folder(BUG, { ...BUG, [name]: "{}\n" })], fakeDeps()))).toBe(1);
   });
 
   test("a helper keeps its proof where a runner would pick it up, or when the change removes a test from it", async () => {
@@ -1473,11 +1655,150 @@ describe("quality gates before publication", () => {
     expect(quality(dir).fail_before).toMatchObject([{ file: "tests/add.test.ts", proved: true, failedBefore: true, passedAfter: true, note: expect.stringContaining("file-level") }]);
   });
 
+  const stagedBox: BoxTests = async ({ checkout }, plan) => {
+    const root = temp("quality-staged-");
+    git(root, "clone", "-q", "--shared", checkout, join(root, "work"));
+    mkdirSync(join(root, "tmp"));
+    const result = await checkFiles(root, plan, await import("../jobs/claude-play"), (cmd, { cwd }) => {
+      const r = Bun.spawnSync(["sh", "-c", cmd.at(-1)!], { cwd });
+      return { started: true, out: "", status: r.exitCode, timedOut: false };
+    });
+    return result && "prerequisite" in result ? { prerequisite: { ...result.prerequisite, host: "test" } } : result;
+  };
+  async function renamed(main: Record<string, string>, change: Record<string, string> = {}) {
+    const ui = (id: string) => `<b data-testid="${id}"/>\n`;
+    const dir = folder({ ...BUG, "src/ui.tsx": ui("save-btn"), ...main },
+      { ...FIX, "src/ui.tsx": ui("submit-btn"), "tests/add.test.ts": spec(["adds", "add(2, 3) === 5"]), ...change });
+    const code = await quiet(() => qualityCli([dir], fakeDeps({ boxTests: stagedBox })));
+    return { code, tests: quality(dir).markers.tests, body: quality(dir).pr_body as string };
+  }
+  const HEAD = "import { describe, expect, test } from \"bun:test\";\n";
+  const uses = (call: string, name: string) => `${call}("${name}", () => { expect("save-btn").toBeTruthy(); });\n`;
+  const PLAIN = "test(\"other\", () => { expect(1).toBe(1); });\n";
+
   test("a marker test file that exits 0 without running the case that uses the marker is not a pass", async () => {
-    const skipped = "import { expect, test } from \"bun:test\";\ntest.skip(\"saves\", () => { expect(\"save-btn\").toBe(\"x\"); });\ntest(\"other\", () => { expect(1).toBe(1); });\n";
-    const dir = folder({ ...BUG, "src/ui.tsx": "<b data-testid=\"save-btn\"/>\n", "e2e/save.spec.ts": skipped }, { ...FIX, "src/ui.tsx": "<b data-testid=\"submit-btn\"/>\n", "tests/add.test.ts": spec(["adds", "add(2, 3) === 5"]) });
-    expect(await quiet(() => qualityCli([dir], fakeDeps()))).toBe(1);
-    expect(quality(dir).markers.tests).toMatchObject([{ file: "e2e/save.spec.ts", cases: ["saves"], status: "not-run", exit: 0, note: expect.stringContaining("\"saves\"") }]);
+    const r = await renamed({ "e2e/save.spec.ts": HEAD + "if (Date.now() < 0) " + uses("test", "saves") + PLAIN });
+    expect(r.code).toBe(1);
+    expect(r.tests).toMatchObject([{ file: "e2e/save.spec.ts", cases: ["saves"], status: "not-run", exit: 0, note: expect.stringContaining("\"saves\"") }]);
+  });
+
+  test("a marker test already off on main, in a file the change does not touch, is named and does not fail the gate", async () => {
+    const r = await renamed({ "e2e/save.spec.ts": HEAD + "describe.skip(\"archive\", () => {\n  " + uses("test", "saves") + "});\n" + uses("test.skip", "later") + PLAIN });
+    expect(r.tests).toMatchObject([{ status: "pass", exit: 0, note: "already off on main: \"saves\", \"later\"" }]);
+    expect(r.code).toBe(0);
+    expect(r.body).toContain("already off on main");
+    const whole = await renamed({ "e2e/save.spec.ts": HEAD + "describe.skip(\"archive\", () => {\n  " + uses("test", "saves") + "});\n" });
+    expect(whole.tests).toMatchObject([{ status: "pass", note: "already off on main: \"saves\"" }]);
+    expect(whole.code).toBe(0);
+  });
+
+  for (const [where, flag] of [["source", "src/flag.ts"], ["a test helper", "tests/helpers/flag.ts"]] as const) {
+    test(`a marker test the change switches off through ${where} is refused`, async () => {
+      const file = HEAD + `import { on } from "../${flag}";\n(on ? describe : describe.skip)("archive", () => {\n  ${uses("test", "saves")}});\n`;
+      const r = await renamed({ [flag]: "export const on = true;\n", "e2e/save.spec.ts": file }, { [flag]: "export const on = false;\n" });
+      expect(r.tests).toMatchObject([{ file: "e2e/save.spec.ts", status: "not-run", note: expect.stringContaining("\"saves\"") }]);
+      expect(r.code).toBe(1);
+    });
+  }
+
+  test("a skipped marker test in a file the change touches is refused, whether or not main already skipped it", async () => {
+    const off = HEAD + uses("test.skip", "saves") + PLAIN;
+    for (const [main, after] of [[off, off + "// reviewed\n"], [HEAD + uses("test", "saves") + PLAIN, off]] as const) {
+      const r = await renamed({ "e2e/save.spec.ts": main }, { "e2e/save.spec.ts": after });
+      expect(r.tests).toMatchObject([{ status: "not-run", note: expect.stringContaining("\"saves\"") }]);
+      expect(r.code).toBe(1);
+    }
+  });
+
+  test("a case the report lacks is refused beside one already off on main, and a failing run excuses neither", async () => {
+    const lacking = await renamed({ "e2e/save.spec.ts": HEAD + uses("test.skip", "later") + "if (Date.now() < 0) " + uses("test", "gone") + PLAIN });
+    expect(lacking.tests).toMatchObject([{ status: "not-run", note: expect.stringContaining("show \"gone\" as run") }]);
+    expect(lacking.code).toBe(1);
+    const broken = await renamed({ "e2e/save.spec.ts": HEAD + uses("test.skip", "later") + "test(\"broken\", () => { expect(1).toBe(2); });\n" });
+    expect(broken.tests).toMatchObject([{ status: "not-run", exit: 1 }]);
+    expect(broken.code).toBe(1);
+  });
+
+  test("a case is excused only when the base reports the very same tests: a vanished twin or table row is refused", async () => {
+    const flag = "tests/helpers/flag.ts", head = HEAD + "import { on } from \"../tests/helpers/flag\";\n";
+    const twins = head + "for (const suite of on ? [\"old\", \"new\"] : [\"old\"]) describe(suite, () => {\n  " +
+      "test.skipIf(suite === \"old\")(\"saves\", () => { expect(\"save-btn\").toBeTruthy(); });\n});\n" + PLAIN;
+    const rows = head + "for (const row of on ? [0, 1] : [0]) test.skipIf(row === 0)(`saves ${row}`, () => { expect(\"save-btn\").toBeTruthy(); });\n" + PLAIN;
+    for (const file of [twins, rows]) {
+      const main = { [flag]: "export const on = true;\n", "e2e/save.spec.ts": file };
+      const lost = await renamed(main, { [flag]: "export const on = false;\n" });
+      expect(lost.tests).toMatchObject([{ status: "not-run", note: expect.stringContaining("show \"saves") }]);
+      expect(lost.code).toBe(1);
+      const same = await renamed(main);
+      expect(same.tests).toMatchObject([{ status: "pass" }]);
+      expect(same.code).toBe(0);
+    }
+  });
+
+  test("the compared tests carry their suite, count and project, and twins the report can't tell apart are never excused", () => {
+    const vitest = (...tests: [string, string][]) => JSON.stringify({ testResults: [{ assertionResults: tests.map(([suite, status]) => ({ title: "saves", ancestorTitles: [suite], status })) }] });
+    const saves = { name: "saves", line: 1 };
+    const base = caseOff("vitest", vitest(["old", "skipped"], ["new", "passed"]), saves)!;
+    expect(base).toHaveLength(2);
+    expect(caseOff("vitest", vitest(["old", "skipped"]), saves)).not.toEqual(base);
+    expect(caseOff("vitest", vitest(["old", "skipped"], ["other", "passed"]), saves)).not.toEqual(base);
+    expect(caseOff("vitest", vitest(["new", "skipped"], ["old", "passed"]), saves)).not.toEqual(base);
+    expect(caseOff("vitest", vitest(["new", "passed"], ["old", "skipped"]), saves)).toEqual(base);
+    expect(caseOff("vitest", vitest(["old", "skipped"], ["old", "passed"]), saves)).toBeNull();
+    const playwright = (...projects: [string, string][]) => JSON.stringify({ suites: [{ title: "a.spec.ts", specs: [{ title: "saves", line: 1,
+      tests: projects.map(([projectName, status]) => ({ status, projectName, annotations: status === "skipped" ? [{ type: "skip" }] : [] })) }] }] });
+    const both = caseOff("playwright", playwright(["wide", "expected"], ["phone", "skipped"]), saves)!;
+    expect(both).toHaveLength(2);
+    expect(caseOff("playwright", playwright(["phone", "skipped"]), saves)).not.toEqual(both);
+  });
+
+  const CONDITIONAL: [string, string, number][] = [
+    ["it.skipIf", "it.skipIf(!on)(\"saves\", () => { click(\"save-btn\"); });", 2],
+    ["test.runIf", "test.runIf(flag(env()))(\"saves\", () => { click(\"save-btn\"); });", 2],
+    ["a wrapped title", "test.skipIf(process.platform === \"win32\")(\n  \"saves\",\n  () => { click(\"save-btn\"); },\n);", 3],
+    ["a wrapped condition", "it.runIf(\n  on && !off(),\n)(\"saves\", () => {\n  click(\"save-btn\");\n});", 4],
+  ];
+  for (const [shape, declaration, title] of CONDITIONAL) {
+    test(`a marker line belongs to the conditional declaration around it: ${shape}`, () => {
+      const text = "test(\"other\", () => {});\n" + declaration + "\n";
+      expect(markerCases(text, [text.split("\n").findIndex(l => l.includes("save-btn")) + 1])).toEqual([{ name: "saves", line: title }]);
+    });
+  }
+
+  test("a marker line in a conditional group or behind Playwright's skip(condition) finds its own test", () => {
+    const grouped = "describe.skipIf(!on)(\"g\", () => {\n  it(\"saves\", () => { click(\"save-btn\"); });\n});\ndescribe.runIf(on)(\"h\", () => {\n  it(\"loads\", () => {});\n});\n";
+    expect(markerCases(grouped, [2])).toEqual([{ name: "saves", line: 2 }]);
+    const inside = "test(\"other\", () => {});\ntest(\"saves\", async ({ page }) => {\n  test.skip(phone, \"no save-btn there\");\n  click(\"save-btn\");\n});\n";
+    expect(markerCases(inside, [3, 4])).toEqual([{ name: "saves", line: 2 }]);
+  });
+
+  for (const [shape, call] of [["on one line", "test.skipIf(!on)(\"saves\", "], ["wrapped", "test.skipIf(\n  !on,\n)(\n  \"saves\",\n  "], ["test.if", "test.if(on)(\"saves\", "]] as const) {
+    test(`a condition the change flips to off is refused, and one main already had off is excused (${shape})`, async () => {
+      const flag = "tests/helpers/flag.ts";
+      const file = HEAD + "import { on } from \"../tests/helpers/flag\";\n" + PLAIN + call + "() => { expect(\"save-btn\").toBeTruthy(); });\n";
+      const main = (on: boolean) => ({ [flag]: `export const on = ${on};\n`, "e2e/save.spec.ts": file });
+      const flipped = await renamed(main(true), { [flag]: "export const on = false;\n" });
+      expect(flipped.tests).toMatchObject([{ status: "not-run", cases: ["saves"], note: expect.stringContaining("\"saves\"") }]);
+      expect(flipped.code).toBe(1);
+      const already = await renamed(main(false));
+      expect(already.tests).toMatchObject([{ status: "pass", cases: ["saves"], note: "already off on main: \"saves\"" }]);
+      expect(already.code).toBe(0);
+    });
+  }
+
+  test("only a test the runner reports as switched off counts, not one a run never reached", () => {
+    const spec = (title: string, line: number, ...types: string[]) => ({ title, line, tests: [{ status: "skipped", projectName: "wide", annotations: types.map(type => ({ type })) }] });
+    const playwright = JSON.stringify({ suites: [{ title: "a.spec.ts", specs: [spec("declared", 2, "skip"), spec("later", 3, "fixme"), spec("after a serial failure", 4)] }] });
+    expect(caseOff("playwright", playwright, { name: "declared", line: 2 })).toHaveLength(1);
+    expect(caseOff("playwright", playwright, { name: "later", line: 3 })).toHaveLength(1);
+    expect(caseOff("playwright", playwright, { name: "after a serial failure", line: 4 })).toBeNull();
+    expect(caseOff("playwright", playwright, { name: "gone", line: 5 })).toBeNull();
+    const vitest = JSON.stringify({ testResults: [{ assertionResults: [{ title: "a", ancestorTitles: ["off"], status: "skipped" }, { title: "b", status: "todo" }, { title: "c", status: "passed" }] }] });
+    expect(caseOff("vitest", vitest, { name: "a", line: 1 })).toHaveLength(1);
+    expect(caseOff("vitest", vitest, { name: "b", line: 2 })).toHaveLength(1);
+    expect(caseOff("vitest", vitest, { name: "c", line: 3 })).toBeNull();
+    expect(caseOff("vitest", vitest, { name: "gone", line: 4 })).toBeNull();
+    expect(markerCases("test(\"a\", () => {});\ntest.fixme(\"b\", () => { click(\"save-btn\"); });\n", [2])).toEqual([{ name: "b", line: 2 }]);
   });
 
   describe("--checkout judges the exact base and head commits, built by the run named", () => {
@@ -1678,6 +1999,63 @@ describe("quality gates before publication", () => {
       expect(await cli(b)).toBe(0);
     });
 
+    describe("a review whose worker could not start", () => {
+      const full = "no fleet machine can take a Claude Code run: box has no room under the load ceiling — load 14.26 over 14";
+      const answers = (...replies: object[]) => {
+        const waits: number[] = [];
+        let calls = 0;
+        const d = fakeDeps({ sleep: async ms => { waits.push(ms); }, runWorker: async () => {
+          const said = replies[Math.min(calls++, replies.length - 1)]!;
+          return "final_message" in said ? { code: 0, out: JSON.stringify(said), err: "" } : { code: 2, out: JSON.stringify(said), err: "" };
+        } });
+        return { d, waits, calls: () => calls };
+      };
+
+      test("waits for room on a full box, then reviews", async () => {
+        const b = built();
+        const a = answers({ verdict: "unavailable", reason: full }, { verdict: "unavailable", reason: full }, JSON.parse(reply("pass", [])));
+        expect(await cli(b, a.d)).toBe(0);
+        expect(a.calls()).toBe(3);
+        expect(a.waits).toHaveLength(2);
+        expect(quality(b.dir).review.status).toBe("reviewed");
+      });
+
+      test("stops waiting after a set time and names the full box", async () => {
+        const b = built();
+        const a = answers({ verdict: "unavailable", reason: full });
+        expect(await cli(b, a.d)).toBe(1);
+        const waited = a.waits.reduce((sum, ms) => sum + ms, 0);
+        expect(waited).toBeGreaterThanOrEqual(10 * 60_000);
+        expect(waited).toBeLessThanOrEqual(30 * 60_000);
+        expect(quality(b.dir).review).toMatchObject({ status: "failed", reason: expect.stringContaining(full) });
+      });
+
+      test("keeps the earlier review's answers after a review that never finished", async () => {
+        const b = built();
+        const raised = answers(JSON.parse(reply("concerns", [{ severity: "high", file: "src/add.ts", line: 1, summary: "adds the wrong way" }])));
+        expect(await cli(b, raised.d)).toBe(1);
+        const id = quality(b.dir).review.findings[0].id;
+        const runDir = temp("fleet-repair-");
+        put(b.checkout, { "tests/add.test.ts": spec(["adds", "add(2, 6) === 8"]) });
+        put(runDir, { "sol-run.patch": git(b.checkout, "diff"), "sol-result.json": JSON.stringify({ model: "sol",
+          final_message: JSON.stringify({ review_responses: [{ id, status: "rebutted", note: "the order cannot matter" }] }) }) });
+        git(b.checkout, "commit", "-qam", "answer");
+        const judge = async (d: ReturnType<typeof fakeDeps>) => (await judgeRun({ runDir, checkout: b.checkout, base: "main",
+          repoUrl: "https://github.com/fleet/tools.git", builtOn: [join(b.dir, "sol-run.patch")] }, d)).result.review;
+        expect(await judge(answers({ verdict: "unavailable", reason: "codex CLI not found" }).d)).toMatchObject({ status: "failed" });
+        const again = await judge(answers(JSON.parse(reply("pass", []))).d);
+        expect(again.answered).toMatchObject([{ note: "the order cannot matter" }]);
+      });
+
+      test("does not wait for anything but room", async () => {
+        const b = built();
+        const a = answers({ verdict: "unavailable", reason: "codex CLI not found" });
+        expect(await cli(b, a.d)).toBe(1);
+        expect([a.calls(), a.waits]).toEqual([1, []]);
+        expect(quality(b.dir).review).toMatchObject({ status: "failed", reason: expect.stringContaining("codex CLI not found") });
+      });
+    });
+
     test("the lane checkpoint selects the build host and a missed run records no PR evidence", async () => {
       const b = built();
       put(b.dir, { "fleet-run-sol.json": JSON.stringify({ host: "box7", settings: { agent: "sol" } }) });
@@ -1729,9 +2107,63 @@ describe("edge cases in test attribution", () => {
     expect(changedCases(g!, plain.join("\n"))).toEqual({ cases: [{ name: "adds", line: 1 }], whole: false });
   });
 
-  test("a marker used inside a test.each case names no case a report can show, so it is never cleared by the test above", () => {
-    expect(markerCases(each.join("\n"), [4])).toBeNull();
+  test("a marker used inside a test.each case is judged by the tests that table makes, never by the test above", () => {
+    expect(markerCases(each.join("\n"), [4])).toEqual([{ name: "doubles %i", line: 3, generated: ["adds"], pattern: "doubles .*" }]);
+    expect(markerCases(each.join("\n"), [2, 4])).toHaveLength(2);
     expect(markerCases(each.join("\n"), [2])).toEqual([{ name: "adds", line: 2 }]);
+  });
+
+  test("a test name joined with + is read as computed, for a marker and for a changed line", () => {
+    const joined = ['test("adds", () => {});', "for (const kind of KINDS) test('keeps ' + kind + ' rows', () => {", "  show(kind);", "});"];
+    expect(markerCases(joined.join("\n"), [3])).toEqual([{ name: "keeps ", line: 2, generated: ["adds"], pattern: "keeps .* rows" }]);
+    const title = (code: string) => markerCases(`test(${code}, () => { show(); });`, [1])![0]!.pattern;
+    expect(title("'a ' + kind(1) + ' b'")).toMatch(/^a \.\*/);
+    expect(title("'a ' + (x ? 'b' : 'c') + ' d'")).toBe("a .*");
+    expect(title("'a ' + n + ' rows ' + label(1, 2)")).toBe("a .* rows .*");
+    expect(title("'is %s ' + n + m")).toBe("is %s .*");
+    expect(title("`costs $10 for ${plan} on ` + device")).toBe("costs \\$10 for .* on .*");
+    expect(title("`costs $10 for ${plan}`")).toBe("costs \\$10 for .*");
+    expect(markerCases('test("adds", () => {\n  expect(re.test("save-btn")).toBe(true);\n});', [2])).toEqual([{ name: "adds", line: 1 }]);
+    expect(title("'a.' + n + '(b)'")).toBe("a\\..*\\(b\\)");
+    const [f] = files(hunk("tests/rows.test.ts", [` ${joined[0]}`, ` ${joined[1]}`, `+${joined[2]}`, ` ${joined[3]}`]));
+    expect(changedCases(f!, joined.join("\n"))).toEqual({ cases: [], whole: true });
+  });
+
+  test("a marker in a shared file that declares its tests runs every test of the files that import it", async () => {
+    const work = temp("fleet-matrix-");
+    put(work, {
+      "package.json": "{}",
+      "tests/helpers/matrix.ts": 'import { expect, test } from "bun:test";\nexport const matrix = (shown: string) => { for (const n of [1, 2]) test("row " + n, () => expect(shown).toBe("Send invoice")); };',
+      "tests/good.test.ts": 'import { matrix } from "./helpers/matrix";\nmatrix("Send invoice");',
+      "tests/bad.test.ts": 'import { matrix } from "./helpers/matrix";\nmatrix("Send bill");',
+      "tests/none.test.ts": 'import { matrix } from "./helpers/matrix";\nif (process.env.NEVER_SET) matrix("Send invoice");',
+    });
+    const markers = changedMarkers(files(hunk("view.tsx", ["-<b>Send invoice</b>"])));
+    const found = await testsUsingMarkers(markers, work, fakeDeps(), { run: true });
+    expect(Object.fromEntries(found.tests.map((t) => [t.file, t.status]))).toEqual({
+      "tests/bad.test.ts": "fail", "tests/good.test.ts": "pass", "tests/none.test.ts": expect.not.stringMatching(/^pass$/),
+    });
+  });
+
+  test("a test that uses the marker itself must run even where a shared matrix passes", async () => {
+    const work = temp("fleet-matrix-own-");
+    put(work, {
+      "package.json": "{}",
+      "tests/helpers/matrix.ts": 'import { expect, test } from "bun:test";\nexport const matrix = (shown: string) => { for (const n of [1, 2]) test("row " + n, () => expect(shown).toBe("Send invoice")); };',
+      "tests/own.test.ts": 'import { test } from "bun:test";\nimport { matrix } from "./helpers/matrix";\nmatrix("Send invoice");\nif (process.env.NEVER_SET) {\n  test("own label", () => { "Send invoice"; });\n}',
+    });
+    const found = await testsUsingMarkers(changedMarkers(files(hunk("view.tsx", ["-<b>Send invoice</b>"]))), work, fakeDeps(), { run: true });
+    expect(found.tests).toMatchObject([{ file: "tests/own.test.ts", status: "not-run", note: expect.stringContaining("own label") }]);
+  });
+
+  test("a skipped test beside a shared matrix is not lost when the importing file changed too", async () => {
+    const importer = (n: number) => 'import { test } from "bun:test";\nimport { matrix } from "./helpers/matrix";\nmatrix("Send invoice");\n'
+      + `for (const k of [1]) test("own " + k, () => { if (${n} !== 2) throw new Error("no"); });\ntest("plain", () => { if (${n} !== 2) throw new Error("no"); });\ntest.skip("later", () => {});\n`;
+    const shared = { "package.json": "{}", "tests/helpers/matrix.ts": 'import { expect, test } from "bun:test";\nexport const matrix = (shown: string) => { for (const n of [1, 2]) test("row " + n, () => expect(shown).toBe("Send invoice")); };' };
+    const { patch, work } = run({ ...shared, "view.tsx": "<b>Send invoice</b>\n", "tests/both.test.ts": importer(1) },
+      { ...shared, "view.tsx": "<b>Send bill</b>\n", "tests/both.test.ts": importer(2) });
+    const q = await runQuality({ patch, work, builderModel: "claude", evidence: "", repo: "", repoUrl: "", slug: "q" }, fakeDeps());
+    expect(q.markers.tests).toMatchObject([{ file: "tests/both.test.ts", status: "not-run" }]);
   });
 
   test("a test timeout raised in a call split over lines is caught, whichever line of it changed", () => {
@@ -2032,6 +2464,102 @@ jobs:
     const asked: string[] = [];
     await runQuality({ ...fixture(), repo: "fleet/tools" }, fakeDeps({ boxTests: async () => null, localApp: repo => { asked.push(repo); return undefined; } }));
     expect(asked).toContain("fleet/tools");
+  });
+
+  describe("marker tests the repo lists in macTests", () => {
+    const WALK = "apps/web/e2e/invoice-walk-1.spec.ts", OLD = "apps/web/old.test.ts";
+    const walk = 'import { test } from "@playwright/test";\ntest("walks", async ({ page }) => { await page.getByText("Save changes").click(); });';
+    const added = hunk(WALK, walk.split("\n").map(l => "+" + l), { isNew: true });
+    const input = (...patches: string[]) => {
+      const f = fixture();
+      put(f.work, { [WALK]: walk, "apps/web/package.json": '{"devDependencies":{"vitest":"1","@playwright/test":"1"}}' });
+      return { ...f, patch: Buffer.concat([f.patch, Buffer.from(patches.join(""))]) };
+    };
+    /** A box that never shows the cases of `unseen` as run, and records what it was sent. */
+    const setup = (macTests: string[] | undefined, unseen = [WALK]) => {
+      const sent: string[] = [];
+      const deps = fakeDeps({ now: () => 0, repoQuality: () => ({ review: false }), ...(macTests && { macTests: () => macTests }),
+        boxTests: async (_, plan) => plan.files.map(f => {
+          sent.push(f.file);
+          return { before: f.before ? { code: 1, outcomes: f.cases.map(() => "failed" as const), tail: "" } : undefined,
+            after: { code: 0, outcomes: f.cases.map(() => unseen.includes(f.file) ? null : "passed" as const), tail: "" } };
+        }) });
+      return { deps, sent };
+    };
+    const LISTED = ["apps/web/e2e/*-walk-*.spec.ts"];
+
+    test("are not sent to a box, do not fail the build, and are named as not run here", async () => {
+      const { deps, sent } = setup(LISTED);
+      const q = await runQuality(input(), deps);
+      expect(sent.sort()).toEqual([OLD, "apps/web/view.test.ts"]);
+      expect(qualityProblems(q)).toEqual([]);
+      expect(q.ok).toBe(true);
+      expect(q.retry).toBeUndefined();
+      expect(q.markers.tests.find(t => t.file === WALK)).toEqual({ file: WALK, markers: ["Save changes"], command: ["bunx", "playwright", "test", "e2e/invoice-walk-1.spec.ts"],
+        cases: ["walks"], status: "left-for-mac", note: "not run here, run it on the Mac" });
+      expect(q.pr_body.split("\n").find(l => l.startsWith(`| ${WALK} |`)))
+        .toBe(`| ${WALK} | \`Save changes\` | \`bunx playwright test e2e/invoice-walk-1.spec.ts\` | left-for-mac; cases walks: not run here, run it on the Mac |`);
+    });
+
+    test("without a list, or with an empty one, still fail the build when they did not run", async () => {
+      const work = input();
+      const { deps, sent } = setup(undefined);
+      const q = await runQuality(work, deps);
+      expect(sent).toContain(WALK);
+      expect(qualityProblems(q)).toEqual([expect.stringContaining(`marker test ${WALK} was not run`)]);
+      expect(JSON.stringify(await runQuality(work, setup([]).deps))).toBe(JSON.stringify(q));
+    });
+
+    test("give no cover to another marker test that did not run", async () => {
+      const q = await runQuality(input(), setup(LISTED, [WALK, OLD]).deps);
+      expect(qualityProblems(q)).toEqual([expect.stringContaining(`marker test ${OLD} was not run`)]);
+      expect(q.ok).toBe(false);
+    });
+
+    test("are judged as if unlisted when the change itself adds or edits them", async () => {
+      const edited = hunk(WALK, [' import { test } from "@playwright/test";', '-test("walks", async ({ page }) => {});', "+" + walk.split("\n")[1]]);
+      for (const patch of [added, edited]) for (const unseen of [[WALK], []]) {
+        const work = input(patch), { deps, sent } = setup(LISTED, unseen);
+        const q = await runQuality(work, deps);
+        expect(sent).toContain(WALK);
+        expect(q.markers.tests.find(t => t.file === WALK)!.status).toBe(unseen.length ? "not-run" : "pass");
+        expect(q.ok).toBe(!unseen.length);
+        expect(JSON.stringify(q)).toBe(JSON.stringify(await runQuality(work, setup(undefined, unseen).deps)));
+      }
+    });
+
+    test("leave the decision to the other gates when nothing else uses the marker", async () => {
+      const f = input();
+      for (const file of [OLD, "apps/web/view.test.ts"]) rmSync(join(f.work, file));
+      const patch = Buffer.from(hunk("apps/web/view.tsx", ["-<b>Save changes</b>", "+<b>Submit changes</b>"]));
+      const judge = (more: Parameters<typeof fakeDeps>[0] = {}, runTests = true) => runQuality({ ...f, patch, runTests },
+        fakeDeps({ macTests: () => LISTED, boxTests: async () => { throw Error("unexpected box run"); }, ...more }));
+      for (const runTests of [true, false]) {
+        const q = await judge({}, runTests);
+        expect(q.markers.tests.map(t => [t.file, t.status])).toEqual([[WALK, "left-for-mac"]]);
+        expect(q.ok).toBe(true);
+      }
+      const reviewed = await judge({ workerOut: reply("fail", [{ severity: "high", summary: "Broken import" }]) });
+      expect(qualityProblems(reviewed)).toEqual([expect.stringContaining("review finding")]);
+      expect(reviewed.ok).toBe(false);
+    });
+
+    test("come from the change's own repo entry, and an unreadable config lists none", () => {
+      const file = join(temp("quality-mac-"), "fleet-repos.json"), saved = process.env.FLEET_REPOS;
+      try {
+        process.env.FLEET_REPOS = file;
+        writeFileSync(file, JSON.stringify({ orchestrate: { pollIntervalSec: 120, digestAt: "18:00", repos: [
+          { repo: "fleet/tools", clone: "/c", macTests: LISTED }, { repo: "fleet/docs", clone: "/d" }] } }));
+        const { macTests } = realDeps();
+        expect(macTests?.("Fleet/Tools")).toEqual(LISTED);
+        expect(macTests?.("fleet/docs")).toBeUndefined();
+        writeFileSync(file, "{");
+        expect(macTests?.("fleet/tools")).toBeUndefined();
+      } finally {
+        if (saved === undefined) delete process.env.FLEET_REPOS;
+        else process.env.FLEET_REPOS = saved;
+      }
+    });
   });
 
   test("a box lacking a browser prerequisite stops both gates with its one line, neither a failed build nor a retry", async () => {

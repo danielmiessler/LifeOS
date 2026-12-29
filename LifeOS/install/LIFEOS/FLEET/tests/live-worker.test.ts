@@ -15,9 +15,11 @@ const host = { name: "test", ssh: "box" };
 let root: string, dir: string, box: string;
 let status: string;
 const calls: string[][] = [];
+const stops: string[] = [];
 const transport: Transport = (machine, command) => {
   expect(machine.name).toBe(host.name);
   expect(command).toContain("fleet-run-id1.service");
+  if (command.startsWith("systemctl --user stop ")) stops.push(command);
   return { argv: ["/bin/sh", "-c", 'systemctl() { printf "%s\\n" "$STATUS"; }\n' + command], env: { HOME: root, STATUS: status } };
 };
 const builds = workerBuilds(transport, async (_, args) => { calls.push(args.slice(1)); });
@@ -33,6 +35,7 @@ beforeEach(() => {
   mkdirSync(dir, { recursive: true });
   status = "LoadState=not-found\nActiveState=inactive";
   calls.length = 0;
+  stops.length = 0;
 });
 afterEach(() => {
   for (const [key, value] of Object.entries(saved)) {
@@ -159,7 +162,12 @@ test("the production probe reads the recorded box and follows a detached unit wi
     saveRun(lock.path, { ...record, staging: false });
   } finally { lock.release(); }
   status = "LoadState=loaded\nActiveState=active";
-  expect(await look()).toEqual({ kind: "running" });
+  const running = await look();
+  if (running.kind !== "running") throw Error("expected a running worker");
+  await expect(running.stop(dir)).rejects.toThrow("checkout");
+  expect(stops).toEqual([]);
+  await running.stop(root);
+  expect(stops).toEqual(["systemctl --user stop fleet-run-id1.service"]);
   expect(calls).toEqual([["reattach", "id1"]]);
   status = "";
   await expect(look()).rejects.toThrow("cannot determine Fleet run");

@@ -10,25 +10,47 @@ import type { CheckRunner } from "./claude-play";
 import type { Missing } from "./playwright";
 
 /** `shared`: the file declares this name more than once, and `suite` holds the describe titles around this one.
- *  `generated`: not one case but every case titled with none of the file's literal names, as a table or loop makes them. */
-export type TestCase = { name: string; line: number; suite?: string[]; shared?: true; generated?: string[] };
-export type TestFile = { file: string; dir: string; runner: TestRunner; before: boolean; cases: TestCase[]; /** The repo's command that starts the app around a browser test, script path first. */ localApp?: string[] };
+ *  `generated`: not one case but every case titled with none of the file's literal names, as a table or loop makes them.
+ *  `pattern`: of those, only the ones whose whole title fits it. */
+export type TestCase = { name: string; line: number; suite?: string[]; shared?: true; generated?: string[]; pattern?: string };
+/** `untouched`: a marker test file the change leaves alone, so a test its run reports switched off is checked against the base. */
+export type TestFile = { file: string; dir: string; runner: TestRunner; before: boolean; untouched?: true; cases: TestCase[]; /** The repo's command that starts the app around a browser test, script path first. */ localApp?: string[] };
 export type TestPlan = { files: TestFile[]; tests: string; source: string; sabotage?: true; testData?: import("./check-recipe").TestData[] };
 /** `unreachable`: every failure of this first run was the app refusing to be reached. */
-export type Sample = { code: number; outcomes: ReturnType<typeof caseOutcome>[]; tail: string; output?: string; unreachable?: true };
-export type Pair = { before?: Sample; after: Sample };
+export type Sample = { code: number; outcomes: ReturnType<typeof caseOutcome>[]; off?: (string[] | null)[]; tail: string; output?: string; unreachable?: true };
+/** `base`: the file run with neither patch, only where `after` reports a test switched off. */
+export type Pair = { before?: Sample; after: Sample; base?: Sample };
 /** The box lacks what a browser test needs. The whole run stops there: it judges nothing about the change. */
 export type Prerequisite = { prerequisite: Missing };
 
 const xmlText = (s: string) => s.replace(/&quot;/g, "\"").replace(/&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n))).replace(/&amp;/g, "&");
 
 type Attempt = { status?: string; error?: { message?: string }; errors?: { message?: string }[] };
-type PlaywrightSuite = { suites?: PlaywrightSuite[]; specs?: { title?: string; line?: number; tests?: { status?: string; results?: Attempt[] }[] }[] };
-const playwrightSpecs = (s: PlaywrightSuite): NonNullable<PlaywrightSuite["specs"]> => [...(s.specs ?? []), ...(s.suites ?? []).flatMap(playwrightSpecs)];
+type PlaywrightTest = { status?: string; projectName?: string; annotations?: { type?: string }[]; results?: Attempt[] };
+type PlaywrightSuite = { title?: string; suites?: PlaywrightSuite[]; specs?: { title?: string; line?: number; tests?: PlaywrightTest[] }[] };
+type PlaywrightSpec = NonNullable<PlaywrightSuite["specs"]>[number] & { within: string[] };
+const playwrightSpecs = (s: PlaywrightSuite, within: string[] = []): PlaywrightSpec[] => {
+  const at = [...within, s.title ?? ""];
+  return [...(s.specs ?? []).map(x => ({ ...x, within: at })), ...(s.suites ?? []).flatMap(inner => playwrightSpecs(inner, at))];
+};
 
 type Status = "failed" | "flaky" | "passed" | null;
+/** `id`: all the report says that tells this test from another, its name first. */
+type Reported = { id: unknown[]; how: "passed" | "off" | "other" };
 /** `down`: it failed only because the app refused the connection. */
-type Result = { title: string; line?: number; suite?: string[]; status: Status; down?: boolean };
+type Result = { title: string; line?: number; suite?: string[]; status: Status; down?: boolean; tests: Reported[] };
+
+/** A test the run never reached is also "skipped", but carries neither annotation. */
+const switchedOff = (t: PlaywrightTest) => t.status === "skipped" && !!t.annotations?.some(a => a.type === "skip" || a.type === "fixme");
+
+function playwrightResult(x: PlaywrightSpec): Result {
+  const tests = x.tests ?? [];
+  // The two outermost titles are the report's root and the file.
+  const suite = x.within.slice(2), name = [...suite, x.title ?? ""].join(" > ");
+  return { title: x.title ?? "", line: x.line, down: allRefused(thrown(tests.flatMap(t => t.results ?? []))),
+    status: combined(tests.map(t => t.status === "unexpected" ? "failed" : t.status === "flaky" ? "flaky" : t.status === "expected" ? "passed" : null)),
+    tests: tests.map(t => ({ id: [name, suite, x.line, t.projectName], how: switchedOff(t) ? "off" : t.status === "expected" ? "passed" : "other" })) };
+}
 
 /** A refused connection or unstarted webServer thrown as the error itself, not an assertion that quotes one. */
 const REFUSED = /^(?:[\w.]*(?:Error)?:\s*)*(?:net::ERR_CONNECTION_REFUSED|NS_ERROR_CONNECTION_REFUSED|connect ECONNREFUSED|Could not connect to (?:the )?(?:server|localhost|127\.0\.0\.1)|Timed out waiting \d+ms from config\.webServer|Process from config\.webServer)/;
@@ -53,26 +75,43 @@ function results(runner: TestRunner, report: string): Result[] {
       const attr = (k: string) => new RegExp(`\\b${k}="([^"]*)"`).exec(m[1]!)?.[1];
       const body = m[3] ?? "";
       const status: Status = /<(?:failure|error)\b/.test(body) ? "failed" : /<skipped\b/.test(body) ? null : "passed";
-      return { title: xmlText(attr("name") ?? ""), line: Number(attr("line")), status };
+      const title = xmlText(attr("name") ?? ""), line = Number(attr("line"));
+      return { title, line, status, tests: [{ id: [title, line, attr("classname")], how: /<skipped\b/.test(body) ? "off" : status === "passed" ? "passed" : "other" }] };
     });
   }
   let json: { testResults?: { assertionResults?: { title?: string; status?: string; ancestorTitles?: string[] }[] }[] } & PlaywrightSuite;
   try { json = JSON.parse(report); } catch { return []; }
-  if (runner === "playwright") {
-    return playwrightSpecs(json).map(x => ({ title: x.title ?? "", line: x.line, down: allRefused(thrown((x.tests ?? []).flatMap(t => t.results ?? []))),
-      status: combined((x.tests ?? []).map(t => t.status === "unexpected" ? "failed" : t.status === "flaky" ? "flaky" : t.status === "expected" ? "passed" : null)) }));
-  }
-  return (json.testResults ?? []).flatMap(r => r.assertionResults ?? []).map(a => ({ title: a.title ?? "",
-    suite: a.ancestorTitles?.filter(Boolean), status: a.status === "failed" ? "failed" : a.status === "passed" ? "passed" : null }));
+  if (runner === "playwright") return playwrightSpecs(json).map(playwrightResult);
+  return (json.testResults ?? []).flatMap(r => r.assertionResults ?? []).map(a => {
+    const title = a.title ?? "", suite = a.ancestorTitles?.filter(Boolean);
+    const off = ["skipped", "pending", "todo", "disabled"].includes(a.status ?? "");
+    return { title, suite, status: a.status === "failed" ? "failed" : a.status === "passed" ? "passed" : null,
+      tests: [{ id: [[...suite ?? [], title].join(" > "), suite], how: off ? "off" : a.status === "passed" ? "passed" : "other" }] };
+  });
+}
+
+function matching(runner: TestRunner, report: string, c: TestCase): Result[] {
+  const byLine = runner === "bun" || runner === "playwright";
+  const fits = c.pattern === undefined ? undefined : new RegExp(`^(?:${c.pattern})$`, "s");
+  const mine = results(runner, report).filter(r => c.generated ? !c.generated.includes(r.title) && (!fits || fits.test(r.title)) : r.title === c.name && (!byLine || r.line === c.line));
+  const inSuite = mine.filter(r => c.suite && r.suite && r.suite.length === c.suite.length && r.suite.every((title, i) => title === c.suite![i]));
+  return inSuite.length ? inSuite : mine;
+}
+
+/** Every test behind a case, each marked on or off, to compare with the base. Null unless one is switched off and the rest
+ *  passed, and where a switched-off test is identical to one that ran, since the report can't tell them apart. */
+export function caseOff(runner: TestRunner, report: string, c: TestCase): string[] | null {
+  const all = matching(runner, report, c).flatMap(r => r.tests);
+  const off = new Set(all.flatMap(t => t.how === "off" ? [JSON.stringify(t.id)] : []));
+  if (!off.size || all.some(t => t.how === "other" || (t.how === "passed" && off.has(JSON.stringify(t.id))))) return null;
+  return all.map(t => JSON.stringify([...t.id, t.how])).sort();
 }
 
 /** What the runner's own report says this case did: failed, passed, or null when it did not run it (filtered, skipped, never reached).
  *  `mixed`: tests that can't be told apart disagree. `unreachable`: in the `first` run, only a refused connection failed it. */
 export function caseOutcome(runner: TestRunner, report: string, c: TestCase, first = false): Status | "mixed" | "unreachable" {
   const byLine = runner === "bun" || runner === "playwright";
-  let mine = results(runner, report).filter(r => c.generated ? !c.generated.includes(r.title) : r.title === c.name && (!byLine || r.line === c.line));
-  const inSuite = mine.filter(r => c.suite && r.suite && r.suite.length === c.suite.length && r.suite.every((title, i) => title === c.suite![i]));
-  if (inSuite.length) mine = inSuite;
+  const mine = matching(runner, report, c);
   // Vitest and Jest report no line, so a failure among same-named tests may be another declaration's.
   if (c.shared && !byLine && mine.some(r => r.status === "failed") && !mine.every(r => r.status === "failed")) return "mixed";
   if (first && mine.some(r => r.down) && mine.every(r => r.down || r.status === "passed")) return "unreachable";
@@ -105,7 +144,8 @@ export function reportCommand(runner: TestRunner, file: string, report: string) 
 export function sample(file: TestFile, report: string, code: number, output: string, first = false): Sample {
   let written = "";
   try { written = readFileSync(report, "utf8"); } catch { /* The runner never produced a report. */ }
-  return { code, output, tail: output.trim().slice(-600), outcomes: file.cases.map(c => caseOutcome(file.runner, written, c, first)),
+  const off = file.untouched ? file.cases.map(c => caseOff(file.runner, written, c)) : [];
+  return { code, output, tail: output.trim().slice(-600), outcomes: file.cases.map(c => caseOutcome(file.runner, written, c, first)), ...(off.some(Boolean) && { off }),
     ...(first && code !== 0 && file.runner === "playwright" && unreached(written, output) && { unreachable: true as const }) };
 }
 
@@ -212,6 +252,18 @@ export async function checkFiles(run: string, plan: TestPlan, supervisor: typeof
     if (!after) return null;
     if ("prerequisite" in after) return after;
     pairs.push({ before: first, after });
+  }
+  const recheck = plan.files.flatMap((f, i) => f.untouched && pairs[i]!.after.code === 0 && pairs[i]!.after.off ? [i] : []);
+  if (recheck.length) {
+    // Both patches come off: a test helper in the change can switch a test off as well as its source can.
+    apply(plan.tests, true);
+    if (!plan.sabotage) apply(plan.source, true);
+    for (const i of recheck) {
+      const base = await check(plan.files[i]!, true);
+      if (!base) return null;
+      if ("prerequisite" in base) return base;
+      pairs[i]!.base = base;
+    }
   }
   return pairs;
 }

@@ -62,7 +62,7 @@ export function reviewProblems(r: DiffReview): string[] {
 /** What a test-only change must give the sabotage proof: a table row's printed name cannot be tied to its declaration. */
 export const SABOTAGE_NAME = "Give at least one added or changed test its own plain string name on the declaration line, and make that test fail with the sabotage and pass without it. Never rely on test.each, it.each or a computed name for this proof.";
 
-/** Every reason this quality result cannot open a PR: unanswered review, weakened or focused test, unproved test, unexplained timeout raise, marker test not passing. Pure. */
+/** Every reason this quality result cannot open a PR: unanswered review, weakened or focused test, unproved test, unexplained timeout raise, marker test not passing. A marker test left for the Mac is reported in the PR body and blocks nothing. Pure. */
 export function qualityProblems(q: Pick<QualityResult, "retry" | "review" | "fail_before" | "timeouts" | "markers"> & Partial<Pick<QualityResult, "simplify" | "prerequisite">>): string[] {
   if (q.prerequisite) return [q.prerequisite];
   if (q.retry) return [q.retry];
@@ -72,7 +72,7 @@ export function qualityProblems(q: Pick<QualityResult, "retry" | "review" | "fai
   const proved = applicable.some(p => p.proved && p.failedBefore && p.passedAfter);
   const unproved = applicable.filter(p => !p.passedAfter || !proved);
   const raises = q.timeouts.raises.filter((t) => !t.allowed);
-  const markers = q.markers.tests.filter((t) => t.status !== "pass");
+  const markers = q.markers.tests.filter((t) => t.status !== "pass" && t.status !== "left-for-mac");
   return [
     ...reviewProblems(q.review),
     ...(q.simplify ?? []).filter((s) => s.kind === "weakened-test" || s.kind === "focused-test")

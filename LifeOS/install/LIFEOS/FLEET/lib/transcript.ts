@@ -42,8 +42,12 @@ function promptTexts(line: string): string[] {
   // A message typed while a turn runs lands as a queued_command attachment, not a user row.
   const q = row?.type === "attachment" ? row.attachment : undefined;
   if (q?.type === "queued_command") {
-    if (q.origin?.kind !== "human" || q.commandMode !== "prompt" || q.isMeta || typeof q.prompt !== "string") return [];
-    const t = typed(q.prompt);
+    // The prompt is one string, or a list of one text piece. Words split over more pieces could hide a "do not" from each other.
+    const [piece, ...more] = typeof q.prompt === "string" ? [{ type: "text", text: q.prompt }] : Array.isArray(q.prompt) ? q.prompt : [];
+    if (q.origin?.kind !== "human" || q.commandMode !== "prompt" || q.isMeta || more.length > 0
+      || piece?.type !== "text" || typeof piece.text !== "string"
+      || [piece.isMeta, piece.isPasted].some(flag => flag !== undefined && flag !== false)) return [];
+    const t = typed(piece.text);
     return t && !isInjected(t) && !LEFTOVER.test(t) ? [t] : [];
   }
   if (row?.type !== "user" || row.isMeta || row.isCompactSummary || row.isSidechain || row.isVisibleInTranscriptOnly) return [];

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { batchCleanCommand, CLEAN_COMMAND, LEASE_MINUTES, newBatchId } from "../jobs/run";
 import * as jobs from "../jobs/run";
+import { gcCommand } from "../lib/toolchain";
 
 const roots: string[] = [];
 afterAll(() => { for (const r of roots) rmSync(r, { recursive: true, force: true }); });
@@ -109,6 +110,26 @@ describe("fleet clean and odd names", () => {
     expect(existsSync(join(home, "precious", "keep"))).toBe(true);
     expect(existsSync(join(home, "fleet"))).toBe(false);
   });
+});
+
+test("clean removes a checks run its coordinator lost, and keeps a live or leased one", () => {
+  const home = temp("fleet-checks-"), worker = join(home, "fleet/worker");
+  const lost = (n: number, checksOnly = true) => {
+    const d = join(worker, `checks-00000000-0000-4000-8000-00000000000${n}`);
+    mkdirSync(join(d, "work"), { recursive: true });
+    writeFileSync(join(d, "run-caps.ts"), "");
+    writeFileSync(join(d, "spec.json"), JSON.stringify(checksOnly ? { checksOnly } : {}));
+    return d;
+  };
+  const ended = lost(1), interrupted = lost(2), live = lost(3), leased = lost(4), other = lost(5, false);
+  writeFileSync(join(ended, "unit.result"), "Result=success\n");
+  writeFileSync(join(live, "play.pid"), String(process.pid));
+  writeFileSync(join(leased, "lease"), "");
+  expect(run(home, gcCommand(1024 ** 3)).exitCode).toBe(0);
+  for (const dir of [ended, interrupted, live, leased, other]) expect(existsSync(dir)).toBe(true);
+  expect(run(home, CLEAN_COMMAND).exitCode).toBe(0);
+  for (const dir of [ended, interrupted]) expect(existsSync(dir)).toBe(false);
+  for (const dir of [live, leased, other]) expect(existsSync(dir)).toBe(true);
 });
 
 test("clean expires finished records and evicts oldest first under pressure, preserving active, incomplete and uncollected units", () => {

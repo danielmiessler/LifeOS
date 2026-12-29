@@ -35,6 +35,9 @@
  *                                                --remove deletes the box copy once the key store holds it
  *   fleet reattach <runId>                    follow and collect an existing Linux worker run
  *   fleet resume [--dry-run]                    re-dispatch parked runs whose accounts have reset
+ *   fleet checks --cwd <worktree> [--base origin/main] [--host <name|auto>] [--json]   run the repo's declared checks
+ *                                                on a box for the packages the worktree changed, uncommitted work
+ *                                                included, with no agent; exit 0 passed, 1 failed, 2 usage, 3 not judged
  *   fleet quality <run-dir> [--checkout <dir> --base <branch>] [--rereview] [--no-run-tests] [--json]  pre-PR gates on a
  *                                                finished run's patch and worktree: cross-lineage review, simplify and weakened
  *                                                tests, fail-before proof, timeout raises, marker tests; the result goes
@@ -48,7 +51,7 @@
  *                                                a few each pass (`retriage` in fleet-repos.json, default 5 and 3d)
  *   fleet orchestrate run --repo <owner/name> [--once] [--max-units N]   the live loop: poll, place builds through
  *                                                Worker.ts, gate and publish their patches through fleet policy (lib/live.ts)
- *   fleet orchestrate supervise --repo <owner/name> [--interval S]   live passes with no cap, one supervisor per repo,
+ *   fleet orchestrate supervise --repo <owner/name> [--interval S] [--max-units N]   live passes with no cap, one supervisor per repo,
  *                                                the top-rung model judging errors and escalations (lib/supervise.ts)
  *   fleet orchestrate mac-work [--repo <owner/name>] [--json] [--wait [--timeout-sec N]]   work only the principal's
  *                                                machine can do; --wait blocks until there is some
@@ -63,7 +66,7 @@
  *   fleet orchestrate accept-test <owner/name#N|all-not-visible> --by <words>   the principal's ruling that a walk-queued
  *                                                unit closes on its merged PR's test instead of the walk
  *
- * Exit codes: 0 ok · 1 refused or failed · 2 usage · 3 `mac-work --wait` timed out.
+ * Exit codes: 0 ok · 1 refused or failed · 2 usage · 3 `mac-work --wait` timed out, or `checks` could not judge.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -104,6 +107,7 @@ async function main(): Promise<number> {
     catch (error) { console.error(String(error)); return 1; }
   }
   if (cmd === "quality") return (await import("./lib/quality")).qualityCli(rest);
+  if (cmd === "checks") return (await import("./lib/checks")).checksCli(rest);
   if (cmd === "resume") {
     const due = dueRuns(undefined, undefined, loadAccounts());
     let failures = 0;
@@ -382,7 +386,7 @@ async function main(): Promise<number> {
     for (const [h, n] of by) console.log(`  ${h.padEnd(8)} ${n}`);
     return 0;
   }
-  console.error("usage: fleet reattach <runId> | enroll <name> --ssh <alias> --owned | remove <name> | list [--json] | prefer [<name> prefer|normal|less|manual] | prime <box> <owner/repo> | check [<name>] [--deep] [--json] | patch [<name>] [--json] | install <name…> [--json] | manifest [--json] | signin <name…> [--code <code> [--box]] | accounts [--held] | account add|import … | quality <run-dir> | clean | run <adapter.ts> [--local N] | report --run <log> | orchestrate poll --dry|sweep [--repo owner/name] [--dry-run]|retriage --repo owner/name [--older-than 3d] [--max N] [--dry-run]|run|mac-work|mac-claim|mac-finish|questions|answer|digest|triage|adopt|accept-test");
+  console.error("usage: fleet reattach <runId> | enroll <name> --ssh <alias> --owned | remove <name> | list [--json] | prefer [<name> prefer|normal|less|manual] | prime <box> <owner/repo> | check [<name>] [--deep] [--json] | patch [<name>] [--json] | install <name…> [--json] | manifest [--json] | signin <name…> [--code <code> [--box]] | accounts [--held] | account add|import … | quality <run-dir> | checks --cwd <worktree> [--base origin/main] [--host <name|auto>] [--json] | clean | run <adapter.ts> [--local N] | report --run <log> | orchestrate poll --dry|sweep [--repo owner/name] [--dry-run]|retriage --repo owner/name [--older-than 3d] [--max N] [--dry-run]|run|mac-work|mac-claim|mac-finish|questions|answer|digest|triage|adopt|accept-test|supervise");
   return 2;
 }
 

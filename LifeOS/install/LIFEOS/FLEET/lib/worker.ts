@@ -12,7 +12,8 @@
  */
 import { limitHit, rateLimitedTurn, signInPath } from "./accounts";
 import { createHash } from "node:crypto";
-import { reverseSetup } from "./verify";
+import { testAsset } from "./close-proof";
+import { controlRuns, mergeComparison, reverseSetup } from "./verify";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { chmodSync, copyFileSync, lstatSync, mkdirSync, readlinkSync, renameSync, symlinkSync, rmdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { firstSecretShape, SECRET_VALUE_SHAPES } from "../../../hooks/lib/egress-shapes";
@@ -322,10 +323,20 @@ mkdir "$d/.staging-${owner}"` : 'mkdir "$d"';
       }
       if (o.verifyReverse) {
         invariant(o.verify && claude && /^[a-f0-9]{40}$/.test(o.verifyReverse), "reverse proof requires a verification worktree");
-        const changed = execFileSync("git", ["diff", "--no-renames", "--name-only", "-z", o.verifyReverse + "^1", o.verifyReverse],
-          { cwd: o.git.root, encoding: "utf8" }).split("\0").filter(Boolean);
-        const setup = reverseSetup(o.git.base, o.verifyReverse, changed);
+        const { root, base } = o.git, fix = o.verifyReverse;
+        const changed = (from: string, to: string) => execFileSync("git", ["diff", "--no-renames", "--name-only", "-z", from, to],
+          { cwd: root, encoding: "utf8", maxBuffer: 256 * 1024 ** 2 }).split("\0").filter(Boolean);
+        const controls = controlRuns(o.prompt, base, fix);
+        if (controls.length) {
+          must(await pipe(t, o.host, `d=${d}; cat > "$d/control.json"`, new TextEncoder().encode(JSON.stringify(controls))), "writing the control runs");
+          const assets = changed(fix, base).filter(testAsset).map(p => p + "\0").join("");
+          must(await pipe(t, o.host, `d=${d}; cat > "$d/main-tests"`, new TextEncoder().encode(assets)), "writing main's test files");
+        }
+        const setup = reverseSetup(base, fix, changed(fix + "^1", fix), controls.length > 0);
         must(await pipe(t, o.host, `set -e; d=${d}; cd "$d/work"; ${setup}`, undefined, 600_000), "reverse-applying the non-test fix");
+        const marker = await pipe(t, o.host, `d=${d}; cat "$d/reverse-ok"`);
+        must(marker, "reading the reverse marker");
+        if (new TextDecoder().decode(marker.out).startsWith("control:")) o.onToolchain?.(mergeComparison(fix));
       }
       must(await pipe(t, o.host, `d=${d}; touch "$d/stamp"`), "stamping the run");
     } else {

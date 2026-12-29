@@ -101,6 +101,11 @@ export interface UnitSpec {
    *
    *  public issue #2460, @jdrolls; public PR #2491, @m8ryx */
   killMode?: "process";
+  /** Restart= for a daemon, "always" when absent. "on-failure" is launchd's KeepAlive { SuccessfulExit: false }: a
+   *  clean exit stays stopped. */
+  restart?: "on-failure";
+  /** TimeoutStopSec= for a daemon that finishes its work after SIGTERM: launchd's ExitTimeOut. */
+  timeoutStopSec?: number;
 }
 
 /* ── Unit rendering ─────────────────────────────────────────────────────── */
@@ -236,8 +241,9 @@ export function renderService(spec: UnitSpec, opts: { nmOnline?: string | null; 
   const environment = { ...installRootEnv(opts.env, opts.home), ...spec.environment };
   for (const [key, value] of Object.entries(environment)) lines.push(environmentLine(key, value));
   if (spec.schedule.kind === "daemon") {
-    lines.push("Restart=always", `RestartSec=${spec.schedule.restartSec}`);
+    lines.push(`Restart=${spec.restart ?? "always"}`, `RestartSec=${spec.schedule.restartSec}`);
     if (spec.killMode) lines.push(`KillMode=${spec.killMode}`);
+    if (spec.timeoutStopSec !== undefined) lines.push(`TimeoutStopSec=${spec.timeoutStopSec}`);
   }
   // A daemon is installed directly and so needs an install section; oneshot
   // units are started by their .timer or .path and must NOT have one, or

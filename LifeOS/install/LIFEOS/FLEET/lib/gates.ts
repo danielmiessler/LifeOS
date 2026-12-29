@@ -222,7 +222,14 @@ export async function checkOverlap(candidate: Candidate, o: { repoDir: string; b
   if (unchecked.length) return { decision: "hold", prs: unchecked, reason: `head of ${unchecked.map((p) => `#${p.number}`).join(", ")} is not in this clone, so the overlap cannot be checked` };
   if (!conflicting.length) return { decision: "build", ...(clean.length && { clean }) };
   const [only] = conflicting;
-  if (conflicting.length === 1 && only.headRef.startsWith("fleet/")) return { decision: "stack", pr: only, base: only.headSha, branch: only.headRef, reason: `edits the same lines as #${only.number}; build on its head`, ...(clean.length && { clean }) };
+  if (only && conflicting.length === 1 && only.headRef.startsWith("fleet/")) {
+    // Without main's newer changes, the head can lack the very code the unit is about.
+    const missing = await git(["diff", "--name-only", "-z", `${only.headSha}...${o.base}`, "--", ...paths], { cwd: o.repoDir, env: { GIT_LITERAL_PATHSPECS: "1" } });
+    if (missing.code !== 0) throw new Error(`git diff against ${only.headSha.slice(0, 12)} failed (exit ${missing.code})`);
+    const newer = missing.stdout.split("\0").filter(Boolean);
+    if (newer.length) return { decision: "hold", prs: [only], reason: `main has newer changes to ${newer.join(", ")} that #${only.number}'s branch lacks; wait for it to merge or take main in` };
+    return { decision: "stack", pr: only, base: only.headSha, branch: only.headRef, reason: `edits the same lines as #${only.number}; build on its head`, ...(clean.length && { clean }) };
+  }
   return { decision: "hold", prs: conflicting, reason: `edits the same lines as ${conflicting.map((p) => `#${p.number}`).join(", ")}; wait for ${conflicting.length === 1 ? "it" : "them"} to merge` };
 }
 
@@ -381,16 +388,27 @@ async function replyTo(ref: string, question: string, comments: IssueComment[], 
 
 /** Sets a reviewer's own words apart from the cause of a stop, so they cannot be read as the cause. */
 export const OPEN_FINDINGS = " Open review findings: ";
-export const stopCause = (reason: string) => reason.split(OPEN_FINDINGS)[0]!;
+/** Sets the builder's own report apart from the cause of a stop, for the same reason. */
+export const BUILD_REPORT = "the run handed back no patch. The build reported: ";
+export const stopCause = (reason: string) => reason.split(OPEN_FINDINGS)[0]!.split(BUILD_REPORT)[0]!;
 
 /** Resume a parked unit on a verified answer, quoted verbatim on the issue first. Anything less leaves the unit parked. An off-limits release question needs an affirmative release. */
 async function settle(key: string, ref: string, quote: string, comments: IssueComment[], d: QuestionDeps, options?: readonly string[], option?: string): Promise<Asked> {
   const choice = option === undefined ? undefined : /^[a-z]$/.test(option) ? options?.[option.charCodeAt(0) - 97] : undefined;
   if (option !== undefined && !choice) return { status: "held", reason: options ? `the question has no option ${option}` : "the question has no listed options" };
   const accepts = choice && options ? (words: string) => {
-    const reply = words.replace(/[*_`]+/g, "");
+    const reply = words.replace(/[*_`]+/g, "").trim();
+    // A reply can repeat the question first ("q: Retry it? A: yes"). All of its answer must be a plain yes or this option, so an
+    // answer in other words, or one followed by a second question, is held.
+    if (/^q(?:uestion)?\s*:/i.test(reply)) {
+      if ((reply.match(/(?:^|\s)(?:q(?:uestion)?|a(?:nswer)?)\s*:/gi)?.length ?? 0) > 2) return false;
+      const answer = /^q(?:uestion)?\s*:[^?]*\?\s*a(?:nswer)?\s*:\s*([^?]+)$/i.exec(reply)?.[1];
+      const said = squash(answer ?? "").replace(/[\s.!]+$/, "");
+      const label = /^(?:option\s+)?\(?([a-z])\)?$/i.exec(said)?.[1]?.toLowerCase();
+      return label ? label === option : /^(?:yes|yep|yeah|ok|okay|sure|correct)(?:,? please)?$/i.test(said) || listedChoice(said, options, false) === choice;
+    }
     // "a" before a space can be the article and "I" the pronoun, so only b to h count there without the word "option".
-    const letter = /^\(?(?:option\s+\(?(?=[a-z](?![\w'’]))|\(?(?=[b-h]\s|[a-z](?:[^\w\s'’]|\s*$)))([a-z])/i.exec(reply.trim())?.[1]?.toLowerCase();
+    const letter = /^\(?(?:option\s+\(?(?=[a-z](?![\w'’]))|\(?(?=[b-h]\s|[a-z](?:[^\w\s'’]|\s*$)))([a-z])/i.exec(reply)?.[1]?.toLowerCase();
     // A reply that names two options says nothing certain, so it is held.
     const named = [...letter ? [letter] : [], ...[...reply.matchAll(/\boption\s+\(?([a-hj-z])(?![\w'’])/gi)].map(m => m[1]!.toLowerCase())];
     if (named.some(l => l !== option)) return false;
@@ -466,6 +484,9 @@ const principalActions = [
   /\b(?:can|may|should|shall|could) (?:i|we|you) (?:merge|push|publish|deploy)(?: now)?\s*(?:[?.!]|$)/i,
 ];
 
+/** A question holding one of these goes to the principal, never the advisor. */
+export const PRINCIPAL_WORDS = /\b(?:secrets?|credentials?|visibility|off[- ]limits|classifier|permission denied)\b/i;
+
 /**
  * A question for the principal. Earlier rulings, verified memory and (for judgment calls) the advisor can answer it first.
  * Otherwise it is noted once in the questions file and posted once as a Needs-user comment, and the unit parks. Only
@@ -507,7 +528,7 @@ export async function askPrincipal(key: string, question: string, o: { judgment?
       }
       // Fleet's listed choices can discuss a merge queue hold, but never authorize a merge.
       const text = squash(question);
-      const safety = /\b(?:secrets?|credentials?|visibility|off[- ]limits|classifier|permission denied)\b/i.test(text)
+      const safety = PRINCIPAL_WORDS.test(text)
         || (!o.options && principalActions.some(pattern => pattern.test(text)));
       if (o.judgment && d.advise && !safety) {
         const prior = unit.advice?.[ref];

@@ -23,7 +23,7 @@ export type Ask = (system: string, prompt: string, signal: AbortSignal) => Promi
 export type Judgment = "retry" | "escalate" | "wait";
 export type Verdict = { verdict: Judgment; reason: string };
 
-export type SupervisorPaths = { health: string; lock: string; state: string };
+export type SupervisorPaths = { health: string; lock: string; state: string; log: string };
 export type SuperviseOptions = {
   repo: string;
   intervalSec: number;
@@ -47,7 +47,11 @@ export type SuperviseOptions = {
 
 export type Health = {
   repo: string; pid: number; startedAt: string; intervalSec: number; passes: number;
-  lastPassAt?: string; lastRc?: number; lastDurationMs?: number; lastStalled?: number; stoppedAt?: string;
+  lastPassAt?: string; lastRc?: number; lastDurationMs?: number; lastStalled?: number;
+  /** The last pass that got through its work and printed its report; a pass that cannot start or breaks off has none. */
+  lastReportAt?: string;
+  /** `stopRequestedAt` when told to stop, `stoppedAt` once the running pass is over. */
+  stopRequestedAt?: string; stoppedAt?: string;
 };
 /** `id` tells one escalation of a unit from a later one with the same reason. */
 export type Escalation = { reason: string; id: string };
@@ -77,6 +81,8 @@ const REASON_MAX = 300;
 const UNIT_KEY = /^[\w-]+\/[\w.-]+#[1-9]\d*$/;
 // What live.ts prints for a unit whose step failed without an error row: a failed build or verification, a stopped repair or review.
 const FAILED_ROW = /^(?:failed|verification failed):|\bstopped: /;
+/** The first line of a pass's report (orchestrateCli `run`). */
+const REPORT = /^\S+ \S+: \d+ open, /m;
 // Ledger states that show a retried unit got past what failed it.
 const PROGRESSED = new Set(["pr-open", "verified", "merged", "closed", "skipped"]);
 
@@ -84,10 +90,11 @@ const message = (error: unknown) => error instanceof Error ? error.message : Str
 const oneLine = (text: string) => text.replace(/\s+/g, " ").trim().slice(0, REASON_MAX);
 const localDate = (at: Date) => `${at.getFullYear()}-${String(at.getMonth() + 1).padStart(2, "0")}-${String(at.getDate()).padStart(2, "0")}`;
 
+export const supervisorSlug = (repo: string) => repo.toLowerCase().replace(/[^a-z0-9._-]/g, "-");
+
 export function supervisorPaths(repo: string, ledgerPath: string): SupervisorPaths {
-  const slug = repo.toLowerCase().replace(/[^a-z0-9._-]/g, "-");
-  const at = (suffix: string) => join(dirname(ledgerPath), `supervise-${slug}.${suffix}`);
-  return { health: at("health.json"), lock: at("lock"), state: at("state.json") };
+  const at = (suffix: string) => join(dirname(ledgerPath), `supervise-${supervisorSlug(repo)}.${suffix}`);
+  return { health: at("health.json"), lock: at("lock"), state: at("state.json"), log: at("log") };
 }
 
 function writeJson(path: string, value: unknown) {
@@ -287,14 +294,17 @@ export async function supervise(o: SuperviseOptions): Promise<number> {
   if (lock.status === "busy") { log(`another supervisor holds ${o.paths.lock}`); return 1; }
   if (lock.status === "unavailable") { log(`cannot lock ${o.paths.lock}: flock is unavailable here`); return 1; }
   const stop = new AbortController(), kill = new AbortController();
+  const health: Health = { repo: o.repo, pid: process.pid, startedAt: new Date(now()).toISOString(), intervalSec: o.intervalSec, passes: 0 };
   const onSignal = (signal: NodeJS.Signals) => {
-    if (!stop.signal.aborted) { log(`${signal}: stopping after the current pass`); stop.abort(); }
-    else { log(`${signal}: stopping the current pass`); kill.abort(); }
+    if (stop.signal.aborted) { log(`${signal}: stopping the current pass`); kill.abort(); return; }
+    log(`${signal}: stopping after the current pass`);
+    stop.abort();
+    health.stopRequestedAt = new Date(now()).toISOString();
+    try { writeJson(o.paths.health, health); } catch (error) { log(`cannot write ${o.paths.health}: ${message(error)}`); }
   };
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
   let state = readState(o.paths.state);
-  const health: Health = { repo: o.repo, pid: process.pid, startedAt: new Date(now()).toISOString(), intervalSec: o.intervalSec, passes: 0 };
   try {
     // A later scan cannot tell us which code we loaded if the startup scan failed.
     const initial = fingerprint();
@@ -308,7 +318,8 @@ export async function supervise(o: SuperviseOptions): Promise<number> {
       const ms = now() - started;
       let stalled: number | undefined;
       try { stalled = o.ledgerStalled().length; } catch (error) { log(`cannot read the ledger's stalled units: ${message(error)}`); }
-      Object.assign(health, { passes: health.passes + 1, lastPassAt: new Date(now()).toISOString(), lastRc: result.rc, lastDurationMs: ms, lastStalled: stalled });
+      const at = new Date(now()).toISOString();
+      Object.assign(health, { passes: health.passes + 1, lastPassAt: at, ...(REPORT.test(result.stdout) && { lastReportAt: at }), lastRc: result.rc, lastDurationMs: ms, lastStalled: stalled });
       writeJson(o.paths.health, health);
       const ceiling = /^  (unit ceiling \d+ .*)$/m.exec(result.stdout)?.[1];
       log(`pass ${health.passes} rc ${result.rc} in ${(ms / 1000).toFixed(1)}s, ${stalled ?? "unknown"} stalled${ceiling ? ", " + ceiling : ""}`);

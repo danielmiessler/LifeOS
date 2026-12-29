@@ -27,7 +27,8 @@ if (!existsSync(join(import.meta.dir, "../../TOOLS/Invariant.ts"))) {
 if (!existsSync(join(import.meta.dir, "../../../hooks/lib/egress-shapes.ts"))) {
   const shapes = [/ghp_[A-Za-z0-9]{36}/, /sk-ant-[A-Za-z0-9_-]{20,}/];
   mock.module("../../../hooks/lib/egress-shapes", () => ({
-    redactSecretValues: (s: string) => shapes.reduce((out, re) => out.replace(re, "[redacted]"), s),
+    redactSecretValues: (s: string) => shapes.reduce((out, re) => out.replace(re, "[redacted]"), s)
+      .replace(/(\bpassword\s*[:=]\s*)\S+/gi, "$1[REDACTED]"),
     SECRET_VALUE_SHAPES: shapes, firstSecretShape: (s: string) => shapes.find(re => re.test(s)) ?? null,
   }));
 }

@@ -14,7 +14,7 @@ import { installRootEnv } from "../../WORKFLOWS/engine/schedule-install";
 
 const ENV_DICT = /(<key>EnvironmentVariables<\/key>\s*<dict>)/;
 
-const escapeXml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+export const escapeXml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
 export function withRootEnv(plist: string, env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
   const entries = Object.entries(installRootEnv(env, home));

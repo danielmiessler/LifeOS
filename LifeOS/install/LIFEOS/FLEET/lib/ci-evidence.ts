@@ -209,7 +209,7 @@ function quietlyPassed(log: string, files: string[]) {
 }
 
 // `gh run view --log` prints colour codes as the text `^[[36;1m`, not as escape bytes.
-const plainLog = (raw: string) => stripVTControlCharacters(raw).replace(/\^\[\[[0-9;]*[A-Za-z]/g, "");
+export const plainLog = (raw: string) => stripVTControlCharacters(raw).replace(/\^\[\[[0-9;]*[A-Za-z]/g, "");
 
 // A job can move between workflows. Keep only a digest of a specific diagnostic, never the raw log.
 export function failureSignature(tail: string) {

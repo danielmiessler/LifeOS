@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { Runner } from "../lib/act";
 import type { RepoOrchestration } from "../lib/orchestrate-config";
-import { confirmed, defaultJudge, gather, type Issue, locate, phrases, takeChange, uiPath } from "../lib/triage";
+import { confirmed, defaultJudge, gather, type Issue, locate, phrases, takeChange, titleArea, uiPath } from "../lib/triage";
 
 const SLUG = "acme/app-b";
 const WEB = "apps/app-b/web/src";
@@ -309,6 +309,41 @@ test("a root manifest cannot turn a key shared by two apps into a three-area mat
   const code = ["apps/shop/config.ts", "apps/app-b/config.ts"];
   const hits = [...code, "package.json"].map(file => `origin/main:${file}:1:devDependencies`);
   expect(locate(["devDependencies"], hits)).toEqual(code);
+});
+
+test("the app an issue title opens with settles which app a shared word belongs to", async () => {
+  const use = "splitMembers();\n";
+  const apps = fixture({ "apps/shop/worker/upload.ts": use, "apps/mail/worker/archive.ts": `${use}runExport();\n` });
+  const shared = fixture({ "apps/shop/worker/upload.ts": use, "packages/zip/src/members.ts": use });
+  const root = fixture({ "apps/shop/worker/upload.ts": use, "scripts/scope.mjs": use });
+  fresh(apps);
+  const judge = async (title: string, body = "`splitMembers` drops a file.") => {
+    const report = issue(23, title, ["bug"], body);
+    return defaultJudge({ issue: report, repo, gathered: await gather(report, repo, runner) });
+  };
+  expect(await judge("A dropped file")).not.toMatchObject({ verdict: "take" });
+  for (const title of ["shop: a file is dropped", "[feedback] Shop archive: a file is dropped", "fix(shop): a file is dropped"])
+    expect(await judge(title)).toMatchObject({ verdict: "take", files: ["apps/shop/worker/upload.ts"] });
+  for (const title of ["shop, mail: a file is dropped", "shop to mail: a file is dropped", "shop vs mail: a file is dropped", "[shop] mail: a file is dropped"])
+    expect(await judge(title)).toMatchObject({ verdict: "split" });
+  expect(await judge("shop: a file is dropped", "`splitMembers` in `apps/mail/worker/` drops a file.")).toMatchObject({ verdict: "split" });
+  repo.offLimits = ["apps/mail"];
+  expect(await judge("shop: a file is dropped", "`splitMembers` fails. Check `runExport`.")).toMatchObject({ verdict: "split" });
+  repo.offLimits = [];
+  expect(await judge("shop: a file is dropped", "`splitMembers` in apps/mail/worker/archive.ts drops a file."))
+    .toMatchObject({ verdict: "take", files: ["apps/mail/worker/archive.ts"] });
+  // A shared package may hold the fix, so it still splits.
+  fresh(shared);
+  expect(await judge("shop: a file is dropped")).toMatchObject({ verdict: "split" });
+  fresh(root);
+  expect(await judge("shop: a file is dropped")).toMatchObject({ verdict: "take", files: ["apps/shop/worker/upload.ts"] });
+  expect(await judge("shop: a file is dropped", "`splitMembers` drops a file. Fix it in `scripts/`.")).toMatchObject({ verdict: "split" });
+  const nested = fixture({ "apps/shop/worker/upload.ts": use, "scripts/archive/export.ts": use });
+  fresh(nested);
+  expect(await judge("shop: a file is dropped", "`splitMembers` drops a file. Fix it in `scripts/`.")).toMatchObject({ verdict: "split" });
+  for (const dir of [apps, shared, root, nested]) rmSync(dir, { recursive: true, force: true });
+  expect(titleArea("shop: x", ["apps/shop", "packages/shop"])).toBeUndefined();
+  expect(titleArea("Shops: x", ["apps/shop"])).toBeUndefined();
 });
 
 test("a named test narrows hits to its implementation and ignores an unrelated path", async () => {

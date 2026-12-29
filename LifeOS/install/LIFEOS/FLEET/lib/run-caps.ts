@@ -36,7 +36,8 @@ export function packageSize(caps: RunCaps) {
 
 export function assertFits(size: RunSize, caps: RunCaps, label: string) {
   const limit = packageSize(caps);
-  if (size.cores > limit.cores || size.ramGb > limit.ramGb)
+  // A calculated cap is rounded down, so a size that divides the box exactly lands a hair above it.
+  if (size.cores > limit.cores + 1e-4 || size.ramGb > limit.ramGb + 1e-6)
     throw new Error(`${label} runSize (${size.cores} cores, ${size.ramGb} GiB) exceeds burst cap (${caps.cpuQuota}, ${caps.memoryMax})`);
 }
 
@@ -46,10 +47,27 @@ export function defaultSize(caps?: RunCaps): RunSize {
   return { cores: Math.min(RUN_SIZE.cores, limit.cores), ramGb: Math.min(RUN_SIZE.ramGb, limit.ramGb) };
 }
 
-export function machineSizing(roster: Roster, row: Machine, machine?: MachineState) {
+/** How many runs of a configured size fit on the box. The slot count assumes a fixed run size, so a larger one needs its own count. */
+export function runsThatFit(size: RunSize, { facts, capabilities }: MachineState): number {
+  if (!facts?.cores || !facts.ramGb) return capabilities.slots;
+  // 18 * 0.9 / 5.4 is 2.9999999999999996, which would lose a whole run.
+  const fit = Math.floor(Math.min(facts.cores / size.cores, usableRamGb(facts.ramGb) / size.ramGb) * (1 + 1e-12));
+  return Math.max(1, Math.min(capabilities.slots, fit));
+}
+
+/** Cores nobody reserved are lent to whoever wants them, so a run can reach its own share plus all the spare ones. Memory cannot be taken back, so it is only divided. */
+function burstCaps(size: RunSize, machine: MachineState): RunCaps {
+  const runs = runsThatFit(size, machine);
+  const { memoryMax } = runCaps(undefined, { ...machine, capabilities: { ...machine.capabilities, slots: runs } });
+  const cores = Math.max(machine.facts!.cores! - (runs - 1) * size.cores, 0.01);
+  return checkedCaps({ memoryMax, cpuQuota: `${Number((cores * 100).toFixed(2))}%` });
+}
+
+/** `size` is the reservation the run was given, when it differs from the machine's own. */
+export function machineSizing(roster: Roster, row: Machine, machine?: MachineState, size = row.runSize ?? roster.runSize) {
   let caps = row.runCaps;
   if (!caps && row.os === "linux" && machine?.facts?.ramGb && machine.facts.cores && machine.capabilities.slots > 0)
-    caps = runCaps(undefined, machine);
+    caps = size ? burstCaps(size, machine) : runCaps(undefined, machine);
   return { runSize: row.runSize ?? roster.runSize ?? defaultSize(row.runCaps), runCaps: caps };
 }
 
@@ -57,6 +75,12 @@ export function machineSizing(roster: Roster, row: Machine, machine?: MachineSta
 export function checkCapacity(caps: RunCaps) {
   const { cores, ramGb } = packageSize(caps);
   return Math.max(1, Math.floor(Math.min(cores, ramGb * RUN_SIZE.cores / RUN_SIZE.ramGb)));
+}
+
+/** Vitest starts a worker for each core it sees, which counts the cores a run may only borrow. Every worker keeps its own memory, so a builder gets the limit its checks run under. */
+export function testWorkerEnv(caps: RunCaps): Record<string, string> {
+  const most = String(checkCapacity(caps));
+  return { VITEST_MAX_WORKERS: most, VITEST_MAX_THREADS: most, VITEST_MAX_FORKS: most, VITEST_MIN_THREADS: "1", VITEST_MIN_FORKS: "1" };
 }
 
 export const usableRamGb = (ramGb: number) => ramGb * 0.9;

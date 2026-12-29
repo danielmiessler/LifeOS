@@ -57,7 +57,8 @@ function targets(entry: unknown): string[] {
 /** Both TS paths and package exports support exact names and a single wildcard. */
 function mapped(map: object, name: string): string[] {
   if (Object.hasOwn(map, name)) return targets((map as Record<string, unknown>)[name]);
-  for (const [key, value] of Object.entries(map)) {
+  // The longest prefix wins, as TypeScript resolves them.
+  for (const [key, value] of Object.entries(map).sort(([a], [b]) => b.indexOf("*") - a.indexOf("*"))) {
     const [prefix, suffix] = key.split("*");
     if (suffix === undefined || !name.startsWith(prefix!) || !name.endsWith(suffix)) continue;
     const part = name.slice(prefix!.length, name.length - suffix.length);
@@ -112,9 +113,9 @@ function moduleResolver(files: Set<string>, packages: Map<string, Manifest>, con
   };
 }
 
-/** Map each changed module to the packages that can see it. Follow imports and re-exports by file,
- * so importing an unrelated entry point in the same library does not admit the whole library. */
-export async function markerScope(work: string, origins: string[], candidates: string[], search: (args: string[]) => Promise<string>, moves = new Map<string, string[]>()) {
+type Search = (args: string[]) => Promise<string>;
+
+async function checkoutModules(work: string, search: Search) {
   const metadata = ["*.json", "pnpm-workspace.yaml"];
   const listing = await search(["--files", "--null", ...[inventory, ...metadata].flatMap((t) => ["--type-add", `fleet:${t}`]), "-tfleet"]);
   const scripts = new Set<string>(), packages = new Map<string, Manifest>();
@@ -149,6 +150,36 @@ export async function markerScope(work: string, origins: string[], candidates: s
       if (!p.startsWith("!") && !p.endsWith("**")) workspaces.push(new Bun.Glob(posix.join(dir, p)));
     }
   }
+  return { scripts, packages, json, workspaces, read };
+}
+
+const ts = new Bun.Transpiler({ loader: "ts" }), tsx = new Bun.Transpiler({ loader: "tsx" });
+function importsOf(file: string, text: string): string[] {
+  if (/\.(vue|svelte)$/.test(file)) text = [...text.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1]).join("\n");
+  if (file.endsWith(".astro")) text = text.split("---")[1] ?? "";
+  try { return (/\.[cm]?ts$/.test(file) ? ts : tsx).scanImports(text).map((i) => i.path); } catch { return []; }
+}
+
+/** Each file with everything that imports it, directly or through other modules. */
+export async function importersOf(work: string, targets: string[], search: Search): Promise<Map<string, Set<string>>> {
+  const { scripts, packages, json, read } = await checkoutModules(work, search);
+  const resolve = moduleResolver(scripts, packages, pathConfigs(json, read)), parents = new Map<string, string[]>();
+  for (const file of scripts) for (const path of importsOf(file, read(file))) {
+    const target = resolve(file, path);
+    if (target) parents.set(target, [...parents.get(target) ?? [], file]);
+  }
+  return new Map(targets.map((target) => {
+    const seen = new Set([target]);
+    for (const file of seen) for (const parent of parents.get(file) ?? []) seen.add(parent);
+    seen.delete(target);
+    return [target, seen];
+  }));
+}
+
+/** Map each changed module to the packages that can see it. Follow imports and re-exports by file,
+ * so importing an unrelated entry point in the same library does not admit the whole library. */
+export async function markerScope(work: string, origins: string[], candidates: string[], search: Search, moves = new Map<string, string[]>()) {
+  const { scripts, packages, json, workspaces, read } = await checkoutModules(work, search);
   const owner = (file: string) => {
     let dir = posix.dirname(file);
     while (dir !== "." && !packages.has(dir) && !workspaces.some((glob) => glob.match(dir))) dir = posix.dirname(dir);
@@ -182,16 +213,9 @@ export async function markerScope(work: string, origins: string[], candidates: s
     if (!fallback.has(dir)) fallback.set(dir, []);
     fallback.get(dir)!.push(origin);
   }
-  const ts = new Bun.Transpiler({ loader: "ts" }), tsx = new Bun.Transpiler({ loader: "tsx" });
   for (const file of scripts) {
     const dir = owner(file);
-    let text = read(file);
-    if (/\.(vue|svelte)$/.test(file)) text = [...text.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map((m) => m[1]).join("\n");
-    if (file.endsWith(".astro")) text = text.split("---")[1] ?? "";
-    const parser = /\.[cm]?ts$/.test(file) ? ts : tsx;
-    let imports;
-    try { imports = parser.scanImports(text); } catch { continue; }
-    for (const { path } of imports) {
+    for (const path of importsOf(file, read(file))) {
       const target = resolve(file, path);
       if (!target) continue;
       link(target, file);

@@ -6,12 +6,23 @@ export const LEASE_MINUTES = 24 * 60;
 /** Written by the coordinator after durable publication and any required login return. */
 export const HANDED_BACK = "handed-back";
 
+/** Serialized into the box's GC command. Other runs delete their files while this one measures, so what vanished counts as
+ *  nothing; du exits 1 for it like for any other error. */
+export function diskBytes(path: string): number {
+  const du = Bun.spawnSync(["du", "-sk", path], { env: { ...process.env, LC_ALL: "C" } });
+  const errors = du.stderr.toString().trim().split("\n").filter(Boolean), n = parseInt(du.stdout.toString(), 10);
+  if (!require("node:fs").lstatSync(path, { throwIfNoEntry: false })) return 0;
+  const real = errors.filter(line => !/No such file or directory$/.test(line));
+  if (real.length || !Number.isFinite(n) || (du.exitCode !== 0 && !errors.length)) throw new Error("Cannot measure " + path + ": " + (real.at(-1) ?? "du gave no total"));
+  return n * 1024;
+}
+
 // Serialized into the box's GC command, so it names the handback marker itself. Every terminal unit counts toward the
 // results budget; only one the coordinator has collected may be evicted. An interrupted or uncollected unit can still
 // have the only copy of a build. Every budget is trimmed even when an earlier one stays over; the return names each
 // budget that protected entries alone keep over its ceiling, and staging refuses a new run on it.
 export async function retainBoxFiles(remove: (path: string) => void, versions: number, results: number, leaseMinutes: number,
-  toolLimit: number, lock: typeof import("./toolchain").withLock, clean = false): Promise<string | null> {
+  toolLimit: number, lock: typeof import("./toolchain").withLock, bytes: typeof diskBytes, clean = false): Promise<string | null> {
   const fs = require("node:fs") as typeof import("node:fs");
   const { basename, dirname, join } = require("node:path") as typeof import("node:path");
   const home = process.env.HOME!, cache = join(home, "fleet-cache"), worker = join(home, "fleet/worker");
@@ -22,12 +33,6 @@ export async function retainBoxFiles(remove: (path: string) => void, versions: n
   }
   const dirs = (p: string) => stat(p)?.isDirectory() ? fs.readdirSync(p, { withFileTypes: true })
     .filter(e => e.isDirectory()).map(e => join(p, e.name)) : [];
-  const bytes = (p: string) => {
-    const du = Bun.spawnSync(["du", "-sk", p]);
-    const n = parseInt(du.stdout.toString(), 10);
-    if (du.exitCode || !Number.isFinite(n)) throw new Error("Cannot measure " + p);
-    return n * 1024;
-  };
   function ended(d: string) {
     // A supervisor can exit before systemd records the unit outcome.
     const names = stat(join(d, "run-caps.ts")) ? ["unit.result", "exit"] : ["unit.result", "exit", "ended"];
@@ -53,19 +58,20 @@ export async function retainBoxFiles(remove: (path: string) => void, versions: n
   type Entry = { path: string; time: number; size: number; cacheMeta?: string };
   const size = (n: number) => n >= 1024 ** 3 ? (n / 1024 ** 3).toFixed(1) + " GiB" : n >= 1024 ** 2 ? (n / 1024 ** 2).toFixed(1) + " MiB" : Math.ceil(n / 1024) + " KiB";
   async function trim(what: string, entries: Entry[], days: number, limit: number, eligible: (entry: Entry) => boolean) {
-    let total = entries.reduce((n, e) => n + e.size, 0);
+    // Counts only what is still there: another collector may remove entries at any moment.
+    const total = () => entries.reduce((n, e) => stat(e.path) ? n + e.size : n, 0);
     for (const e of entries.sort((a, b) => a.time - b.time)) {
-      if (total <= limit && now - e.time < days * day) break;
+      if (total() <= limit && now - e.time < days * day) break;
       if (!eligible(e)) continue;
       const evict = () => {
         remove(e.path);
         if (e.cacheMeta) fs.rmSync(e.cacheMeta + ".base", { force: true });
-        total -= e.size;
       };
       if (e.cacheMeta) await lock(e.cacheMeta + ".lock", false, evict);
       else evict();
     }
-    return total > limit ? `${what} hold ${size(total)}, over the ${size(limit)} ceiling` : null;
+    const left = total();
+    return left > limit ? `${what} hold ${size(left)}, over the ${size(limit)} ceiling` : null;
   }
   function isPrime(path: string) {
     if (!/^prime-[a-f0-9-]{36}$/.test(basename(path))) return false;
@@ -76,8 +82,15 @@ export async function retainBoxFiles(remove: (path: string) => void, versions: n
     try { return JSON.parse(fs.readFileSync(spec, "utf8")).prime === true; }
     catch { return false; }
   }
+  /** A checks run hands nothing back, so one its coordinator lost would never count as collected. */
+  function isChecks(path: string) {
+    if (!/^checks-[a-f0-9-]{36}$/.test(basename(path))) return false;
+    try { return JSON.parse(fs.readFileSync(join(path, "spec.json"), "utf8")).checksOnly === true; }
+    catch { return false; }
+  }
   const records = dirs(worker).flatMap(path => {
     const time = ended(path);
+    if (clean && isChecks(path) && !leasedOrLive(path)) { remove(path); return []; }
     // A prime has no patch to hand back. Leave its output in place for a delayed follower until explicit clean.
     if (isPrime(path)) {
       if (time === undefined) {
@@ -113,7 +126,7 @@ export async function retainBoxFiles(remove: (path: string) => void, versions: n
   }
   const tools = versionsAndInstalls
     .filter(p => /\/\d+\.\d+\.\d+$/.test(p))
-    .map(path => ({ path, time: stat(path)!.mtimeMs, size: bytes(path) }));
+    .flatMap(path => { const time = stat(path)?.mtimeMs; return time === undefined ? [] : [{ path, time, size: bytes(path) }]; });
   over.push(await trim("Node and npm versions pinned by unfinished runs", tools, 30, versions, e => !pinned(e.path) && stat(e.path)?.mtimeMs === e.time));
   // Serialize collectors. Only the per-cache lock conflicts with a running check.
   await lock(join(cache, "tools.lock"), false, async () => {

@@ -5,14 +5,15 @@ import net from "node:net";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Runner } from "../lib/act";
-import type { Ledger as LedgerType, Route } from "../lib/ledger";
+import type { Ledger as LedgerType, Route, Unit } from "../lib/ledger";
 import { parseOrchestrate, type RepoOrchestration } from "../lib/orchestrate-config";
 import type { Place, Router } from "../lib/orchestrator";
-import { APPROVAL_REASON, approvalQuestion, areaOf, confirmed, defaultJudge, deployableAreas, gather, type Issue, type Judge, keyStrings, locate, modelDraft, notVisibleFallback, overriding, TRIAGE_CODE, uiPath } from "../lib/triage";
+import { APPROVAL_REASON, approvalQuestion, areaOf, confirmed, defaultJudge, deployableAreas, fallbackDue, gather, type Issue, type Judge, keyStrings, locate, modelDraft, notVisibleFallback, overriding, TRIAGE_CODE, uiPath } from "../lib/triage";
 import { modelConfirm } from "../lib/judge-model";
 import type { Git } from "../lib/gates";
-import { checkedProof, type ClosePlan, classify, confirmsDeploy, policyId, type ProofConfig, proofClass, workersFor, writeViolation } from "../lib/close-proof";
-import { beforeCommand, planTests, verifyCommand } from "../lib/verify";
+import { checkedProof, type ClosePlan, classify, confirmsDeploy, policyId, type ProofConfig, proofClass, withoutQualityReport, workersFor, writeViolation } from "../lib/close-proof";
+import { prBody, type DiffReview } from "../lib/quality";
+import { beforeCommand, committedTests, planTests, verifyCommand } from "../lib/verify";
 
 // Install the offline mocks before loading modules that depend on the surrounding hooks.
 const { buildBrief } = await import("../lib/brief");
@@ -282,7 +283,8 @@ test("merge gates are optional, validated and scoped to one repo", () => {
   const gate = { reviewers: ["Team"], exactHead: true, verdicts: [{ pattern: "^audit: pass", name: "Audit" }], blockingSeverity: ["P[01]", "HIGH"],
     maxRounds: 2, queueDepth: 8, queueReruns: 0, queueEntriesPerDay: 4, verifyChangedTests: false, stalledPasses: 4, stickyBots: ["scanner[bot]"], ignoreBots: ["semgrep-app[bot]"],
     deltaReview: { lane: "sonnet", name: "Release audit" },
-    requestReview: { comment: "@codex review", reviewers: ["copilot-pull-request-reviewer[bot]"] } };
+    requestReview: { comment: "@codex review", reviewers: ["copilot-pull-request-reviewer[bot]"] },
+    commentReviews: [{ author: "review-app[bot]", head: "^### Review of ([0-9a-f]{9})", pass: "^approve" }] };
   const [shop, other] = settings(gate);
   expect(shop!.mergeGate).toEqual(gate);
   const delta = (fallbacks: unknown) => settings({ deltaReview: { ...gate.deltaReview, fallbacks } })[0]!.mergeGate!.deltaReview;
@@ -313,7 +315,11 @@ test("merge gates are optional, validated and scoped to one repo", () => {
     ...[null, [], {}, { name: "Check", lane: "../lane" }, { lane: "opus", name: " " }, { lane: "opus", name: "a\nb" }].map(deltaReview => ({ deltaReview })),
     { blockingSeverity: "P1" }, { blockingSeverity: [null] }, { blockingSeverity: ["("] }, { verdicts: {} },
     ...[null, "pass", {}, { name: " ", pattern: "pass" }, { name: "Audit", pattern: "" },
-      { name: "Audit", pattern: "[" }].map(rule => ({ verdicts: [rule] }))])
+      { name: "Audit", pattern: "[" }].map(rule => ({ verdicts: [rule] })),
+    { commentReviews: {} },
+    ...[null, "app", {}, { head: "(a)", pass: "b" }, { author: "two names", head: "(a)", pass: "b" }, { author: "app", pass: "b" },
+      { author: "app", head: "(", pass: "b" }, { author: "app", head: "no group", pass: "b" }, { author: "app", head: "(a)" },
+      { author: "app", head: "(a)", pass: "[" }].map(rule => ({ commentReviews: [rule] }))])
     expect(() => settings(bad)).toThrow(/mergeGate/);
 });
 
@@ -617,8 +623,8 @@ test("a take on an off-limits path is blocked by code; others stand only on the 
   const seen = modelConfirm(async (_s, p) => { prompts.push(p); return "{\"take\": true, \"reason\": \"owner decided\"}"; });
   await seen({ ...open, judged: { ...take, override: { reason: "Owner: adopt the shared normalizer, no backfill", judged: "blocked" } } });
   await seen({ ...open, judged: take });
-  expect(prompts[0]).toContain("Owner decision recorded by the supervising session (settles any wait on the owner it covers): Owner: adopt the shared normalizer, no backfill");
-  expect(prompts[1]).not.toContain("Owner decision");
+  expect(prompts[0]).toContain("Decision recorded by the supervising session (settles any wait on the owner it covers): Owner: adopt the shared normalizer, no backfill");
+  expect(prompts[1]).not.toContain("Decision recorded");
 });
 
 test("take carries the merged-PR search, the origin/main read, files and a done check", async () => {
@@ -1992,6 +1998,19 @@ test("retriage looks at once at units blocked under other triage code, oldest fi
   expect((await ledger.get(key(7)))!.state).toBe("escalated");
 });
 
+test("a follow-up from an open PR waits for that PR, whose code is not on main yet", async () => {
+  const from = (repoName: string, n: number) => `${done}\n\nFrom https://github.com/${repoName}/pull/${n} at ${SHA} (apps/web/cart.ts:3).\n\n<!-- fleet-follow-up:PRRT_${n} -->`;
+  gh.issues.push(issue(1, "Coupon ignored in `cartTotal`", from(SLUG, 41)), issue(2, "Coupon ignored in `cartTotal`", from(SLUG, 42)),
+    issue(3, "Coupon ignored in `cartTotal`", from("other/shop", 41)), issue(4, "Coupon ignored in `cartTotal`", `${done}\n\nSeen in https://github.com/${SLUG}/pull/41 at noon.`),
+    issue(5, "Coupon ignored in `cartTotal`", `A follow-up reads:\n${from(SLUG, 41)}\n\nIt should name the cart.`));
+  gh.prs.set(prUrl(41), { state: "OPEN" }).set(prUrl(42), { state: "CLOSED" });
+  const run = async () => (await poll(repo, ledger, { runner: gh.runner })).triaged.map(r => r.key);
+  expect(await run()).toEqual([2, 3, 4, 5].map(key));
+  expect(await ledger.get(key(1))).toBeUndefined();
+  gh.prs.set(prUrl(41), { state: "MERGED" });
+  expect(await run()).toEqual([key(1)]);
+});
+
 async function blockedCartIssues(count: number) {
   for (let n = 1; n <= count; n++) {
     gh.issues.push(issue(n, "Coupon ignored in `cartTotal`", done));
@@ -2131,10 +2150,12 @@ test("the brief carries the full thread, the repo's agent rules at origin/main a
   expect(brief.agentRules).toEqual([".github/copilot-instructions.md", ".github/instructions/style.md", "AGENTS.md", "CLAUDE.md", "apps/web/AGENTS.md"]);
   for (const text of ["The cart drops coupons.", "@ben commented", "Only with two coupons.", "Also on mobile.",
     "Run bun test before you hand back.", "Never touch migrations.", "Prefer small diffs.", "Two-space indent.",
-    "The web app uses Svelte.", "Ask before renaming exports.", "Done check: The cart total includes the coupon.", `origin/main ${SHA}`]) {
+    "The web app uses Svelte.", "Ask before renaming exports.", "Done check: The cart total includes the coupon.", `origin/main ${SHA.slice(0, 12)}`]) {
     expect(brief.text).toContain(text);
   }
   expect(brief.text).not.toContain("The API is Hono.");
+  // Only placement knows which commit the checkout starts from.
+  expect(brief.text).not.toContain("starting from");
   expect(brief.userRules).toBe(repo.rulesFile);
 
   rmSync(repo.rulesFile!);
@@ -2145,6 +2166,47 @@ test("the brief carries the full thread, the repo's agent rules at origin/main a
   expect(bare.text).toContain(SABOTAGE_NAME);
   expect(bare.userRules).toBeUndefined();
   expect(bare.text).toContain("Also on mobile.");
+
+  const macTests = ["apps/web/e2e/*-walk-*.spec.ts", "apps/web/e2e/print.spec.ts"];
+  const told = (await buildBrief((await ledger.get(key(1)))!, [{ ...repo, macTests }], gh.runner)).text;
+  expect(told).toContain("## Tests that run only on the Mac");
+  expect(told).toContain("`apps/web/e2e/*-walk-*.spec.ts`, `apps/web/e2e/print.spec.ts`");
+  expect(told).toContain("Do not run them here");
+  expect((await buildBrief((await ledger.get(key(1)))!, [{ ...repo, macTests: [] }], gh.runner)).text).toBe(bare.text);
+});
+
+test("verifying a merged PR never picks a macTests file its body lists, unless the PR changed that file", async () => {
+  const url = `https://github.com/${SLUG}/pull/9`, walk = "apps/web/e2e/cart-walk-1.spec.ts", own = "apps/web/cart.test.ts";
+  const listing = { ...repo, macTests: ["apps/web/e2e/*-walk-*.spec.ts"] };
+  const twin = "apps/admin/e2e/cart-walk-1.spec.ts", short = "e2e/cart-walk-1.spec.ts";
+  for (const path of [walk, own]) gh.tree[path] = "import { test } from 'bun:test';";
+  gh.issues = [issue(1, "Coupon ignored", done)];
+  const row = (file: string, status: string, ...command: string[]) => ({ file, markers: ["Save"], command, cases: ["saves"], status });
+  const report = (...tests: ReturnType<typeof row>[]) => prBody({
+    review: { status: "off", reason: "off", findings: [] } as unknown as DiffReview, simplify: [], fail_before: [],
+    timeouts: { raises: [], violations: [] }, markers: { changed: [], tests, matched: tests.length, partial: false },
+  } as unknown as Parameters<typeof prBody>[0]);
+  const ownRow = row(own, "pass", "bun", "test", "cart.test.ts"), walkRow = row(walk, "left-for-mac", "bunx", "playwright", "test", short);
+  gh.merged = [{ number: 9, url, title: "Refs #1", body: report(ownRow, walkRow) }];
+  const picked = async (entry: typeof repo, ...changed: string[]) => {
+    gh.prs.set(url, { state: "MERGED", files: ["apps/web/cart.ts", ...changed].map(path => ({ path })) });
+    const [report] = await openIssues(SLUG, gh.runner);
+    return (await gather(report!, entry, gh.runner)).prSearch.refs[0]!.tests;
+  };
+  expect(await picked(repo, own)).toEqual([own, walk]);
+  expect(await picked(listing, own)).toEqual([own]);
+  expect(await picked(listing, own, walk)).toEqual([own, walk]);
+  for (const body of [walk, `Ran bunx playwright test ${short}`, report(walkRow)]) {
+    gh.merged[0]!.body = body;
+    expect(await picked(listing, own)).toEqual([own]);
+  }
+
+  // The command's shorter path now fits two tracked files.
+  gh.tree[twin] = gh.tree[walk]!;
+  gh.merged[0]!.body = report(ownRow, walkRow);
+  expect(await picked(listing, own)).toEqual([own]);
+  gh.merged[0]!.body = report(ownRow, walkRow, row(twin, "pass", "bunx", "playwright", "test", short));
+  expect(await picked(listing, own)).toEqual([own, twin]);
 });
 
 async function take(n: number, files: string[], opened: string, rank = repo.priority.length) {
@@ -2842,8 +2904,9 @@ test("a run that parked and outlived its lease is due for recovery, and its file
 });
 
 const sha = (c: string) => c.repeat(40);
-/** git as the standing clone sees it: only the commits in `has` are there. */
+/** git as the standing clone sees it: only the commits in `has` are there, and each branch carries all of main. */
 const cloneWith = (...has: string[]): Git => async (args) => {
+  if (args[0] === "diff") return { code: 0, stdout: "" };
   const rev = args.at(-1)!.replace("^{commit}", "");
   return has.includes(rev) ? { code: 0, stdout: `${rev}\n` } : { code: 1, stdout: "" };
 };
@@ -3151,6 +3214,56 @@ test("a class records why it was chosen, and only a UI guess with a committed te
   expect(notVisibleFallback("ui", tested, checkedProof({ classes: { remote: "hosted-walk" }, rules: [] }))).toBeUndefined();
   for (const from of ["rule", "label", "owner", "default", "ui", undefined] as const) expect(notVisibleFallback(from, ["api/cart.ts"], cfg, true), from).toBe("logic");
   expect(notVisibleFallback("rule", tested, checkedProof({ classes: { remote: "hosted-walk" }, rules: [] }), true)).toBeUndefined();
+});
+
+test("a repo can let its committed test prove any fix a walk cannot show, except where a rule is walk-only or a person asked for the walk", () => {
+  const rules = [{ class: "remote", issue: "permissions", walkOnly: true }, { class: "remote", signals: "pdf" }];
+  const base = { classes: { remote: "hosted-walk", logic: "fail-before" }, rules };
+  const cfg = checkedProof({ ...base, notVisible: "test" });
+  const tested = ["api/cart.ts", "api/cart.test.ts"];
+  for (const from of ["rule", "default", "ui"] as const) expect(notVisibleFallback(from, tested, cfg), from).toBe("logic");
+  for (const from of ["label", "owner"] as const) expect(notVisibleFallback(from, tested, cfg), from).toBeUndefined();
+  expect(notVisibleFallback("rule", ["api/cart.ts"], cfg)).toBeUndefined();
+  expect(notVisibleFallback("rule", tested, cfg, false, true)).toBeUndefined();
+  expect(notVisibleFallback("rule", tested, cfg, true, true)).toBe("logic");
+  for (const off of [checkedProof(base), checkedProof({ ...base, notVisible: "walk" })]) expect(notVisibleFallback("rule", tested, off)).toBeUndefined();
+
+  expect(classify(["api/pdfExport.ts"], "Export fails", cfg)).toEqual({ name: "remote", from: "rule" });
+  expect(classify(["api/pdfExport.ts"], "Check permissions", cfg)).toEqual({ name: "remote", from: "rule", walkOnly: true });
+  // A walk-only rule counts whatever its place in the list.
+  expect(classify(["api/pdfExport.ts"], "Check permissions", checkedProof({ ...base, rules: [...rules].reverse() }))).toEqual({ name: "remote", from: "rule", walkOnly: true });
+
+  // A rule that also matches does not hide that a label or the principal asked for the walk.
+  expect(classify(["api/pdfExport.ts"], "Export fails", cfg, ["remote"])).toEqual({ name: "remote", from: "rule", walkOnly: true });
+  expect(classify(["api/pdfExport.ts"], "Export fails", cfg, [], "remote")).toEqual({ name: "remote", from: "rule", walkOnly: true });
+  expect(classify(["api/pdfExport.ts"], "Export fails", cfg, [], "logic")).toEqual({ name: "remote", from: "rule" });
+
+  // A plan recorded under the walk-only mark is triaged once more when the mark goes, and not again after that.
+  const queued = (now: ProofConfig, made = now, walkOnly?: true) => fallbackDue({ state: "walk-queued", notVisible: { pr: "pr", reason: "r", at: 1 },
+    triage: { verifyPr: "pr", evidence: { verifyPlan: { close: { need: "hosted-walk", classFrom: "rule", paths: tested, policyId: policyId(made), walkOnly } } } } } as unknown as Unit, { proof: now } as RepoOrchestration);
+  const open = checkedProof({ ...base, rules: [rules[1]!], notVisible: "test" });
+  expect(queued(cfg, cfg, true)).toBe(false);
+  expect(queued(open, cfg, true)).toBe(true);
+  expect(queued(cfg)).toBe(true);
+
+  expect(() => checkedProof({ ...base, notVisible: "maybe" })).toThrow("Invalid proof notVisible");
+  expect(() => checkedProof({ ...base, rules: [{ class: "logic", issue: "x", walkOnly: true }] })).toThrow("Invalid proof rule");
+  expect(() => checkedProof({ ...base, rules: [{ class: "remote", issue: "x", walkOnly: "yes" }] })).toThrow("Invalid proof rule");
+});
+
+test("the quality report Fleet writes into a PR body never decides how its fix is proven", () => {
+  const cfg = checkedProof({ classes: { remote: "hosted-walk", logic: "fail-before" }, defaultClass: "logic",
+    rules: [{ class: "remote", signals: "\\b(roles?|pdf)\\b", walkOnly: true }] });
+  const report = prBody({
+    review: { status: "off", reason: "no pdf role", findings: [] } as unknown as DiffReview, simplify: [], fail_before: [],
+    timeouts: { raises: [], violations: [] }, markers: { changed: [], tests: [], matched: 0, partial: false },
+  } as unknown as Parameters<typeof prBody>[0]);
+  expect(report).toContain("role or data marker");
+  const kind = (body: string) => classify(["api/cart.ts"], withoutQualityReport(body), cfg);
+  expect(kind(`Refs #42\n\n${report}`)).toEqual({ name: "logic", from: "default" });
+  expect(kind(`Refs #42\n\n${report}\n## Notes\n\nChanges who holds the role.\n`)).toEqual({ name: "remote", from: "rule", walkOnly: true });
+  expect(kind(`Changes the admin role.\n\n${report}`)).toEqual({ name: "remote", from: "rule", walkOnly: true });
+  expect(withoutQualityReport("No report here")).toBe("No report here");
 });
 
 test("a change outside every app with a deploy config deploys nothing, and a deployed app with no target walks and is reported once per area", async () => {
@@ -3561,4 +3674,12 @@ test("a PR handed back keeps its macLabels label without being held, and another
   gh.issues[0]!.labels = ["needs-mac"];
   await run();
   expect(await ledger.get(key(1))).toMatchObject({ state: "pr-open", dependencyPr: { mac: true } });
+});
+
+test("the committed tests are the named ones, else the test files, and never a helper beside them", () => {
+  const paths = ["src/cart.ts", "tests/helpers.ts", "tests/cart.test.ts", "tests/pay.test.ts"];
+  expect(committedTests(paths, ["tests/pay.test.ts", "tests/elsewhere.test.ts"])).toEqual(["tests/pay.test.ts"]);
+  expect(committedTests(paths, ["cart.test.ts"])).toEqual(["tests/cart.test.ts"]);
+  expect(committedTests(paths, ["tests/elsewhere.test.ts"])).toEqual(["tests/cart.test.ts", "tests/pay.test.ts"]);
+  expect(committedTests(["__tests__/cart.ts"])).toEqual(["__tests__/cart.ts"]);
 });

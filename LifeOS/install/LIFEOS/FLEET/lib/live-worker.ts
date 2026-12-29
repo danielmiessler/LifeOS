@@ -6,10 +6,11 @@ import { tryKernelLock } from "../../TOOLS/lib/KernelLockHandle";
 import { lifeosDir, loadRoster, runOn, sshTransport } from "./roster";
 import { readRun, type RunRecord } from "./run-record";
 import type { Transport } from "./types";
-import { unitStateCommand } from "./unit";
+import { stopUnitCommand, unitStateCommand } from "./unit";
 
 export type BuildLook =
-  | { kind: "staging" | "running" | "finished" }
+  | { kind: "staging" | "finished" }
+  | { kind: "running"; stop(cwd: string): Promise<void> }
   | { kind: "gone"; why: string }
   | { kind: "result"; result: Record<string, unknown> };
 
@@ -49,9 +50,14 @@ export async function launchWorker(dir: string, args: string[], fd: number, brie
   }
 }
 
-export async function onBox(record: RunRecord, transport: Transport = sshTransport): Promise<"staging" | "running" | "finished" | "gone"> {
+function originalBox(record: RunRecord) {
   const box = loadRoster().machines.find(m => m.name === record.host);
   if (!box || box.self || box.os !== "linux" || box.ssh !== record.ssh) throw new Error("original Linux host is no longer enrolled");
+  return box;
+}
+
+export async function onBox(record: RunRecord, transport: Transport = sshTransport): Promise<"staging" | "running" | "finished" | "gone"> {
+  const box = originalBox(record);
   const { code, out } = await runOn(transport, box, unitStateCommand(record.runId));
   const state = out.trim();
   if (code !== 0 || !(state === "running" || state === "finished" || state === "gone" || state === "staging")) {
@@ -91,6 +97,11 @@ async function inspect(dir: string, lane: string, transport: Transport, resume: 
       if (owner?.status === "held") owner.release();
       await resume(record.runId, launchLock.fd);
     }
+    if (state === "running") return { kind: state, stop: async cwd => {
+      if (!record.build || record.cwd !== cwd) throw new Error("worker record does not match the repair checkout");
+      const { code } = await runOn(transport, originalBox(record), stopUnitCommand(record.runId));
+      if (code !== 0) throw new Error(`could not stop Fleet run ${record.runId} on ${record.host}`);
+    } };
     return { kind: state === "gone" ? "staging" : state };
   } finally {
     if (owner?.status === "held") owner.release();

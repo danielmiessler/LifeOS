@@ -147,8 +147,10 @@ export function holdPrime(id: string, unit: string, runtimeSeconds: number) {
   const path = leasesPath();
   withLeaseLock(path, () => {
     const file = readLeaseFile(path);
-    const lease = file.leases.find(l => l.id === id && l.runner === "prime");
+    const lease = file.leases.find(l => l.id === id);
     invariant(lease, "prime lost its lease before launch");
+    // Also how an unstoppable checks run keeps its box charged; the ledger takes a deadline only on a prime.
+    lease.runner = "prime";
     lease.prime = { unit, until: Date.now() + runtimeSeconds * 1000 + NO_HOLDER_MS };
     writeLeases(path, file);
   });

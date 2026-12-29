@@ -12,13 +12,13 @@ import type { Runner } from "./act";
 import type { Infer } from "./judge-model";
 import type { Evidence, Triage, Unit, Verdict } from "./ledger";
 import { DEFAULT_AREAS, type Feedback, type RepoOrchestration } from "./orchestrate-config";
-import { type ClassFrom, classify, type ClosePlan, fixGone, lastTouch, hygieneOnly, NO_DEPLOY_TARGET, policyId, PROOF_VERSION, proofClass, type ProofConfig, proofHost, walkCurrent, walkTool, walksConfirmDeploy, workersFor } from "./close-proof";
+import { type ClassFrom, classify, type ClosePlan, fixGone, lastTouch, leftForMac, hygieneOnly, NO_DEPLOY_TARGET, policyId, PROOF_VERSION, proofClass, type ProofConfig, proofHost, walkCurrent, walkTool, walksConfirmDeploy, withoutQualityReport, workersFor } from "./close-proof";
 import { RateLimited, transientGitHub } from "./github-errors";
 import { RELEASE_GRAMMAR } from "./release";
 import { cloneOrigin, repoTestData } from "./repo";
 import { shQuote } from "./skiff";
 import { isTestPath, supportPath } from "./test-path";
-import { namedTests, planTests, resolveTests, testPath, type VerifyPlan } from "./verify";
+import { namedTests, planTests, resolveTests, testPath, committedTests, type VerifyPlan } from "./verify";
 
 export type Issue = { repo: string; number: number; title: string; body: string; labels: string[]; createdAt: string; url: string };
 export type PrHit = { number: number; url: string; title: string; body?: string; labels?: { name: string }[]; mergeCommit?: { oid: string }; tests?: string[]; touched?: string[] };
@@ -140,6 +140,26 @@ export function areaOf(file: string, areas = DEFAULT_AREAS): string {
   }
   return "(root)";
 }
+
+/**
+ * The one workspace an issue title opens with, such as "shop: totals are wrong" or "fix(shop): totals", matched by folder
+ * name to the areas the issue's hits lie in. A title that opens with two workspaces, or a name two share, names none.
+ */
+export function titleArea(title: string, areas: Iterable<string>): string | undefined {
+  const [, tags = "", lead] = /^\s*((?:\[[^\]]*\]\s*)*)([^:]{1,60}):\s/.exec(title) ?? [];
+  if (!lead) return;
+  const wordsOf = (text: string): string[] => text.toLowerCase().match(/[\w.-]+/g) ?? [];
+  const name = wordsOf(lead)[/^\s*\w+\([\w.-]+\)\s*$/.test(lead) ? 1 : 0];
+  const words = wordsOf(`${tags} ${lead}`);
+  const named = [...new Set(areas)].filter(area => area !== "(root)" && words.includes(posix.basename(area).toLowerCase()));
+  return named.length === 1 && posix.basename(named[0]!).toLowerCase() === name ? named[0] : undefined;
+}
+
+/** Hits outside the app a title names, in its sibling apps or the repo root, are context. A shared package elsewhere can still hold the fix. */
+const besideTitle = (file: string, area: string) => {
+  const at = areaOf(file);
+  return at === area || (at !== "(root)" && posix.dirname(at) !== posix.dirname(area));
+};
 
 /**
  * The changed paths that can deploy, by area: those in a workspace holding one of the deploy config `files`
@@ -566,12 +586,14 @@ export function failBeforeClass(cfg?: ProofConfig) {
 }
 
 /**
- * The fail-before class a hosted walk falls back to once the walker found its fix cannot be shown read-only: only for a
- * class guessed from UI wording or UI paths, never one a configured rule chose, and only when the merged PR commits a test.
- * `accepted`, the principal's ruling, lifts both limits; the fail-before proof then finds the test or blocks without one.
+ * The fail-before class a hosted walk falls back to once the walker found its fix cannot be shown read-only, only when the
+ * merged PR commits a test: for a class guessed from UI wording or UI paths, and with `notVisible: "test"` for one a rule or
+ * the default chose, unless a `walkOnly` rule matched. A walk a label or the principal asked for never falls back.
+ * `accepted`, the principal's ruling, lifts every limit; the fail-before proof then finds the test or blocks without one.
  */
-export function notVisibleFallback(from: ClassFrom | undefined, paths: string[], cfg?: ProofConfig, accepted = false) {
-  if (!accepted && (from !== "ui" || !paths.some(testPath))) return;
+export function notVisibleFallback(from: ClassFrom | undefined, paths: string[], cfg?: ProofConfig, accepted = false, walkOnly = false) {
+  const guessed = from === "ui" || (cfg?.notVisible === "test" && !walkOnly && (from === "rule" || from === "default"));
+  if (!accepted && (!guessed || !paths.some(testPath))) return;
   return failBeforeClass(cfg);
 }
 
@@ -583,8 +605,10 @@ export function notVisibleFallback(from: ClassFrom | undefined, paths: string[],
 export function fallbackDue(unit: Unit, repo: RepoOrchestration) {
   const close = unit.triage.evidence?.verifyPlan?.close;
   const walk = unit.deploy?.byWalk ? !!unit.notVisible?.accepted?.deploy : close?.need === "hosted-walk";
+  // A plan made under other settings is triaged once more, which records whether a walk-only rule still matches.
+  const walkOnly = !!close?.walkOnly && !!repo.proof && close.policyId === policyId(repo.proof);
   return unit.state === "walk-queued" && !unit.parked?.length && !!close && walk &&
-    unit.notVisible?.pr === unit.triage.verifyPr && !!notVisibleFallback(close.classFrom ?? "ui", close.paths, repo.proof, !!unit.notVisible?.accepted);
+    unit.notVisible?.pr === unit.triage.verifyPr && !!notVisibleFallback(close.classFrom ?? "ui", close.paths, repo.proof, !!unit.notVisible?.accepted, walkOnly);
 }
 
 export async function gather(issue: Issue, repo: RepoOrchestration, runner: Runner, search?: Gathered["prSearch"], answers?: Unit["answers"], notVisible?: Unit["notVisible"]): Promise<Gathered> {
@@ -608,13 +632,16 @@ export async function gather(issue: Issue, repo: RepoOrchestration, runner: Runn
     const labels = [...issue.labels, ...(ref.labels ?? []).map(l => l.name)];
     const choice = Object.values(answers ?? {}).sort((a, b) => b.at - a.at)
       .map(a => /^proof ([\w-]+) for (\S+)$/.exec(a.quote.trim())).find(match => match?.[2] === ref.url);
-    const chosen = classify(paths, [text, ref.title, ref.body].join("\n"), cfg, labels, choice?.[1]);
-    const fallback = notVisible?.pr === ref.url ? notVisibleFallback(chosen?.from, paths, cfg, !!notVisible.accepted) : undefined;
+    const chosen = classify(paths, [text, ref.title, withoutQualityReport(ref.body ?? "")].join("\n"), cfg, labels, choice?.[1]);
+    const accepted = !!notVisible?.accepted;
+    // A stale release cannot replace a requirement that is no longer a walk.
+    const standsIn = notVisible?.pr === ref.url && (accepted || (!!chosen?.name && cfg?.classes[chosen.name] === "hosted-walk"));
+    const fallback = standsIn ? notVisibleFallback(chosen?.from, paths, cfg, accepted, chosen?.walkOnly) : undefined;
     const kind = fallback ?? chosen?.name;
     const need = kind && cfg ? cfg.classes[kind]! : "manual";
     const fix = ref.mergeCommit?.oid ?? "";
     const walk = need === "hosted-walk";
-    close = { proofVersion: PROOF_VERSION, walkWrites: cfg?.walkWrites, proofClass: kind ?? "", ...(chosen && { classFrom: chosen.from }),
+    close = { proofVersion: PROOF_VERSION, walkWrites: cfg?.walkWrites, proofClass: kind ?? "", ...(chosen && { classFrom: chosen.from, ...(chosen.walkOnly && { walkOnly: true as const }) }),
       ...(fallback && { notVisible: notVisible!.reason, ...(notVisible!.accepted && { acceptedBy: notVisible!.accepted.quote, ...(notVisible!.accepted.deploy && { deployAccepted: true as const }) }) }), need, policyId: cfg && policyId(cfg), deploy: cfg?.deploy,
       ...(cfg && need !== "manual" && { proofHost: proofHost(cfg, need) }), ...(walk && { tool: walkTool(cfg) }), fix, paths, workers: [], locations: {} };
     const manual = (reason: string) => {
@@ -627,7 +654,9 @@ export async function gather(issue: Issue, repo: RepoOrchestration, runner: Runn
     else if (!cfg?.deploy?.production) manual("No production deployment rule configured");
     else if (walk && !close.proofHost) manual('Hosted walk needs lanes["hosted-walk"]');
     else if (!/^[a-f0-9]{40}$/.test(fix)) close.hold = "Missing merge commit for the linked PR";
-    const names = ref.tests?.length ? ref.tests : paths.filter(testPath);
+    // Without a ruling, the test that stands in for a walk is one the merged PR committed, whatever its description names.
+    const committed = !!fallback && !accepted;
+    const names = committed ? committedTests(paths, ref.tests) : ref.tests?.length ? ref.tests : paths.filter(testPath);
     if (names.length || (!verificationBlock && !close.hold)) {
       const entries = await git("ls-tree", "-r", "-z", "--name-only", local);
       for (const path of entries.split("\0")) if (path) tree.add(path);
@@ -668,7 +697,15 @@ export async function gather(issue: Issue, repo: RepoOrchestration, runner: Runn
         close.hold = `Cannot confirm the fix is still on main: ${error instanceof Error ? error.message : String(error)}`;
       }
     }
-    const resolved = resolveTests(names, tree);
+    const onMain = names.filter(name => tree.has(name));
+    // Fleet's own report names each test it left for the Mac twice: by repo path, and by a package path in its command that can fit several files.
+    const macRows = new Set((ref.body ?? "").split("\n").filter(line => leftForMac(repo.macTests, line.split("|")[1]?.trim() ?? "", paths)).flatMap(namedTests));
+    const runnable = names.filter(name => {
+      const file = resolveTests([name], tree).files[0];
+      return file ? !leftForMac(repo.macTests, file, paths) : !macRows.has(name);
+    });
+    const resolved = !committed ? resolveTests(runnable.length ? runnable : paths.filter(testPath), tree)
+      : { files: onMain, reason: onMain.length ? undefined : "The merged PR's own tests are no longer on main" };
     ref.tests = resolved.files;
     const problem = verifyOffLimits(ref.tests, ref.touched, repo, released) ?? (walk ? undefined : resolved.reason);
     if (problem) verificationBlock = [problem, verificationBlock].filter(Boolean).join(". ");
@@ -708,6 +745,14 @@ export async function gather(issue: Issue, repo: RepoOrchestration, runner: Runn
   const namedArea = new Set(inRepo.map(file => areaOf(file)));
   const area = namedArea.size === 1 && !namedArea.has("(root)") ? [...namedArea][0] : undefined;
   if (area) scope = locateScope(keys, scopeHits, repo.contextOnly, area);
+  else if (!ref && !inRepo.length && !scope.files.some(file => isOffLimits(file, repo))) {
+    // The title settles nothing when the body names another hit's area or folder, or when the drop would hide an off-limits file.
+    const hits = [...new Set(scopeHits.map(fileOf).filter(isCode))];
+    const titled = titleArea(issue.title, hits.map(file => areaOf(file)));
+    const elsewhere = hits.filter(file => areaOf(file) !== titled).flatMap(file => file.split("/").slice(0, -1).map((_, i, dirs) => dirs.slice(0, i + 1).join("/")))
+      .filter(dir => !titled?.startsWith(`${dir}/`));
+    if (titled && !elsewhere.some(dir => issue.body.includes(`${dir}/`))) scope = locateScope(keys, scopeHits.filter(line => besideTitle(fileOf(line), titled)), repo.contextOnly);
+  }
   const asked = !ref && !stale ? feedbackOf(issue, repo.feedback) : undefined;
   const handoff = !!asked && !namedOffLimits.length && scope.files.every(file => !isCode(file) || supportPath(file));
   const { named, files } = namedScope(paths, tree, scope, scopeHits, handoff, repo.contextOnly, [...dirs].filter(dir => !isContextOnly(dir, repo.contextOnly)));

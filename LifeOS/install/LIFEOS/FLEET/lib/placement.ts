@@ -7,8 +7,10 @@ import type { AdmissionLimits, FleetState, Machine, MachineState, Roster, Transp
 
 export { RUN_SIZE };
 
+const configuredSize = (roster: Roster, row: Machine | undefined, request: Pick<PlacementOptions, "size">) => request.size ?? row?.runSize ?? roster.runSize;
+
 export function reservationFor(roster: Roster, row: Machine | undefined, request: Pick<PlacementOptions, "size" | "packageCaps">) {
-  const configured = request.size ?? row?.runSize ?? roster.runSize;
+  const configured = configuredSize(roster, row, request);
   // Before explicit sizing, a package held its entire burst cap and each start charged one load unit.
   const size = configured ?? (request.packageCaps ? packageSize(request.packageCaps) : defaultSize(row?.runCaps));
   return { size, loadUnits: configured?.cores };
@@ -207,7 +209,7 @@ export function pickWorkerHost(want: string, o: WorkerOptions & { placed?: Place
   const host = (row: Machine): WorkerHost => {
     const machine = byName.get(row.name)!;
     const linux = machine.facts?.os === "linux" || (machine.facts?.os !== "macos" && row.os === "linux");
-    return { name: row.name, ssh: row.ssh, ...(linux ? { linux: { machine, caps: row.runCaps } } : {}) };
+    return { name: row.name, ssh: row.ssh, ...(linux ? { linux: { machine, caps: machineSizing(config, row, machine, configuredSize(config, row, o)).runCaps } } : {}) };
   };
   const runner = o.runner ?? "codex";
   const linux = (r?: Machine) => (o.linuxOnly && r && byName.get(r.name)?.facts?.os !== "linux" ? "is not Linux (--broker and --worktree require Linux, macOS is unsupported)" : null);
@@ -219,7 +221,7 @@ export function pickWorkerHost(want: string, o: WorkerOptions & { placed?: Place
     const { size, loadUnits } = reservationFor(config, r, o);
     if (loadUnits !== undefined || o.packageCaps) {
       if (!facts?.ramGb || !facts.cores) return "needs RAM and core facts to place a run";
-      const caps = o.packageCaps ?? machineSizing(config, r, machine).runCaps;
+      const caps = o.packageCaps ?? machineSizing(config, r, machine, configuredSize(config, r, o)).runCaps;
       if (caps) {
         try { assertFits(size, caps, r.name); }
         catch (error) { return String(error); }

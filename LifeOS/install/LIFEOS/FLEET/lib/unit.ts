@@ -40,6 +40,8 @@ function service(id: string) {
 
 const show = (unit: string) => `systemctl --user show ${unit} -p Result -p ExecMainStatus -p ExecMainCode`;
 
+export const stopUnitCommand = (id: string) => `systemctl --user stop ${service(id)}`;
+
 export function unitStateCommand(id: string): string {
   const unit = service(id);
   return [

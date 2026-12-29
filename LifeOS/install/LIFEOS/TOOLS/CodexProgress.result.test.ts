@@ -116,12 +116,13 @@ async function runFixture(mode: string, root: string, resumeId?: string) {
     async spawnRemote() {
       if (mode === "error") throw new Error("launch failed");
       const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), kill() {} });
-      if (mode === "success") {
+      if (mode === "success" || mode === "stderr") {
         // Real SSH events arrive after the caller awaits spawnRemote and installs its listeners.
         setImmediate(() => {
           child.stdout.end();
+          if (mode === "stderr") child.stderr.write("x".repeat(380) + " GRAPH_TOKEN=synthetic-private-value\n");
           child.stderr.end();
-          child.emit("exit", 0, null);
+          child.emit("exit", mode === "stderr" ? 1 : 0, null);
         });
         return child;
       }
@@ -179,6 +180,14 @@ if (process.argv[2] === "--result-fixture") {
       }
     });
   }
+  test("a failure reason redacts stderr before it clips it", () => {
+    const dir = mkdtempSync(join(import.meta.dir, ".progress-test-"));
+    try {
+      const { reason } = JSON.parse(launch("stderr", dir).stdout.toString());
+      expect(reason).toContain("Claude Code exited 1: xxx");
+      expect(reason).not.toContain("synthe");
+    } finally { rmSync(dir, { recursive: true }); }
+  });
   test("a repeated staging error publishes a terminal failure and retires the checkpoint", () => {
     const mode = "stage-error", dir = mkdtempSync(join(import.meta.dir, ".progress-test-"));
     try {

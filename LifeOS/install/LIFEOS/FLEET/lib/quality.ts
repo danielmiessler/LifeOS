@@ -23,19 +23,20 @@ import { writeFileNoFollow } from "../../TOOLS/lib/NoFollowWrite";
 import { tryKernelLock } from "../../TOOLS/lib/KernelLockHandle";
 import { launchFile, launchWorker } from "./live-worker";
 import { FLEET_PATH } from "./probe";
-import { unitStateCommand } from "./unit";
+import { stopUnitCommand, unitStateCommand } from "./unit";
 import { boxGap, boxTests, withTestData, type BoxContext, type BoxResult, type BoxTests } from "./quality-box";
 import { knownGaps, PREREQUISITE, prerequisiteLine } from "./prerequisites";
 import { type Pair, type Sample, type TestCase, type TestFile, type TestPlan } from "../jobs/quality-checks";
 import { importedRunner } from "./verify";
-import { localCommandFor, type ProofConfig, testAsset } from "./close-proof";
+import { leftForMac, localCommandFor, type ProofConfig, QUALITY_HEADING, testAsset } from "./close-proof";
 import { loadOrchestrate } from "./orchestrate-config";
 export { caseOutcome, type TestCase } from "../jobs/quality-checks";
 import { type AccountsState, loadAccounts, MAC, MIN_HEADROOM, pickAccount } from "./accounts";
 import { Ledger, ledgerFile } from "./ledger";
-import { markerScope } from "./marker-scope";
+import { importersOf, markerScope } from "./marker-scope";
 import { answerAdvisory, blocksReview, cell, evidenceFor, mediumLeft, qualityProblems, recordEvidence, reviewProblems, findingRow, SABOTAGE_NAME, withRunEvidence } from "./pr-evidence";
 import { isolatedCheckout, notBuiltBy, type Published, publishedCommits, runPatchFor } from "./quality-commits";
+import { waitingForBox } from "./second-look";
 import { checkLimits, gitSource, type QualityConfig, repoKey, repoQuality } from "./repo";
 import { loadRoster, loadState, runOn, sshTransport } from "./roster";
 import { squash } from "./ruling";
@@ -63,15 +64,20 @@ export type QualityDeps = {
   runWorker: Exec;
   accounts: () => AccountsState;
   now: () => number;
+  sleep?: (ms: number) => Promise<void>;
   repoQuality: (url: string) => QualityConfig;
   /** How the repo (owner/name) starts its app for a browser test. */
   localApp?: (repo: string) => ProofConfig["localApp"];
+  /** Patterns for the repo's (owner/name) tests that run only on the Mac. */
+  macTests?: (repo: string) => string[] | undefined;
   /** This machine's name in the roster, whose readings a review launched here runs on; null when it is not enrolled. */
   localHost?: () => string | null;
 };
+const orchestration = (repo: string) => { try { return loadOrchestrate().repos.find((r) => r.repo.toLowerCase() === repo.toLowerCase()); } catch { return; } };
 export const realDeps = (): QualityDeps => ({
   exec: spawnExec, boxTests, runWorker: spawnExec, accounts: () => loadAccounts(), now: Date.now, repoQuality,
-  localApp: (repo) => { try { return loadOrchestrate().repos.find((r) => r.repo.toLowerCase() === repo.toLowerCase())?.proof?.localApp; } catch { return; } },
+  localApp: (repo) => orchestration(repo)?.proof?.localApp,
+  macTests: (repo) => orchestration(repo)?.macTests,
   localHost: () => { try { return loadRoster().machines.find((m) => m.self)?.name ?? null; } catch { return null; } },
 });
 
@@ -279,6 +285,8 @@ export function fixedSince(prior: DiffReview | undefined, now: DiffReview, respo
 
 export const reviewOk = (r: DiffReview) => reviewProblems(r).length === 0;
 
+const ROOM_WAITS = 20, ROOM_WAIT_MS = 60_000;
+
 export async function reviewDiff(o: { files: DiffFile[]; work: string; builderModel: string; repo: string; repoUrl: string; slug: string; timeoutMs?: number; answered?: Finding[] }, deps: QualityDeps): Promise<DiffReview> {
   const builder = lineageOf(o.builderModel), lines = changedLines(o.files);
   const base = { builder, changedLines: lines, findings: [] as Finding[], counts_as_post_pr_review: false as const };
@@ -294,12 +302,21 @@ export async function reviewDiff(o: { files: DiffFile[]; work: string; builderMo
   const effort = EFFORT[depth], timeoutMs = o.timeoutMs ?? 1_800_000;
   const argv = ["bun", join(import.meta.dir, "..", "..", "TOOLS", "Worker.ts"), reviewer.worker, "--slug", o.slug, "--cwd", o.work, "--mode", "audit", "--effort", effort, "--timeout-ms", String(timeoutMs), ...(reviewer.host ? ["--host", capacity.host ?? "auto"] : [])];
   const meta = { ...base, reviewer: reviewer.lineage, worker: reviewer.worker, depth, effort, headroom: capacity.headroom };
-  const run = await deps.runWorker(argv, { cwd: o.work, timeoutMs: timeoutMs + 60_000, input: reviewTask(o.files, { builder, repo: o.repo, depth, answered: o.answered }) });
-  const last = run.out.trim().split("\n").filter(Boolean).at(-1) ?? "";
-  let reply: { verdict?: unknown; final_message?: unknown } = {};
-  try { reply = JSON.parse(last); } catch { /* handled below */ }
+  const input = reviewTask(o.files, { builder, repo: o.repo, depth, answered: o.answered });
+  const ask = async () => {
+    const run = await deps.runWorker(argv, { cwd: o.work, timeoutMs: timeoutMs + 60_000, input });
+    let reply: { verdict?: unknown; reason?: unknown; final_message?: unknown } = {};
+    try { reply = JSON.parse(run.out.trim().split("\n").filter(Boolean).at(-1) ?? ""); } catch { /* handled below */ }
+    return { run, reply, why: typeof reply.reason === "string" ? reply.reason : "" };
+  };
+  let { run, reply, why } = await ask();
+  // Full boxes say nothing about the change. The wait is bounded so that a box that never frees still ends the run.
+  for (let waits = 0; waits < ROOM_WAITS && run.code !== 0 && reply.verdict === "unavailable" && waitingForBox(why); waits++) {
+    await (deps.sleep ?? Bun.sleep)(ROOM_WAIT_MS);
+    ({ run, reply, why } = await ask());
+  }
   if (run.code !== 0 || reply.verdict !== "success" || typeof reply.final_message !== "string") {
-    return { ...meta, status: "failed", reason: `the ${reviewer.worker} review did not finish (exit ${run.code}${typeof reply.verdict === "string" ? `, verdict ${reply.verdict}` : ""}): ${run.err.trim().slice(-200)}` };
+    return { ...meta, status: "failed", reason: `the ${reviewer.worker} review did not finish (exit ${run.code}${typeof reply.verdict === "string" ? `, verdict ${reply.verdict}` : ""}): ${why.slice(0, 300) || run.err.trim().slice(-200)}` };
   }
   const parsed = parseReview(reply.final_message);
   if (!parsed) return { ...meta, status: "failed", reason: "the review reply carried no findings JSON block" };
@@ -487,27 +504,52 @@ export function testCommand(work: string, file: string, { dir, runner } = testTa
 }
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-const DECLARATION = /\b(?:test|it)(?:\.(?:only|concurrent|serial|skip|todo|failing))?\(\s*(["'`])((?:(?!\1)[^\\\n]|\\.)*)\1/;
+/** The call that carries a condition, as in `it.skipIf(!on)("saves", …)`, with parentheses nested up to three deep. */
+const CONDITION = String.raw`\((?:[^()"'\x60]|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|\x60(?:[^\x60\\]|\\.)*\x60|\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\))*\)`;
+const CONDITIONAL = String.raw`\.(?:if|[a-z]+If)${CONDITION}`;
+const DECLARATION = new RegExp(String.raw`(?<!\.)\b(?:test|it)(?:\.(?:only|concurrent|serial|skip|todo|fixme|failing)|${CONDITIONAL})*\(\s*(["'\x60])((?:(?!\1)[^\\\n]|\\.)*)\1`);
+const OPENS_CONDITIONAL = /(?<!\.)\b(?:test|it)(?:\.\w+)*\.(?:if|[a-z]+If)\b/;
 /** `test.each(table)("name %s", …)` and its kin: one declaration, many cases, each named only once the table is applied. */
-const PARAMETERIZED = /\b(?:test|it)(?:\.(?:only|concurrent|serial|sequential|skip|todo|failing))*\.(?:each|for)\b/;
-const declares = (line: string) => DECLARATION.test(line) || PARAMETERIZED.test(line);
+const PARAMETERIZED = new RegExp(String.raw`\b(?:test|it)(?:\.(?:only|concurrent|serial|sequential|skip|todo|failing)|${CONDITIONAL})*\.(?:each|for)\b`);
+/** The named test declared on `lines[i]`, and the 1-based line of its title, which is the line a runner reports for a
+ *  condition wrapped over several lines. */
+function declarationAt(lines: string[], i: number): { match: RegExpExecArray; line: number } | undefined {
+  const first = lines[i] ?? "";
+  const text = OPENS_CONDITIONAL.test(first) ? lines.slice(i, i + 12).join("\n") : first;
+  const match = DECLARATION.exec(text);
+  if (!match || match.index >= first.length) return;
+  const title = match.index + match[0].length - match[2]!.length - 2;
+  return { match, line: i + text.slice(0, title).split("\n").length };
+}
+const declaresAt = (lines: string[], i: number) => !!declarationAt(lines, i) || PARAMETERIZED.test(lines[i] ?? "");
 const INERT = /^\s*(?:$|import\b|\/\/|\/\*|\*)/;
 // A group's opening line or bare closers belong to no case, least of all the one above them.
-const FRAME = /^\s*(?:(?:test\.)?describe(?:\.(?:only|concurrent|serial|sequential|parallel|skip|todo|fixme))*\(\s*["'`].*\{|[)}\]]+;?)\s*$/;
+const FRAME = new RegExp(String.raw`^\s*(?:(?:test\.)?describe(?:\.(?:only|concurrent|serial|sequential|parallel|skip|todo|fixme)|${CONDITIONAL})*\(\s*["'\x60].*\{|[)}\]]+;?)\s*$`);
+
+/** A title filled in when the test runs: a template with a value in it, or a string joined to something with `+`. */
+const joined = (m: RegExpExecArray) => /^\s*\+/.test(m.input.slice(m.index + m[0].length));
+/** The rest of a joined title as a pattern: its plain strings kept, everything else free. */
+function joinedRest(m: RegExpExecArray): string {
+  let rest = m.input.slice(m.index + m[0].length), pattern = "";
+  for (let part; (part = /^\s*\+\s*(?:(["'])((?:(?!\1)[^\\\n]|\\.)*)\1|[\w$.]+)(?=\s*[+,])/.exec(rest)); rest = rest.slice(part[0].length))
+    pattern += part[1] ? rustEscape(part[2]!.replace(/\\(.)/g, "$1")) : ".*";
+  return (/^\s*,/.test(rest) ? pattern : pattern + ".*").replace(/(?:\.\*){2,}/g, ".*");
+}
+const computedTitle = (m: RegExpExecArray) => (m[1] === "`" && m[2]!.includes("${")) || joined(m);
 
 export function declaredTestName(line: string) {
   const m = !PARAMETERIZED.test(line) && DECLARATION.exec(line);
-  if (m && !(m[1] === "`" && m[2]!.includes("${"))) return m[2]!.replace(/\\(.)/g, "$1");
+  if (m && !computedTitle(m)) return m[2]!.replace(/\\(.)/g, "$1");
 }
 
 /** Every literal case name the file declares, once per declaration, including one whose title sits on the next line. */
 function literalNames(text: string): string[] {
   const code = text.replace(/^\s*(?:\/\/|\/?\*).*$/gm, "");
-  return [...code.matchAll(new RegExp(String.raw`(?<!\.)` + DECLARATION.source, "g"))]
-    .filter(m => !(m[1] === "`" && m[2]!.includes("${"))).map(m => m[2]!.replace(/\\(.)/g, "$1"));
+  return [...code.matchAll(new RegExp(DECLARATION, "g"))]
+    .filter(m => !computedTitle(m)).map(m => m[2]!.replace(/\\(.)/g, "$1"));
 }
 
-const DESCRIBE = /\bdescribe(?:\.\w+)*\(\s*(["'`])((?:(?!\1)[^\\\n]|\\.)*)\1/;
+const DESCRIBE = new RegExp(String.raw`\bdescribe(?:${CONDITIONAL}|\.\w+)*\(\s*(["'\x60])((?:(?!\1)[^\\\n]|\\.)*)\1`);
 
 /** The `describe` titles around a line, followed by their call parentheses. Undefined where one of them has no literal title. */
 function suiteAt(lines: string[], line: number): string[] | undefined {
@@ -545,11 +587,12 @@ export function changedCases(f: DiffFile, text: string): { cases: TestCase[]; wh
   for (const l of added(f)) {
     if (imports.has(l.no) || INERT.test(l.text) || FRAME.test(l.text)) continue;
     let at = l.no - 1;
-    while (at >= 0 && !declares(lines[at] ?? "")) at--;
-    const name = at >= 0 ? declaredTestName(lines[at]!) : undefined;
-    if (name === undefined) { if (at < 0) top = true; else whole = true; continue; }
+    while (at >= 0 && !declaresAt(lines, at)) at--;
+    const declared = at >= 0 && !PARAMETERIZED.test(lines[at]!) ? declarationAt(lines, at) : undefined;
+    if (!declared || computedTitle(declared.match)) { if (at < 0) top = true; else whole = true; continue; }
+    const name = declared.match[2]!.replace(/\\(.)/g, "$1");
     const shared = names.indexOf(name) !== names.lastIndexOf(name);
-    cases.set(at + 1, { name, line: at + 1, ...(shared && { shared, suite: suiteAt(lines, at + 1) }) });
+    cases.set(at + 1, { name, line: declared.line,...(shared && { shared, suite: suiteAt(lines, at + 1) }) });
   }
   return { cases: [...cases.values()], whole: whole || (top && (!cases.size || /\b(?:test|it|describe)(?:\.\w+)*\.(?:each|for)\b|\bfor\s*\(|\.forEach\(/.test(text))) };
 }
@@ -614,11 +657,57 @@ const TEST_NAME = /(?:^|[/._-])(?:test|spec|cy|e2e)\.[^/]+$|\.setup\.[^/]+$|(?:^
 const TEST_LIBRARY = /^(?!\s*import\s+type\b).*["'](?:vitest|bun:test|node:test|@jest\/globals|@playwright\/test|playwright\/test|cypress|mocha|ava|uvu|tape)["']/m;
 // A regular expression's .test(value) is no test; a test registered through an object takes a title and a body.
 const TEST_CALL = /(?<![.\w])(?:test|it|describe|suite|context|specify)(?:\s*(?:[.(<,;}]|$)|\s+as\b)|\.(?:test|it|describe)\s*\(\s*(["'`]).*?\1\s*,/m;
+/** A module that imports Playwright only to serve other tests: it parses, runs nothing but declarations at its top level, and
+ *  uses `test` only to read, skip, step or extend for a caller. Anything else could declare a test. */
+function playwrightHelper(code: string, path: string): boolean {
+  if (!/^\s*(?:import\b[^"';]*|\}\s*)from\s*["']@playwright\/test["']/m.test(code)) return false;
+  let js: string;
+  try { js = new Bun.Transpiler({ loader: /x$/i.test(path) ? "tsx" : "ts" }).transformSync(code); } catch { return false; }
+  const names: string[] = [];
+  const rest = js.replace(/^import \{([^}]*)\} from "@playwright\/test";$/gm, (_, list: string) => {
+    for (const m of list.matchAll(/(?:^|,)\s*test(?:\s+as\s+(\w+))?\s*(?=,|$)/g)) names.push(m[1] ?? "test");
+    return "";
+  });
+  if (TEST_LIBRARY.test(rest)) return false;
+  let bare = rest.replace(/"(?:[^"\\\n]|\\.)*"/g, '""');
+  if (bare.split("\n").some(line => /^\S/.test(line) && !/^(?:import|export|const|let|var|function|async function|class)\b|^[}\])]/.test(line))) return false;
+  for (const name of names) {
+    bare = bare.replace(new RegExp(`(?<![.\\w])(?:${name}\\.(?:info|step|slow|setTimeout)(?=\\()|${name}\\.skip\\((?!\\s*["'\`])|(?:return|export const test =)\\s+${name}\\.extend\\b)`, "g"), "");
+    if (new RegExp(`(?<![.\\w])${name}\\b`).test(name === "test" ? bare : bare.replace("export const test =", ""))) return false;
+  }
+  // A fixture module's own binding, such as adminTest, registers a test like the plain one.
+  if (/(?<![.\w]|function )(?:test|\w*Test)(?:\.\w+)*\s*\(|\.(?:test|it|describe)\s*\([^()]*,/.test(bare)) return false;
+  return !/(?<![.\w])(?:(?:test|it|describe|suite|specify)(?:\s*[.(<,;}]|$)|context\s*\()/m.test(bare);
+}
+const helperScript = (path: string) => /\.[cm]?[jt]sx?$/i.test(path) && !TEST_NAME.test(path) && !/(?:^|\/)(?:__tests__|cypress)\//i.test(path);
+/** The file before the change, or null where the hunks don't place themselves in the new text. */
+function textBefore(f: DiffFile, text: string): string | null {
+  const lines = text.split("\n");
+  for (const hunk of [...f.hunks].reverse()) {
+    const kept = hunk.filter(l => l.kind !== "del");
+    if (!kept.length || kept.some(l => lines[l.no - 1] !== l.text)) return null;
+    lines.splice(kept[0]!.no - 1, kept.length, ...hunk.filter(l => l.kind !== "add").map(l => l.text));
+  }
+  return lines.join("\n");
+}
+const namesNoTest = (code: string | null, path: string) => code !== null &&
+  (!TEST_LIBRARY.test(code) && !TEST_CALL.test(code.replace(/\/\*[\s\S]*?\*\/|(?<=^|\s)\/\/.*/gm, "")) || playwrightHelper(code, path));
 /** A setup or fixture module in a test folder: a script the runners' default patterns don't collect, and that neither loads a
- *  test library nor names a test global, before the change or after it, or a Markdown document. Anything less certain still owes proof. */
-const testHelper = (f: DiffFile, text: string) => !TEST_NAME.test(f.path) && /\.md$/i.test(f.path) || /\.[cm]?[jt]sx?$/i.test(f.path) && !!text && !TEST_NAME.test(f.path) && !/(?:^|\/)(?:__tests__|cypress)\//i.test(f.path) &&
-  ![text, f.hunks.flat().filter(l => l.kind === "del").map(l => l.text).join("\n")].some(code => TEST_LIBRARY.test(code) || TEST_CALL.test(code.replace(/\/\*[\s\S]*?\*\/|(?<=^|\s)\/\/.*/gm, "")));
+ *  test library nor names a test global, before the change or after it, or a document or data file no runner can run. A
+ *  settings file can change which tests run, so it still owes proof, as does anything less certain. */
+const SETTINGS_FILE = /(?:^|\/)(?:\.[^/]*|package(?:-lock)?\.json|[jt]sconfig(?:\.[^/]*)?\.json|(?:[^/]*\.config|deno|(?:[^/]*[^a-z/])?(?:vitest|jest|playwright|cypress|mocha)(?:[^a-z/][^/]*)?)\.json)$/i;
+const inertFile = (path: string) => !TEST_NAME.test(path) && (/\.md$/i.test(path) || /\.(?:json|csv|tsv|sql|xml)$/i.test(path) && !SETTINGS_FILE.test(path));
+const testHelper = (f: DiffFile, text: string) => inertFile(f.path) || helperScript(f.path) && !!text &&
+  namesNoTest(text, f.path) && namesNoTest(textBefore(f, text), f.path);
 const removalOnly = (f: DiffFile) => f.hunks.some(h => h.some(l => l.kind === "del")) && !added(f).length;
+
+/** The case's switched-off tests, when the base reports the very same tests with the very same ones off. A failing run
+ *  excuses none: a hook that throws also reports its tests as skipped. */
+function alreadyOff(pair: Pair | undefined, index: number): string[] | undefined {
+  const now = pair?.after.off?.[index], base = pair?.base?.off?.[index];
+  if (!now || !base || pair.after.code !== 0 || pair.base!.code !== 0 || JSON.stringify(now) !== JSON.stringify(base)) return;
+  return now.filter(test => (JSON.parse(test) as unknown[]).at(-1) === "off");
+}
 
 /** Both gates consume the same after report. A file-level failure never proves an individual case. A waiver changes only the proof selection, never the patch or marker cases. */
 export async function failBeforeProof(files: DiffFile[], work: string, deps: TestDeps,
@@ -663,7 +752,9 @@ export async function failBeforeProof(files: DiffFile[], work: string, deps: Tes
     const before = !!change && packaged && !skip && !helpers.has(file);
     if (o.run !== false && (before || marker?.cases.length)) {
       const localApp = runner === "playwright" ? localCommandFor(file, app) : undefined;
-      jobs.push({ file, dir, runner, cases, before, ...(localApp && { localApp }) });
+      // With no patch to go by, nothing shows the change left the file alone.
+      const untouched = !!marker?.cases.length && files.length > 0 && !files.some(f => f.path === file);
+      jobs.push({ file, dir, runner, cases, before, ...(untouched && { untouched }), ...(localApp && { localApp }) });
     }
   }
   const boxed = jobs.length ? await deps.boxTests(context, {
@@ -676,15 +767,21 @@ export async function failBeforeProof(files: DiffFile[], work: string, deps: Tes
   for (const job of jobs) {
     const marker = markers.get(job.file), t = marker?.test;
     if (!marker || !t?.cases) continue;
-    const r = byFile.get(job.file)?.after;
+    const pair = byFile.get(job.file), r = pair?.after;
     if (!r) { t.note = missing ?? unavailable; continue; }
-    const outcomes = marker.cases.map(m => r.outcomes[job.cases.findIndex(c => c.line === m.line)]);
+    const at = marker.cases.map(m => job.cases.findIndex(c => c.line === m.line));
+    const outcomes = at.map(i => r.outcomes[i]);
+    const off = at.map(i => alreadyOff(pair, i));
     t.exit = r.code;
     if (outcomes.includes("failed") || outcomes.includes("flaky") || outcomes.includes("mixed") || (r.code !== 0 && outcomes.every(Boolean))) { t.status = "fail"; t.tail = r.tail; }
-    else if (outcomes.some(x => !x)) {
-      t.note = `the runner's report does not show ${t.cases.filter((_, j) => !outcomes[j]).map(c => JSON.stringify(c)).join(", ")} as run (exit ${r.code})`;
+    else if (outcomes.some((x, j) => !x && !off[j])) {
+      t.note = `the runner's report does not show ${t.cases.filter((_, j) => !outcomes[j] && !off[j]).map(c => JSON.stringify(c)).join(", ")} as run (exit ${r.code})`;
       t.tail = r.tail;
-    } else t.status = "pass";
+    } else {
+      t.status = "pass";
+      const names = [...new Set(off.flatMap(ids => ids ?? []).map(id => JSON.stringify((JSON.parse(id) as string[])[0])))];
+      if (names.length) t.note = `already off on main: ${names.join(", ")}`;
+    }
   }
   const rows: FailBefore[] = [];
   for (const p of probes) {
@@ -800,10 +897,10 @@ function afterLines(f: DiffFile): string[] {
 /** The text of the test declared on or above `line` (1-based) up to the next declaration: where a per-test raise must show its spawn. */
 function testAround(lines: string[], line: number): string[] | null {
   let start = line - 1;
-  while (start >= 0 && !declares(lines[start] ?? "")) start--;
+  while (start >= 0 && !declaresAt(lines, start)) start--;
   if (start < 0) return null;
   let end = start + 1;
-  while (end < lines.length && !declares(lines[end]!)) end++;
+  while (end < lines.length && !declaresAt(lines, end)) end++;
   return lines.slice(start, end);
 }
 
@@ -817,14 +914,14 @@ function testAround(lines: string[], line: number): string[] | null {
 export function timeoutRaises(files: DiffFile[], o: { evidence: string; read?: (path: string) => string | null }): TimeoutRaise[] {
   const out: TimeoutRaise[] = [];
   for (const f of files) {
-    if (f.binary || f.isDeleted || !(isTestPath(f.path) || CONFIG_FILE.test(f.path))) continue;
+    if (f.binary || f.isDeleted || !(isTestPath(f.path) && !inertFile(f.path) || CONFIG_FILE.test(f.path))) continue;
     const lines = o.read?.(f.path)?.split("\n") ?? afterLines(f);
     const body = code(lines);
     const browser = browserRuntime(f.path, lines, body);
     const fileSpawns = SPAWNS.test(body);
     const judge = (l: DiffLine, i: number, hunk: DiffLine[], form: string, before: number | null, value: number) => {
       const around = PER_TEST.has(form) ? testAround(lines, l.no) : null;
-      const name = around && !PARAMETERIZED.test(around[0]!) ? DECLARATION.exec(around[0]!)?.[2] : undefined;
+      const name = around && !PARAMETERIZED.test(around[0]!) ? declarationAt(around, 0)?.match[2] : undefined;
       const spawns = browser || (around ? SPAWNS.test(code(around)) : fileSpawns);
       const why = hunk.slice(Math.max(0, i - 3), i + 4).some((n) => n.kind === "add" && WHY.test(n.text));
       const timingTable = hasTimingTable(o.evidence, [basename(f.path), ...(name ? [name] : [])]);
@@ -856,7 +953,7 @@ export function timeoutRaises(files: DiffFile[], o: { evidence: string; read?: (
 
 // ---------------------------------------------------------------------------------------------- markers
 
-/** `quoted`: a role named in server code, which tests use as a whole quoted string rather than as an ARIA role. */
+/** `quoted`: a role named in server code, or a code word in a render file, which tests use as a whole quoted string rather than as an ARIA role or a word. */
 export type Marker = { kind: "string" | "role" | "testid" | "aria" | "data"; attribute?: string; value: string; file: string; line: number; movedTo?: string[]; quoted?: true };
 const SOURCE_FILE = /\.(?:[cm]?[jt]sx?|vue|svelte|html?|astro|py|rb|go|java|kts?|scala|php|cs|rs|swift|exs?)$|(?:^|\/)(?:locales?|i18n|lang|translations?)\/.+\.json$/i;
 const DIRECTIVES = new Set(["utf-8", "use strict", "use client", "use server"]);
@@ -873,6 +970,12 @@ const COPY = /^(?:okText|cancelText|buttonText|defaultMessage|caption|tooltip|me
 const UI_CALL = /(?:\b(?:confirm|alert|toast(?:\.\w+)?|setError)|\.(?:required|email))\s*\(\s*$/;
 /** A literal compared with, assigned to, listed in or passed to something named for a role: `user.role === "admin"`, `roles: ["admin", …]`, `hasRole("admin")`. */
 const ROLE_CONTEXT = /(?:(?<![A-Za-z])role|Role|ROLE)\w*\s*(?:\??\.\w+\s*)*(?:[!=]==?|[:=]|\(|\bin\b)?\s*(?:[[({]\s*(?:""\s*,\s*)*)?$/;
+/** One lowercase token, such as a field name or an option: in code it is seldom the text on screen, and as a bare word it is in most tests. */
+const CODE_WORD = /^[a-z](?![A-Z])[\w.-]*$/;
+const COMPARED = /(?:[!=]==?|\bcase)\s*$/, COMPARED_AFTER = /^\s*[!=]==?/;
+/** `type="…"` or a branch of `type={…}` on a tag. A variable named type is set with spaces round the sign. */
+const TYPE_ATTRIBUTE = /(?:^|[\s<])type=(?:\{[^{}]*)?$/;
+const HTML_TYPE = /^(?:button|submit|reset|text|number|checkbox|radio|date|time|month|week|datetime-local|email|password|search|tel|url|file|hidden|color|range|image)$/;
 const QUIET = /^\s*(?:import\b|export\s+(?:type\s+)?(?:\*|\{)|\/\/|\*|\/\*)/;
 
 function markersOn(file: string, line: DiffLine, before: string, next: string, react: boolean): Marker[] {
@@ -900,9 +1003,14 @@ function markersOn(file: string, line: DiffLine, before: string, next: string, r
     else if (COPY.test(key) || UI_CALL.test(context) || />\s*\{\s*$/.test(context)
       || (key === "name" && [before, text, next].some((s) => /\b(?:href|to|path)\s*:/.test(s)))
       || SENTENCE.test(value)
-      || ((key === "header" || key === "text") && /:\s*$/.test(context))
-      || (key && /<[\w.-]+\s[^<>]*$/.test(context))
-      || (render && value.length >= 3 && !DIRECTIVES.has(value))) add("string", value);
+      || ((key === "header" || key === "text") && /:\s*$/.test(context))) add("string", value);
+    else if ((key && /<[\w.-]+\s[^<>]*$/.test(context)) || (render && value.length >= 3 && !DIRECTIVES.has(value))) {
+      // A space inside the quotes means the word is joined to other text on screen.
+      const code = CODE_WORD.test(m[1] ?? m[2] ?? m[3] ?? "");
+      if (code && (COMPARED.test(context) || COMPARED_AFTER.test(text.slice(m.index + m[0].length))
+        || (HTML_TYPE.test(value) && TYPE_ATTRIBUTE.test(context)))) continue;
+      add("string", value, undefined, code || undefined);
+    }
   }
   if (!locale) {
     // A .ts file holds no JSX, so `>…<` there is a generic type unless the line has an HTML tag.
@@ -968,7 +1076,8 @@ export function changedMarkers(files: DiffFile[], read?: (path: string) => strin
         const kept = new Set(other.map(identity));
         for (const m of from) {
           const key = `${m.file}\0${identity(m)}`;
-          if (!kept.has(identity(m)) && !found.has(key)) found.set(key, movedTo ? { ...m, movedTo } : m);
+          const prior = found.get(key);
+          if (!kept.has(identity(m)) && (!prior || (prior.quoted && !m.quoted))) found.set(key, movedTo ? { ...m, movedTo } : m);
         }
       };
       record(removed, added);
@@ -990,6 +1099,11 @@ function markerPattern(m: Marker): string {
   const literal = rustEscape(m.value);
   return /\S\s+\S/.test(m.value) ? `(?i:${literal})` : literal;
 }
+/** Not a line, so it never merges with the case that stands for a file's computed titles at line 0. */
+const WHOLE_FILE = -1;
+/** The title handed to the call a table returns, and the parts of a title filled in when the test runs. */
+const TABLE_TITLE = /[)`]\s*\(\s*(["'`])((?:(?!\1)[^\\]|\\.)*)\1/;
+const COMPUTED = /\$\{[^}]*\}|%[a-zA-Z#$%]|\$[\w#][\w.]*/;
 const TEST_GLOBS = ["*.test.*", "*.spec.*", "*.cy.*", "*.e2e.*", "*.feature", "**/e2e/**", "**/e2e-tests/**", "**/tests/**", "**/test/**", "**/__tests__/**", "**/cypress/**", "**/playwright/**"];
 /** Test code only: the folder globs also match a README or notes kept beside the tests, which are never searched. */
 const TEST_SCRIPT = /\.(?:[cm]?[jt]sx?|vue|svelte|astro|feature)$/i;
@@ -1003,29 +1117,38 @@ export function ripgrep(env: NodeJS.ProcessEnv = process.env): { argv: string[];
 }
 
 /** `cases`: the test cases that use a marker, which the runner's own report must show as run and passed. */
-export type TestUse = { file: string; markers: string[]; command: string[]; cases?: string[]; status: "pass" | "fail" | "not-run"; exit?: number; tail?: string; note?: string };
+export type TestUse = { file: string; markers: string[]; command: string[]; cases?: string[]; status: "pass" | "fail" | "not-run" | "left-for-mac"; exit?: number; tail?: string; note?: string };
 
 /**
  * The cases in a test file that use a marker on `lines` (1-based): the test declared on or above each line, or every
- * test in the file when a line sits above them all (a shared helper or fixture). Null when a case among them has a
- * computed name, or the file declares none: then no report can show the case ran. Pure.
+ * test in the file when a line sits above them all (a shared helper or fixture). A table or loop makes its names when it
+ * runs, so a line in one picks the tests whose names fit its title. Null when the file declares none. Pure.
  */
 export function markerCases(text: string, lines: number[]): TestCase[] | null {
-  const all = text.split("\n"), declared = new Map<number, TestCase | null>();
+  const all = text.split("\n"), declared = new Map<number, TestCase>(), generated = literalNames(text);
+  const free = (title: string, value: RegExp) => title.split(value).map(rustEscape).join(".*");
+  const computed = (line: number, title?: string, pattern = title === undefined ? undefined : free(title, COMPUTED)): TestCase =>
+    ({ name: title ?? "every test with a computed name", line, generated, ...(pattern !== undefined && { pattern }) });
   all.forEach((l, i) => {
-    if (PARAMETERIZED.test(l)) { declared.set(i + 1, null); return; }
-    const m = DECLARATION.exec(l);
-    if (m) declared.set(i + 1, m[1] === "`" && m[2]!.includes("${") ? null : { name: m[2]!.replace(/\\(.)/g, "$1"), line: i + 1 });
+    if (PARAMETERIZED.test(l)) {
+      const end = all.findIndex((_, j) => j > i && declaresAt(all, j));
+      declared.set(i + 1, computed(i + 1, TABLE_TITLE.exec(all.slice(i, end < 0 ? undefined : end).join("\n"))?.[2]?.replace(/\\(.)/g, "$1")));
+      return;
+    }
+    const d = declarationAt(all, i);
+    if (!d) return;
+    const m = d.match, name = m[2]!.replace(/\\(.)/g, "$1");
+    declared.set(i + 1, computedTitle(m)
+      ? computed(d.line, name, (m[1] === "`" ? free(name, /\$\{[^}]*\}/) : rustEscape(name)) + (joined(m) ? joinedRest(m) : "")) : { name, line: d.line });
   });
-  const picked = new Map<number, TestCase | null>();
+  const picked = new Map<number, TestCase>();
   for (const line of lines) {
     let at = line;
     while (at > 0 && !declared.has(at)) at--;
     if (at === 0) { for (const [n, c] of declared) picked.set(n, c); continue; }
     picked.set(at, declared.get(at)!);
   }
-  const cases = [...picked.values()];
-  return cases.length && cases.every((c): c is TestCase => c !== null) ? cases : null;
+  return picked.size ? [...picked.values()] : null;
 }
 
 // Older quality reports can contain a truncated selection with partial and matched.
@@ -1052,6 +1175,7 @@ async function selectMarkers(markers: Marker[], work: string, deps: Pick<Quality
   const moves = new Map<string, string[]>();
   for (const m of markers) if (m.movedTo) moves.set(m.file, m.movedTo);
   const inScope = await markerScope(work, [...new Set(markers.map((m) => m.file))], files, search, moves);
+  const uses = new Map<string, { text: string; values: Set<string>; lines: number[]; whole?: true }>();
   for (const file of files) {
     const local = patterns.filter((m) => inScope(m.file, file));
     if (!local.length) continue;
@@ -1064,10 +1188,31 @@ async function selectMarkers(markers: Marker[], work: string, deps: Pick<Quality
         if (lines.at(-1) !== i + 1) lines.push(i + 1);
       }
     }
-    if (!lines.length) continue;
+    if (lines.length) uses.set(file, { text, values, lines });
+  }
+  // A helper runs only through the tests that import it. One that no test imports, or that a file which may hold tests
+  // under another name imports, stays listed as not run.
+  const customTest = (text: string) => /(?<![.\w]|function )\w*Test(?:\.\w+)*\s*\(/.test(text);
+  const declaresNone = (file: string, text: string) => namesNoTest(text, file) && !customTest(text);
+  const helpers = [...uses].filter(([file, use]) => helperScript(file) && !customTest(use.text)).map(([file]) => file);
+  if (helpers.length) for (const [helper, importers] of await importersOf(work, helpers, search)) {
+    const texts = new Map([...importers].map((file) => [file, readFileSync(join(work, file), "utf8")]));
+    const tests = [...importers].filter((file) => TEST_NAME.test(file) && !/\.setup\.[^/]+$/i.test(file)).sort();
+    if ([...importers].some((file) => !tests.includes(file) && isTestPath(file) && !declaresNone(file, texts.get(file)!))) continue;
+    for (const file of tests) {
+      const use = uses.get(file) ?? { text: texts.get(file)!, values: new Set<string>(), lines: [] };
+      for (const value of uses.get(helper)!.values) use.values.add(value);
+      use.lines.unshift(0); // above every declaration: any test in the file can use the helper
+      if (!declaresNone(helper, uses.get(helper)!.text)) use.whole = true; // the helper's own tests appear under this file
+      uses.set(file, use);
+    }
+    if (tests.length) uses.delete(helper);
+  }
+  for (const [file, { text, values, lines, whole }] of [...uses].sort(([a], [b]) => a < b ? -1 : 1)) {
     const target = testTarget(work, file, text);
     const test: TestUse = { file, markers: [...values], command: testCommand(work, file, target), status: "not-run" };
-    const cases = o.run ? markerCases(text, lines) : null;
+    const cases = !o.run ? null : whole
+      ? [{ name: "every test in the file", line: WHOLE_FILE, generated: [] }, ...markerCases(text, lines.filter(Boolean)) ?? []] : markerCases(text, lines);
     if (cases) test.cases = cases.map(c => c.name);
     else if (o.run) test.note = "no test case that uses the marker has a name a runner report can show";
     selected.set(file, { test, target, cases: cases ?? [] });
@@ -1104,8 +1249,11 @@ export type QualityInput = {
 
 const partialSummary = (m: MarkerCoverage) => `Partial marker coverage with ${m.tests.length} of ${m.matched} matching test files selected`;
 
+/** GitHub refuses a PR body over 65,536 characters. Past this length, passing marker tests are named without their cases. */
+const MARKER_TABLE_LIMIT = 20_000;
+
 export function prBody(r: Omit<QualityResult, "pr_body" | "ok" | "at" | "patch_sha256">): string {
-  const lines = ["## Pre-PR quality gates", ""];
+  const lines = [QUALITY_HEADING, ""];
   const rv = r.review;
   lines.push("### Cross-lineage review", "",
     rv.status === "off" ? `Off: ${rv.reason}.`
@@ -1132,7 +1280,18 @@ export function prBody(r: Omit<QualityResult, "pr_body" | "ok" | "at" | "patch_s
   lines.push("", "### Tests that use a changed string, role or data marker", "");
   if (r.markers.partial) lines.push(`**${partialSummary(r.markers)}**`, "");
   if (!r.markers.tests.length) lines.push(r.markers.changed.length ? `No in-scope test file uses any of the ${r.markers.changed.length} changed markers.` : "No UI markers changed.");
-  else lines.push("| test | markers | run | result |", "|---|---|---|---|", ...r.markers.tests.map((t) => `| ${t.file} | ${cell(t.markers.map((m) => `\`${m}\``).join(", "))} | \`${t.command.join(" ")}\` | ${t.status}${t.exit ? ` (exit ${t.exit})` : ""}${t.cases?.length ? `; cases ${cell(t.cases.join(", "))}` : ""}${t.note ? `: ${cell(t.note)}` : ""} |`));
+  else {
+    const row = (t: TestUse) => `| ${t.file} | ${cell(t.markers.map((m) => `\`${m}\``).join(", "))} | \`${t.command.join(" ")}\` | ${t.status}${t.exit ? ` (exit ${t.exit})` : ""}${t.cases?.length ? `; cases ${cell(t.cases.join(", "))}` : ""}${t.note ? `: ${cell(t.note)}` : ""} |`;
+    let rows = r.markers.tests.map(row);
+    if (rows.join("\n").length > MARKER_TABLE_LIMIT) {
+      const plain = (t: TestUse) => t.status === "pass" && !t.note;
+      const passed = r.markers.tests.filter(plain);
+      rows = r.markers.tests.filter(t => !plain(t)).map(t => row(t.status === "fail" ? t : { ...t, cases: undefined }));
+      // The post-merge check picks its tests from the file names in this body.
+      if (passed.length) lines.push(`${passed.length} more test files pass: ${passed.map(t => t.file).join(", ")}`, "");
+    }
+    if (rows.length) lines.push("| test | markers | run | result |", "|---|---|---|---|", ...rows);
+  }
   return lines.join("\n") + "\n";
 }
 
@@ -1147,9 +1306,14 @@ export async function runQuality(i: QualityInput, deps: QualityDeps): Promise<Qu
   const raises = timeoutRaises(files, { evidence: i.evidence, read });
   const run = i.runTests ?? true, changed = changedMarkers(files, read);
   const markers = await selectMarkers(changed, i.work, deps, { run });
+  const macTests = deps.macTests?.(i.repo), paths = files.map(f => f.path), boxed: MarkerSelection = new Map();
+  for (const [file, m] of markers) {
+    if (leftForMac(macTests, file, paths)) Object.assign(m.test, { status: "left-for-mac", note: "not run here, run it on the Mac" } satisfies Partial<TestUse>);
+    else boxed.set(file, m);
+  }
   const sabotage = i.sabotagePatch ?? reportField(i.evidence, "sabotage_patch");
   const sabotagePatch = typeof sabotage === "string" ? sabotage : undefined;
-  const fail_before = await failBeforeProof(files, i.work, deps, { run, markers, waiver, sabotagePatch, repo: i.repo,
+  const fail_before = await failBeforeProof(files, i.work, deps, { run, markers: boxed, waiver, sabotagePatch, repo: i.repo,
     context: { checkout: i.checkout ?? i.work, base: i.from, host: i.host } });
   const retryProof = fail_before.some(p => p.note === SABOTAGE_RETRY);
   // A review read one patch; after a fix the bytes differ and it is read again, under a new review id.
@@ -1270,11 +1434,11 @@ function withRunNotes(reportFile: string, run: BoxTests): BoxTests {
       if (textHoldsSecret(Buffer.from(line))) throw new Error("credential-shaped value in the test output; nothing was written");
       writeFileNoFollow(qualityFileFor(reportFile).replace(/\.json$/, ".log"), line + "\n", { mode: 0o600, durable: true });
     } else if (results) {
-      const notes = results.flatMap(({ before, after }, i) => {
+      const notes = results.flatMap(({ before, after, base }, i) => {
         const { file, runner, dir } = plan.files[i]!;
         const phase = (label: string, result: Sample) =>
           `## ${file} (${runner} in ${dir}, ${label}, exit ${result.code})\n${result.output ?? result.tail}\n`;
-        return [...(before ? [phase("before", before)] : []), phase("after", after)];
+        return [...(before ? [phase("before", before)] : []), phase("after", after), ...(base ? [phase("base", base)] : [])];
       }).join("\n");
       if (textHoldsSecret(Buffer.from(notes))) throw new Error("credential-shaped value in the test output; nothing was written");
       writeFileNoFollow(qualityFileFor(reportFile).replace(/\.json$/, ".log"), notes, { mode: 0o600, durable: true });
@@ -1310,6 +1474,9 @@ export async function judgeRun(o: { runDir: string; checkout?: string; base?: st
     const repoUrl = o.repoUrl ?? await originOf(root, deps.exec);
     const previous = o.builtOn?.at(-1)?.replace(/-run\.patch$/, "-result.json");
     const repair = previous ? priorQuality(previous)?.review : undefined;
+    const saved = priorQuality(reportFile)?.review;
+    // A review that never finished holds no findings, so it cannot stand in for the one the repair answers.
+    const prior = saved && (saved.status === "reviewed" || !repair) ? saved : repair;
     const answers = repairResponses(report.final_message ?? "", repair);
     const answerOnly = previous && !existsSync(patchFile) && answers.some(r => r.status === "rebutted");
     const builder: typeof report = answerOnly ? JSON.parse(readFileSync(previous!, "utf8")) : report;
@@ -1333,7 +1500,7 @@ export async function judgeRun(o: { runDir: string; checkout?: string; base?: st
       checkout: root, from: published?.from ?? location.git?.base, host: location.host ?? report.host,
       patch: published?.patch ?? readFileSync(patchFile), work: isolated?.work ?? work, builderModel, evidence: builder.final_message ?? "",
       repo, repoUrl, runId: basename(resolve(runDir)), slug: `quality-${basename(runDir).replace(/[^A-Za-z0-9._-]/g, "-")}-${deps.now().toString(36)}`.slice(0, 120),
-      responses: [...readResponses(runDir), ...answers], priorReview: o.rereview ? undefined : priorQuality(reportFile)?.review ?? repair, runTests: o.runTests ?? true,
+      responses: [...readResponses(runDir), ...answers], priorReview: o.rereview ? undefined : prior, runTests: o.runTests ?? true,
     }, { ...deps, boxTests: withRunNotes(reportFile, deps.boxTests) });
     const written = writeQuality(reportFile, result);
     const recorded = published && base && !result.retry && !result.prerequisite ? recordEvidence({ repo, base, base_sha: published.baseSha, head: published.head, files: published.files, quality: result }) : null;
@@ -1463,7 +1630,7 @@ function detachedTests({ host, runId }: BoxRun): BoxTests {
         return await runQualityService(runId, withTestData(plan, git.url), checkLimits(git.url, host), remote, output => boxGap(output, host, git.key));
       } catch (error) {
         // A lost launch acknowledgement can leave the service using the worktree.
-        await remote(`systemctl --user stop fleet-run-${runId}.service`).catch(() => {});
+        await remote(stopUnitCommand(runId)).catch(() => {});
         throw error;
       } finally { await cleanup({ host: box, id: runId }).catch(() => {}); }
     } catch (error) { throw new BoxLost(error instanceof Error ? error.message : String(error)); }
@@ -1503,8 +1670,9 @@ export async function qualityCli(args: string[], deps: QualityDeps = realDeps())
       runDir, checkout, base, work, agent: opt("--agent"), repoUrl: opt("--repo"), patch: opt("--patch"), rereview: args.includes("--rereview"), runTests: !args.includes("--no-run-tests"),
     }, deps);
     const skipped = result.fail_before.filter(p => p.notApplicable).length;
+    const onMac = result.markers.tests.filter(t => t.status === "left-for-mac").map(t => t.file);
     if (args.includes("--json")) console.log(JSON.stringify(result, null, 2));
-    else console.log(`${result.prerequisite ?? result.retry ?? (result.ok ? "pass" : "fail")}: review ${result.review.status}${result.review.verdict ? ` ${result.review.verdict}` : ""}${result.review.review_id ? ` (review_id ${result.review.review_id}, patch_sha256 ${result.patch_sha256})` : ""}, ${result.review.findings.filter((f) => f.status === "open").length} open findings; ${result.fail_before.filter(p => p.proved).length} fail-before proofs, ${result.fail_before.filter(guards).length} regression guards${skipped ? `, fail-before not applicable to ${skipped} file(s) (test helpers, or no package.json)` : ""}; ${result.timeouts.violations.length} timeout violations; ${result.markers.tests.filter((t) => t.status !== "pass").length} marker tests not passing${result.markers.partial ? ` (${partialSummary(result.markers)})` : ""}\nwritten to ${written}${recorded && published ? `\nPR evidence for ${repo} ${base}@${published.baseSha.slice(0, 12)}..${published.head.slice(0, 12)}: ${recorded}` : ""}`);
+    else console.log(`${result.prerequisite ?? result.retry ?? (result.ok ? "pass" : "fail")}: review ${result.review.status}${result.review.verdict ? ` ${result.review.verdict}` : ""}${result.review.review_id ? ` (review_id ${result.review.review_id}, patch_sha256 ${result.patch_sha256})` : ""}, ${result.review.findings.filter((f) => f.status === "open").length} open findings; ${result.fail_before.filter(p => p.proved).length} fail-before proofs, ${result.fail_before.filter(guards).length} regression guards${skipped ? `, fail-before not applicable to ${skipped} file(s) (test helpers, or no package.json)` : ""}; ${result.timeouts.violations.length} timeout violations; ${result.markers.tests.filter((t) => t.status !== "pass").length - onMac.length} marker tests not passing${onMac.length ? `, ${onMac.length} left for the Mac (${onMac.join(", ")})` : ""}${result.markers.partial ? ` (${partialSummary(result.markers)})` : ""}\nwritten to ${written}${recorded && published ? `\nPR evidence for ${repo} ${base}@${published.baseSha.slice(0, 12)}..${published.head.slice(0, 12)}: ${recorded}` : ""}`);
     return result.ok ? 0 : 1;
   } catch (error) { console.error(String(error)); return 1; }
 }

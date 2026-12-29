@@ -226,7 +226,7 @@ test proof. The fallback is a hosted class, or manual closure if none exists. `d
 breaks ties within a requirement. Documentation, research and test-only changes stay open for
 manual review because there is no runtime fix to reverse.
 
-`fail-before` requires the regression test to pass on main and fail after reversing the fix.
+`fail-before` requires the cited tests to pass on main and at least one to fail an assertion after reversing the fix.
 For matching Playwright tests the tracked `localApp.command` wraps both runs. Fleet appends
 `bash -c` and the test command to this argument list. Use the `local-app` requirement for a class
 that must include such a wrapped test. `hosted-walk` requires both `lanes["hosted-walk"]` and deployment
@@ -321,7 +321,7 @@ For example, this top-level fragment replaces one package's recipe.
 {
   "checks": {
     "https://github.com/org/project": [
-      {"package":"apps/app-a","kind":"test","script":"test:catalog"},
+      {"package":"apps/app-a","kind":"test","script":"test:catalog","turbo":true,"caches":[{"name":"tasks"}]},
       {"package":"apps/app-a","kind":"test","script":"test:basket"},
       {"package":"apps/app-a","kind":"typecheck","script":"typecheck"}
     ]
@@ -331,8 +331,37 @@ For example, this top-level fragment replaces one package's recipe.
 ```
 
 Give a check `caches` to keep a persistent tool cache across runs on the same box, outside every
-worktree. Each entry names one folder under `$HOME/fleet-cache/<repo key>/<name>` (mode 0700) and
-selects how the check reaches it:
+worktree. Each entry names one folder under `$HOME/fleet-cache/<repo key>/<name>` (mode 0700).
+
+Set `"turbo": true` on a package check to reuse successful results. It works for each changed
+package or a specific `package` and requires exactly one cache with only a `name`. Fleet runs
+the checkout's installed Turbo from the repo root, filtering the task by the name in the package's
+`package.json`. It reads and writes only the local cache and replays the full log on a hit.
+A failed task runs again next time. Only one Turbo run can write to a given cache folder
+at a time. If the cache is busy, Fleet immediately runs the pinned command without the cache
+using the cold timeout if configured. Choose different cache names to let concurrent checks
+both use their caches, and never give a Turbo check the cache name of a check without `turbo`:
+the ordinary check would hold its slots while it waits for the Turbo one to finish.
+
+Turbo runs one task at a time. Fleet follows `dependsOn` in the pinned workspace, including
+`^task` in dependency packages, and reserves the largest share any step needs. A simple
+ESLint or tsc check uses one slot even with a prerequisite like `node ../../scripts/turbo-transit.mjs`
+or a transit task with no script. Vitest 2, 3 and 4
+can share the box because Fleet passes the worker limit through the environment. The agent's
+command uses one worker. Keep Vitest worker settings out of Turbo's `env` and `globalEnv`
+so changing the limit still allows a cache hit. Other test runners, complex scripts, concurrent
+tasks (`with`) and prerequisites Fleet cannot resolve reserve the run's full budget.
+
+When Turbo exits without showing that it ran the requested package's task or replayed it
+from cache, Fleet runs the pinned script directly with the time left and uses its result,
+even if Turbo exited nonzero. A failure of the named task stands. Fleet also runs directly
+if the script or its hooks changed, if the root `turbo.json` or package `turbo.json` or
+`turbo.jsonc` was added, removed or changed, or if the binary, configuration,
+package name or task is missing. The package result says `turbo` or `direct`. Reruns of just
+the failing files always run directly without the cache so Fleet can compare failures with
+the base.
+
+For other checks, each cache needs at least one of these settings.
 
 - `env`: variables each set to that folder, for tools that read the location from the environment
   (for example `TURBO_CACHE_DIR`, `NX_CACHE_DIRECTORY`, `GRADLE_USER_HOME`).
@@ -366,7 +395,8 @@ has changed. The example allows 20 minutes for a warm run and 40 minutes for a c
 `fleet check` compares each registered repo's synced workflows with its checks. The machine's
 `workflowDrift` warnings identify the repo key, commit, package and unmatched task or command
 in either direction. The comparison reads push and pull request workflows, including
-branch-filtered workflows when the default branch is unknown. It ignores tag-only pushes,
+branch-filtered workflows when the default branch is unknown. A filtered Turbo task counts
+for the package named by the filter. Fleet ignores tag-only pushes,
 disabled steps and steps allowed to fail. Dynamic commands may be missed. Warnings never
 affect runs. The deprecated `ciSplit` option is ignored.
 
@@ -449,11 +479,47 @@ older units blocked for spanning packages and applies the current triage checks.
 
 Box setup creates a second detached worktree at the same pin. It reverse-applies the merge's non-test paths
 against the first parent and marks success only after a clean application. The worker runs the same exact files
-on main and in that worktree, including the local Playwright stack when the configured wrapper exists. Each file
-must pass on main and fail an assertion with the fix removed. Test helpers, mocks, setup, fixtures
-and runner configuration stay at main. Load errors, runtime exceptions and two passes give no proof.
+on main and in that worktree, including the local Playwright stack when the configured wrapper exists. The rule is
+over the whole proof: every cited file must pass on main, and with the fix removed at least one test across those
+files must fail on a plain assertion. Test helpers, mocks, setup, fixtures and runner configuration stay at main.
+
+A custom assertion message still counts, and so does a test that fails an assertion and then throws in its teardown.
+A retried Playwright test counts when every attempt fails an assertion. A flaky one is refused. A thrown error or a
+timeout beside an assertion does not void the run. A cited file that still passes with the fix removed, or only throws
+or times out, does not void it either when another file fails an assertion. Each file still has to run cleanly with
+the fix removed: it covers as many tests as on main, any case it names as failed passed there, and it has no skipped
+test, module load error, file-level failure, hook failure outside a test or uncaught error outside a test. A run with
+no assertion failure anywhere, no tests run or any failure on main gives no proof.
+Vitest's JSON report omits uncaught errors and suite hooks, so the reversed command adds `--reporter=dot` and reads
+its banners. Jest reports a failing `beforeAll`, and Playwright a failing `afterAll`, as errors of a test, so Fleet
+cannot tell either from that test's own error.
+
+Known limits:
+
+- A missing module imported inside `beforeAll`, beside another group's assertion, can pass as proof.
+- A Bun test that throws an error laid out exactly like a matcher (a blank line, then `Received: ` and a value, then a
+  newline) counts as an assertion, because Bun prints both the same way.
+- Node, Jest and Vitest digests carry counts, not names. A file that builds its test list from the code under test can
+  swap one case for another at the same count, and the swapped case's failure counts as proof.
+
 The comment cites the test location, merge and main commits, sabotage result and possible mock
-locations from the tracked test. Check indirect test doubles during review.
+locations from the tracked test, and says which files passed or failed without an assertion with the fix removed.
+Check indirect test doubles during review.
+
+When the fix no longer comes out of main cleanly, the second worktree is the fix's merge commit with main's test
+assets over it: every test, helper, mock, fixture and runner configuration file that differs is added, replaced or
+deleted to match main. The installed dependencies are main's too. Source files, and data files whose paths don't mark
+them as test files, stay as they were at the merge. The box runs the same tests there first, in the worker's sandbox
+with a home, temp folder and Vite caches of their own, and with the fix still in. They must pass, or the run stops before the worker starts and the unit stays blocked with that
+reason. Then the fix comes out and the reversed run is judged as above.
+
+Staging reads the marker back and notes the merge comparison in the run's log on the coordinator before the worker
+starts. The collector then needs exactly one passing first run per file, from before the worker started, with the same
+counts as on main and the same case names when both runs print them (Bun and Playwright). The reversed run must count
+as many tests, and any case it names as failed must be one that passed in both. Without that note, any such
+run blocks the unit. The comment says the comparison was made at the merge commit and gives both results. Any other git
+failure still fails setup. A test that needs behaviour added after the merge fails that first run, so its issue needs a
+check by hand.
 
 These runs never stack, repair a patch, push or open a PR. The collector matches each selected file to a Bash
 invocation and result in its package's event log. A missing or mismatched run, failed, missing, empty or skipped
@@ -532,7 +598,8 @@ described above, and its error says where the unit went. The shared `chrome` slo
 For example, `{"stagingHosts":["stage.google.com"],"forbidden":["billing.google.com","/sync"]}`
 allows HTTPS writes only to the listed staging host. Forbidden hosts include their subdomains.
 Forbidden path prefixes apply on all hosts. An optional `appWrites` list names exact HTTPS addresses, without a query string,
-that the app posts to by itself, such as `https://login.example.org/api/session` for a session renewal. Nothing else on that
+that the app posts to by itself, such as `https://login.example.org/api/session` for a session renewal. An address ending in a slash,
+such as `https://www.google.com/cdn-cgi/` for a CDN's own scripts, covers every address under it. Nothing else on that
 host is allowed, and a forbidden entry still wins. Check the destination before each action and stop
 if uncertain. **Fleet cannot block requests in flight.** It relies on the supervisor to report
 all non-GET writes. A forbidden or unverifiable write causes Fleet to refuse the record, remove
@@ -554,8 +621,8 @@ Some fixes cannot be shown by a read-only walk. They may be backend-only, or nee
 lacks. Release the walk with `fleet orchestrate walk-release owner/name#N "$slot" --not-visible "<reason>"`.
 Fleet frees the slot and records the reason for the linked PR.
 
-The rule is that a committed test that fails before the fix and passes after counts as proof. The exception is
-the classes the repo's hosted rules name. Each plan records why its class was chosen in `classFrom`. The values
+The rule is that a committed test that fails before the fix and passes after counts as proof. A class
+the repo's hosted rules name is an exception unless `proof.notVisible` says otherwise, as below. Each plan records why its class was chosen in `classFrom`. The values
 are `rule`, `label`, `owner`, `tests`, `ui` or `default`. On the next pass:
 
 - A walk chosen only by UI wording or UI paths (`ui`: the built-in UI vocabulary and paths, `uiPaths` or
@@ -563,8 +630,13 @@ are `rule`, `label`, `owner`, `tests`, `ui` or `default`. On the next pass:
   class. That is `defaultClass` if it is a fail-before class, otherwise the first fail-before class. The
   committed tests run the usual fail-before check. The close ask and proof comment quote the walker's reason.
   Later triages of the same PR keep the fallback.
-- Some walks are never downgraded. These are walks a configured hosted rule chose (`paths`, `issue` or
-  `signals`), and walks a hosted-class label, the principal's proof choice or the repo default chose. A PR that
+- A walk a configured hosted rule (`paths`, `issue` or `signals`) or the repo default chose is not downgraded unless
+  the repo sets `proof.notVisible` to `"test"`. It then falls back the same way, on a test the merged PR committed. The default, `"walk"`, keeps it
+  waiting. Mark a rule `"walkOnly": true` where a test cannot stand in, such as sign-in or firewall settings. A match
+  on any such rule keeps the walk. What counts as proof is the principal's choice for each repo, so set both in
+  `fleet-repos.json`, never in Fleet's code. After a proof setting changes, a finished unit is planned again under the
+  new settings before it can close.
+- Some walks are never downgraded, even where a hosted rule also matches. These are walks a hosted-class label or the principal's proof choice asked for. A PR that
   commits no test, a repo with no fail-before class and a deployment-confirmation walk cannot fall back either.
   Such a unit stays queued, and the walk command does not run it again. The digest lists it once under "Needs a
   walk with write access or seeded data" with the walker's latest reason. A supervised walk with write access or
@@ -603,7 +675,7 @@ clone lacks the commits, Fleet checks GitHub history and holds on incomplete evi
 pass, then exit; exit 1 when a unit's step failed). It will not start until `USER/CONFIG/fleet-principal.json` names the
 principal's `githubLogin`. Each pass recomputes how many builds and second looks can run together.
 For each eligible automatic worktree host, Fleet adds the repo's running units on that host to the number of
-additional 2-core, 4 GiB reservations that fit. Each projected start must pass the same five-minute load and memory
+additional reservations of the configured size that fit. Each projected start must pass the same five-minute load and memory
 checks as placement. Pending leases count at their reserved sizes, including package-specific sizes. Machine
 burst caps do not set the reservation. The pass reports each host's readings, free memory after pending leases,
 room and any refusal. `--max-units N` can lower the computed ceiling. A lower ceiling leaves running work alone.
@@ -662,15 +734,17 @@ opened before `Worker.ts` starts, so it can still truncate that command's own ou
 ### From open PR to merge
 
 Fleet reads the PR through `gh`, including unresolved threads, submitted reviews and the current head's check
-runs and commit statuses. It waits for pending required checks and reports their names. While review rounds
+runs and commit statuses. When a workflow ran more than once on the head for the same event, only its latest run
+counts, as on GitHub. Fleet waits for pending required checks and reports their names. While review rounds
 remain, any new unresolved thread triggers a repair, even when the reviewer supplied no severity tag.
 Fleet batches all new unresolved threads and failed required checks into one repair in the PR checkout.
 A PR GitHub reports as `DIRTY` or `CONFLICTING` gets a repair that merges `origin/<base>` into its branch, never a rebase or force-push, with each conflicting file as a finding the worker resolves; only a merge that passes Fleet's checks and quality is pushed on top of the head, a failed one escalates like any repair, and a PR that is only `BEHIND` gets no branch update.
 Fleet's checks always run on the resolved merge, even when the worker changed nothing, and judge the PR's whole change against the clean base branch commit that was merged in: they read the check recipes from that commit, never from the conflicted merge, and a test failing on the resolved merge and passing on that commit fails the repair.
 A resolution that leaves any line of conflict markers (`<<<<<<<`, `|||||||`, a bare `=======` or `>>>>>>>`, of any marker size) in a file it changed is not pushed.
-If no builder or slot is free, the PR waits. The brief includes the unit's answers, owner rulings and notes,
+If no builder or slot is free, the PR waits. The brief includes the owner's rulings, the supervising session's notes under their own label,
 the first comment and location of each thread, and up to 40 lines and 4,000 characters from each failed
-job. If job logs are unavailable, Fleet uses the check summary or status description when available.
+job. If job logs are unavailable, Fleet uses the check summary or status description when available. A required check can
+be a summary job that only says another job failed, so the brief adds the logs of up to three other failed jobs in the same run.
 
 In every round the worker applies the principal's rulings and judges each finding, including untagged ones.
 Fix HIGH and CRITICAL findings (Codex P0/P1) and never defer them. Fix a MEDIUM if the change is small and safe,
@@ -728,7 +802,7 @@ Each repo entry in `fleet-repos.json` under `orchestrate.repos` accepts these op
 
 - `minReviews` is a nonnegative integer, default 2. By default, approvals, change requests and submitted
   comment reviews on the current head count once per distinct reviewer other than the PR author.
-  After a queued head changes, at least one eligible review must cover the new head.
+  Before Fleet queues a changed head again, at least one eligible review must cover the new head.
   Earlier reviews from other identities still count toward the minimum. Fleet's pre-PR quality review does not count.
 - `codexLoginPattern` is a case-insensitive regular expression for the first comment author's GitHub login.
   It defaults to the Codex connector login with or without the bot suffix. Anchor custom patterns with
@@ -744,6 +818,8 @@ Each repo entry in `fleet-repos.json` under `orchestrate.repos` accepts these op
     "reviewers": ["chatgpt-codex-connector", "copilot-pull-request-reviewer[bot]", "quality-bot"],
     "exactHead": true,
     "verdicts": [{ "pattern": "^Quality review: PASS\\b", "name": "quality-bot" }],
+    "commentReviews": [{ "author": "github-actions[bot]", "head": "^<!-- app-review -->\\s*### Review of `([0-9a-f]{7,40})`",
+      "pass": "^\\W*(?:(?:verdict|review)\\W+)?(?:i\\s+)?approved?\\b|^The review ran out of turns" }],
     "blockingSeverity": ["P[01]", "HIGH", "CRITICAL"],
     "stickyBots": ["quality-bot", "scanner[bot]"],
     "ignoreBots": ["dependabot[bot]"],
@@ -832,7 +908,8 @@ Each finding gets exactly one answer, recorded on the unit with the head it was 
   marker `<!-- fleet-finding:<id> -->`.
 - `filed`: Fleet opened a follow-up issue through `open-issue` that links the PR and head.
   This happens when the worker deferred the finding, or after `maxRounds` for a finding nobody
-  answered. Fleet reuses the issue on later passes.
+  answered. Fleet reuses the issue on later passes. While that PR is still open its code is not on main, so the
+  follow-up issue is not triaged until the PR merges or closes.
 
 A rebuttal or filing is first recorded as pending under the policy lock, just before the post.
 Only a successful post confirms it, or, after a lost acknowledgement, finding the PR comment that
@@ -850,6 +927,30 @@ A blocking finding holds merge until it is fixed or rebutted. Fleet never files 
 or the round limit leaves the PR held, and the hold escalates after `stalledPasses` passes
 unless the reviewer edits the finding away. While rounds remain, every unanswered finding holds
 merge. Fleet never sends a review-thread reply to a review body or an issue comment.
+
+#### Reviews posted as comments
+
+`commentReviews` covers a review that arrives as a PR comment with a verdict in its text, such as a
+workflow that posts a model's review and edits the same comment on each push. Each rule needs:
+
+- `author`: the GitHub login that posts it. The same text from any other account is not read by the rule.
+- `head`: a case-insensitive regular expression that identifies the comment. Its first group captures
+  the reviewed commit, at least 7 hex digits.
+- `pass`: a case-insensitive regular expression matched against the text after the `head` match, trimmed.
+  Anything that does not match blocks, so list every wording that must not hold the PR, such as an
+  approval or a notice that the review did not finish.
+
+A review of the current head that misses `pass` is one finding with severity `OBJECTION`. It blocks
+whatever `blockingSeverity` lists, goes into a repair brief like other findings, is never filed as a
+follow-up and follows `maxRounds`. Its identity includes the reviewed commit, so a review of a new head
+is a new finding, and a rebutted one stays answered while its text is unchanged. A review of an older
+head neither blocks nor counts, and is not read for severity labels. A review that passes is still read
+for them like any other bot comment, so an approval that lists a blocking severity holds the PR unless
+`ignoreBots` names its author. `ignoreBots` never switches off a review that does not pass. Passing reviews do not count toward `minReviews`.
+
+Fleet does not wait for a review that has not been posted yet. If the PR must not merge before it
+arrives, make the job that posts it a required check. A workflow with a `paths` filter cannot be
+required as is, because PRs it skips would wait for it forever.
 
 #### Stalled PRs
 
@@ -1004,13 +1105,14 @@ If the hold persists on the same head for `stalledPasses` polls, Fleet escalates
 or enqueues the pinned head with
 `gh pr merge <n> --match-head-commit <sha>` and verifies the queue entry.
 
-Fleet records the queued head. A failing required check, an unanswered blocking thread,
-an unanswered blocking finding, a merge conflict or a different head
-triggers removal through the same `merge` policy. With `ask`, the separate subject
+Fleet records the queued head. GitHub removes a PR from the queue on a push. If the PR is
+already queued at a newer commit, Fleet records that commit and keeps the PR queued.
+An unsettled blocking thread or finding, a merge conflict or a failed required check on
+the current head triggers removal through the same `merge` policy. With `ask`, the separate subject
 `dequeue #<number>@<sha>` needs its own approval. Fleet records the reason in the ledger
 before sending the removal and verifies queue membership afterward. A resolved or rebutted
 thread releases its hold on the same head, and so does a fixed finding or a published rebuttal. A conflict requires a new commit before re-entry.
-Whenever a queued head changes, Fleet requires one fresh review at the new head even if the
+Before Fleet queues a changed head again, it requires one fresh review at the new head even if the
 usual minimum is zero. Earlier eligible reviews from distinct other reviewers count toward the
 remaining minimum. A fresh review by a returning reviewer counts that identity once.
 Fleet uses the configured `requestReview` or `deltaReview` path. When both are absent and a
@@ -1031,6 +1133,9 @@ An accepted merge request or a queue entry leaves the PR open in the ledger. If 
 the linked issue while the PR is open, Fleet holds the PR for the principal. It continues tending
 a PR still in GitHub's queue and lets a running repair finish. Once both exceptions end, the hold
 applies on the next poll. An earlier enqueue request alone grants no exception.
+If the PR itself merges or closes, the next live pass stops its running repair on the original
+box, frees the slot and reconciles the PR normally. This costs no failed attempt and asks no
+question. A repair that already finished follows the usual collection path.
 When GitHub reports `MERGED`, Fleet checks that the fetched base branch named by `baseRefName`
 contains the merge commit. For a non-default base, such as a stacked PR's parent branch,
 GitHub's `mergedAt` also confirms the merge even if the parent branch is gone. On the default
@@ -1515,7 +1620,8 @@ after they hand back, on the checks' own time limits.
 Before a unit is placed, `lib/dispatch-gates.ts` holds it back when any of these is true, and the result lists it under
 `held` with the reason:
 - it is parked on a question or a refusal;
-- an open PR conflicts with its change and it cannot stack on that PR;
+- an open PR conflicts with its change and it cannot stack on that PR, for example because main has newer changes to
+  the same files that the PR's branch lacks;
 - an open PR already carries its change: the unit is skipped, and the reason names that PR's URL;
 - a one-at-a-time slot it needs, such as `chrome`, is held by another unit's run.
 
@@ -1543,8 +1649,8 @@ attempt did not reserve every expected file, the patch no longer applies or a ba
 Only standalone builds from the current triage supply patches. Stacked builds and PR repairs
 depend on a different base, and a previous batch patch can include other issues.
 
-A single conflicting Fleet PR can serve as the base of a stack unless batching is enabled and
-both takes are batchable.
+A single conflicting Fleet PR whose branch holds main's newest changes to the unit's files can serve as the base of a
+stack unless batching is enabled and both takes are batchable.
 Other conflicts wait for the PRs to merge.
 
 Set `slots` on a repo in `orchestrate.repos` to reserve named resources for every build in that repo. The default is
@@ -1557,7 +1663,8 @@ Run `fleet quality <run-dir> --checkout <dir> --base <branch>` on the checkout t
 scratch clone of HEAD and compares it to the tip of `<base>`. It stages the build base on the builder's Linux box
 or another available Fleet box with the normal dependency cache. It applies the test edits, runs the changed
 tests, applies the remaining edits, then runs changed and marker tests. Each test runs with its package's
-runner, from the nearest package directory or the ancestor package whose Vitest config covers it. If dependencies are unavailable, review is deferred, or the base moves before
+runner, from the nearest package directory or the ancestor package whose Vitest config covers it. A review that finds
+every box full waits a minute and asks again, up to 20 times, before it counts as failed. If dependencies are unavailable, review is deferred, or the base moves before
 publication, the live loop keeps the checkout and retries quality on the next pass without charging a failed build. The
 builder is the run in `<run-dir>`: its handed-back patch (`<agent>-run.patch`, written when the run was collected) on
 that base, on top of the patches of any earlier builds it started from, must be exactly HEAD, or nothing is recorded. The result is recorded for that repo, base SHA and head SHA.
@@ -1574,7 +1681,8 @@ every one of these holds:
   cases under a name the file declares twice, the `describe` titles pick the changed one, and otherwise
   all of them must have failed. A first run the app refused to be reached on proves nothing.
   Fail-before is not applicable to tests without an ancestor `package.json` in the checkout.
-  Neither is it to a setup or fixture module in a test folder that declares no test.
+  Neither is it to a setup, fixture or Playwright helper module in a test folder that declares no test, nor to a
+  Markdown, JSON, CSV, TSV, SQL or XML file there. A settings file such as `tsconfig.json` still owes proof.
 - Split or speed up a timing-out test. Fleet allows a timeout increase only for a test that starts a process
   or runtime. Fleet counts a browser as a runtime for the whole file when the path contains `playwright`
   (case-insensitive), the file imports `@playwright/test` or `puppeteer`, or a test takes a `page` or
@@ -1585,7 +1693,17 @@ every one of these holds:
 - No added line lets the tests pass without running them: a skipped, deferred or focused case (`.skip`, `.skipIf`,
   `.todo`, `.fixme`, `.only`, `xit`, `xtest`, `xdescribe`, pytest `skip` or `xfail`), `--passWithNoTests` or
   `passWithNoTests: true`, or a test command followed by `|| true`. The refusal names each file and line.
-- Every marker test ran, and its report shows each case that uses the marker ran and passed.
+- Every marker test ran, and its report shows each case that uses the marker ran and passed. The exception is a test
+  the repo lists in `macTests`, described below. A case that was already off on main also passes, and the report
+  names it as `already off on main`. That needs all of: the change does not touch the test file, the file's run
+  exits 0 and reports the case as skipped, todo or fixme, and a run with neither the change's tests nor its source
+  reports the very same tests for that case: the same suite-qualified names, counts, lines and projects, with the same
+  ones off. Where a test that is off cannot be told apart from one that ran, the case is not excused. A case the report
+  only lacks, or one Playwright never reached, is still not run. A conditional declaration (`skipIf`, `runIf`, `if`)
+  is a case of its own, including one wrapped over several lines.
+  Known limit: two mutually exclusive skip declarations with the same name can be excused where Fleet compares no line
+  (Jest, Vitest).
+  Known limit: a `skipIf(…).each(…)` split over lines is not selected as a marker case.
 
 When the entire PR changes only tests, the build brief asks for a `sabotage_patch` string in the report's
 final JSON line. Capture a minimal Git diff against the base that breaks the behavior being checked. Include
@@ -1611,7 +1729,25 @@ such as `user.role === "reviewer"`, `roles: ["reviewer"]` or `hasRole("reviewer"
 Only test code is searched, never a README or notes kept beside the tests. The search covers the packages the diff
 touches and the packages that import the changed files, plus browser suites (a companion e2e workspace, shared e2e
 workspaces, root Playwright or Cypress specs) that drive the app through its URL. A change in one app never selects
-another app's own unit suite.
+another app's own unit suite. A lowercase code word in a render file, such as a field name, selects only tests that quote it.
+
+A test named by a table, a loop or a joined string is judged by the cases whose names fit its title. A marker in a
+helper is judged by the test files that import it. A helper no test imports is listed as not run.
+
+Some tests can run only on the Mac, such as a browser walk against a deployed site with a person's sign-in. List them
+as repo-relative patterns in the repo's entry in `orchestrate.repos`:
+
+```json
+"macTests": ["apps/web/e2e/*-walk-*.spec.ts"]
+```
+
+The quality gate does not select a matching marker test to run on a box, and does not fail because it did not run. The
+repo's own package checks are separate: if a check's script includes the file, it still runs on the box and can fail the
+build. The quality result and the PR body name the test as `left-for-mac`, not run here, with the command to run on the
+Mac. Fleet does not run it there. Every other marker test still has to pass. A listed test that the change itself adds or edits is judged as if it were not listed. The build and
+repair briefs tell the builder not to run listed tests, and verifying a merged PR does not pick one from the PR body
+unless that PR changed it. `macTests` differs from `macOnly`, which names files only the Mac may change and whose changes
+wait there as work. Neither setting affects the other.
 
 The reviewer reports only problems a user would realistically encounter using the changed feature. The next
 build receives each open high-severity finding. Its final JSON line supplies `review_responses`, an array with `id`, `status`
@@ -1694,9 +1830,10 @@ itself it only polls: nothing calls it.
 - One supervisor per repo on a machine. It holds a kernel lock on `supervise-<owner>-<name>.lock` beside the ledger, and
   a second one for the same repo exits 1 before its first pass. Each repo has its own lock.
 - The health file `supervise-<owner>-<name>.health.json` beside the ledger is rewritten after every pass. It holds `pid`,
-  `startedAt`, `intervalSec`, `passes`, `lastPassAt`, `lastRc`, `lastDurationMs`, `lastStalled` and, once stopped, `stoppedAt`. A
-  supervisor is alive while `stoppedAt` is absent and `lastPassAt` is no older than the interval plus the longest pass.
-- The first SIGINT or SIGTERM lets the running pass finish, skips its judgment, records `stoppedAt`, releases the lock and
+  `startedAt`, `intervalSec`, `passes`, `lastPassAt`, `lastRc`, `lastDurationMs`, `lastStalled`, `lastReportAt` (the last pass that printed
+  its report, so not one that failed to start or broke off), `stopRequestedAt` once told to stop and `stoppedAt` once stopped. A
+  supervisor works while `stoppedAt` is absent and `lastReportAt` is no older than the interval plus the longest pass.
+- The first SIGINT or SIGTERM lets the running pass finish, skips its judgment, records `stopRequestedAt` at once and `stoppedAt` at the end, releases the lock and
   exits 0. A second signal sends SIGTERM to the running pass.
 - `supervise-<owner>-<name>.state.json` beside the ledger keeps what the next pass compares against: the
   escalations already judged, each unit's run of failing passes, the retries held back by the hourly limit, and the
@@ -1747,77 +1884,60 @@ A failed call, a reply without valid JSON, a unit the reply leaves out, and an `
 - A retry verdict cannot help a unit that the retry command refuses. The loop's own rules (re-placement, strikes,
   stalled PRs) still handle units in flight.
 - The lock covers one machine. Run one supervisor per repo across the fleet.
-- A pass that hangs holds up the loop. Watch `lastPassAt` in the health file.
+- A pass that hangs holds up the loop. Nothing kills it; Vigil reports it when the supervisor is installed as a service (below).
+- On Linux a supervisor that crashes leaves its running pass alive, and the restarted one can start a second pass beside it.
+- The lock is per ledger, so two LifeOS folders on one machine can each run a supervisor for the same repo.
+- An install cut off halfway (a crash or power loss) can leave the service disabled or its unit damaged, and Vigil may then say
+  nothing. Run the install again and check it with `--status`.
+- A pass that works for more than 45 minutes is reported down, then back when it finishes. A Mac awake only in stretches
+  too short for the limit never reports a dead supervisor, because each sleep starts the wait again.
+- Vigil keeps its place before it posts, so a crash of Vigil between the two loses that one event.
 
 ### Running it
 
-The examples assume `bun`, `gh` and `claude` are on `PATH`, signed in as the principal. Replace `<lifeos>` with the
-LifeOS directory, and `<bun>` and the `PATH` value with this machine's paths. Nothing here is installed by Fleet.
-
-tmux, on Mac or Linux:
+As a login service, on macOS (launchd) or Linux (systemd user unit). It is off until you install it, one repo at a time:
 
 ```sh
-tmux new-session -d -s fleet-owner-name '<bun> <lifeos>/FLEET/Fleet.ts orchestrate supervise --repo owner/name'
+bun <lifeos>/FLEET/InstallSupervise.ts --repo owner/name              # install, or replace the installed one
+bun <lifeos>/FLEET/InstallSupervise.ts --repo owner/name --status
+bun <lifeos>/FLEET/InstallSupervise.ts --repo owner/name --uninstall  # stops after the running pass
+```
+
+- The repo must be in the orchestrate config, `USER/CONFIG/fleet-principal.json` must name the principal's
+  `githubLogin`, and `bun`, `gh` and `claude` must be on the `PATH` of the shell that installs it, signed in as the
+  principal. The installer writes the folders it found them in, this install's LifeOS directory (`LIFEOS_DIR`) and the
+  log path into the service. Run it again after a tool moves.
+- On macOS it starts at each login. On Linux the installer turns lingering on, for all of the user's services, so the
+  service manager starts at boot and keeps running across logout, and the supervisor starts at boot.
+- It restarts 60 seconds after a crash. After a clean stop (a first SIGINT or SIGTERM) it stays stopped until the next
+  login on macOS, or the next reboot on Linux, unless you start or install it by hand.
+- Stopping, reinstalling and uninstalling wait for the running pass, up to one hour, and the installer says so. A
+  supervisor still in its pass after that is killed.
+- Two repos whose names make the same slug (`team-a/app` and `team/a-app`) would share one service and one set of state
+  files, so the installer refuses the second and never removes the first in its place.
+- Stop a supervisor started by hand before you install; the installer refuses while one holds the lock. If one is started
+  by hand later, the lock refuses the second copy.
+- The log is `supervise-<owner>-<name>.log` beside the ledger, in `<lifeos>/MEMORY/STATE/fleet/`. Nothing rotates it.
+- The service gets none of the installing shell's variables. Fleet account tokens come from LifeOS's key file.
+- The installer adds the service to `USER/CONFIG/services.json`, so `TOOLS/Services.ts status` lists it.
+
+By hand in tmux, which does not survive a crash or a restart of the machine:
+
+```sh
+tmux new-session -d -s fleet-owner-name 'bun <lifeos>/FLEET/Fleet.ts orchestrate supervise --repo owner/name'
 tmux attach -t fleet-owner-name
 ```
 
 In tmux, Ctrl-C reaches the running pass as well, so that pass ends at once and the supervisor stops after it.
 
-macOS launchd, as a LaunchAgent so it runs in the principal's session with their sign-ins, saved as
-`~/Library/LaunchAgents/local.fleet-supervise.owner-name.plist`:
+### When it stops
 
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>local.fleet-supervise.owner-name</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string><bun></string><string><lifeos>/FLEET/Fleet.ts</string>
-    <string>orchestrate</string><string>supervise</string><string>--repo</string><string>owner/name</string>
-  </array>
-  <key>EnvironmentVariables</key>
-  <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
-  <key>RunAtLoad</key><true/>
-  <!-- Restart after a crash or a refused lock, not after a clean stop. -->
-  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
-  <key>ThrottleInterval</key><integer>60</integer>
-  <key>ExitTimeOut</key><integer>600</integer>
-  <key>StandardOutPath</key><string>/tmp/fleet-supervise.owner-name.log</string>
-  <key>StandardErrorPath</key><string>/tmp/fleet-supervise.owner-name.log</string>
-</dict>
-</plist>
-```
-
-```sh
-launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/local.fleet-supervise.owner-name.plist
-launchctl bootout "gui/$(id -u)/local.fleet-supervise.owner-name"   # SIGTERM: stops after the running pass
-```
-
-Linux systemd, as a user unit saved as `~/.config/systemd/user/fleet-supervise-owner-name.service`:
-
-```ini
-[Unit]
-Description=Fleet supervisor for owner/name
-After=network-online.target
-
-[Service]
-ExecStart=<bun> <lifeos>/FLEET/Fleet.ts orchestrate supervise --repo owner/name
-Environment=PATH=%h/.bun/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-# SIGTERM goes to the supervisor alone, so the running pass can finish; the rest is killed at the stop timeout.
-KillMode=mixed
-TimeoutStopSec=600
-Restart=on-failure
-RestartSec=60
-
-[Install]
-WantedBy=default.target
-```
-
-```sh
-systemctl --user daemon-reload
-systemctl --user enable --now fleet-supervise-owner-name.service
-journalctl --user -u fleet-supervise-owner-name -f
-loginctl enable-linger "$USER"   # keep it running while logged out
-```
+Vigil watches the supervisors installed as login services on its five-minute tick (`VIGIL/adapters/services_fleet.ts`)
+and only reports. It finds them by their plist or unit file, so a supervisor run by hand, or one that was uninstalled,
+never raises an alert, whatever health file it left. It posts one high event under the `services` source when an installed
+supervisor has finished no pass for the interval plus 10 minutes with its process gone, or the interval plus 45 minutes
+with its process alive. A service that has written no health file, or one Vigil cannot read, is reported on the first
+tick more than 15 minutes after Vigil first sees it so. It posts one info event once the supervisor runs and has finished a pass again. A clean stop posts
+nothing, but a later start that fails does. Vigil's general service readers leave these services out. Time the machine
+slept or was off does not count. Whether a high event reaches the phone is Vigil's policy (`routes.high`); it is always in Vigil's log and
+dashboard. Vigil runs on the same machine, so a machine that stays off reports nothing.

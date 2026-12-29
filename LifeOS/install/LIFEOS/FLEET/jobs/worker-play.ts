@@ -177,6 +177,7 @@ async function main() {
   if (extras?.path.length) env.PATH = [...extras.path, env.PATH ?? ""].join(":");
   // The run's own temp folder (zsh takes heredoc temp files from TMPPREFIX), and a bun that skips the dotenv files it may not read.
   Object.assign(env, { TMPDIR: tmp, TMPPREFIX: join(tmp, "zsh"), BUN_OPTIONS: "--no-env-file" });
+  if (spec.caps) Object.assign(env, (await import(join(runDir, "run-caps.ts")) as typeof import("../lib/run-caps")).testWorkerEnv(spec.caps));
   if (!mac && !env.TZ && existsSync("/etc/localtime")) env.TZ = ":" + real("/etc/localtime");
   // The profile is only a request: a machine-wide codex requirements file can make codex fall back to a wider one with
   // no more than a warning. So one command runs under the same request first and tries a credential store this box has

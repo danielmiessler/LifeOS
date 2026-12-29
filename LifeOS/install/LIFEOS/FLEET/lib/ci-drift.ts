@@ -114,12 +114,19 @@ export function workflowReader(taskRunner: { command: string; envPrefix: string 
   }
 
   function rootTasks(line: string, cwd: string): Invocation[] | undefined {
-    if (!line.includes("!") || /[&|;]/.test(line) || posix.normalize(cwd).replace(/\/$/, "") !== ".") return;
+    if (/[&|;]/.test(line) || posix.normalize(cwd).replace(/\/$/, "") !== ".") return;
+    if (checks.some(c => c.turbo)) line = line.replace(/^(?:VITEST_(?:MAX_(?:WORKERS|THREADS|FORKS)|MIN_(?:THREADS|FORKS))=\d+\s+)+/, "");
     const words = runnerWords(line);
-    if (!words || words.workspaces.length || !words.exclusions.length || !words.exclusions.every(literalSelector)) return;
-    const { executable, exclusions, rest } = words;
+    if (!words) return;
+    const { executable, exclusions, workspaces, rest } = words;
     const runner = executable === "npx" || executable === "bunx" ? rest.shift() : executable;
-    if (runner !== taskRunner.command || rest.shift() !== "run" || !rest.length || !rest.every(t => scriptName.test(t))) return;
+    if (runner?.replace(/^(?:\.\/)?node_modules\/\.bin\//, "") !== taskRunner.command || rest.shift() !== "run") return;
+    if (workspaces.length === 1 && !exclusions.length && literalSelector(workspaces[0]!) && !line.includes(" -- ")) {
+      const check = checks.find(c => c.turbo && c.script === rest[0]);
+      if (check && rest.slice(1).every(arg => /^(?:--cache=local:rw|--cache-dir=[\w./-]+|--log-prefix=(?:none|task)|--output-logs=full|--ui=stream|--env-mode=loose|--concurrency=1)$/.test(arg)))
+        return [{ dir: ".", workspace: workspaces[0]!, script: check.script, kind: check.kind }];
+    }
+    if (workspaces.length || !exclusions.length || !exclusions.every(literalSelector) || !rest.length || !rest.every(t => scriptName.test(t))) return;
     return rest.flatMap(script => {
       const kind = kindOf(script);
       return kind ? [{ dir: ".", exclusions, script, kind }] : [];

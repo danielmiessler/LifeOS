@@ -15,7 +15,7 @@ type DeployConfig = {
   /** Production hosts. A deployment walk counts only on one of them. */
   hosts?: string[];
 };
-/** `appWrites`: exact addresses the app posts to by itself, such as a session renewal. */
+/** `appWrites`: addresses the app posts to by itself, such as a session renewal. One ending in a slash covers everything under it. */
 type WalkWrites = { stagingHosts: string[]; forbidden: string[]; appWrites?: string[] };
 /** The machine running `fleet orchestrate`. */
 export const PRINCIPAL_MACHINE = "principal-machine";
@@ -25,7 +25,7 @@ export type ProofConfig = {
   uiPaths?: string[];
   uiIssue?: string;
   classes: Record<string, Requirement>;
-  rules: { class: string; paths?: string[]; issue?: string; signals?: string; allPaths?: boolean }[];
+  rules: { class: string; paths?: string[]; issue?: string; signals?: string; allPaths?: boolean; walkOnly?: boolean }[];
   defaultClass?: string;
   deploy?: DeployConfig;
   localApp?: { paths: string[]; command: string[] };
@@ -34,6 +34,8 @@ export type ProofConfig = {
   hostedWalk?: HostedWalk;
   /** What a walk that cannot run does: ask the principal once, or leave closure manual. */
   unavailable?: "park" | "manual";
+  /** What proves a fix no read-only walk can show: `test` takes the merged PR's fail-before test, `walk` (the default) keeps waiting. */
+  notVisible?: "test" | "walk";
 };
 
 /** A walk holds the shared browser slot this long, so no walk command may run longer. */
@@ -53,21 +55,25 @@ const relativePath = (p: string) => p.split("/").every(part => /^[\w@.-]+$/.test
 const globs = (v: unknown): v is string[] => Array.isArray(v) && v.length > 0 && v.every(p =>
   typeof p === "string" && p.trim() && !p.startsWith("/") && !p.split("/").includes("..") && new Bun.Glob(p));
 const matches = (patterns: string[], path: string) => patterns.some(p => new Bun.Glob(p).match(path));
+/** Whether `file` is a `macTests` test the change leaves alone. One the change adds or edits still has to prove itself like any other. */
+export const leftForMac = (macTests: string[] | undefined, file: string, changed: string[]) =>
+  !!macTests && matches(macTests, file) && !changed.includes(file);
 
 export function checkedProof(value: unknown): ProofConfig {
   const cfg = value as ProofConfig;
   const map = (v: unknown, keys?: string[]) => v && typeof v === "object" && !Array.isArray(v) &&
     (!keys || Object.keys(v).every(k => keys.includes(k)));
   invariant(!(map(cfg) && Object.hasOwn(cfg, "hostedLane")), 'proof.hostedLane is replaced by proof.lanes["hosted-walk"]');
-  invariant(map(cfg, ["classes", "rules", "defaultClass", "deploy", "localApp", "lanes", "hostedWalk", "unavailable", "walkWrites", "uiPaths", "uiIssue"]) && map(cfg.classes) &&
+  invariant(map(cfg, ["classes", "rules", "defaultClass", "deploy", "localApp", "lanes", "hostedWalk", "unavailable", "notVisible", "walkWrites", "uiPaths", "uiIssue"]) && map(cfg.classes) &&
     Object.entries(cfg.classes).every(([k, v]) => /^[\w-]+$/.test(k) && ["fail-before", "local-app", "hosted-walk"].includes(v)) &&
     Array.isArray(cfg.rules), "Invalid proof classes or rules");
   const known = (name: string) => typeof name === "string" && Object.hasOwn(cfg.classes, name);
   invariant(cfg.defaultClass === undefined || known(cfg.defaultClass), "Unknown proof defaultClass");
   for (const r of cfg.rules) {
-    invariant(map(r, ["class", "paths", "issue", "signals", "allPaths"]) && known(r.class) &&
+    invariant(map(r, ["class", "paths", "issue", "signals", "allPaths", "walkOnly"]) && known(r.class) &&
       (r.paths || r.issue || r.signals) && (r.paths === undefined || globs(r.paths)) &&
-      (r.allPaths === undefined || (typeof r.allPaths === "boolean" && r.paths)), "Invalid proof rule");
+      (r.allPaths === undefined || (typeof r.allPaths === "boolean" && r.paths)) &&
+      (r.walkOnly === undefined || (typeof r.walkOnly === "boolean" && cfg.classes[r.class] === "hosted-walk")), "Invalid proof rule");
     for (const re of [r.issue, r.signals]) if (re !== undefined)
       invariant(typeof re === "string" && re.trim() && new RegExp(re, "i"), "Invalid proof pattern");
   }
@@ -81,7 +87,7 @@ export function checkedProof(value: unknown): ProofConfig {
       writes.forbidden.every(v => host(v) || (typeof v === "string" && /^\/[\w./-]*$/.test(v) &&
         !v.includes("//") && !v.split("/").some(p => p === "." || p === ".."))) &&
       (writes.appWrites === undefined || (Array.isArray(writes.appWrites) && writes.appWrites.every(v => typeof v === "string" &&
-        /^https:\/\/[a-z0-9.-]+\/[\w./-]+$/.test(v) && new URL(v).href === v))), "Invalid walk write settings");
+        /^https:\/\/[a-z0-9.-]+\/[\w./-]+$/.test(v) && new URL(v).href === v && !new URL(v).pathname.includes("//")))), "Invalid walk write settings");
   }
   const d = cfg.deploy;
   if (d !== undefined) {
@@ -117,6 +123,7 @@ export function checkedProof(value: unknown): ProofConfig {
     kind === "hosted-walk" ? host === PRINCIPAL_MACHINE : typeof host === "string" && host !== PRINCIPAL_MACHINE && /^[a-z0-9-]+$/.test(host)),
   `Invalid proof lanes: fail-before and local-app take auto or a roster machine name, hosted-walk takes ${PRINCIPAL_MACHINE}`);
   invariant(cfg.unavailable === undefined || cfg.unavailable === "park" || cfg.unavailable === "manual", "Invalid proof unavailable: park or manual");
+  invariant(cfg.notVisible === undefined || cfg.notVisible === "test" || cfg.notVisible === "walk", "Invalid proof notVisible: test or walk");
   return cfg;
 }
 
@@ -128,6 +135,8 @@ export type ClosePlan = {
   walkWrites?: WalkWrites;
   proofClass: string;
   classFrom?: ClassFrom;
+  /** A matching rule is `walkOnly`, or a label or the principal also asked for the walk, so only the principal's ruling lets a test stand in. */
+  walkOnly?: true;
   /** The walker's reason the fix could not be shown read-only, kept when the plan fell back to a test proof. */
   notVisible?: string;
   /** The principal's words accepting that test as the proof. */
@@ -156,6 +165,16 @@ export type ClosePlan = {
   locations: Record<string, { line: number; mocks: number[] }>;
 };
 
+export const QUALITY_HEADING = "## Pre-PR quality gates";
+
+/** A PR body without Fleet's own report, whose fixed headings and review rows describe the checks, not the change. */
+export function withoutQualityReport(body: string): string {
+  const lines = body.split("\n"), start = lines.findIndex(l => l.trim() === QUALITY_HEADING);
+  if (start < 0) return body;
+  const length = lines.slice(start + 1).findIndex(l => /^##? /.test(l));
+  return [...lines.slice(0, start), ...(length < 0 ? [] : lines.slice(start + 1 + length))].join("\n");
+}
+
 /** Shared by triage and the worker, which reads the full, unrenamed merge diff. */
 export function testAsset(path: string): boolean {
   return /(?:^|\/)(?:__(?:tests|snapshots|fixtures|mocks|helpers|test[-_]?utils)__|tests?|e2e|testing|mocks?|fixtures?|test[-_.]?(?:utils?|helpers?|support|fixtures?|mocks?|setup|data))\//i.test(path)
@@ -182,7 +201,7 @@ export function proofClass(paths: string[], issue: string, cfg?: ProofConfig, la
   return classify(paths, issue, cfg, labels, ownerClass)?.name;
 }
 
-export function classify(paths: string[], issue: string, cfg?: ProofConfig, labels: string[] = [], ownerClass?: string): { name: string | undefined; from: ClassFrom } | undefined {
+export function classify(paths: string[], issue: string, cfg?: ProofConfig, labels: string[] = [], ownerClass?: string): { name: string | undefined; from: ClassFrom; walkOnly?: true } | undefined {
   if (!cfg || !paths.length) return;
   const production = paths.filter(p => !testAsset(p));
   const normalize = (s: string) => s.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[-_./]+/g, " ");
@@ -192,11 +211,12 @@ export function classify(paths: string[], issue: string, cfg?: ProofConfig, labe
     ? cfg.defaultClass : names.find(k => cfg.classes[k] === need);
   const hosted = find("hosted-walk");
   const covers = (patterns: string[]) => production.length > 0 && production.every(p => matches(patterns, p));
-  const mandatory = production.length > 0 && cfg.rules.find(r => cfg.classes[r.class] === "hosted-walk" && (
+  const mandatory = production.length ? cfg.rules.filter(r => cfg.classes[r.class] === "hosted-walk" && (
     (r.paths && (r.allPaths ? covers(r.paths) : production.some(p => matches(r.paths!, p)))) ||
-    (r.issue && new RegExp(r.issue, "i").test(issue)) || (r.signals && new RegExp(r.signals, "i").test(signals))));
-  if (mandatory) return { name: mandatory.class, from: "rule" };
+    (r.issue && new RegExp(r.issue, "i").test(issue)) || (r.signals && new RegExp(r.signals, "i").test(signals)))) : [];
   const requested = names.find(k => cfg.classes[k] === "hosted-walk" && labels.some(l => l.trim().toLowerCase() === k.toLowerCase()));
+  const walkOnly = !!requested || (!!ownerClass && cfg.classes[ownerClass] === "hosted-walk") || mandatory.some(r => r.walkOnly);
+  if (mandatory.length) return { name: mandatory[0]!.class, from: "rule", ...(walkOnly && { walkOnly: true as const }) };
   if (requested) return { name: requested, from: "label" };
   if (ownerClass && names.includes(ownerClass)) return { name: ownerClass, from: "owner" };
   if (!production.length) return { name: find("fail-before"), from: "tests" };
@@ -528,7 +548,7 @@ function allowedWrite(value: string, policy: WalkWrites) {
   const host = u.hostname.toLowerCase();
   const path = u.pathname.toLowerCase().replace(/\/+/g, "/");
   if (u.username || u.password || u.port ||
-      !(policy.appWrites?.includes(value) || policy.stagingHosts.some(h => h.toLowerCase() === host))) return false;
+      !(policy.appWrites?.some(a => a.endsWith("/") ? (u.origin + u.pathname).startsWith(a) : a === value) || policy.stagingHosts.some(h => h.toLowerCase() === host))) return false;
   return !policy.forbidden.some(entry => {
     const rule = entry.toLowerCase();
     return rule.startsWith("/") ? path.startsWith(rule.replace(/\/$/, "")) : host === rule || host.endsWith("." + rule);

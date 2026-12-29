@@ -46,7 +46,7 @@ export function modelConfirm(infer: Infer): Confirm {
         : [`Files found on origin/main: ${(judged.files ?? []).join(", ")}`],
       `Done check: ${judged.doneCheck ?? ""}`,
       // The issue body predates the owner's later rulings; without this the judge blocks a take the owner already decided.
-      ...(judged.override ? ["", `Owner decision recorded by the supervising session (settles any wait on the owner it covers): ${judged.override.reason}`] : []),
+      ...(judged.override ? ["", `Decision recorded by the supervising session (settles any wait on the owner it covers): ${judged.override.reason}`] : []),
       ...(rules ? ["", "Repo rules:", rules] : []),
     ].join("\n");
     const text = (await infer(handoff ? `${SYSTEM} ${HANDOFF}` : SYSTEM, prompt)).trim();

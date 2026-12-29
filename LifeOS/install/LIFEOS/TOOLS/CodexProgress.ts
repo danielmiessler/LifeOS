@@ -78,6 +78,7 @@ import { credentialReadDenies } from "./lib/Sandbox";
 import { codexAccountsDir } from "../FLEET/lib/codex-store";
 import { agyHome, agyRunsRoot, closeRunHome, makeRunDir } from "./lib/AgyHome";
 import { getClaudeDir, lifeosPath } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
+import { redactSecretValues } from "../../hooks/lib/egress-shapes";
 import { reportHerdrWorker } from "../../hooks/lib/herdr-tabs";
 import { agentLaneTag, laneLabel } from "../../hooks/lib/route-label";
 import { invariant, InvariantViolation } from "./Invariant";
@@ -924,9 +925,9 @@ export function failureReason(o: { verdict: string; timeoutMs: number; partial: 
   if (o.remoteFault) return o.remoteFault;
   const runner = o.runner === "claude" ? "Claude Code" : "codex";
   if (o.spawnError) return `${runner} could not start: ${o.spawnError}`;
-  if (o.vendorError) return o.vendorError.slice(0, 600);
+  if (o.vendorError) return redactSecretValues(o.vendorError).slice(0, 600);
   if (o.stdoutError) return `reading ${runner}'s output failed: ${o.stdoutError}`;
-  const lastLine = (o.stderrTail ?? "").split("\n").map((l) => l.trim()).filter(Boolean).pop();
+  const lastLine = redactSecretValues(o.stderrTail ?? "").split("\n").map((l) => l.trim()).filter(Boolean).pop();
   if (o.exitCode === null && o.signal) return lastLine ? `${runner} was killed by ${o.signal}: ${lastLine.slice(0, 400)}` : `${runner} was killed by ${o.signal}`;
   return lastLine ? `${runner} exited ${o.exitCode}: ${lastLine.slice(0, 400)}` : `${runner} exited ${o.exitCode} and reported no error`;
 }

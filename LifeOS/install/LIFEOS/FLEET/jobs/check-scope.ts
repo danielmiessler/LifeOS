@@ -10,7 +10,7 @@ import { spawn } from "node:child_process";
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, opendirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import type { BaseRerun, CheckResult, CheckSpec, HeadRerun } from "./claude-play";
-import { checkSteps, executionBudgetMs, needsFullBudget, perPackageChecks, packageChecks, runBudget, singleProcess, type CheckLimits, type TestData } from "./check-recipe";
+import { checkSteps, executionBudgetMs, needsFullBudget, perPackageChecks, packageChecks, runBudget, scriptName, singleProcess, turboPrerequisites, type CheckLimits, type TestData } from "./check-recipe";
 
 /** The run-folder file lib/repo.ts handbackCommand reads. */
 export const AGENT_PATCH = "agent.patch";
@@ -18,16 +18,22 @@ export const AGENT_PATCH = "agent.patch";
 /** What a PR repair writes at the checkout root for Fleet to read. lib/live.ts takes both out of the patch. */
 export const ANSWERS_FILE = "thread-answers.json", FOLLOW_UPS_FILE = "follow-ups.json";
 
-/** A package.json read as a regular file under 1 MiB, never through a link the agent could have planted. */
-export function readManifest(dir: string): Record<string, unknown> | null {
+/** Only regular files under 1 MiB, never through a link the agent could have planted. */
+export function readRecipe(path: string): string | null {
   try {
-    const fd = openSync(join(dir, "package.json"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const st = fstatSync(fd);
       if (!st.isFile() || st.size > 1 << 20) return null;
-      const j = JSON.parse(readFileSync(fd, "utf8")) as unknown;
-      return j && typeof j === "object" && !Array.isArray(j) ? j as Record<string, unknown> : null;
+      return readFileSync(fd, "utf8");
     } finally { closeSync(fd); }
+  } catch { return null; }
+}
+
+export function readManifest(dir: string): Record<string, unknown> | null {
+  try {
+    const j = JSON.parse(readRecipe(join(dir, "package.json")) ?? "null") as unknown;
+    return j && typeof j === "object" && !Array.isArray(j) ? j as Record<string, unknown> : null;
   } catch { return null; }
 }
 
@@ -52,16 +58,17 @@ export function changedPackages(work: Workspace, changed: string[]): string[] {
   return packageScope(work, changed).dirs;
 }
 
+/** `outside`: changed files no package holds. `fresh`: folders of changed manifests that are not packages. */
 function packageScope(work: Workspace, changed: string[]) {
-  if (!changed.length) return { dirs: [], uncovered: false, rootChanged: false };
+  if (!changed.length) return { dirs: [], outside: [], fresh: [] };
   const globs = workspaceGlobs(typeof work === "string" ? readManifest(work)?.workspaces : work.workspaces);
   const isPackage = typeof work === "string"
     ? (dir: string) => lstatSync(join(work, dir, "package.json"), { throwIfNoEntry: false })?.isFile() === true
     : work.isPackage;
   const found = new Set<string>();
-  let uncovered = false, rootChanged = false;
+  const outside: string[] = [], fresh: string[] = [];
   for (const file of changed) {
-    if (file.endsWith("/package.json") && !isPackage(dirname(file))) uncovered = true;
+    if (file.endsWith("/package.json") && !isPackage(dirname(file))) fresh.push(dirname(file));
     if (!globs) { found.add("."); continue; }
     let covered = false;
     for (let d = dirname(file); d !== "."; d = dirname(d)) {
@@ -71,9 +78,9 @@ function packageScope(work: Workspace, changed: string[]) {
         break;
       }
     }
-    if (!covered) rootChanged = true;
+    if (!covered) outside.push(file);
   }
-  return { dirs: [...found].sort(), uncovered, rootChanged };
+  return { dirs: [...found].sort(), outside, fresh };
 }
 
 /**
@@ -265,20 +272,28 @@ async function withCaches(run: string, home: string, git: Git, c: CheckSpec, exe
     if (realpathSync(path) !== path) throw Error("Expected an unlinked tool cache at " + path);
     return path;
   };
+  if (c.fresh) {
+    const own = directory(join(realpathSync(run), "fresh-cache-" + crypto.randomUUID()));
+    try { return await execute({ ...c, cacheDirs: c.caches.map(({ name, env, args }) => ({ path: directory(join(own, name)), env, args })) }); }
+    finally { rmSync(own, { recursive: true, force: true }); }
+  }
   const root = directory(join(realpathSync(home), "fleet-cache"));
   const repo = directory(join(root, git.key));
-  const inputs = JSON.stringify([git.base, checkedAgainst(git), c.script, c.scope, c.package, c.when, c.caches]);
+  const inputs = JSON.stringify([git.base, checkedAgainst(git), c.script, c.scope, c.package, c.when, c.caches, c.turbo]);
   const release: (() => void)[] = [], cacheDirs: NonNullable<CheckSpec["cacheDirs"]> = [];
   let cold = false;
   try {
     for (const { name, env, args } of c.caches) {
       if (!/^[A-Za-z0-9][\w.-]{0,63}$/.test(name)) throw Error("Invalid tool cache path");
-      // Keep the lock and base outside the writable mount. Checks share it, eviction needs it exclusively.
+      // Serialize Turbo writers to this folder only. Other tools can share their eviction lock.
       const meta = join(repo, "." + name);
-      let lock = tryKernelLock(meta + ".lock", "shared");
+      const mode = c.turbo ? "exclusive" : "shared";
+      let lock = tryKernelLock(meta + ".lock", mode);
+      // A Turbo writer already owns the cache. Use these slots immediately for the uncached check.
+      if (c.turbo && lock.status === "busy") return execute({ ...c, timeoutMs: c.coldTimeoutMs ?? c.timeoutMs });
       while (lock.status === "busy") {
         await Bun.sleep(50);
-        lock = tryKernelLock(meta + ".lock", "shared");
+        lock = tryKernelLock(meta + ".lock", mode);
       }
       if (lock.status !== "held") throw Error("Cannot lock tool cache " + name);
       release.push(lock.release);
@@ -289,7 +304,7 @@ async function withCaches(run: string, home: string, git: Git, c: CheckSpec, exe
       finally { dir.closeSync(); }
     }
     const result = await execute({ ...c, cacheDirs, timeoutMs: cold ? c.coldTimeoutMs ?? c.timeoutMs : c.timeoutMs });
-    if (result.outcome !== "pass" || result.partial) return result;
+    if (result.outcome !== "pass" || result.partial || result.packages?.some(p => p.runner === "direct")) return result;
     for (const { name } of c.caches) {
       const marker = join(repo, "." + name + ".base"), tmp = marker + "." + crypto.randomUUID();
       writeFileSync(tmp, inputs, { flag: "wx" });
@@ -321,11 +336,13 @@ function combine(c: CheckSpec, parts: (CheckResult & { dir: string })[]): CheckR
     // Kept only while missing test data is all that went wrong.
     ...(shown.every(p => p.testData) && { testData: shown[0]?.testData }),
     ms: parts.reduce((a, p) => a + p.ms, 0), tail: tail.slice(Math.max(0, tail.length - TAIL_CHARS + summary.length)) + summary,
-    packages: parts.map((p) => ({ dir: p.dir, outcome: p.outcome, exit: p.exit, ms: p.ms })) };
+    packages: parts.map((p) => ({ dir: p.dir, outcome: p.outcome, exit: p.exit, ms: p.ms, ...(p.runner && { runner: p.runner }) })) };
 }
 
 function checkTargets(c: CheckSpec, packages: string[], applicable: CheckSpec[]) {
   if (c.scope === "root") return ["."];
+  // A root check may leave out part of a package's own tests.
+  if (c.fresh) return packages;
   return packages.filter(dir => !applicable.some(root =>
     root.scope === "root" && root.kind === c.kind && root.when?.includes(dir)));
 }
@@ -393,6 +410,10 @@ function* waves(checks: CheckSpec[], budget: number, mode: (check: CheckSpec) =>
   }
 }
 
+/** What a checks-only run judged, for its verdict: the changed files its scope saw, those no check covers, why else
+ *  coverage is incomplete, and whether the prepared worktree differs from the commit that was sent. */
+export type ScopeFacts = { changed: string[]; uncovered: string[]; partial: string[]; rewritten: boolean };
+
 /**
  * Everything after the agent: its patch saved first, then the checks over the packages that patch touches. A check
  * that fails in test files its output names in full is rerun once, with `onBase`, on just those files in a clean
@@ -402,17 +423,31 @@ function* waves(checks: CheckSpec[], budget: number, mode: (check: CheckSpec) =>
  */
 export async function agentChecks(o: { run: string; realHome: string; git?: Git; prime?: boolean; checks: CheckSpec[]; runIn: ScopedRun;
   limits?: CheckLimits; reserve?: Reserve; emit?: (r: CheckResult) => void; testData?: TestData[];
-  onBase?: (root: string, dir: string, check: CheckSpec) => Promise<CheckResult> }): Promise<CheckResult[]> {
+  onBase?: (root: string, dir: string, check: CheckSpec) => Promise<CheckResult>;
+  /** Given only by a checks-only run. */
+  onFacts?: (facts: ScopeFacts) => void }): Promise<CheckResult[]> {
   if (!o.git) throw new Error("the run has no base commit to take the agent's patch against, so no check ran");
   const patched = o.prime ? [] : await saveAgentPatch(o.run, o.realHome, o.git);
   // Counted as root changes, the replies would run every package's checks and mark each result partial. A repair that
-  // only replies still runs its checks.
-  const code = patched.filter(f => f !== ANSWERS_FILE && f !== FOLLOW_UPS_FILE), changed = code.length ? code : patched;
-  if (!o.prime && !changed.length) return scopedChecks(o.checks, [], [], o.runIn, o.emit);
+  // only replies still runs its checks. A checks-only run has no replies, so it judges every file.
+  const code = patched.filter(f => f !== ANSWERS_FILE && f !== FOLLOW_UPS_FILE), changed = o.onFacts || !code.length ? patched : code;
+  const facts: ScopeFacts = { changed, uncovered: [], partial: [], rewritten: lstatSync(join(o.run, AGENT_PATCH), { throwIfNoEntry: false })?.size !== 0 };
+  if (!o.prime && !changed.length) {
+    o.onFacts?.(facts);
+    return scopedChecks(o.checks, [], [], o.runIn, o.emit);
+  }
   let base: Promise<string> | undefined, head: Promise<string> | undefined;
   try {
-    return await changeChecks(o, o.git, changed, () => base ??= baseCheckout(o.run, o.realHome, o.git!),
-      () => head ??= headCheckout(o.run, o.realHome, o.git!));
+    const results = await changeChecks(o, o.git, changed, () => base ??= baseCheckout(o.run, o.realHome, o.git!),
+      () => head ??= headCheckout(o.run, o.realHome, o.git!), o.onFacts && facts);
+    // A check can write over a file it is meant to judge, such as generated types.
+    if (o.onFacts) {
+      await saveAgentPatch(o.run, o.realHome, o.git);
+      const patch = readFileSync(join(o.run, AGENT_PATCH), "latin1");
+      facts.rewritten ||= changed.some(f => patch.includes(`diff --git a/${Buffer.from(f).toString("latin1")} `)) || patch.includes('diff --git "');
+    }
+    o.onFacts?.(facts);
+    return results;
   } finally {
     for (const checkout of [base, head]) if (checkout) await checkout.then(root => rmSync(root, { recursive: true, force: true }), () => {});
   }
@@ -439,7 +474,7 @@ function comparable(original: CheckResult, rerun: CheckResult, list: string[]) {
 const passedIn = (x: CheckResult, list: string[]) => list.filter(f => x.ran?.includes(f) && !x.failing?.includes(f));
 
 async function changeChecks(o: Parameters<typeof agentChecks>[0], g: Git, changed: string[], baseRoot: () => Promise<string>,
-  headRoot: () => Promise<string>) {
+  headRoot: () => Promise<string>, facts?: ScopeFacts) {
   const { key } = g, base = checkedAgainst(g);
   const bare = join(o.realHome, "fleet-repos", key + ".git");
   const read = (...args: string[]) => git("reading check recipes", ["--no-replace-objects", "--git-dir=" + bare, ...args],
@@ -448,17 +483,25 @@ async function changeChecks(o: Parameters<typeof agentChecks>[0], g: Git, change
   // come from this run's pin, even when another sync has already moved the shared ref.
   const blobs = new Map<string, string>();
   for (const item of (await read("ls-tree", "-rz", base)).split("\0")) {
-    const entry = /^100(?:644|755) blob ([a-f0-9]+)\t((?:.*\/)?package\.json)$/.exec(item);
+    const entry = /^100(?:644|755) blob ([a-f0-9]+)\t((?:.*\/)?(?:package\.json|turbo\.jsonc?))$/.exec(item);
     if (entry) blobs.set(entry[2]!, entry[1]!);
   }
+  const useTurbo = o.checks.some(c => c.turbo);
   async function manifest(dir: string) {
     const oid = blobs.get(join(dir, "package.json"));
     const data = oid ? JSON.parse(await read("cat-file", "blob", oid)) : {};
-    const dependencies = [data.dependencies, data.devDependencies, data.peerDependencies, data.optionalDependencies]
-      .flatMap(deps => Object.keys(deps ?? {}));
-    return { name: data.name, workspaces: data.workspaces, scripts: data.scripts ?? {}, dependencies };
+    const groups = [data.dependencies, data.devDependencies, data.peerDependencies, data.optionalDependencies];
+    const dependencies = groups.flatMap(deps => Object.keys(deps ?? {}));
+    const workspaceDep = (name: string) => groups.some(deps => String(deps?.[name]).startsWith("workspace:"));
+    const config = (file: string) => {
+      const oid = blobs.get(join(dir, file));
+      return oid && useTurbo ? read("cat-file", "blob", oid) : undefined;
+    };
+    return { name: data.name, workspaces: data.workspaces, scripts: data.scripts ?? {}, dependencies, workspaceDep,
+      config: await config("turbo.json"), jsonc: await config("turbo.jsonc") };
   }
   const root = await manifest(".");
+  const { config } = root;
   const isPackage = (dir: string) => blobs.has(join(dir, "package.json"));
   const workspace = { workspaces: root.workspaces, isPackage };
   const allPackages = () => packageScope(workspace, [...blobs.keys()].filter(p => p.endsWith("/package.json"))).dirs;
@@ -467,9 +510,20 @@ async function changeChecks(o: Parameters<typeof agentChecks>[0], g: Git, change
     const targets = o.checks.some(c => !c.package && !c.scope) ? allPackages() : o.checks.flatMap(c => c.package ?? []);
     changed = targets.length ? targets.map(d => join(d, "package.json")) : ["package.json"];
   }
-  const { dirs, uncovered, rootChanged } = packageScope(workspace, changed);
+  const { dirs, outside, fresh } = packageScope(workspace, changed);
+  const uncovered = fresh.length > 0, rootChanged = outside.length > 0;
+  const unheld = new Set(outside);
+  const lost = (rootHeld: boolean, unchecked: string[] = []) => {
+    if (facts) facts.uncovered = changed.filter(f => [...fresh, ...unchecked].some(d => f.startsWith(d + "/")) || !rootHeld && unheld.has(f));
+  };
   const packages = new Map([[".", root]]);
   for (const dir of dirs) if (dir !== ".") packages.set(dir, await manifest(dir));
+  const byName = new Map<string, string>();
+  if (config) for (const dir of allPackages()) {
+    if (!packages.has(dir)) packages.set(dir, await manifest(dir));
+    const { name } = packages.get(dir)!;
+    if (typeof name === "string") byName.set(name, byName.has(name) ? "" : dir);
+  }
   const covered = o.checks.flatMap(c => c.when ?? []);
   // A root check runs every package's tests, so it needs the data when a dependency of a `when` package changes.
   if (o.checks.some(c => c.scope === "root")) covered.push(...(o.testData ?? []).flatMap(d => d.when));
@@ -510,7 +564,43 @@ async function changeChecks(o: Parameters<typeof agentChecks>[0], g: Git, change
     scriptChanges.set(dir, [...names].filter(name => before[name] !== after[name]).map(name => path + "#" + name));
   }
   const applicable = o.prime ? [] : o.checks.filter(applies);
-  const modeOf = (steps: string[]) => needsFullBudget(steps) ? "exclusive" : singleProcess(steps) ? "single" : "parallel";
+  const modeOf = (steps: string[], turbo?: boolean) => needsFullBudget(steps, turbo) ? "exclusive" : singleProcess(steps) ? "single" : "parallel";
+  function turboMode(targets: string[], script: string) {
+    const steps: string[] = [], seen = new Set<string>(), visiting = new Set<string>();
+    function visit(dir: string, task: string): boolean {
+      const pkg = packages.get(dir), key = dir + "#" + task;
+      if (!pkg || visiting.has(key)) return false;
+      if (seen.has(key)) return true;
+      visiting.add(key);
+      const prerequisite = visiting.size > 1;
+      if (prerequisite && !o.prime && ["package.json", "turbo.json", "turbo.jsonc"].some(file => changed.includes(join(dir, file)))) return false;
+      for (const step of checkSteps(pkg.scripts, task)) {
+        if (prerequisite && /^node[ \t]+[\w./-]+\.[cm]?js$/.test(step.trim())) continue;
+        steps.push(step);
+      }
+      const deps = turboPrerequisites([config, pkg.config, pkg.jsonc], pkg.name, task);
+      if (!deps) return false;
+      for (const dep of deps) {
+        if (dep.startsWith("^")) {
+          const name = dep.slice(1);
+          if (!scriptName.test(name)) return false;
+          for (const dependency of pkg.dependencies) {
+            const next = byName.get(dependency);
+            if (next === undefined ? pkg.workspaceDep(dependency) : !visit(next, name)) return false;
+          }
+        } else {
+          const hash = dep.indexOf("#"), name = dep.slice(hash + 1);
+          const next = hash < 0 ? dir : byName.get(dep.slice(0, hash));
+          if (!next || !scriptName.test(name) || !visit(next, name)) return false;
+        }
+      }
+      visiting.delete(key);
+      seen.add(key);
+      return true;
+    }
+    // With one task at a time, the largest pool covers the entire graph.
+    return targets.every(dir => visit(dir, script)) ? modeOf(steps, true) : "exclusive";
+  }
   const names = dirs.flatMap(d => typeof packages.get(d)?.name === "string" ? [packages.get(d)!.name as string] : []);
   const dependencies = changed.some(f => DEPENDENCIES.test(f));
   const reran = new Set<string>();
@@ -571,12 +661,17 @@ async function changeChecks(o: Parameters<typeof agentChecks>[0], g: Git, change
   };
   async function execute(checks: CheckSpec[], targets: string[], partial: boolean, dir?: string) {
     const dirsFor = (c: CheckSpec) => checkTargets(c, targets, applicable);
-    const mode = (c: CheckSpec) => modeOf(dirsFor(c).flatMap(d => checkSteps(packages.get(d)!.scripts, c.script)));
+    const mode = (c: CheckSpec) => {
+      if (c.turbo && config) return turboMode(dirsFor(c), c.script);
+      return modeOf(dirsFor(c).flatMap(d => checkSteps(packages.get(d)!.scripts, c.script)), c.turbo);
+    };
     for (const { group, kind } of waves(checks, budget, mode)) {
       const share = Math.floor(budget / group.length);
       const workers = kind === "single" ? 1 : Math.min(limits.workers ?? share, share);
       const pinned: ScopedRun = async (d, c) => {
-        const check = { ...c, workers, scripts: packages.get(d)!.scripts, ...(d === "." && o.testData && { touched: [...affected] }) };
+        const { name, scripts, config: packageConfig, jsonc } = packages.get(d)!;
+        const check = { ...c, workers, scripts, ...(c.turbo && config && { turboPin: { config, name, packageConfig, jsonc } }),
+          ...(d === "." && o.testData && { touched: [...affected] }) };
         const r = await onBase(`${c.kind}:${c.script}@${dir ?? "*"}`, d, check, await o.runIn(d, check));
         return r.outcome === "timeout" ? { ...r, tail: `${r.tail}\n${c.script} ran out of time after ${Math.round(c.timeoutMs / 1000)}s` } : r;
       };
@@ -617,6 +712,7 @@ async function changeChecks(o: Parameters<typeof agentChecks>[0], g: Git, change
   }
   if (!perPackageChecks(o.checks)) {
     const rootCovered = o.checks.some(c => c.scope === "root" && !c.when);
+    lost(rootCovered, dirs.filter(d => !o.checks.some(c => c.scope !== "root" || !c.when || c.when.includes(d))));
     await execute(o.checks, dirs, uncovered || (rootChanged && !rootCovered));
     return results;
   }
@@ -626,9 +722,11 @@ async function changeChecks(o: Parameters<typeof agentChecks>[0], g: Git, change
   const targets = dirs.length ? [...dirs] : ["."];
   if (rootChanged && dirs.length && o.checks.some(c => c.package === ".")) targets.push(".");
   const missingCoverage = uncovered || (rootChanged && !targets.includes("."));
+  lost(targets.includes("."));
   for (const dir of targets) {
     const overrides = o.checks.filter(c => c.package === dir);
     const checks = overrides.length ? overrides : packageChecks(packages.get(dir)!.scripts);
+    if (!overrides.length) facts?.partial.push((checks.length ? "only automatic checks for " : "no statically resolved checks for ") + dir);
     if (!checks.length) report({ kind: "test", script: "verification", dir, outcome: "partial", partial: true, exit: null,
       ms: 0, tail: "No statically resolved checks for " + dir });
     await execute(checks, [dir], !overrides.length || missingCoverage, dir);

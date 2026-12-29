@@ -76,7 +76,7 @@ Use `prerequisites` for Debian packages, fonts and Playwright browsers. Repeat t
 
 ### Keep tool caches between builds
 
-Use `caches` when a script accepts a cache directory through an environment variable. The example requires the root script to use `API_TEST_CACHE_DIR`. Each entry maps one `name` to a nonempty `env` array. Use unique names and variables within a check. Start names with a letter or digit, then use letters, digits, underscores, dots or hyphens, up to 64 characters total. Use tool-specific variables. Fleet rejects overrides such as `PATH`, `HOME` and `TMPDIR`.
+Use `caches` when a script accepts a cache directory through an environment variable. The example requires the root script to use `API_TEST_CACHE_DIR`. Each entry maps one `name` to an `env` array, an `args` array or both. A check with `"turbo": true` takes one entry with only a `name`. Use unique names and variables within a check. Start names with a letter or digit, then use letters, digits, underscores, dots or hyphens, up to 64 characters total. Use tool-specific variables. Fleet rejects overrides such as `PATH`, `HOME` and `TMPDIR`.
 
 Fleet mounts each directory writable in the offline check sandbox at `~/fleet-cache/<repo>/<name>` on that box. The repo component is a 16-digit hexadecimal key. Worktrees share this store. The agent gets a scratch path in its brief. Linux checks use `TMPDIR=/tmp` on a private tmpfs. The agent keeps its own run directory for temporary files.
 
@@ -101,7 +101,9 @@ For larger runs on one machine, merge these fields into that machine's existing 
 Fleet selects the two limits independently. Each package map uses its longest matching directory prefix under the registered origin.
 
 1. For the reservation, Fleet tries `packageSizes`, machine `runSize`, then fleet `runSize`. With none of these, a matching `packageCaps` reserves its full cap. Otherwise Fleet uses **2 cores and 4 GiB**, reducing either dimension to fit explicit machine caps.
-2. For the burst cap, Fleet tries `packageCaps`, then machine `runCaps`. Otherwise it divides the cores and 90% of total RAM by the box's job slots. Explicit reservations must fit both limits. The API example reserves 4 cores and 7 GiB and can reach 8 cores and 10 GiB.
+2. For the burst cap, Fleet tries `packageCaps`, then machine `runCaps`. Otherwise it counts how many runs of the reservation fit on the box, never more than its job slots. Each run gets an even share of 90% of total RAM, and can use its own cores plus the cores that many runs leave over. With no configured size, the cores are divided by the job slots too. With 4 cores and 7 GiB, a box with 16 cores and 30 GiB fits 3, so each run can reach 9 GiB, and 8 cores: its own 4 plus the 4 nobody reserved. Explicit reservations must fit both limits. The API example reserves 4 cores and 7 GiB and can reach 8 cores and 10 GiB.
+
+Vitest sizes its workers from the cores it sees, including borrowed ones. Fleet therefore gives a capped builder's own Vitest runs the limit its checks already use: the smaller of whole cores and whole 2 GiB shares of the memory cap, and at least one. With 8 cores and 9 GiB that is 4 workers. The limit can override a script's own worker count, `--no-file-parallelism` included, so a suite whose files share state must keep them apart some other way.
 
 ### Estimate room from a reading
 
@@ -166,6 +168,23 @@ bun TOOLS/Worker.ts status api-validation
 | `fail` | Fix a failure or inspect the timed-out script before increasing its budget. |
 | `unknown` | Check for missing scripts, unsupported execution or lost results. This and `fail` block live publication. A missing status also blocks it when checks are configured. |
 | `partial` | Inspect gaps and any flaky or pre-existing failures. A PR can open. Close the issue manually after verification. |
+
+## Run a branch's checks without an agent
+
+`checks` runs the declared checks on a box for the packages a worktree changed. Uncommitted and new files go along.
+
+```sh
+fleet checks --cwd ../tools-fix --base origin/main --host auto
+```
+
+| Exit | Meaning |
+|---|---|
+| 0 | Every check that applies ran and passed |
+| 1 | A check failed or ran out of time |
+| 2 | The command was wrong |
+| 3 | Not judged. The line says why |
+
+Every check starts from empty caches, so a saved result never stands in for a run. Editing a script, lockfile, workspace list or `turbo.json` gives exit 3, and CI has to judge it. So does a change no check covers. A failed check gives exit 1 even when something else was not judged. The box needs the same setup as for a build, a signed-in Claude account included. If the box drops out during a run, `fleet clean` removes what is left once it is back. A worktree holding an uncommitted credential file is refused before anything is sent. The run takes a lease and gives it back at the end, also after Ctrl+C.
 
 ## Run the supervisor
 

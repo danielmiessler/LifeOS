@@ -220,11 +220,18 @@ test("the health file beside the ledger holds the last pass time and rc", async 
   const r = await run([clean(), errorPass(`${REPO}#2`)]);
   expect(r.options.paths.health).toBe(join(dir, "supervise-acme-shop.health.json"));
   expect(r.healthSeen[0]).toEqual({ repo: REPO, pid: process.pid, startedAt: new Date(0).toISOString(), intervalSec: 90, passes: 1,
-    lastPassAt: new Date(2000).toISOString(), lastRc: 0, lastDurationMs: 2000, lastStalled: 0 });
+    lastPassAt: new Date(2000).toISOString(), lastReportAt: new Date(2000).toISOString(), lastRc: 0, lastDurationMs: 2000, lastStalled: 0 });
   expect(health(r)).toMatchObject({
     repo: REPO, pid: process.pid, intervalSec: 90, passes: 2, lastRc: 1, lastDurationMs: 2000,
     lastPassAt: new Date(2000 + 90_000 + 2000).toISOString(), stoppedAt: new Date(2000 + 90_000 + 2000).toISOString(),
   });
+});
+
+test("a pass that ends without its report does not count as a finished one, and one with a failed unit does", async () => {
+  const report = clean().stdout;
+  const r = await run([{ rc: 1, stdout: report, stderr: `  error     ${REPO}#2: gh failed` }, { rc: 1, stdout: "", stderr: "fleet orchestrate run cannot start: no login" }, new Error("spawn failed"), errorPass(REPO, "pass failed: 401")]);
+  expect(r.healthSeen.map(h => h.lastReportAt)).toEqual(Array(4).fill(new Date(2000).toISOString()));
+  expect(health(r)).toMatchObject({ passes: 4, lastPassAt: expect.not.stringMatching(r.healthSeen[0]!.lastPassAt as string) });
 });
 
 test("each pass reports how many of the repo's units the ledger holds stalled, without judging them", async () => {
@@ -250,6 +257,9 @@ test("SIGTERM stops after the running pass, a second signal stops that pass, and
       passes++;
       signal("SIGTERM");
       expect(stop.aborted).toBe(false);
+      const now = JSON.parse(readFileSync(supervisorPaths(REPO, join(dir, "ledger.jsonl")).health, "utf8"));
+      expect(now).toMatchObject({ stopRequestedAt: expect.any(String) });
+      expect(now.stoppedAt).toBeUndefined();
       signal("SIGINT");
       expect(stop.aborted).toBe(true);
       return { rc: 143, stdout: "", stderr: "" };

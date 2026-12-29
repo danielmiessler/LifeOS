@@ -12,6 +12,10 @@ import { verifyBrief } from "./verify";
 export const TEST_ONLY_PROOF = "## Test-only proof\n\n" +
   'If the complete PR only adds or changes tests, include "sabotage_patch" in the final JSON line of your report. Its value is a JSON string containing a minimal git diff against the base that breaks the behavior under test. Change existing source only. Capture the diff with its final newline and restore the source before finishing. Never leave the sabotage or a patch file in the checkout. Fleet will run the changed tests with the sabotage (must fail) and again without it (must pass). ' + SABOTAGE_NAME;
 
+/** Tells a builder which tests its checkout cannot run. Empty when the repo lists none. */
+export const macTestsBrief = ({ macTests }: RepoOrchestration): string[] => macTests?.length ? ["## Tests that run only on the Mac\n\n" +
+  `Tests matching these patterns cannot run in this checkout: ${macTests.map(p => `\`${p}\``).join(", ")}. Do not run them here, and do not edit one unless the task asks for it. If your change makes one out of date, say so in your report. Prove your change with a test that runs here.`] : [];
+
 export type Brief = { text: string; agentRules: string[]; userRules?: string };
 type Comment = { author?: { login?: string } | null; createdAt?: string; body?: string };
 type Thread = { title: string; body: string; url: string; author?: { login?: string } | null; createdAt?: string; comments?: Comment[] };
@@ -53,14 +57,14 @@ export async function buildBrief(unit: Unit, repos: RepoOrchestration[], runner:
 
   const sections = unit.members ? [
     `# Fleet unit ${members.map(m => m.key).join(", ")}`,
-    `Resolve all ${members.length} issues together in ${slug}, starting from origin/main ${sha}. Meet every done check.`,
+    `Resolve all ${members.length} issues together in ${slug}. Meet every done check.`,
   ] : [];
   for (const { member, thread } of threads) {
     const evidence = member.triage.evidence;
     sections.push(
       unit.members ? `## ${member.key} — ${thread.title}` : `# Fleet unit ${member.key}: ${thread.title}`,
       thread.url,
-      ...(unit.members ? [] : ["## Task", `Resolve the issue below in ${slug}, starting from origin/main ${sha}.`]),
+      ...(unit.members ? [] : ["## Task", `Resolve the issue below in ${slug}.`]),
       `Files expected: ${evidence?.files.join(", ") || "not named by triage"}`,
       draftedDoneCheck(member) ?? `Done check: ${evidence?.doneCheck ?? "not named by triage"}`,
       "## Issue thread",
@@ -74,6 +78,6 @@ export async function buildBrief(unit: Unit, repos: RepoOrchestration[], runner:
     agentRules.forEach((path, i) => sections.push(`### ${path}`, ruleTexts[i]!.trimEnd()));
   }
   if (userRules !== undefined) sections.push(`## Principal's rules for ${slug}`, userRules.trimEnd());
-  sections.push(TEST_ONLY_PROOF);
+  sections.push(...macTestsBrief(repo), TEST_ONLY_PROOF);
   return { text: sections.join("\n\n") + "\n", agentRules, ...(userRules !== undefined && { userRules: repo.rulesFile }) };
 }

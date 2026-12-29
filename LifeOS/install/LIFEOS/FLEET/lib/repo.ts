@@ -19,8 +19,9 @@ import { RESERVED_ENV, safeTestData, scriptName, type CheckCache, type CheckSpec
 import { AGENT_PATCH } from "../jobs/check-scope";
 
 /** `checkBase`: the clean commit the box's checks judge the run's change against when `base` is not one (check-scope.ts). */
+/** `ephemeral`: `base` is a throwaway commit on `checkBase`; it is sent but never becomes the box's synced base. */
 export type GitSource = { root: string; base: string; sub: string; key: string; url: string; defaultBranch?: string; defaultPins?: { commit: string; pins: string };
-  checkBase?: string };
+  checkBase?: string; ephemeral?: true };
 
 const git = (dir: string, ...args: string[]) => {
   const r = Bun.spawnSync(["git", "-C", dir, ...args], { stdout: "pipe", stderr: "pipe", timeout: 120_000 });
@@ -285,7 +286,8 @@ function packagePath(value: unknown): value is string {
   return typeof value === "string" && value.split("/").every(p => /^[\w@.-]+$/.test(p) && p !== "." && p !== "..");
 }
 
-function checkCaches(value: unknown): CheckCache[] {
+function checkCaches(value: unknown, turbo: boolean): CheckCache[] {
+  if (turbo) invariant(Array.isArray(value) && value.length === 1, "turbo requires exactly one cache");
   invariant(Array.isArray(value) && value.length > 0, "check caches must be a nonempty list");
   const names = new Set<string>(), variables = new Set<string>(), flags = new Set<string>();
   return value.map(item => {
@@ -293,6 +295,10 @@ function checkCaches(value: unknown): CheckCache[] {
     const { name, env, args } = item;
     invariant(typeof name === "string" && /^[A-Za-z0-9][\w.-]{0,63}$/.test(name) && !names.has(name), "Invalid or duplicate cache name");
     names.add(name);
+    if (turbo) {
+      invariant(env === undefined && args === undefined, "turbo cache takes a name only, no env or args");
+      return { name };
+    }
     invariant(env === undefined || Array.isArray(env), "cache env must be a list");
     for (const key of env ?? []) {
       invariant(typeof key === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && !variables.has(key) &&
@@ -316,7 +322,8 @@ function checkTimeout(value: unknown, field: string): asserts value is number {
     `check ${field} must be a whole number 1..7200000, got ${String(value)}`);
 }
 
-/** `"checks": { "<origin url>": [{ "kind": "test", "script": "test", "timeoutMs": 1800000, "scope": "root" }] }` in the same file; scope is "packages" (the default) or "root". Malformed entries are refused, not skipped. */
+/** Checks run in changed packages by default, in a named `package`, or once with `scope: "root"`.
+ *  A package check with `turbo: true` takes one name-only cache for local task results. */
 export function repoChecks(url: string, file = reposFile()): CheckSpec[] {
   return checkedScripts(url, repoConfig(file).checks);
 }
@@ -328,8 +335,10 @@ function checkedScripts(url: string, all: Record<string, unknown>): CheckSpec[] 
   const seen = new Set<string>();
   const targeted = entry.some(c => c?.package !== undefined);
   return entry.map((c: Record<string, unknown>) => {
-    invariant(c && typeof c === "object" && Object.keys(c).every(k => ["kind", "script", "timeoutMs", "scope", "package", "ciSplit", "when", "caches", "coldTimeoutMs"].includes(k)),
+    invariant(c && typeof c === "object" && Object.keys(c).every(k => ["kind", "script", "timeoutMs", "scope", "package", "ciSplit", "when", "caches", "coldTimeoutMs", "turbo"].includes(k)),
       "Invalid check entry");
+    invariant(c.turbo === undefined || c.turbo === true, "turbo must be true when specified");
+    if (c.turbo) invariant(c.scope !== "root" && c.when === undefined, "turbo requires a package check");
     if (targeted && c.when === undefined) invariant(c.scope === undefined && (c.package === "." || packagePath(c.package)),
       "Targeted checks need a relative package directory on each entry and no scope");
     invariant(c.kind === "test" || c.kind === "typecheck" || c.kind === "lint" || c.kind === "build", `check kind must be test, typecheck, lint or build, got ${String(c.kind)}`);
@@ -338,7 +347,7 @@ function checkedScripts(url: string, all: Record<string, unknown>): CheckSpec[] 
     checkTimeout(t, "timeoutMs");
     if (when !== undefined) invariant(c.scope === "root" && c.package === undefined && Array.isArray(when) &&
       when.length > 0 && when.every(packagePath) && new Set(when).size === when.length, "when requires a root check and unique package paths");
-    const caches = c.caches === undefined ? undefined : checkCaches(c.caches);
+    const caches = c.caches === undefined && !c.turbo ? undefined : checkCaches(c.caches, c.turbo === true);
     if (coldTimeoutMs !== undefined) {
       invariant(caches, "coldTimeoutMs requires check caches");
       checkTimeout(coldTimeoutMs, "coldTimeoutMs");
@@ -347,7 +356,7 @@ function checkedScripts(url: string, all: Record<string, unknown>): CheckSpec[] 
     if ("ciSplit" in c) console.warn("fleet-repos.json: ciSplit is deprecated and ignored. Fleet runs the configured script.");
     const id = JSON.stringify([c.package, c.script]);
     invariant(!seen.has(id), `check script ${c.script} is listed twice`); seen.add(id);
-    return { ...(when && { when }), ...(caches && { caches }), ...(coldTimeoutMs && { coldTimeoutMs }),
+    return { ...(when && { when }), ...(c.turbo && { turbo: true as const }), ...(caches && { caches }), ...(coldTimeoutMs && { coldTimeoutMs }),
       ...(typeof c.package === "string" && { package: c.package }), kind: c.kind, script: c.script, timeoutMs: t, ...(c.scope === "root" ? { scope: "root" as const } : {}) };
   });
 }
@@ -419,7 +428,9 @@ export async function ensureBase(pipe: Pipe, src: GitSource): Promise<number> {
   invariant(/^[0-9a-f]{40}$/.test(src.base), "base must be a full commit hash");
   const b = bareDir(src.key);
   // FETCH_HEAD does not move on a cache hit. Keep the actual sync target for checks and installs.
-  const synced = `git -C "$b" update-ref refs/fleet/synced ${src.base}`;
+  const synced = src.ephemeral
+    ? `git -C "$b" update-ref refs/fleet/${src.checkBase} ${src.checkBase}`
+    : `git -C "$b" update-ref refs/fleet/synced ${src.base}`;
   const probe = await pipe(`set -e; mkdir -p "$HOME/fleet-repos"; b=${b}; [ -d "$b" ] || git init -q --bare "$b"; if git -C "$b" cat-file -e ${src.base}^{commit} 2>/dev/null; then ${synced}; echo HAVE; else echo NEED; git -C "$b" for-each-ref --format='%(objectname)' refs/fleet; fi`);
   must(probe, "reading the box's repo");
   const lines = text(probe.out).split("\n").map((l) => l.trim()).filter(Boolean);
@@ -434,7 +445,7 @@ export async function ensureBase(pipe: Pipe, src: GitSource): Promise<number> {
     const made = git(src.root, "bundle", "create", "-q", file, ref, ...known.map((k) => `^${k}`));
     invariant(made.ok, `git bundle failed: ${made.err.slice(0, 300)}`);
     const bytes = await Bun.file(file).bytes();
-    const put = await pipe(`set -e; b=${b}; t=$(mktemp "$HOME/fleet-repos/.in.XXXXXX"); trap 'rm -f "$t"' EXIT; cat > "$t"; git -C "$b" fetch -q "$t" ${ref}:refs/fleet/${src.base}; git -C "$b" cat-file -e ${src.base}^{commit}; ${synced}`, bytes);
+    const put = await pipe(`set -e; b=${b}; t=$(mktemp "$HOME/fleet-repos/.in.XXXXXX"); trap 'rm -f "$t"' EXIT; cat > "$t"; git -C "$b" fetch -q ${src.ephemeral ? "--no-write-fetch-head " : ""}"$t" ${ref}:refs/fleet/${src.base}; git -C "$b" cat-file -e ${src.base}^{commit}; ${synced}`, bytes);
     must(put, "sending the repo bundle");
     return bytes.length;
   } finally {

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Fleet supervisor LaunchAgent template, one per repo; InstallSupervise.ts fills every placeholder. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>{{LABEL}}</string>
+  <key>ProgramArguments</key><array>{{COMMAND}}</array>
+  <key>WorkingDirectory</key><string>{{WORK_DIR}}</string>
+  <key>EnvironmentVariables</key><dict>{{ENVIRONMENT}}</dict>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
+  <key>ThrottleInterval</key><integer>60</integer>
+  <!-- SIGTERM lets the running pass finish; launchd kills the supervisor only after this many seconds. -->
+  <key>ExitTimeOut</key><integer>{{STOP_SEC}}</integer>
+  <key>StandardOutPath</key><string>{{LOG}}</string>
+  <key>StandardErrorPath</key><string>{{LOG}}</string>
+</dict></plist>

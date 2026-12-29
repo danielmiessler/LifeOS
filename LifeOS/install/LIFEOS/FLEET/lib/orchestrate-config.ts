@@ -32,6 +32,8 @@ export type MergeGate = {
   reviewers?: string[];
   exactHead?: boolean;
   verdicts?: { pattern: string; name: string; minSha?: number }[];
+  /** Reviews posted as PR comments. `head` captures the reviewed commit; text after it that misses `pass` blocks merge. */
+  commentReviews?: { author: string; head: string; pass: string }[];
   blockingSeverity?: string[];
 };
 /** Issues filed from a feedback widget: the label it applies, and a title pattern whose first group names the app area. */
@@ -47,6 +49,8 @@ export type RepoOrchestration = {
   rulesFile?: string; offLimits?: string[]; macOnly?: string[]; macLabels?: string[]; contextOnly?: string[]; dependencyPrs?: DependencyPrs; mergeGate?: MergeGate;
   advisor?: string[] | string[][]; advisorTimeoutMs?: number; memorySearch?: string[];
   secondLook?: false | { lanes: string[] }; buildLanes?: string[]; retriage?: Retriage; feedback?: Feedback; areas?: string[];
+  /** Patterns for existing tests that can run only on the Mac, which no box is sent. `macOnly` is unrelated: files only the Mac may change. */
+  macTests?: string[];
   /** Hours one hold may stand on one PR head before the unit is reported stalled. */
   stalledHours?: number;
 };
@@ -73,6 +77,15 @@ function macOnly(value: unknown, offLimits: unknown, label: string): string[] {
     invariant(prefixes.some(prefix => file === prefix || file.startsWith(`${prefix}/`)), `${label} entry ${file} is not covered by an offLimits entry`);
     return file;
   });
+}
+
+const relativePattern = (pattern: string) => pattern.split("/").every(part => part && part !== "." && part !== "..");
+
+function macTests(value: unknown, label: string): string[] {
+  const patterns = strings(value, label).map(p => p.trim());
+  // Bun.Glob reads a leading ! as "every other file", which would excuse all the tests.
+  invariant(patterns.every(p => relativePattern(p) && !p.startsWith("!")), `${label} needs repo-relative test file patterns such as apps/web/e2e/*.spec.ts`);
+  return patterns;
 }
 
 function command(value: unknown, label: string): string[] {
@@ -157,7 +170,7 @@ function feedback(value: unknown, label: string): Feedback {
 
 function areas(value: unknown, label: string): string[] {
   const patterns = strings(value, label).map(p => p.trim().replace(/\/+$/, ""));
-  invariant(patterns.length > 0 && patterns.every(p => p && !p.startsWith("/") && !p.split("/").some(part => !part || part === "." || part === "..")),
+  invariant(patterns.length > 0 && patterns.every(relativePattern),
     `${label} needs repo-relative folder patterns such as apps/*`);
   return patterns;
 }
@@ -165,7 +178,7 @@ function areas(value: unknown, label: string): string[] {
 function mergeGate(value: unknown, label: string): MergeGate {
   invariant(value !== null && typeof value === "object" && !Array.isArray(value), `${label} must be an object`);
   const { reviewers, exactHead, verdicts, blockingSeverity, maxRounds, requestReview, queueDepth, queueReruns, queueEntriesPerDay, deltaReview,
-    verifyChangedTests, stalledPasses, stickyBots, ignoreBots } = value as Record<string, unknown>;
+    verifyChangedTests, stalledPasses, stickyBots, ignoreBots, commentReviews } = value as Record<string, unknown>;
   const gate: MergeGate = {};
   if (verifyChangedTests !== undefined) {
     invariant(typeof verifyChangedTests === "boolean", `${label} verifyChangedTests must be boolean`);
@@ -249,6 +262,17 @@ function mergeGate(value: unknown, label: string): MergeGate {
       return { pattern: checkedPattern(rule.pattern, `${at} pattern`), name: rule.name.trim(), ...(rule.minSha === undefined ? {} : { minSha: rule.minSha }) };
     });
   }
+  if (commentReviews !== undefined) {
+    invariant(Array.isArray(commentReviews), `${label} commentReviews must be a list`);
+    gate.commentReviews = commentReviews.map((rule, i) => {
+      const at = `${label} commentReviews[${i}]`;
+      invariant(rule && typeof rule === "object" && !Array.isArray(rule), `${at} must be an object`);
+      const [author] = reviewerLogins([rule.author], `${at} author`);
+      const head = checkedPattern(rule.head, `${at} head`);
+      invariant(new RegExp(`${head}|`).exec("")!.length > 1, `${at} head needs a group that captures the reviewed commit`);
+      return { author: author!, head, pass: checkedPattern(rule.pass, `${at} pass`) };
+    });
+  }
   if (blockingSeverity !== undefined) gate.blockingSeverity = strings(blockingSeverity, `${label} blockingSeverity`)
     .map((pattern, i) => checkedPattern(pattern, `${label} blockingSeverity[${i}]`));
   return gate;
@@ -314,6 +338,7 @@ export function parseOrchestrate(block: unknown, home: string): OrchestrateConfi
         ...(entry.rulesFile !== undefined && { rulesFile: path(entry.rulesFile, `${at} rulesFile`, home) }),
         ...(entry.offLimits !== undefined && { offLimits: strings(entry.offLimits, `${at} offLimits`).map(p => p.replace(/\/+$/, "")) }),
         ...(entry.macOnly !== undefined && { macOnly: macOnly(entry.macOnly, entry.offLimits, `${at} macOnly`) }),
+        ...(entry.macTests !== undefined && { macTests: macTests(entry.macTests, `${at} macTests`) }),
         ...(entry.macLabels !== undefined && { macLabels: strings(entry.macLabels, `${at} macLabels`) }),
         ...(entry.contextOnly !== undefined && { contextOnly: strings(entry.contextOnly, `${at} contextOnly`).map(p => p.replace(/\/+$/, "")) }),
       };

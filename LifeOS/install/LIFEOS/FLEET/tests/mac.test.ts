@@ -110,6 +110,19 @@ test("macOnly entries are exact files under offLimits, and anything else is refu
   expect(() => load({ macLabels: [""] })).toThrow(/macLabels/);
 });
 
+test("macTests entries are repo-relative patterns that need no offLimits, and anything else is refused at load", () => {
+  const load = (extra: Record<string, unknown>) => parseOrchestrate({
+    pollIntervalSec: 120, digestAt: "18:00", repos: [{ repo: SLUG, clone: "/c", ...extra }],
+  }, dir).repos[0]!;
+  expect(load({ macTests: ["apps/web/e2e/*-walk-*.spec.ts", " apps/web/e2e/print.spec.ts "] }).macTests)
+    .toEqual(["apps/web/e2e/*-walk-*.spec.ts", "apps/web/e2e/print.spec.ts"]);
+  expect("macTests" in load({})).toBe(false);
+  // A leading ! matches every other file, so one such entry would excuse the whole suite.
+  for (const bad of ["/apps/web/a.spec.ts", "./apps/web/a.spec.ts", "apps/../web/a.spec.ts", "apps//a.spec.ts", "apps/web/e2e/", "!apps/web/e2e/*.spec.ts"])
+    expect(() => load({ macTests: [bad] })).toThrow(/macTests.*repo-relative/);
+  for (const bad of ["apps/web/a.spec.ts", [""], [3], null]) expect(() => load({ macTests: bad })).toThrow(/macTests/);
+});
+
 test("a triage block lists only when every off-limits file it covers is macOnly", async () => {
   await triageBlocked(1, ["apps/mac/sign.ts"]);
   await triageBlocked(2, ["apps/mac/sign.ts", "apps/auth/login.ts"]);

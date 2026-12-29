@@ -588,6 +588,23 @@ test("the Codex supervisor persists the name of a signaled runner", () => {
   expect(text(join(f.remote, "agent-signal"))).toBe("SIGTERM");
 });
 
+test("a builder's own tests start no more workers than its memory cap holds, however many cores it may burst into", () => {
+  const f = fixture();
+  f.script("codex", 'if [ "$1" = sandbox ]; then echo "LIFEOS_PROBE_RAN r= w=1"; exit 0; fi; env | grep ^VITEST_ | sort > ../limits; exit 0');
+  writeFileSync(join(f.remote, "prompt.txt"), "brief");
+  writeFileSync(join(f.remote, "run-caps.ts"), readFileSync(join(import.meta.dir, "../lib/run-caps.ts")));
+  const start = (extra: object) => {
+    writeFileSync(join(f.remote, "spec.json"), JSON.stringify({ ...spec, unit: true, deny: { home: ["absent"] }, ...extra }));
+    const r = Bun.spawnSync([process.execPath, "--no-env-file", worker.PLAY_FILE, f.remote],
+      { cwd: f.remote, env: { PATH: f.env.PATH, HOME: f.box }, timeout: 4500 });
+    expect(r.exitCode, r.stderr.toString()).toBe(0);
+    return text(join(f.remote, "limits"));
+  };
+  expect(start({ caps: { memoryMax: "9G", cpuQuota: "800%" } })).toBe(
+    "VITEST_MAX_FORKS=4\nVITEST_MAX_THREADS=4\nVITEST_MAX_WORKERS=4\nVITEST_MIN_FORKS=1\nVITEST_MIN_THREADS=1\n");
+  expect(start({})).toBe("");
+});
+
 // Bun before 1.4 captures timers scheduled before jest.useFakeTimers, so the real ticks below never fire there.
 // Fleet boxes run 1.4.x, where both tests pass; on older Bun they show as skipped, not passed.
 const fakeTimersKeepRealTicks = Bun.semver.satisfies(Bun.version, ">=1.4.0");

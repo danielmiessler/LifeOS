@@ -94,6 +94,50 @@ describe("a finished run stays on the box until the coordinator has collected it
     expect(existsSync(weekend)).toBe(false);
   });
 
+  test("files another process deletes while a run or cache is measured do not fail the trim, but one that cannot be read does", async () => {
+    const real = Bun.which("du", { PATH: "/usr/bin:/bin" })!;
+    const trim = (duBody: string, ceiling = 384, findBody = ":") => {
+      const home = temp("fleet-guardgc-"), bin = join(home, "bin");
+      run(home, "busy", { endedHoursAgo: 1, leaseAged: false, acked: true });
+      const kept = run(home, "older", { endedHoursAgo: 30, leaseAged: true, acked: true });
+      write(join(home, "fleet-cache/deps", "b".repeat(64), "last-used"), "");
+      write(join(home, "fleet-cache/node/20.0.0/bin/node"), "x");
+      write(join(bin, "du"), `#!/bin/sh\nfor p in "$@"; do :; done\n${duBody}\nexec ${real} "$@"\n`, 0o755);
+      write(join(bin, "find"), `#!/bin/sh\n${findBody}\nexec ${Bun.which("find", { PATH: "/usr/bin:/bin" })} "$@"\n`, 0o755);
+      const r = Bun.spawnSync(["/bin/sh", "-c", gcCommand(40 * 1024 ** 3, 8 * 1024 ** 3, ceiling * 1024)],
+        { env: { HOME: home, PATH: [bin, dirname(process.execPath), "/usr/bin", "/bin"].join(":") }, stderr: "pipe" });
+      return { code: r.exitCode, err: r.stderr.toString(), kept: existsSync(kept) };
+    };
+    // The whole folder goes before du reads it, or after du has counted it; then only files inside it go.
+    expect(trim('case "$p" in */busy) rm -rf "$p";; esac')).toEqual({ code: 0, err: "", kept: true });
+    expect(trim(`case "$p" in */busy) ${real} "$@"; rm -rf "$p"; echo "du: $p/work: No such file or directory" >&2; exit 1;; esac`)).toEqual({ code: 0, err: "", kept: true });
+    // Another collector removes an unused Node version while this one measures the runs.
+    expect(trim('rm -rf "$HOME/fleet-cache/node/20.0.0"', 1024)).toEqual({ code: 0, err: "", kept: true });
+    const partial = trim(`case "$p" in */busy|*/deps) ${real} "$@"; echo "du: $p/work/gone: No such file or directory" >&2; exit 1;; esac`);
+    expect(partial).toEqual({ code: 0, err: "", kept: false });
+    const unreadable = trim('case "$p" in */busy) echo "4 $p"; echo "du: $p/work: Permission denied" >&2; echo "du: $p/x: No such file or directory" >&2; exit 1;; esac');
+    expect(unreadable.code).not.toBe(0);
+    expect(unreadable.err.trim().split("\n")).toEqual([expect.stringMatching(/^Cannot measure .*busy: du: .*Permission denied$/)]);
+    // Another collector takes the older run while this one is removing it: find loses files, the run is gone.
+    const twice = trim('exit_real=1', 384, 'case "$1" in */older) rm -rf "$1"; echo "find: $1/work: No such file or directory" >&2; exit 1;; esac');
+    expect(twice).toEqual({ code: 0, err: "", kept: false });
+    const stuck = trim('exit_real=1', 384, 'case "$1" in */older) echo "find: $1/work: Permission denied" >&2; exit 1;; esac');
+    expect([stuck.code === 0, stuck.kept]).toEqual([false, true]);
+    // No total for a folder that is still there is a failure, whatever du complained about.
+    const cut = trim('case "$p" in */busy) echo "du: $p/x: No such file or directory" >&2; exit 1;; esac');
+    expect([cut.code === 0, cut.err.startsWith("Cannot measure")]).toEqual([false, true]);
+  });
+
+  test("a linked cache folder stops the clean-up before anything is removed through it", async () => {
+    const home = temp("fleet-guardgc-"), elsewhere = temp("fleet-guardlink-"), old = join(elsewhere, "deps/.install-old");
+    write(join(old, "x"), "x");
+    const then = Date.now() / 1000 - 86400;
+    utimesSync(old, then, then);
+    symlinkSync(elsewhere, join(home, "fleet-cache"));
+    const r = await gc(home, 64 * 1024);
+    expect([r.code === 0, r.err.trim(), existsSync(old)]).toEqual([false, "Refusing linked Fleet directory " + join(home, "fleet-cache"), true]);
+  });
+
   test("a recently finished run counts toward the byte total, so an older collected run is evicted to make room", async () => {
     const home = temp("fleet-guardgc-");
     const older = run(home, "older", { endedHoursAgo: 30, leaseAged: true, acked: true });

@@ -1,4 +1,4 @@
-import { FINISHED_BYTES, LEASE_MINUTES, TOOLCHAIN_BYTES, TOOL_CACHE_BYTES, retainBoxFiles } from "./retention";
+import { FINISHED_BYTES, LEASE_MINUTES, TOOLCHAIN_BYTES, TOOL_CACHE_BYTES, diskBytes, retainBoxFiles } from "./retention";
 
 /** Also shipped to the bare-repo reader. A range, missing pin or ambiguous graph cannot select an installer. */
 export function playwrightVersion(lockfile: string): string | undefined {
@@ -199,8 +199,10 @@ export async function withLock(
 function removeTree(path: string) {
   const { lstatSync, rmSync } = require("node:fs") as typeof import("node:fs");
   if (lstatSync(path, { throwIfNoEntry: false })?.isDirectory()) {
-    const result = Bun.spawnSync(["find", path, "-type", "d", "-exec", "chmod", "u+w", "{}", "+"]);
-    if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+    const result = Bun.spawnSync(["find", path, "-type", "d", "-exec", "chmod", "u+w", "{}", "+"], { env: { ...process.env, LC_ALL: "C" } });
+    // Another clean-up may be removing the same tree; files already gone are not a failure.
+    const errors = result.stderr.toString().trim().split("\n").filter(line => line && !/No such file or directory$/.test(line));
+    if (result.exitCode !== 0 && (errors.length || !result.stderr.length)) throw new Error(errors.join("\n") || "find exited " + result.exitCode);
   }
   rmSync(path, { recursive: true, force: true });
 }
@@ -307,7 +309,7 @@ if [ -f "$run/work/package-lock.json" ]; then
 fi`);
 }
 
-async function collectDeps(lock: typeof withLock, remove: typeof removeTree) {
+async function collectDeps(lock: typeof withLock, remove: typeof removeTree, bytes: typeof diskBytes) {
   const fs = require("node:fs") as typeof import("node:fs");
   const { join } = require("node:path") as typeof import("node:path");
   const limit = Number(process.argv[1]);
@@ -316,12 +318,7 @@ async function collectDeps(lock: typeof withLock, remove: typeof removeTree) {
   if (!fs.existsSync(deps)) return;
   const lockPath = (name: string) => join(cache, "deps-locks", name + ".lock");
 
-  function size() {
-    if (!fs.readdirSync(deps).length) return 0;
-    const result = Bun.spawnSync(["du", "-sk", deps]);
-    if (result.exitCode !== 0) throw new Error(result.stderr.toString());
-    return Number.parseInt(result.stdout.toString(), 10) * 1024;
-  }
+  const size = () => fs.readdirSync(deps).length ? bytes(deps) : 0;
 
   function lastUsed(key: string) {
     return fs.statSync(join(deps, key, "last-used"), { throwIfNoEntry: false })?.mtimeMs;
@@ -368,8 +365,8 @@ export function leaseCommand(runDir: string) {
 export function gcCommand(limitBytes: number, versions = TOOLCHAIN_BYTES, results = FINISHED_BYTES, tools = TOOL_CACHE_BYTES, clean = false): string {
   if (![limitBytes, versions, results, tools].every(n => Number.isSafeInteger(n) && n >= 0)) throw new Error("invalid Fleet disk ceiling");
   // The deps cache is trimmed even when a retention budget stays over; then every ceiling still exceeded is one stderr line.
-  const script = `const over = [await (${retainBoxFiles})((${removeTree}), ${versions}, ${results}, ${LEASE_MINUTES}, ${tools}, (${withLock}), ${clean})];
-    await (${collectDeps})((${withLock}), (${removeTree})).catch(e => over.push(e instanceof Error ? e.message : String(e)));
+  const script = `const over = [await (${retainBoxFiles})((${removeTree}), ${versions}, ${results}, ${LEASE_MINUTES}, ${tools}, (${withLock}), (${diskBytes}), ${clean}).catch(e => { console.error(e instanceof Error ? e.message : String(e)); process.exit(1); })];
+    await (${collectDeps})((${withLock}), (${removeTree}), (${diskBytes})).catch(e => over.push(e instanceof Error ? e.message : String(e)));
     if (over.some(Boolean)) { console.error(over.filter(Boolean).join("; ")); process.exit(1); }`;
   return shell(`exec bun --no-env-file -e ${quote(script)} -- ${limitBytes}`);
 }

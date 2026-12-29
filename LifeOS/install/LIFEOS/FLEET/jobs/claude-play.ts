@@ -32,12 +32,14 @@ import { dirname, join, relative } from "node:path";
 import { cachedBrowser, channelMounts, dependencyTrees, packageChannels, type ChannelMount } from "./playwright";
 export { browserGap, environmentFailure, packageConfig } from "./playwright";
 import { startInferenceEndpoint, type InferenceEndpoint } from "./inference-endpoint";
-import { acceptsCacheArgs, cacheArguments, checkSteps, failureScan, fullSteps, narrowSteps, REINSTALL_FILE, scanFailures, scanRan, scriptsAsWritten, missingData, testDataFor, testDataPath, withWorkers, workerWaitMs, type CheckLimits, type CheckSpec as Recipe, type Failing, type TestData } from "./check-recipe";
+import { acceptsCacheArgs, turboBin, turboStep, turboTasks, cacheArguments, checkSteps, failureScan, fullSteps, narrowSteps, REINSTALL_FILE, scriptsAsWritten, missingData, testDataFor, testDataPath, withWorkers, workerWaitMs, type CheckLimits, type CheckSpec as Recipe, type Failing, type TestData } from "./check-recipe";
 export { missingData, testDataFor, testDataPath };
-import { agentChecks, readManifest } from "./check-scope";
+import { agentChecks, readManifest, readRecipe, type ScopeFacts } from "./check-scope";
 import { takeCredential } from "./run-credential";
 
-export type Box = { os: "macos" | "linux"; realHome: string; run: string; work: string; audit: boolean; ro?: string[]; rw?: string[]; packages?: string[]; verifyVite?: string[]; vitestBin?: string; browser?: ReturnType<typeof cachedBrowser>; channels?: ChannelMount[]; testData?: TestData[] };
+export type Box = { os: "macos" | "linux"; realHome: string; run: string; work: string; audit: boolean; ro?: string[]; rw?: string[]; packages?: string[]; verifyVite?: string[]; vitestBin?: string; browser?: ReturnType<typeof cachedBrowser>; channels?: ChannelMount[]; testData?: TestData[];
+  /** Holds the writable home, tmp and Vite caches in place of the run folder. */
+  scratch?: string };
 
 export function testDataDir(source: string, home: string): boolean {
   // A folder that cannot be looked at is no folder here; the fs error would name it.
@@ -156,6 +158,33 @@ fi
 exit "$status"
 `;
 
+/** Setup leaves the marker pending when the fix could not come out of main: `before` is then the fix's merge commit, fix
+ *  in, with main's tests. A failure there without the fix shows nothing unless the same tests pass there with it, so they
+ *  run first, in the agent's sandbox but with their own writable folders, so nothing they leave reaches the later runs.
+ *  Only then does the fix come out. Returns why the run cannot go on. */
+export function controlRun(b: Box, prefix: (b: Box) => string[], dataEnv: Record<string, string>, timeout: () => number, say: (event: object) => void): string | undefined {
+  const marker = join(b.run, "reverse-ok");
+  const pending = b.audit && existsSync(marker) ? /^control:([a-f0-9]{40}:([a-f0-9]{40}))\n$/.exec(readFileSync(marker, "utf8")) : null;
+  if (!pending) return;
+  const merge = "merge " + pending[2]!.slice(0, 12);
+  const controls = JSON.parse(readFileSync(join(b.run, "control.json"), "utf8")) as { file: string; command: string }[];
+  if (!controls.length) return `no control run is named for ${merge}`;
+  const scratch = join(b.run, "control"), own = { ...b, scratch };
+  for (const name of ["home", "tmp"]) mkdirSync(join(scratch, name), { recursive: true, mode: 0o700 });
+  prepareViteMounts(own);
+  // Without the token, which no test needs.
+  const argv = prefix(own), env = { ...claudeEnv(scratch, ""), ...dataEnv };
+  for (const { file, command } of controls) {
+    const r = spawnSync(argv[0]!, [...argv.slice(1), "bash", "-c", "exec 2>&1\n" + command],
+      { cwd: b.work, env, timeout: Math.max(1, timeout()), killSignal: "SIGKILL", maxBuffer: 16 * 1024 ** 2, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    say({ type: "fleet.control", command, exit: r.status, output: r.stdout ?? "" });
+    if (r.status !== 0) return `${file} does not pass at ${merge} with the fix in (${r.status === null ? "it did not finish" : `exit ${r.status}`}), and the fix no longer comes out of main cleanly, so no run can show what the fix does. Check this issue by hand`;
+  }
+  const undone = spawnSync("git", ["-C", join(b.run, "before"), "apply", "-R", join(b.run, "fix.patch")], { encoding: "utf8", timeout: 60_000 });
+  if (undone.status !== 0) return `the fix could not be taken out at ${merge}: ${undone.stderr?.trim().split("\n").at(-1) ?? "git did not run"}`;
+  writeFileSync(marker, pending[1] + "\n");
+}
+
 /** Only adapt an installed, executable npm Vitest 5 link. Overlay a private
  * read-only copy of .bin, preserving sibling links and the original CLI. */
 export function prepareVerification(b: Box, plan: { packageDir: string; dirs: string[] }) {
@@ -200,10 +229,10 @@ function viteMounts(b: Box) {
     if (b.audit && existsSync(join(b.run, "reverse-ok"))) {
       const mirror = join(b.run, "before", relative(b.work, modules));
       mounts.set(mirror, caches.map(name => ({
-        source: join(b.run, "before-vite", relative(b.work, modules), name), target: join(mirror, name),
+        source: join(b.scratch ?? b.run, "before-vite", relative(b.work, modules), name), target: join(mirror, name),
       })));
     }
-    const scratch = join(b.run, "vite", relative(b.work, modules));
+    const scratch = join(b.scratch ?? b.run, "vite", relative(b.work, modules));
     mounts.set(modules, caches.map((name) => ({
       source: join(scratch, name), target: join(modules, name),
     })));
@@ -217,8 +246,8 @@ export function prepareViteMounts(b: Box): void {
   const mounts = viteMounts(b);
   if (!mounts.size) return;
   // Start with a fresh source tree outside the writable work and tmp mounts. Never follow a checkout link.
-  mkdirSync(join(b.run, "vite"), { mode: 0o700 });
-  if (b.audit && existsSync(join(b.run, "reverse-ok"))) mkdirSync(join(b.run, "before-vite"), { mode: 0o700 });
+  mkdirSync(join(b.scratch ?? b.run, "vite"), { mode: 0o700 });
+  if (b.audit && existsSync(join(b.run, "reverse-ok"))) mkdirSync(join(b.scratch ?? b.run, "before-vite"), { mode: 0o700 });
   makeMountPoints(b, mounts);
 }
 
@@ -233,7 +262,7 @@ function makeMountPoints(b: Box, mounts: ReturnType<typeof viteMounts>) {
     if (!st) mkdirSync(p, { mode });
     else if (!st.isDirectory()) throw new Error("Expected a directory for Vite mount: " + p);
   };
-  if (mounts.size) ensureDirectory(join(b.run, "vite"), 0o700);
+  if (mounts.size) ensureDirectory(join(b.scratch ?? b.run, "vite"), 0o700);
   const work = realpathSync(b.work);
   for (const [modules, binds] of mounts) {
     const pkg = dirname(modules);
@@ -276,12 +305,12 @@ export const MACOS_MACH_SERVICES = ["com.apple.system.opendirectoryd.libinfo", "
 /** The Seatbelt policy. Deny by default: reads reach only the system set above, the CLI install and the run folder; writes
  *  go only to the run's home, tmp and (build) work folders and the device files; the network only to TCP port 443 and the
  *  resolver's socket. The login's home is closed except the CLI install, and the run folder is readable but not writable. */
-export function seatbeltProfile(b: Pick<Box, "audit" | "realHome" | "run" | "work" | "channels">): string {
+export function seatbeltProfile(b: Pick<Box, "audit" | "realHome" | "run" | "work" | "channels" | "scratch">): string {
   const lit = (p: string) => '"' + p.replace(/[\\"]/g, "\\$&") + '"'; // a home path with a quote or backslash stays one string
   const sub = (ps: string[]) => ps.map((p) => "(subpath " + lit(p) + ")").join(" ");
   const one = (ps: string[]) => ps.map((p) => "(literal " + lit(p) + ")").join(" ");
   const installs = installPaths(b.realHome);
-  const home = join(b.run, "home"), tmp = join(b.run, "tmp");
+  const home = join(b.scratch ?? b.run, "home"), tmp = join(b.scratch ?? b.run, "tmp");
   const stat = [...new Set([...installs, b.run].flatMap(ancestors).concat(["/etc", "/var", "/tmp", "/private", "/private/var", "/private/etc"]))];
   const bundles = (b.channels ?? []).map(m => m.path.slice(0, m.path.indexOf(".app/") + 4));
   const exec = ["/usr", "/bin", "/sbin", "/System", "/Library/Apple", "/Library/Developer/CommandLineTools", "/opt/homebrew", ...installs, ...bundles];
@@ -326,7 +355,7 @@ const linuxIsolation = ["--unshare-pid", "--unshare-ipc", "--unshare-uts", "--di
  *  the run folder and a private /tmp are put into it. */
 export function sandboxPrefix(b: Box, checksOnly = false): string[] {
   if (b.os === "macos") {
-    const sb = join(b.run, "policy.sb");
+    const sb = join(b.scratch ?? b.run, "policy.sb");
     writeFileSync(sb, seatbeltProfile(b), { mode: 0o600 });
     return ["/usr/bin/sandbox-exec", "-f", sb];
   }
@@ -340,7 +369,7 @@ export function sandboxPrefix(b: Box, checksOnly = false): string[] {
       ...Object.entries(b.browser.env).flatMap(([key, value]) => ["--setenv", key, value])] : []),
     ...(b.channels ?? []).flatMap(m => m.source ? ["--ro-bind", dirname(m.executable), dirname(m.executable), "--ro-bind", m.source, dirname(m.path)] : []),
     // Checks leave the run folder out, so Playwright's private registry inside it is bound on its own.
-    ...(!checksOnly ? ["--ro-bind", b.run, b.run] : registry ? ["--ro-bind", registry, registry] : []), "--bind", join(b.run, "home"), join(b.run, "home"), "--bind", join(b.run, "tmp"), join(b.run, "tmp"),
+    ...(!checksOnly ? ["--ro-bind", b.run, b.run] : registry ? ["--ro-bind", registry, registry] : []), ...["home", "tmp"].map(name => join(b.scratch ?? b.run, name)).flatMap(p => ["--bind", p, p]),
     // Mask the directory, since each rotation replaces the file and its inode.
     ...(!checksOnly && existsSync(broker) ? ["--tmpfs", broker, "--remount-ro", broker] : []),
     ...(b.audit ? [] : ["--bind", b.work, b.work]),
@@ -429,7 +458,7 @@ export function claudeEnv(run: string, token: string, from: NodeJS.ProcessEnv = 
 const START = "fleet-check-started-7f3a";
 /** `only`: a rerun of just these test files, as the failed check's output named them. */
 /** `touched`: paths besides the run's own folder that its tests cover, matched against testData `when`. */
-export type CheckSpec = Recipe & { cacheDirs?: { path: string; env?: string[]; args?: string[] }[]; scripts?: Record<string, unknown>; workers?: number; only?: string[]; touched?: string[] };
+export type CheckSpec = Recipe & { turboPin?: { name: string; config: string; packageConfig?: string; jsonc?: string }; cacheDirs?: { path: string; env?: string[]; args?: string[] }[]; scripts?: Record<string, unknown>; workers?: number; only?: string[]; touched?: string[] };
 /** What a base rerun found: the failing files it reran on the base commit and those that failed there too, or why none ran.
  *  `notRun`: the files its output did not show running. `declined`: why the narrowed command was not run at all. */
 export type BaseRerun = { commit: string; files: string[]; outcome: CheckResult["outcome"]; failing: string[]; ms: number; notRun?: string[]; declined?: string } | { skipped: string };
@@ -439,10 +468,10 @@ export type HeadRerun = { files: string[]; outcome: CheckResult["outcome"]; fail
  *  `preexisting`: failing files that failed on the base commit too, so they do not fail the change.
  *  `flaky`: failing files that passed alone both on the base and on the change, so they failed only under load.
  *  In a rerun of `only`: `ran` names those of its files the output showed running, and `declined` why none ran. */
-export type CheckResult = { applicable?: false; kind: CheckSpec["kind"]; script: string; dir?: string; partial?: boolean; outcome: "partial" | "pass" | "fail" | "timeout" | "missing" | "error" | "unsupported" | "skipped"; exit: number | null; ms: number; tail: string;
+export type CheckResult = { runner?: "turbo" | "direct"; applicable?: false; kind: CheckSpec["kind"]; script: string; dir?: string; partial?: boolean; outcome: "partial" | "pass" | "fail" | "timeout" | "missing" | "error" | "unsupported" | "skipped"; exit: number | null; ms: number; tail: string;
   changedScripts?: string[]; testData?: string;
   failing?: string[]; failingComplete?: boolean; identities?: Failing["identities"]; ran?: string[]; declined?: string; preexisting?: string[]; flaky?: string[]; baseRerun?: BaseRerun; headRerun?: HeadRerun;
-  packages?: { dir: string; outcome: CheckResult["outcome"]; exit: number | null; ms: number }[] };
+  packages?: { runner?: CheckResult["runner"]; dir: string; outcome: CheckResult["outcome"]; exit: number | null; ms: number }[] };
 
 /** The sandbox for Fleet's own checks: the agent's sandbox with the network closed, started in the task folder. */
 export function checkPrefix(prefix: string[], dir: string): string[] {
@@ -470,8 +499,9 @@ function taskDir(work: string, sub: string): string | null {
  * Runs each configured check itself, after the agent, and returns its real outcome: a script the
  * package lacks is missing, a run past its timeout is timeout, and only exit 0 is pass. Never trusts the agent's word.
  */
-export type CheckRunner = (cmd: string[], o: { cwd: string; timeout: number }) => CheckRun | Promise<CheckRun>;
-export type CheckRun = { status: number | null; timedOut: boolean; out: string; started?: boolean; failing?: Failing; ran?: string[] };
+type CheckOptions = { cwd: string; timeout: number; turboPrefix?: string };
+export type CheckRunner = (cmd: string[], o: CheckOptions) => CheckRun | Promise<CheckRun>;
+export type CheckRun = { status: number | null; timedOut: boolean; out: string; started?: boolean; turboRan?: boolean; failing?: Failing; ran?: string[] };
 
 // Match executable diagnostics, not arbitrary test output such as "file not found".
 function missingCommand(r: CheckRun, command: string) {
@@ -491,6 +521,26 @@ function missingCommand(r: CheckRun, command: string) {
 
 const NOT_NARROWED = "no vitest or jest call could be narrowed to the failing files";
 
+function turboTask(work: string, dir: string, c: CheckSpec) {
+  if (!c.turbo || c.only || !c.turboPin || !c.scripts || !c.cacheDirs?.length) return;
+  const { name, config, packageConfig, jsonc } = c.turboPin;
+  const pkg = readManifest(dir);
+  if (typeof name !== "string" || !/^(?:@[\w.-]+\/)?[\w-][\w.-]*$/.test(name) || name.includes("...") || pkg?.name !== name) return;
+  const scripts = c.scripts, checkout = (pkg.scripts ?? {}) as Record<string, unknown>;
+  if (scriptsAsWritten(scripts, c.script, "", true).some(key => checkout[key] !== scripts[key])) return;
+  if (readRecipe(join(work, "turbo.json")) !== config) return;
+  try {
+    if (dir !== work) for (const [file, pinned] of [["turbo.json", packageConfig], ["turbo.jsonc", jsonc]] as const) {
+      const local = join(dir, file);
+      if (pinned === undefined ? lstatSync(local, { throwIfNoEntry: false }) : readRecipe(local) !== pinned) return;
+    }
+    const bin = join(work, turboBin);
+    accessSync(bin, constants.X_OK);
+    if (!statSync(bin).isFile()) return;
+    if (turboTasks(config, name, c.script)?.length) return turboStep(c.script, name, c.cacheDirs[0]!.path, c.workers, c.fresh);
+  } catch { return; }
+}
+
 export async function runChecks(b: Box, prefix: string[], sub: string, checks: CheckSpec[], env: Record<string, string>,
   run: CheckRunner = (cmd, o) => spawnCheck(cmd, o, env),
   emit: (r: CheckResult) => void = () => {}, stop: () => boolean = () => false): Promise<CheckResult[]> {
@@ -504,17 +554,23 @@ export async function runChecks(b: Box, prefix: string[], sub: string, checks: C
   const bins: string[] = [];
   for (let d = dir; ; d = dirname(d)) { bins.push(join(d, "node_modules", ".bin")); if (d === b.work || !d.startsWith(b.work + "/")) break; }
   // Descriptor 3 closes before any step can spoof the sandbox start signal.
-  const launch = (sandbox: string[], path: string[], args: string[], timeout: number) =>
-    run([...sandbox, "/bin/sh", "-c", 'printf "%s\\n" ' + START + ' >&3 || exit 125; exec 3>&-; exec 2>&1; PATH="$1:$PATH"; export PATH; shift; for step in "$@"; do /bin/sh -c "$step" || exit $?; done', "sh", path.join(":"), ...args], { cwd: dir, timeout });
+  const launch = (sandbox: string[], path: string[], args: string[], options: CheckOptions) =>
+    run([...sandbox, "/bin/sh", "-c", 'printf "%s\\n" ' + START + ' >&3 || exit 125; exec 3>&-; exec 2>&1; PATH="$1:$PATH"; export PATH; shift; for step in "$@"; do /bin/sh -c "$step" || exit $?; done', "sh", path.join(":"), ...args], options);
 
   const execute = async (c: CheckSpec): Promise<CheckResult> => {
     if (stop()) return blank(c, "error", "the run ended before this check started");
-    if (c.caches && !c.cacheDirs) return blank(c, "error", "missing prepared tool cache");
-    const mounts = (c.cacheDirs ?? []).flatMap(({ path, env = [] }) =>
+    if (c.caches && !c.cacheDirs && !c.turbo) return blank(c, "error", "missing prepared tool cache");
+    const task = turboTask(b.work, dir, c);
+    // The script run directly skips the steps Turbo runs before it, so its pass would not count.
+    if (c.fresh && c.turbo && !task && !c.only) return blank(c, "error", "Turbo could not run this check");
+    const turboPrefix = task ? c.turboPin!.name + ":" + c.script + ": " : undefined;
+    let retryDirect = false;
+    const caches = c.turbo && !task ? [] : c.cacheDirs ?? [];
+    const mounts = caches.flatMap(({ path, env = [] }) =>
       ["--bind", path, path, ...env.flatMap(key => ["--setenv", key, path])]);
-    const args = cacheArguments(c.cacheDirs ?? []).join(" ");
+    const args = cacheArguments(caches).join(" ");
     // Pinned root and package checks can cover directories missing from the initial manifest scan.
-    if (c.scope === "root" || c.package || b.packages?.length) {
+    if (task || c.scope === "root" || c.package || b.packages?.length) {
       const dirs = new Set([b.work, dir, ...(c.when ?? []).map(pkg => verifyDir(b.work, pkg))]);
       const missing = [...dirs].filter(pkg => !b.packages?.includes(pkg) && existsSync(pkg));
       if (missing.length) {
@@ -532,13 +588,18 @@ export async function runChecks(b: Box, prefix: string[], sub: string, checks: C
       try { copies = privateTestData(b.run, b.realHome, testDataFor(b.testData, [sub, ...(c.touched ?? [])])); }
       catch (error) { return { ...blank(c, "error", (error as Error).message), ms: Date.now() - t0, ...(error instanceof TestDataError && { testData: error.data }) }; }
       let r: CheckRun;
-      try { r = await launch([...pre, ...mounts, ...copies.args], bins, steps, c.timeoutMs); }
+      const sandbox = task ? checkPrefix(prefix, b.work) : pre;
+      try { r = await launch([...sandbox, ...mounts, ...copies.args], task ? bins.slice(-1) : bins, steps,
+        { timeout: c.timeoutMs, cwd: task ? b.work : dir, ...(turboPrefix && { turboPrefix }) }); }
       finally { copies.remove(); }
       const started = r.started ?? r.out.includes(START);
       // Reported test failures count even at exit 0, which a pipe through tee can produce.
-      const failing = r.failing ?? scanFailures(r.out);
+      const scan = failureScan(turboPrefix);
+      if (!r.failing || !r.ran || (task && r.turboRan === undefined)) scan.push(r.out);
+      const failing = r.failing ?? scan.result();
+      retryDirect = !!task && started && !r.timedOut && r.status !== null && !(r.turboRan ?? scan.turboRan());
       const reportedFailure = failing?.files.length || failing?.unaccounted;
-      const missing = missingCommand(r, command);
+      const missing = missingCommand(turboPrefix ? { ...r, out: r.out.replaceAll(turboPrefix, "") } : r, command);
       // A runner can report the executable missing before a shell starts. A
       // failure to launch the sandbox itself must still surface as an error.
       // A test that shells out to a missing tool still fails with its test.
@@ -549,7 +610,7 @@ export async function runChecks(b: Box, prefix: string[], sub: string, checks: C
       return { ...blank(c, outcome, r.out.slice(-1500)), exit: r.timedOut || !started ? null : r.status, ms: Date.now() - t0,
         ...(failing?.files.length && { failing: failing.files, ...(failing.complete && { failingComplete: true }) }),
         ...(failing?.identities && { identities: failing.identities }),
-        ...(c.only && { ran: (r.ran ?? scanRan(r.out)).filter(f => c.only!.includes(f)) }) };
+        ...(c.only ? { ran: (r.ran ?? scan.ran()).filter(f => c.only!.includes(f)) } : task && { ran: r.ran ?? scan.ran() }) };
     };
     const declined = (reason: string): CheckResult => ({ ...blank(c, "error", reason), declined: reason });
     // `sh -n` only parses, so a narrowed command that would not parse is never run.
@@ -567,7 +628,19 @@ export async function runChecks(b: Box, prefix: string[], sub: string, checks: C
     // Run the pinned bodies directly. One sandbox keeps all hooks' /tmp shared,
     // while separate shells keep a hook's exit or comment from hiding the test.
     // Narrowing rejects quoted flags, so a rerun of the failing files runs uncached.
-    if (c.only) return rerun(narrowSteps(scripts, checkSteps(scripts, c.script), c.only, c.workers ?? 1), body);
+    if (c.only) {
+      const result = await rerun(narrowSteps(scripts, checkSteps(scripts, c.script), c.only, c.workers ?? 1), body);
+      return c.turbo ? { ...result, runner: "direct" } : result;
+    }
+    if (task) {
+      const result = await runSteps([task], body);
+      if (!retryDirect) return { ...result, runner: "turbo" };
+      if (c.fresh) return { ...result, outcome: "error", runner: "turbo" };
+      const left = c.timeoutMs - result.ms;
+      if (left <= 0) return { ...blank(c, "timeout", "no time left for the pinned script"), ms: result.ms, runner: "turbo" };
+      const direct = await execute({ ...c, turboPin: undefined, timeoutMs: left });
+      return { ...direct, runner: "direct", ms: result.ms + direct.ms };
+    }
     // A nested call left as written runs the checkout's own script, so it must still be the pinned one.
     if (c.scripts) {
       const checkout = packageScripts(dir) ?? {};
@@ -576,7 +649,8 @@ export async function runChecks(b: Box, prefix: string[], sub: string, checks: C
       if (changed.length) return { ...blank(c, "fail", `the change edits pinned test script ${changed.join(", ")}: ` +
         "a nested call runs it as written and cannot be expanded from the pinned version, so the check did not run"), ms: Date.now() - t0 };
     }
-    return runSteps(fullSteps(scripts, c.script, c.workers ?? 1, args), body);
+    const result = await runSteps(fullSteps(scripts, c.script, c.workers ?? 1, args), body);
+    return c.turbo ? { ...result, runner: "direct" } : result;
   };
   const results: CheckResult[] = [];
   for (const c of checks) {
@@ -602,10 +676,10 @@ process.on("exit", cancelCheck);
  * stdout carries the merged stream in emission order; descriptor 3 carries only the start signal. The check's process
  * group is killed at its timeout.
  */
-export function spawnCheck(cmd: string[], o: { cwd: string; timeout: number }, env?: Record<string, string>, log?: string): Promise<CheckRun> {
+export function spawnCheck(cmd: string[], o: CheckOptions, env?: Record<string, string>, log?: string): Promise<CheckRun> {
   return new Promise((resolve) => {
     let head = "", tail = "", total = 0, started = false, timedOut = false, done = false;
-    const scan = failureScan(), decoder = new TextDecoder();
+    const scan = failureScan(o.turboPrefix), decoder = new TextDecoder();
     const take = (chunk: Buffer) => {
       if (log) appendFileSync(log, chunk);
       const t = chunk.toString("utf8");
@@ -652,7 +726,8 @@ export function spawnCheck(cmd: string[], o: { cwd: string; timeout: number }, e
       const marker = Buffer.alloc(START.length);
       try { started = readSync(signal, marker, 0, marker.length, 0) === marker.length && marker.toString("utf8") === START; }
       finally { closeSync(signal); }
-      resolve({ status: timedOut ? null : status, timedOut, started, out: total <= 3000 ? tail : head + "\n…\n" + tail, failing: scan.result(), ran: scan.ran() });
+      resolve({ status: timedOut ? null : status, timedOut, started, out: total <= 3000 ? tail : head + "\n…\n" + tail,
+        failing: scan.result(), ran: scan.ran(), ...(o.turboPrefix && { turboRan: scan.turboRan() }) });
     };
     // A descendant may hold stdout or stderr open after the exit. Bound the wait for them.
     const exited = (code: number | null) => {
@@ -694,7 +769,8 @@ export function basePrefix(prefix: string[], work: string, root: string): string
   return [...prefix.slice(0, i), "--bind", root, work, ...prefix.slice(i + 3)];
 }
 
-export type CheckJob = { prime?: boolean; git?: { key: string; base: string; checkBase?: string; defaultBranch?: string }; checks?: CheckSpec[]; limits?: CheckLimits;
+/** `checksOnly`: judge the change `git.base` makes over `git.checkBase`, with no agent. */
+export type CheckJob = { prime?: boolean; checksOnly?: boolean; git?:{ key: string; base: string; checkBase?: string; defaultBranch?: string }; checks?: CheckSpec[]; limits?: CheckLimits;
   unit?: boolean; caps?: import("../lib/run-caps").RunCaps; runId?: string; testData?: TestData[] };
 
 /** Installs the dependencies the agent's resolved manifests and lockfile name, outside the sandbox, as staging did. */
@@ -711,7 +787,21 @@ export async function reinstallDeps(box: Box, timeout = 2_400_000) {
   makeMountPoints(box, viteMounts(box));
 }
 
-export async function postRunChecks(box: Box, prefix: string[], spec: CheckJob, stop: () => boolean, say: (event: object) => void, runner?: CheckRunner) {
+/** One package's own output, before check results combine packages and cut their tails. */
+export type CheckPart = { script: string; dir: string; tail: string };
+
+export async function judgeBranch(box: Box, prefix: string[], spec: CheckJob, runner?: CheckRunner) {
+  const parts: CheckPart[] = [];
+  let scope: ScopeFacts | undefined;
+  const fresh = spec.checks?.map(c => ({ ...c, fresh: true as const, timeoutMs: Math.max(c.timeoutMs, c.coldTimeoutMs ?? 0) }));
+  const checks = await postRunChecks(box, prefix, { ...spec, checks: fresh }, () => false, () => {}, runner,
+    { part: part => parts.push(part), facts: facts => { scope = facts; } });
+  return { checks, parts, scope };
+}
+
+type ChecksOnly = { part: (part: CheckPart) => void; facts: (facts: ScopeFacts) => void };
+
+export async function postRunChecks(box: Box, prefix: string[], spec: CheckJob, stop: () => boolean, say: (event: object) => void, runner?: CheckRunner, only?: ChecksOnly) {
   if (!spec.checks || box.audit) return;
   const { run, realHome } = box;
   // On Linux the check sandbox mounts its own tmpfs /tmp; a disk TMPDIR makes SQLite-heavy suites wait on fsync (~18x slower).
@@ -734,7 +824,19 @@ export async function postRunChecks(box: Box, prefix: string[], spec: CheckJob, 
     if (spec.prime && !runner) runner = (cmd, o) => spawnCheck(cmd, o, env, join(run, "check.log"));
     const checked = { ...box, testData: spec.testData };
     await agentChecks({ run, realHome, prime: spec.prime, git: spec.git, checks: spec.checks, limits, testData: spec.testData,
-      runIn: async (sub, c) => (await runChecks(checked, prefix, sub, [c], env, runner, undefined, stop))[0]!,
+      runIn: async (sub, c) => {
+        let out = "";
+        const kept: CheckRunner | undefined = only && (async (cmd, o) => {
+          const ran = await (runner ? runner(cmd, o) : spawnCheck(cmd, o, env));
+          out = ran.out;
+          return ran;
+        });
+        const result = (await runChecks(checked, prefix, sub, [c], env, kept ?? runner, undefined, stop))[0]!;
+        only?.part({ script: c.script, dir: sub, tail: out });
+        // A launched check that fails has an exit code. Without one it refused to run an edited pinned script.
+        return only && result.outcome === "fail" && result.exit === null ? { ...result, outcome: "error" } : result;
+      },
+      onFacts: only?.facts,
       onBase: async (root, sub, c) => (await runChecks(checked, basePrefix(prefix, box.work, root), sub, [c], env, runner, undefined, stop))[0]!,
       reserve: (slots, exclusive, launch) => {
         const queued = Date.now();
@@ -759,15 +861,16 @@ export async function prime(spec: CheckJob) {
   const box: Box = { os: "linux", realHome, run, work: join(run, "work"), audit: false, ...extra };
   prepareViteMounts(box);
   if (path.length) process.env.PATH = [...path, process.env.PATH ?? ""].join(":");
-  const results = await postRunChecks(box, sandboxPrefix(box, true), { ...spec, prime: true }, () => false, () => {});
+  const results = spec.checksOnly ? await judgeBranch(box, sandboxPrefix(box, true), spec)
+    : await postRunChecks(box, sandboxPrefix(box, true), { ...spec, prime: true }, () => false, () => {});
   console.log(JSON.stringify(results));
 }
 
 async function main() {
   const dir = process.argv[2];
   const spec = JSON.parse(dir ? readFileSync(join(dir, "spec.json"), "utf8") : "{}") as CheckJob & { verifyVite?: { packageDir: string; dirs: string[] }; model?: string; effort?: string; sandbox?: string; title?: string; group?: string; agentMs?: number; account?: string; broker?: BrokerSpec; mcpServers?: McpEndpoint[] };
-  if (spec.prime) {
-    if ((process.platform !== "linux" && !process.env.FLEET_TEST_ANY_OS) || !spec.unit || !spec.caps) throw new Error("prime needs a capped Linux unit");
+  if (spec.prime || spec.checksOnly) {
+    if ((process.platform !== "linux" && !process.env.FLEET_TEST_ANY_OS) || !spec.unit || !spec.caps) throw new Error("a run without an agent needs a capped Linux unit");
     return prime(spec);
   }
   if (!dir || !spec.model || !spec.effort || !spec.sandbox) { console.error("claude-play: needs a run dir and a model, effort and sandbox"); process.exit(2); }
@@ -798,8 +901,17 @@ async function main() {
   const mcpConfig = writeMcpConfig(run, spec.mcpServers, spec.broker && inference);
   // Made before the agent starts and after every exit that would leave them behind.
   const dataEnv = verificationData(box, spec.testData);
+  const uncontrolled = controlRun(box, sandboxPrefix, dataEnv, () => Math.min(600_000, agentDeadline ? agentDeadline - Date.now() : Infinity),
+    event => process.stdout.write(JSON.stringify(event) + "\n"));
+  if (uncontrolled) {
+    inference?.stop();
+    removeCopies(dataEnv.FLEET_TEST_DATA);
+    console.error("claude-play: " + uncontrolled);
+    process.exit(3);
+  }
+  const testLimits = spec.caps ? (await import(join(run, "run-caps.ts")) as typeof import("../lib/run-caps")).testWorkerEnv(spec.caps) : {};
   const child = spawn(prefix[0]!, [...prefix.slice(1), "claude", ...claudeArgs({ model: spec.model, effort: spec.effort }, box.audit, mcpConfig)], {
-    cwd: work, env: { ...claudeEnv(dir, token, process.env, spec.broker, inference), ...dataEnv }, detached: true, stdio: [openSync(join(dir, "prompt.txt"), "r"), "pipe", "inherit"],
+    cwd: work, env: { ...claudeEnv(dir, token, process.env, spec.broker, inference), ...testLimits, ...dataEnv }, detached: true, stdio: [openSync(join(dir, "prompt.txt"), "r"), "pipe", "inherit"],
   });
   child.once("exit", () => inference?.stop());
   let buf = "", final: string | null = null;
