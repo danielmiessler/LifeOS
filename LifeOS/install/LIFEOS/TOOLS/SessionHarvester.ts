@@ -28,6 +28,7 @@ import { ingestCaptureEnvelope } from "./CaptureEnvelope";
 import { createHash } from "node:crypto";
 import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { bumpMemoryGeneration } from "./MemoryRetriever";
+import { forEachTranscriptLine } from "../../hooks/lib/transcript-tail";
 
 // ============================================================================
 // Configuration
@@ -347,25 +348,22 @@ function matchesPatterns(text: string, patterns: RegExp[]): { matches: boolean; 
 // Learning Extraction
 // ============================================================================
 
-function harvestLearnings(sessionPath: string): HarvestedLearning[] {
+export function harvestLearnings(sessionPath: string): HarvestedLearning[] {
   const learnings: HarvestedLearning[] = [];
   const sessionId = path.basename(sessionPath, '.jsonl');
-
-  const content = fs.readFileSync(sessionPath, 'utf-8');
-  const lines = content.split('\n').filter(line => line.trim());
 
   let previousContext = '';
   const skipSdk = sdkEntryFilter();
 
-  for (const line of lines) {
+  forEachTranscriptLine(sessionPath, (line) => {
     try {
       const entry = JSON.parse(line) as ProjectsEntry;
 
-      if (skipSdk(entry) || !entry.message?.content) continue;
+      if (skipSdk(entry) || !entry.message?.content) return;
 
       const timestamp = entry.timestamp || new Date().toISOString();
       const textContent = ingestTranscriptText(sessionId, timestamp, extractTextContent(entry.message.content));
-      if (!textContent || textContent.length < 20) continue;
+      if (!textContent || textContent.length < 20) return;
 
       // Check for corrections (user messages)
       if (entry.type === 'user') {
@@ -425,7 +423,7 @@ function harvestLearnings(sessionPath: string): HarvestedLearning[] {
     } catch {
       // Skip malformed lines
     }
-  }
+  });
 
   return learnings;
 }
@@ -434,24 +432,25 @@ function harvestLearnings(sessionPath: string): HarvestedLearning[] {
 // Memory Mining
 // ============================================================================
 
-function mineMemories(sessionPath: string): MinedMemory[] {
+export function mineMemories(sessionPath: string): MinedMemory[] {
   const memories: MinedMemory[] = [];
   const sessionId = path.basename(sessionPath, '.jsonl');
 
-  const content = fs.readFileSync(sessionPath, 'utf-8');
-  const lines = content.split('\n').filter(line => line.trim());
   const skipSdk = sdkEntryFilter();
+  let sourceLine = 0; // non-blank lines only: it is part of the harvest queue's dedupe key
 
-  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+  forEachTranscriptLine(sessionPath, (line) => {
+    if (!line.trim()) return;
+    sourceLine++;
     try {
-      const entry = JSON.parse(lines[lineIdx]) as ProjectsEntry;
+      const entry = JSON.parse(line) as ProjectsEntry;
 
-      if (skipSdk(entry) || !entry.message?.content) continue;
-      if (entry.type !== 'user' && entry.type !== 'assistant') continue;
+      if (skipSdk(entry) || !entry.message?.content) return;
+      if (entry.type !== 'user' && entry.type !== 'assistant') return;
 
       const timestamp = entry.timestamp || new Date().toISOString();
       const textContent = ingestTranscriptText(sessionId, timestamp, extractTextContent(entry.message.content));
-      if (!textContent || textContent.length < 20) continue;
+      if (!textContent || textContent.length < 20) return;
 
       for (const [memType, patterns] of Object.entries(MINING_PATTERN_MAP) as [MemoryType, RegExp[]][]) {
         let matchCount = 0;
@@ -479,13 +478,13 @@ function mineMemories(sessionPath: string): MinedMemory[] {
           context: textContent.slice(0, 300),
           confidence,
           sourcePattern: firstMatchedPattern,
-          sourceLine: lineIdx + 1,
+          sourceLine,
         });
       }
     } catch {
       // Skip malformed lines
     }
-  }
+  });
 
   // Deduplicate: if two candidates from same session have >80% content overlap, keep higher confidence
   const deduped: MinedMemory[] = [];

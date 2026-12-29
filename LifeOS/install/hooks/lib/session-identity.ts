@@ -42,6 +42,7 @@ import { updateSessionNameInWorkJson, clampSessionName, releaseIsaSessionName, r
 import { ASCENT, ASCENT_STATES, type AscentState } from '../../LIFEOS/TOOLS/ascent';
 import { invariant } from '../../LIFEOS/TOOLS/Invariant';
 import { readMark, rexBlockId } from './rex-core';
+import { forEachTranscriptLineBackward } from './transcript-tail';
 
 export type SessionNames = Record<string, string>;
 export type SessionLabels = Record<string, string>;
@@ -167,10 +168,10 @@ export function getCustomTitle(sessionId: string): string | null {
   if (!jsonlPath) return null;
   try {
     let last: string | null = null;
-    for (const line of readFileSync(jsonlPath, 'utf-8').split('\n')) {
-      if (!line.trim()) continue;
-      try { const e = JSON.parse(line); if (e.type === 'custom-title' && e.customTitle) last = e.customTitle; } catch {}
-    }
+    forEachTranscriptLineBackward(jsonlPath, (line) => {
+      if (!line.includes('custom-title')) return;
+      try { const e = JSON.parse(line); if (e.type === 'custom-title' && e.customTitle) { last = e.customTitle; return false; } } catch {}
+    });
     return last;
   } catch {}
   return null;

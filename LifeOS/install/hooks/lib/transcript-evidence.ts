@@ -37,8 +37,15 @@
  */
 
 import { normalize as posixNormalize } from "node:path/posix";
-import { readFileSync, existsSync, statSync } from "fs";
+import { statSync } from "fs";
 import { parseShell } from "./shell-parse";
+import {
+  countNewlinesBefore,
+  forEachTranscriptLine,
+  forEachTranscriptLineBackward,
+  readTranscriptFrom,
+  readTranscriptTailView,
+} from "./transcript-tail";
 
 export type EventKind =
   | "edit"              // Edit/MultiEdit/Write/NotebookEdit
@@ -108,25 +115,18 @@ const CAP_BYTES = 8 * 1024 * 1024;
 /** A view of the transcript: its text, and whether the first line is a cut-off fragment of a longer file. */
 interface TranscriptView { text: string; cut: boolean }
 
-/** The transcript bytes, or null when it is missing, unreadable or not a regular file. */
-function readTranscriptBytes(path: string): Buffer | null {
-  try {
-    if (!existsSync(path) || !statSync(path).isFile()) return null;
-    return readFileSync(path);
-  } catch {
-    return null;
-  }
-}
-
-/** The whole transcript, or only its tail when huge: recent events are what matter. */
-function viewOf(buf: Buffer, whole = false): TranscriptView {
-  if (!whole && buf.length > CAP_BYTES) return { text: buf.subarray(buf.length - CAP_BYTES).toString("utf-8"), cut: true };
-  return { text: buf.toString("utf-8"), cut: false };
+/**
+ * The transcript's last CAP_BYTES, or null when it is missing, unreadable or not a regular file. The whole file is
+ * never loaded: a transcript can be far larger than RAM headroom.
+ */
+function tailOf(path: string): (TranscriptView & { size: number }) | null {
+  const view = readTranscriptTailView(path, CAP_BYTES);
+  return view === null ? null : { text: view.text, cut: view.cut, size: view.size };
 }
 
 function safeRead(path: string): string | null {
-  const buf = readTranscriptBytes(path);
-  return buf === null ? null : viewOf(buf).text;
+  const view = tailOf(path);
+  return view === null ? null : view.text;
 }
 
 function eTLD1(host: string): string {
@@ -316,8 +316,11 @@ function openerMs(rows: readonly (RawEntry | null)[], index: number): number | n
   return null;
 }
 
-/** Where a run or prompt opens in one transcript file. `line` is 0-based in the whole file; null when unreadable or nothing opens one. */
-export interface TurnStart { line: number; ms: number | null; marked: boolean; uuid: string | null; promptId: string | null }
+/**
+ * Where a run or prompt opens in one transcript file. `line` is 0-based in the whole file; null when unreadable or
+ * nothing opens one. `offset` is the opener's byte offset in the file, so a caller can stream from its line start.
+ */
+export interface TurnStart { line: number; ms: number | null; marked: boolean; uuid: string | null; promptId: string | null; offset?: number | null }
 
 function parseRows(text: string): (RawEntry | null)[] {
   return text.split("\n").map((l) => {
@@ -335,27 +338,96 @@ export function openingLine(lines: readonly string[], scope: TurnScope): number 
   return turnBoundary(parseRows(lines.join("\n")), scope, true).index;
 }
 
-function turnStartOf(transcriptPath: string, scope: TurnScope): TurnStart | null {
-  const buf = readTranscriptBytes(transcriptPath);
-  if (!buf || buf.length === 0) return null;
-  let read = viewOf(buf);
-  let rows = parseRows(read.text);
-  let b = turnBoundary(rows, scope, !read.cut);
-  let offset = 0;
-  if (!b.certain) { read = viewOf(buf, true); rows = parseRows(read.text); b = turnBoundary(rows, scope, true); }
-  else if (read.cut) offset = countLines(buf.subarray(0, buf.length - CAP_BYTES));
-  if (b.index < 0) return null;
-  const e = rows[b.index]!;
-  return {
-    line: offset + b.index, ms: openerMs(rows, b.index), marked: b.marked,
-    uuid: typeof e.uuid === "string" ? e.uuid : null, promptId: typeof e.promptId === "string" ? e.promptId : null,
+interface BackwardBoundary { opener: RawEntry | null; offset: number; marked: boolean; ms: number | null }
+
+/**
+ * turnBoundary over the whole file, worked backward from its end in bounded memory: the same decision
+ * turnBoundary(wholeFileRows, scope, true) makes, reading only the rows it needs (the newest marked rows, or
+ * the last user-shaped row) and returning the opener's byte offset so a caller reads from there to EOF and
+ * nowhere before it. `ms` is openerMs of that row: its timestamp, else the earliest timestamped row after it.
+ */
+function boundaryFromEnd(path: string, scope: TurnScope): BackwardBoundary {
+  const none: BackwardBoundary = { opener: null, offset: -1, marked: false, ms: null };
+  const tsOf = (e: RawEntry): number | null => {
+    const ms = typeof e.timestamp === "string" ? Date.parse(e.timestamp) : NaN;
+    return Number.isFinite(ms) ? ms : null;
   };
+  const st: {
+    anyMark: boolean;
+    sawMarked: boolean;
+    after: number | null;
+    candidate: { e: RawEntry; mark: Mark; offset: number; ms: number | null } | null;
+    shape: { offset: number; e: RawEntry; ms: number | null } | null;
+    hit: { offset: number; e: RawEntry; ms: number | null } | null;
+  } = { anyMark: false, sawMarked: false, after: null, candidate: null, shape: null, hit: null };
+  forEachTranscriptLineBackward(path, (line, offset) => {
+    const s = line.trim();
+    if (!s) return;
+    let e: RawEntry | null = null;
+    try {
+      const v: unknown = JSON.parse(s);
+      if (v && typeof v === "object" && !Array.isArray(v)) e = v as RawEntry;
+    } catch { return; }
+    if (!e) return;
+    const after = st.after;
+    const ts = tsOf(e);
+    if (ts !== null) st.after = ts;
+    if (e.turnPosition && typeof e.turnPosition === "object") st.anyMark = true;
+    const m = markOf(e);
+    if (m) {
+      st.sawMarked = true;
+      if (scope === "run") { st.hit = { offset, e, ms: ts ?? after }; return false; }
+      if (st.candidate === null) { st.candidate = { e, mark: m, offset, ms: ts ?? after }; return; }
+      // This row is the mark immediately before the candidate in file order: the candidate opens the prompt when
+      // it is the principal's or a headless caller's, or when its promptIndex moved past this mark (opensPrompt).
+      if (opensPrompt(st.candidate.e, st.candidate.mark, m)) { st.hit = { offset: st.candidate.offset, e: st.candidate.e, ms: st.candidate.ms }; return false; }
+      st.candidate = { e, mark: m, offset, ms: ts ?? after };
+      return;
+    }
+    if (st.shape === null && opensByShape(e, scope)) st.shape = { offset, e, ms: ts ?? after };
+  });
+  if (st.hit) return { opener: st.hit.e, offset: st.hit.offset, marked: true, ms: st.hit.ms };
+  if (st.sawMarked) {
+    // Only the earliest marked row is left untested (no mark before it); from the top of the file it opens the
+    // prompt only when its origin says so.
+    if (scope === "prompt" && st.candidate && opensPrompt(st.candidate.e, st.candidate.mark, null)) {
+      return { opener: st.candidate.e, offset: st.candidate.offset, marked: true, ms: st.candidate.ms };
+    }
+    return none;
+  }
+  if (st.anyMark) return none; // marked only by compaction summaries: no live opener in this file
+  if (st.shape) return { opener: st.shape.e, offset: st.shape.offset, marked: false, ms: st.shape.ms };
+  return none;
 }
 
-function countLines(b: Buffer): number {
-  let n = 0;
-  for (let i = b.indexOf(10); i !== -1; i = b.indexOf(10, i + 1)) n++;
-  return n;
+function turnStartOf(transcriptPath: string, scope: TurnScope): TurnStart | null {
+  const tail = tailOf(transcriptPath);
+  if (!tail || tail.size === 0) return null;
+  const rows = parseRows(tail.text);
+  const b = turnBoundary(rows, scope, !tail.cut);
+  if (b.certain) {
+    if (b.index < 0) return null;
+    const skipped = tail.cut ? countNewlinesBefore(transcriptPath, tail.size - CAP_BYTES) : 0;
+    const e = rows[b.index]!;
+    // The opener's byte offset, from the view's own line lengths: the partial first line's view length is exactly
+    // its bytes in the file (the window start to the first newline), so the sum lands on the opener's line start.
+    const viewLines = tail.text.split("\n");
+    let openerOffset = tail.cut ? tail.size - CAP_BYTES : 0;
+    for (let i = 0; i < b.index; i++) openerOffset += Buffer.byteLength(viewLines[i]!, "utf8") + 1;
+    return {
+      line: skipped + b.index, ms: openerMs(rows, b.index), marked: b.marked, offset: openerOffset,
+      uuid: typeof e.uuid === "string" ? e.uuid : null, promptId: typeof e.promptId === "string" ? e.promptId : null,
+    };
+  }
+  // The opener lies before the tail: scan back from the end of the file for it (bounded memory) instead of
+  // reading the whole transcript.
+  const found = boundaryFromEnd(transcriptPath, scope);
+  if (!found.opener) return null;
+  return {
+    line: countNewlinesBefore(transcriptPath, found.offset), ms: found.ms, marked: found.marked, offset: found.offset,
+    uuid: typeof found.opener.uuid === "string" ? found.opener.uuid : null,
+    promptId: typeof found.opener.promptId === "string" ? found.opener.promptId : null,
+  };
 }
 
 /** A peer's message in the prompt slot: a teammate, another agent or another session talking to this one. */
@@ -379,11 +451,26 @@ export function wokenByPeer(rows: readonly (RawEntry | null)[]): boolean | null 
 
 /** wokenByPeer for the run a transcript file ends; null when the file is unreadable or holds no run opener. */
 export function runWokenByPeer(transcriptPath: string): boolean | null {
-  const buf = readTranscriptBytes(transcriptPath);
-  if (!buf || buf.length === 0) return null;
-  const read = viewOf(buf);
-  const got = wokenByPeer(parseRows(read.text));
-  return got !== null || !read.cut ? got : wokenByPeer(parseRows(viewOf(buf, true).text));
+  const tail = tailOf(transcriptPath);
+  if (!tail || tail.size === 0) return null;
+  const got = wokenByPeer(parseRows(tail.text));
+  if (got !== null || !tail.cut) return got;
+  // No run mark in the tail: the last marked row lies earlier. Scan back for it instead of reading the file.
+  const found: { verdict: boolean | null } = { verdict: null };
+  forEachTranscriptLineBackward(transcriptPath, (line) => {
+    const s = line.trim();
+    if (!s) return;
+    let e: RawEntry | null = null;
+    try {
+      const v: unknown = JSON.parse(s);
+      if (v && typeof v === "object" && !Array.isArray(v)) e = v as RawEntry;
+    } catch { return; }
+    if (!markOf(e)) return;
+    const origin = typeof e!.turnOrigin === "string" ? e!.turnOrigin : typeof e!.origin?.kind === "string" ? e!.origin.kind : undefined;
+    found.verdict = origin === "human" || origin === "sdk" ? false : (e!.origin?.kind === "peer" || rowTexts(e!).some((t) => PEER_TEXT.test(t)));
+    return false;
+  });
+  return found.verdict;
 }
 
 /** The run this Stop ends: its opening row. Use it for what a gate judges, its exemptions and its dedupe. */
@@ -497,8 +584,10 @@ function scanLines(read: TranscriptView, strict: boolean): Scan {
  * that must fail closed reads the turn through this one call, never a reader of
  * its own. A malformed line in an earlier turn, or the cut-off first line of a
  * tail read, does not count. An empty but readable file is still []. When the
- * opener lies before the 8 MiB tail, both modes read the whole transcript so the
- * turn is never cut short.
+ * opener lies before the 8 MiB tail, the opener is found by scanning back from the
+ * end of the file and only the lines from it to EOF are read (a session window
+ * still reads the whole transcript), so the turn is never cut short and the bytes
+ * before it are never loaded.
  */
 export function parseTurnEvents(
   transcriptPath: string,
@@ -506,28 +595,43 @@ export function parseTurnEvents(
 ): TxEvent[] {
   const strict = opts?.strict === true;
   const scope: TurnScope = opts?.scope ?? "run";
-  const buf = readTranscriptBytes(transcriptPath);
-  if (buf === null) {
+  const tail = tailOf(transcriptPath);
+  if (tail === null) {
     if (strict) throw new TranscriptUnreadableError(String(transcriptPath));
     return [];
   }
-  if (buf.length === 0) return [];
+  if (tail.size === 0) return [];
 
-  let read = viewOf(buf);
-  let { parsed, results, malformed } = scanLines(read, strict);
+  let read: TranscriptView = { text: tail.text, cut: tail.cut };
+  let scan = scanLines(read, strict);
+  // Line index in the whole file of the first line of `read` (nonzero only for an opener-to-EOF slice).
+  let lineBase = 0;
   // Turn boundary: turnBoundary() above (the run by default; the caller names the scope).
   // `sessionWindow` keeps turnStart at 0 so the whole transcript counts as evidence.
   // Needed by VerificationGate's T5: a probe of the public repo three turns ago is
   // real evidence for a publicity claim now, and turn-scoping it would block honest
   // multi-turn work. The 8MB tail cap already bounds the scan.
-  let bound = turnBoundary(parsed.map((p) => p.entry), scope, !read.cut);
-  // Read the whole transcript when the tail cannot establish the turn boundary.
-  // Strict mode also does this when a session window has no opener in the tail.
+  let bound = turnBoundary(scan.parsed.map((p) => p.entry), scope, !read.cut);
+  // The tail cannot establish the turn boundary (or a strict session window has no opener in it). A session
+  // window reads the whole transcript; otherwise find the opener by scanning back from the end of the file
+  // (bounded memory) and read only from its line to EOF.
   if (read.cut && (!bound.certain || (strict && opts?.sessionWindow && bound.index < 0))) {
-    read = viewOf(buf, true);
-    ({ parsed, results, malformed } = scanLines(read, strict));
-    bound = turnBoundary(parsed.map((p) => p.entry), scope, true);
+    const whole = opts?.sessionWindow === true;
+    const found = whole ? null : boundaryFromEnd(transcriptPath, scope);
+    const from = found?.opener ? found.offset : 0;
+    const slice = readTranscriptFrom(transcriptPath, from);
+    if (slice === null) {
+      if (strict) throw new TranscriptUnreadableError(String(transcriptPath));
+      return [];
+    }
+    lineBase = from > 0 ? countNewlinesBefore(transcriptPath, from) : 0;
+    read = { text: slice.toString("utf-8"), cut: false };
+    scan = scanLines(read, strict);
+    bound = whole
+      ? { index: -1, certain: true, marked: false }
+      : { index: found?.opener ? 0 : -1, certain: true, marked: !!found?.marked };
   }
+  const { parsed, results, malformed } = scan;
   const opener = opts?.sessionWindow ? -1 : bound.index;
   const turnStart = Math.max(0, opener);
   if (strict && malformed.length) {
@@ -537,7 +641,7 @@ export function parseTurnEvents(
     const fromLine = opener < 0 ? 0 : parsed[opener]!.i;
     const bad = malformed.find((i) => i >= fromLine);
     if (bad !== undefined) {
-      throw new TranscriptUnreadableError(String(transcriptPath), `a line of the current turn is not a valid transcript entry (line ${bad + 1})`);
+      throw new TranscriptUnreadableError(String(transcriptPath), `a line of the current turn is not a valid transcript entry (line ${bad + lineBase + 1})`);
     }
   }
 
@@ -551,7 +655,7 @@ export function parseTurnEvents(
       if (b?.type !== "tool_use") continue;
       if (strict && (typeof b.name !== "string" || !b.input || typeof b.input !== "object" || Array.isArray(b.input))) {
         // A call whose tool or input cannot be read could be any mutation (final review, Sol 17).
-        throw new TranscriptUnreadableError(String(transcriptPath), `a tool_use of the current turn is not well formed (line ${parsed[k]!.i + 1})`);
+        throw new TranscriptUnreadableError(String(transcriptPath), `a tool_use of the current turn is not well formed (line ${parsed[k]!.i + lineBase + 1})`);
       }
       const name = String(b.name ?? "");
       const input = b.input ?? {};
@@ -775,24 +879,35 @@ function entryMs(e: Record<string, any>): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
+export interface CallsOptions {
+  /** Skip and count malformed lines instead of refusing the transcript. */
+  lenient?: boolean;
+  /** What to keep of a call's result text (all of it by default). A session's results can total gigabytes. */
+  keepResult?: (call: ToolCall, text: string) => string;
+}
+
 /**
  * Tool calls of the current run ("run"), of everything since the prompt ("prompt"), or of the whole session
  * ("session"), each paired with its result by id. parseTurnEvents is the judge of the turn's events; this reports
  * what it does not: a MultiEdit call and a result's full text. It refuses what strict parseTurnEvents refuses: a
  * transcript that is missing, unreadable or not a regular file, and a line in scope that is not a JSON object (the
- * cut-off first line of a tail read excepted). Session scope reads the whole file; run and prompt scope read the
- * 8 MiB tail and go back to the whole file whenever the opener is earlier.
+ * cut-off first line of a tail read excepted). Session scope streams the whole file in bounded memory; run and
+ * prompt scope read the 8 MiB tail and, when the opener is earlier, find it by scanning back from the end of the
+ * file and read only from its line to EOF.
  */
-export function transcriptToolCalls(path: unknown, scope: TurnScope | "session", opts: { lenient?: boolean } = {}): CallsRead {
+export function transcriptToolCalls(path: unknown, scope: TurnScope | "session", opts: CallsOptions = {}): CallsRead {
   if (typeof path !== "string" || !path) return { ok: false, reason: "no transcript path was given" };
-  let buf: Buffer;
+  let size = 0;
   try {
-    if (!statSync(path).isFile()) return { ok: false, reason: "the transcript is not a regular file" };
-    buf = readFileSync(path);
+    const st = statSync(path);
+    if (!st.isFile()) return { ok: false, reason: "the transcript is not a regular file" };
+    size = st.size;
   } catch {
     return { ok: false, reason: "the transcript could not be read" };
   }
-  const rowsOf = (text: string) => {
+  const tail = tailOf(path);
+  if (tail === null) return { ok: false, reason: "the transcript could not be read" };
+  const rowsOf = (text: string, lineBase = 0) => {
     const rows: { line: number; entry: Record<string, any> | null }[] = [];
     const lines = text.split("\n");
     for (let i = 0; i < lines.length; i++) {
@@ -803,50 +918,35 @@ export function transcriptToolCalls(path: unknown, scope: TurnScope | "session",
         const v = JSON.parse(s);
         entry = v && typeof v === "object" && !Array.isArray(v) ? v : null;
       } catch { entry = null; }
-      rows.push({ line: i + 1, entry });
+      rows.push({ line: lineBase + i + 1, entry });
     }
     return rows;
   };
-  let rows: { line: number; entry: Record<string, any> | null }[];
-  let start = 0;
-  let openedMs: number | null = null;
-  if (scope === "session") {
-    rows = rowsOf(buf.toString("utf-8"));
-  } else {
-    const cut = buf.length > CAP_BYTES;
-    if (cut) {
-      const tail = buf.subarray(buf.length - CAP_BYTES).toString("utf-8");
-      rows = rowsOf(tail.slice(tail.indexOf("\n") + 1));
-    } else rows = rowsOf(buf.toString("utf-8"));
-    let b = turnBoundary(rows.map((r) => r.entry as RawEntry | null), scope, !cut);
-    // The opener lies before the tail (one result can be larger than the cap): read the whole file back to it.
-    if (!b.certain) { rows = rowsOf(buf.toString("utf-8")); b = turnBoundary(rows.map((r) => r.entry as RawEntry | null), scope, true); }
-    start = Math.max(0, b.index);
-    openedMs = openerMs(rows.map((r) => r.entry as RawEntry | null), b.index);
-  }
   const calls: ToolCall[] = [];
   const byId = new Map<string, ToolCall>();
   let arrived = 0;
   let malformed = 0;
+  let openedMs: number | null = null;
   const where = scope === "session" ? "session" : scope === "run" ? "current run" : "current prompt";
-  for (let k = start; k < rows.length; k++) {
-    const r = rows[k]!;
-    if (!r.entry) {
-      if (!opts.lenient) return { ok: false, reason: `a line of the ${where} is not a valid transcript entry (line ${r.line})` };
+  const st: { refusal: string | null } = { refusal: null };
+  const take = (entry: Record<string, any> | null, line: number): void => {
+    if (st.refusal !== null) return;
+    if (!entry) {
+      if (!opts.lenient) { st.refusal = `a line of the ${where} is not a valid transcript entry (line ${line})`; return; }
       malformed++;
-      continue;
+      return;
     }
-    const content = r.entry.message?.content ?? r.entry.content;
-    if (!Array.isArray(content)) continue;
+    const content = entry.message?.content ?? entry.content;
+    if (!Array.isArray(content)) return;
     for (const b of content) {
       if (b?.type === "tool_use" && typeof b.id === "string" && typeof b.name === "string") {
-        if (!writtenBy(r.entry, "assistant")) continue; // only the assistant makes a call
+        if (!writtenBy(entry, "assistant")) continue; // only the assistant makes a call
         if (byId.has(b.id)) continue; // a transcript can repeat an entry; one call per id
         const c: ToolCall = {
           id: b.id, name: b.name, input: b.input && typeof b.input === "object" ? b.input : {},
-          answered: false, ok: false, resultText: "", sidechain: r.entry.isSidechain === true,
-          ts: entryMs(r.entry), resultOrder: -1, resultTs: null,
-          cwd: typeof r.entry.cwd === "string" ? r.entry.cwd : null,
+          answered: false, ok: false, resultText: "", sidechain: entry.isSidechain === true,
+          ts: entryMs(entry), resultOrder: -1, resultTs: null,
+          cwd: typeof entry.cwd === "string" ? entry.cwd : null,
         };
         calls.push(c);
         byId.set(b.id, c);
@@ -854,14 +954,57 @@ export function transcriptToolCalls(path: unknown, scope: TurnScope | "session",
         const c = byId.get(b.tool_use_id);
         if (!c || c.answered) continue;
         // Only a user entry carries a result, and only from the same side of a sidechain as its call.
-        if (!writtenBy(r.entry, "user") || (r.entry.isSidechain === true) !== c.sidechain) continue;
+        if (!writtenBy(entry, "user") || (entry.isSidechain === true) !== c.sidechain) continue;
         c.answered = true;
         c.ok = b.is_error !== true;
-        c.resultText = resultTextOf(b.content);
+        const text = resultTextOf(b.content);
+        c.resultText = opts.keepResult ? opts.keepResult(c, text) : text;
         c.resultOrder = arrived++;
-        c.resultTs = entryMs(r.entry);
+        c.resultTs = entryMs(entry);
       }
     }
+  };
+  const takeLine = (text: string, line: number): void => {
+    const s = text.trim();
+    if (!s) return;
+    let entry: Record<string, any> | null = null;
+    try {
+      const v = JSON.parse(s);
+      entry = v && typeof v === "object" && !Array.isArray(v) ? v : null;
+    } catch { entry = null; }
+    take(entry, line);
+  };
+  if (scope === "session") {
+    // Streamed oldest-first, one line at a time: a whole-session read never holds the file in memory.
+    if (size > 0) {
+      const read = forEachTranscriptLine(path, (text, index) => {
+        takeLine(text, index + 1);
+        if (st.refusal !== null) return false;
+      });
+      if (!read) return { ok: false, reason: "the transcript could not be read" };
+    }
+  } else {
+    let rows: { line: number; entry: Record<string, any> | null }[];
+    if (tail.cut) rows = rowsOf(tail.text.slice(tail.text.indexOf("\n") + 1));
+    else rows = rowsOf(tail.text);
+    let b = turnBoundary(rows.map((r) => r.entry as RawEntry | null), scope, !tail.cut);
+    // The opener lies before the tail (one result can be larger than the cap): find it by scanning back from
+    // the end of the file (bounded memory) and read only from its line to EOF.
+    if (!b.certain) {
+      const found = boundaryFromEnd(path, scope);
+      const from = found.opener ? found.offset : 0;
+      const slice = readTranscriptFrom(path, from);
+      if (slice === null) return { ok: false, reason: "the transcript could not be read" };
+      const lineBase = from > 0 ? countNewlinesBefore(path, from) : 0;
+      rows = rowsOf(slice.toString("utf-8"), lineBase);
+      b = { index: found.opener ? 0 : -1, certain: true, marked: !!found.opener && found.marked };
+      openedMs = found.opener ? found.ms : null;
+    } else {
+      openedMs = openerMs(rows.map((r) => r.entry as RawEntry | null), b.index);
+    }
+    const start = Math.max(0, b.index);
+    for (let k = start; k < rows.length && st.refusal === null; k++) take(rows[k]!.entry, rows[k]!.line);
   }
+  if (st.refusal !== null) return { ok: false, reason: st.refusal };
   return { ok: true, calls, malformed, openedMs };
 }

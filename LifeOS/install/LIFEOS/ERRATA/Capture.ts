@@ -20,6 +20,7 @@ import { readOutputLines, type OutputLine } from "../TOOLS/lib/OutputLedger";
 import { addLabel, readLabels, type Label, type LabelInput } from "../TOOLS/lib/LabelStore";
 import { draftFalsePassForErratum } from "../TOOLS/FalsePassDraft";
 import { askText, textOf } from "../TOOLS/lib/SessionAsk";
+import { forEachTranscriptLineBackward } from "../../hooks/lib/transcript-tail";
 // The one ask rule, shared with Proof (assay-everywhere ISC-56); re-exported for existing importers.
 export { askText };
 import { ErrataStore, responseHash } from "./Store";
@@ -59,33 +60,41 @@ function toolSummary(block: any): ToolCallSummary {
   return { name: String(block?.name ?? "?"), summary: String(pick).slice(0, 160) };
 }
 
-/** Walk the transcript backwards: last text-bearing assistant message, the user prompt before it, the last three tool calls. */
+/** A cheap test for a line collectDispatches could read, so the walk holds those lines and not the whole exchange. */
+const mayDispatch = (line: string): boolean => line.includes("tool_use") && /"(?:Agent|Task)"|Worker\.ts/.test(line);
+
+/**
+ * Walk the transcript backwards: last text-bearing assistant message, the user prompt before it, the last three tool calls.
+ * Lines are read one at a time from the end, so a session of any size costs only the distance to its last exchange.
+ */
 export function readTranscript(transcriptPath: string | undefined, opts: TranscriptOptions = {}): TranscriptRead {
   const out: TranscriptRead = { response_preview: null, response_hash: null, requested: null, requested_ts: null, tool_calls: [], model: null, cwd: null, dispatches: [] };
   if (!transcriptPath || !existsSync(transcriptPath)) return out;
-  let lines: string[];
-  try { lines = readFileSync(transcriptPath, "utf8").trim().split("\n"); } catch { return out; }
-  let end = lines.length;
+  let end = Infinity; // byte offset of the filing prompt's line, once found
   if (opts.isFilingPrompt) {
-    for (let i = end - 1; i >= 0; i--) {
+    const isFiling = opts.isFilingPrompt;
+    forEachTranscriptLineBackward(transcriptPath, (line, offset) => {
       let e: any;
-      try { e = JSON.parse(lines[i]); } catch { continue; }
+      try { e = JSON.parse(line); } catch { return; }
       const text = e?.type === "user" ? askText(e) : null;
-      if (!text) continue;
-      if (opts.isFilingPrompt(text)) {
-        end = i;
+      if (!text) return;
+      if (isFiling(text)) {
+        end = offset;
         out.filing_prompt_ts = typeof e.timestamp === "string" ? e.timestamp : null;
       }
-      break;
-    }
+      return false;
+    });
   }
-  const cutOffFiling = end < lines.length;
+  const cutOffFiling = end !== Infinity;
   let sawResponse = false;
-  let requestedAt = -1;
-  for (let i = end - 1; i >= 0 && (out.requested === null || out.tool_calls.length < 3); i--) {
+  const dispatchLines: string[] = []; // newest first, from the judged span only
+  forEachTranscriptLineBackward(transcriptPath, (line, offset) => {
+    if (offset >= end) return;
+    if (out.requested !== null && out.tool_calls.length >= 3) return false;
     let e: any;
-    try { e = JSON.parse(lines[i]); } catch { continue; }
-    if (cutOffFiling && e?.isSidechain) continue;
+    try { e = JSON.parse(line); } catch { return; }
+    if (out.requested === null && mayDispatch(line)) dispatchLines.push(line);
+    if (cutOffFiling && e?.isSidechain) return;
     if (!out.cwd && typeof e?.cwd === "string") out.cwd = tildePath(e.cwd);
     if (e?.type === "assistant" && e?.message?.content) {
       // "<synthetic>" marks a harness-made message (API error, interrupt), not a model: skip it so the real one is found.
@@ -101,14 +110,13 @@ export function readTranscript(transcriptPath: string | undefined, opts: Transcr
     } else if (e?.type === "user" && (sawResponse || cutOffFiling) && out.requested === null) {
       const text = askText(e);
       if (text) {
-        out.requested = text; requestedAt = i; out.requested_ts = typeof e?.timestamp === "string" ? e.timestamp : null;
-        if (cutOffFiling) break;
+        out.requested = text; out.requested_ts = typeof e?.timestamp === "string" ? e.timestamp : null;
+        if (cutOffFiling) return false;
       }
     }
-  }
-  // The loop above stops early; dispatches need the whole judged span, so they get their own forward pass.
+  });
   // No real prompt found means no judged turn to attribute: leave dispatches empty rather than guess a span.
-  if (requestedAt >= 0) out.dispatches = collectDispatches(lines, requestedAt + 1, end, opts.agentsDir ?? join(getClaudeDir(), "agents"));
+  if (out.requested !== null) out.dispatches = collectDispatches(dispatchLines.reverse(), opts.agentsDir ?? join(getClaudeDir(), "agents"));
   else if (cutOffFiling) {
     out.response_preview = null;
     out.response_hash = null;
@@ -157,8 +165,8 @@ function agentModel(input: any, route: AgentRoute | undefined, carrier: string |
   return route.lane && route.lane in CURRENT ? CURRENT[route.lane as ClaudeTier] : null;
 }
 
-/** Forward pass over the judged span: every non-sidechain Agent call and Worker.ts leg. The roster is read at most once, and only if an Agent call exists. */
-function collectDispatches(lines: string[], from: number, end: number, agentsDir: string): DispatchSummary[] {
+/** Forward pass over the judged span's candidate lines: every non-sidechain Agent call and Worker.ts leg. The roster is read at most once, and only if an Agent call exists. */
+function collectDispatches(lines: string[], agentsDir: string): DispatchSummary[] {
   const out: DispatchSummary[] = [];
   let routes: Map<string, AgentRoute> | null = null;
   const routeFor = (agent: string): AgentRoute | undefined => {
@@ -167,9 +175,9 @@ function collectDispatches(lines: string[], from: number, end: number, agentsDir
     }
     return routes.get(agent);
   };
-  for (let i = from; i < end; i++) {
+  for (const line of lines) {
     let e: any;
-    try { e = JSON.parse(lines[i]); } catch { continue; }
+    try { e = JSON.parse(line); } catch { continue; }
     if (e?.isSidechain === true || e?.type !== "assistant" || !Array.isArray(e?.message?.content)) continue;
     const raw = typeof e.message.model === "string" ? e.message.model : null;
     const carrier = raw && raw !== "<synthetic>" ? raw : null;

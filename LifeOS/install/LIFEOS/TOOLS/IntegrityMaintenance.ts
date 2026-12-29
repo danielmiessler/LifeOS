@@ -20,12 +20,13 @@
  */
 
 import { spawn } from 'child_process';
-import { readFileSync, existsSync, unlinkSync } from 'fs';
+import { accessSync, constants, readFileSync, existsSync, unlinkSync } from 'fs';
 import { join, basename } from 'path';
 import { inference, type InferenceOptions, type InferenceResult } from './Inference';
 import { asUntrustedData } from './InjectionShapes';
 import { redact } from './lib/Boundary';
 import { getIdentity } from '../../hooks/lib/identity';
+import { forEachTranscriptLine } from '../../hooks/lib/transcript-tail';
 import { PULSE_BASE } from '../PULSE/endpoint';
 import { lifeosPath } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 
@@ -138,17 +139,21 @@ interface TranscriptContext {
   verification: Array<{ command: string; outcome: string }>;
 }
 
+/** The newest messages, and the newest check outcomes, kept while the transcript streams past. */
+const CONTEXT_ITEMS = 20;
+
 /** Read top-level conversation text and pair recorded check commands with their tool outcomes. */
-function readTranscriptContext(transcriptPath: string): TranscriptContext {
+export function readTranscriptContext(transcriptPath: string): TranscriptContext {
   const messages: TranscriptMessage[] = [];
   const verification: TranscriptContext['verification'] = [];
   const pendingChecks = new Map<string, string>();
 
   try {
-    for (const line of readFileSync(transcriptPath, 'utf-8').split('\n')) {
+    accessSync(transcriptPath, constants.R_OK); // the streaming reader treats an unreadable file as empty
+    forEachTranscriptLine(transcriptPath, (line) => {
       let entry;
-      try { entry = JSON.parse(line); } catch { continue; }
-      if (entry?.type !== 'user' && entry?.type !== 'assistant') continue;
+      try { entry = JSON.parse(line); } catch { return; }
+      if (entry?.type !== 'user' && entry?.type !== 'assistant') return;
       const content = entry.message?.content;
       if (Array.isArray(content)) {
         for (const block of content) {
@@ -166,22 +171,24 @@ function readTranscriptContext(transcriptPath: string): TranscriptContext {
             const outcome = entry.toolUseResult?.interrupted === true ? 'tool execution interrupted'
               : block.is_error === true ? 'tool reported an error' : 'tool reported no error';
             verification.push({ command, outcome });
+            if (verification.length > CONTEXT_ITEMS) verification.shift();
           }
         }
       }
 
-      if (entry.toolUseResult != null) continue;
+      if (entry.toolUseResult != null) return;
       const text = typeof content === 'string' ? content : Array.isArray(content)
         ? content.flatMap(block => block?.type === 'text' && typeof block.text === 'string' ? [block.text] : []).join('\n')
         : '';
       const cleaned = redact(text.replace(/<system-reminder>[\s\S]*?(?:<\/system-reminder>|$)/g, '')).trim();
       if (cleaned.length > 10) messages.push({ role: entry.type, content: cleaned.slice(0, 1500) });
-    }
+      if (messages.length > CONTEXT_ITEMS) messages.shift();
+    });
   } catch {
     console.error('[IntegrityMaintenance] Transcript unavailable');
   }
 
-  return { messages: messages.slice(-20), verification: verification.slice(-20) };
+  return { messages, verification };
 }
 
 // ============================================================================

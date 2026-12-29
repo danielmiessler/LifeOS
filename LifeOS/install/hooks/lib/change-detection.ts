@@ -10,6 +10,7 @@ import { readFileSync, existsSync } from 'fs';
 import { join, basename, type PlatformPath } from 'path';
 import { getLifeosDir, getClaudeDir } from './paths';
 import { isWithin, nativePath, rootRelativeKey } from './portable-path';
+import { forEachTranscriptLine } from './transcript-tail';
 
 // ============================================================================
 // Types
@@ -118,13 +119,15 @@ export function parseToolUseBlocks(transcriptPath: string): FileChange[] {
       return [];
     }
 
-    const content = readFileSync(transcriptPath, 'utf-8');
-    const lines = content.trim().split('\n');
     const changes: FileChange[] = [];
     const seenPaths = new Set<string>();
 
-    for (const line of lines) {
-      if (!line.trim()) continue;
+    // Streamed line by line (bounded memory): a session transcript can be far larger than RAM headroom,
+    // and a full read here pushed the Stop hooks to gigabytes. Only lines with a tool_use
+    // block can carry a file change, so the rest are skipped without parsing.
+    forEachTranscriptLine(transcriptPath, (line) => {
+      if (!line.trim()) return;
+      if (!line.includes('"tool_use"')) return;
 
       try {
         const entry = JSON.parse(line);
@@ -170,7 +173,7 @@ export function parseToolUseBlocks(transcriptPath: string): FileChange[] {
       } catch {
         // Skip invalid JSON lines
       }
-    }
+    });
 
     return changes;
   } catch (error) {

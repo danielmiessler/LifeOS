@@ -58,6 +58,7 @@ import { slugFromPath } from "./KnowledgeSchema";
 import { ALL_RELATED_TYPES, isKnownType, inferProposalKind, pinProposalTargetFile, PENDING_PROPOSALS_PATH, type TypedItem } from "./MemoryTypes"; // ALL_RELATED_TYPES: the prompt's related-type list is built from the one vocabulary (public issue #2827, @Luo0oo)
 import { normalizeProposalText } from "./ProposalGC";
 import { assertInsideUserData } from "./lib/ForeignDataCheck";
+import { forEachTranscriptLineBackward } from "../../hooks/lib/transcript-tail";
 import { withProposalQueueLock } from "./lib/ProposalLock";
 import { inference } from "./Inference";
 import { invariant, InvariantViolation } from "./Invariant";
@@ -276,15 +277,20 @@ export function transcriptCaptureEnvelope(transcriptPath: string, ts: string, co
 export function extractRecentExchanges(transcriptPath: string, maxExchanges: number): Exchange[] {
   if (!existsSync(transcriptPath)) return [];
 
-  const lines = readFileSync(transcriptPath, "utf8").split("\n").filter((l) => l.trim().length > 0);
   const events: Array<{ ts: string; role: string; text: string; source: string | null }> = [];
+  // Read newest-first and stop early: a live transcript can be over a gigabyte. Every group below yields at least
+  // one piece, so maxExchanges complete groups always cover what is picked. A group is known complete only at the
+  // assistant event before it, because its user run may reach further back.
+  let groupsSeen = 0;
+  let replySeen = false;
+  let userSeen = false;
 
-  for (const line of lines) {
+  forEachTranscriptLineBackward(transcriptPath, (line) => {
     let event: any;
-    try { event = JSON.parse(line); } catch { continue; }
+    try { event = JSON.parse(line); } catch { return; }
 
     const role = event?.message?.role ?? event?.role ?? null;
-    if (role !== "user" && role !== "assistant") continue;
+    if (role !== "user" && role !== "assistant") return;
 
     const ts = event?.timestamp ?? event?.message?.created_at ?? new Date().toISOString();
     const content = event?.message?.content;
@@ -308,10 +314,16 @@ export function extractRecentExchanges(transcriptPath: string, maxExchanges: num
     // Cortex-controlled copy crosses the privacy boundary — via the capture
     // envelope, so sanitization and provenance are structural, not a bare call.
     text = transcriptCaptureEnvelope(transcriptPath, ts, text).content;
-    if (text.trim().length > 0) {
-      events.push({ ts, role, text, source });
+    if (text.trim().length === 0) return;
+    if (role === "user") userSeen = replySeen;
+    else {
+      if (userSeen && ++groupsSeen >= Math.max(1, maxExchanges)) return false;
+      replySeen = true;
+      userSeen = false;
     }
-  }
+    events.push({ ts, role, text, source });
+  });
+  events.reverse();
 
   // Walk forward, pair user→assistant. Every exchange piece is at most
   // MAX_MSG_CHARS on each side and the pieces taken are bounded by maxExchanges,
