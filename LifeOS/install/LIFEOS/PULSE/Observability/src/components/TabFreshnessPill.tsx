@@ -2,8 +2,8 @@
 
 // Universal per-tab freshness pill. Shown in the AppHeader top-right on every
 // Pulse tab. Calls /api/tab-freshness?tab=<id> and renders the existing
-// FreshnessIndicator. Tab id is inferred from the active pathname; the pill
-// is hidden on the home / route (no specific tab active).
+// FreshnessIndicator. Tab id is inferred from the active pathname; the home /
+// route renders the Today page (app/page.tsx), so it shows Today's pill.
 
 import { usePathname } from "next/navigation";
 import { useApi } from "@/lib/api";
@@ -47,6 +47,7 @@ const TAB_FROM_PATH: Array<{ prefix: string; tabId: string }> = [
 
 function activeTabId(pathname: string | null): string | null {
   if (!pathname) return null;
+  if (pathname === "/") return "today";
   for (const m of TAB_FROM_PATH) {
     if (pathname === m.prefix || pathname.startsWith(`${m.prefix}/`)) return m.tabId;
   }
