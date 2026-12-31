@@ -529,7 +529,9 @@ export function checkRunners(rows: ReplacedRow[], sources: RunnerSources, observ
       throw e;
     }
   }
-  for (const dir of [userAgents, ...(sources.systemLaunchDirs ?? [])]) {
+  // null means no launchd here: a leftover plist runs nothing. undefined means launchctl failed, so plists are still read.
+  const list = read("launchctl list", sources.launchctl, false);
+  for (const dir of list === null ? [] : [userAgents, ...(sources.systemLaunchDirs ?? [])]) {
     for (const file of read(dir, () => readdirSync(dir)) ?? []) {
       if (!file.endsWith(".plist")) continue;
       const path = join(dir, file);
@@ -563,7 +565,6 @@ export function checkRunners(rows: ReplacedRow[], sources: RunnerSources, observ
       }, false);
     }
   }
-  const list = read("launchctl list", sources.launchctl, false);
   for (const line of list?.split(/\r?\n/) ?? []) {
     if (!line.trim() || /^\s*PID\s+Status\s+Label/.test(line)) continue;
     const match = /^\s*(?:-|\d+)\s+-?\d+\s+(.+?)\s*$/.exec(line);
