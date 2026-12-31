@@ -155,10 +155,17 @@ function createTicket(plan: RoutePlan, achillesId: string, d: RouterDeps): numbe
   if (!d.repo) { d.log("no work repo configured — ticket skipped"); return null; }
   const { finding: f, question: q } = plan;
   const search = d.run(["gh", "issue", "list", "--repo", d.repo, "--search", `"${achillesId}" in:body`, "--state", "all", "--json", "number", "--limit", "1"]);
-  try {
-    const found = JSON.parse(search.out || "[]") as Array<{ number: number }>;
-    if (found[0]?.number) return found[0].number;
-  } catch { /* fall through to create */ }
+  let existing: Array<{ number: number }> | null = null;
+  if (search.code === 0) {
+    try {
+      const parsed = JSON.parse(search.out || "[]");
+      existing = Array.isArray(parsed) ? parsed : null;
+    } catch { existing = null; }
+  }
+  // A failed or unreadable search says nothing about whether the ticket exists. Creating
+  // here would duplicate it, so leave the finding pending for the next tick instead.
+  if (!existing) { d.log(`issue search failed for ${sourceRef(f)} — leaving the finding pending`); return null; }
+  if (existing[0]?.number) return existing[0].number;
   const labels = ["Status:queued", d.agentLabel, "Type:problem", PRIORITY_BY_SEVERITY[q.severity], ...(q.domain === "security" ? ["security"] : [])];
   const text = [
     `## Socrates finding — Achilles ${achillesId}`,
