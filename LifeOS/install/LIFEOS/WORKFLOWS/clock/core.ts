@@ -68,6 +68,7 @@ export interface SyncBody {
 }
 
 export interface LeasedRun {
+  /** The run and its attempt (`<run>#<n>`): what /complete closes, so a late answer cannot close a later lease. */
   id: string;
   workflow: string;
   occurrence_key: string;
@@ -78,7 +79,7 @@ export interface LeasedRun {
 export type Outcome = "submitted" | "duplicate" | "skipped" | "refused";
 
 const SCHEMA = [
-  "CREATE TABLE IF NOT EXISTS clock_workflows (name TEXT PRIMARY KEY, spec TEXT NOT NULL, added_at TEXT NOT NULL)",
+  "CREATE TABLE IF NOT EXISTS clock_workflows (name TEXT PRIMARY KEY, spec TEXT NOT NULL, added_at TEXT NOT NULL, fresh INTEGER NOT NULL DEFAULT 1)",
   "CREATE TABLE IF NOT EXISTS clock_runs (id TEXT PRIMARY KEY, workflow TEXT NOT NULL, occurrence_key TEXT NOT NULL, due_at TEXT NOT NULL, state TEXT NOT NULL, reason TEXT, attempts INTEGER NOT NULL DEFAULT 0, lease_until TEXT, leased_by TEXT, policy TEXT, grace_ms INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
   "CREATE INDEX IF NOT EXISTS idx_clock_runs_state ON clock_runs(state, due_at)",
   "CREATE INDEX IF NOT EXISTS idx_clock_runs_workflow ON clock_runs(workflow, state)",
@@ -94,6 +95,13 @@ const ready = new WeakSet<object>();
 export async function ensureSchema(db: ClockDb): Promise<void> {
   if (ready.has(db)) return;
   for (const statement of SCHEMA) await q(db, statement).run();
+  // A clock deployed before `fresh` existed keeps its table: add the column, and mark the workflows it already ticked.
+  const columns = (await q(db, "PRAGMA table_info(clock_workflows)").all<{ name: string }>()).results ?? [];
+  if (!columns.some(c => c.name === "fresh")) {
+    await q(db, "ALTER TABLE clock_workflows ADD COLUMN fresh INTEGER NOT NULL DEFAULT 1").run();
+    const ticked = await meta(db, "last_tick");
+    if (ticked) await q(db, "UPDATE clock_workflows SET fresh = 0 WHERE added_at <= ?", ticked).run();
+  }
   ready.add(db);
 }
 
@@ -126,6 +134,11 @@ function validTrigger(t: unknown): t is TimeTrigger {
   return typeof r.cron === "string" && r.cron.length > 0 && r.cron.length <= 120 && (r.timezone === "principal" || validZone(r.timezone));
 }
 
+/** Whatever still waits for a workflow that is no longer scheduled. Every sync runs it, so a removal cut halfway heals. */
+async function expireUnscheduled(db: ClockDb, now: Date): Promise<void> {
+  await q(db, "UPDATE clock_runs SET state = 'expired', reason = 'unscheduled', updated_at = ? WHERE state = 'queued' AND workflow NOT IN (SELECT name FROM clock_workflows)", now.toISOString()).run();
+}
+
 /** Replaces the set of scheduled workflows with what the Mac holds; a workflow no longer sent (and not kept) stops being scheduled. */
 export async function syncWorkflows(db: ClockDb, body: SyncBody, now: Date): Promise<{ workflows: number; removed: number }> {
   invariant(validZone(body.zone), `"${String(body.zone)}" is not a time zone`);
@@ -151,21 +164,21 @@ export async function syncWorkflows(db: ClockDb, body: SyncBody, now: Date): Pro
   for (const { name } of existing) {
     if (names.has(name) || keep.has(name)) continue;
     await q(db, "DELETE FROM clock_workflows WHERE name = ?", name).run();
-    await q(db, "UPDATE clock_runs SET state = 'expired', reason = 'unscheduled', updated_at = ? WHERE workflow = ? AND state = 'queued'", now.toISOString(), name).run();
     removed++;
   }
+  await expireUnscheduled(db, now);
   return { workflows: names.size, removed };
 }
 
-/** Queues one occurrence; an older run of the same workflow still waiting is superseded, so at most one waits (ISC-318). */
+/** Queues one occurrence of a workflow still scheduled; an older run of it still waiting is superseded, so at most one waits (ISC-318). */
 async function enqueue(db: ClockDb, workflow: string, trigger: TimeTrigger, key: string, dueAt: Date, now: Date): Promise<boolean> {
   const id = `${workflow}|${key}`;
   const grace = graceMinutes(trigger);
-  const inserted = await q(db, "INSERT INTO clock_runs (id, workflow, occurrence_key, due_at, state, policy, grace_ms, created_at, updated_at) VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
-    id, workflow, key, dueAt.toISOString(), trigger.missed_run === "once" ? "once" : "skip", grace === undefined ? null : grace * 60_000, now.toISOString(), now.toISOString()).run();
-  if ((inserted.meta?.changes ?? 0) !== 1) return false;
-  await q(db, "UPDATE clock_runs SET state = 'superseded', reason = ?, updated_at = ? WHERE workflow = ? AND state = 'queued' AND id <> ?", `newer occurrence ${key}`, now.toISOString(), workflow, id).run();
-  return true;
+  const inserted = await q(db, "INSERT INTO clock_runs (id, workflow, occurrence_key, due_at, state, policy, grace_ms, created_at, updated_at) SELECT ?, ?, ?, ?, 'queued', ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM clock_workflows WHERE name = ?) ON CONFLICT(id) DO NOTHING",
+    id, workflow, key, dueAt.toISOString(), trigger.missed_run === "once" ? "once" : "skip", grace === undefined ? null : grace * 60_000, now.toISOString(), now.toISOString(), workflow).run();
+  // The newest by its own time waits, whatever the insertion order; it also runs when the row already existed, so a retry repairs a queue left with two.
+  await q(db, "UPDATE clock_runs SET state = 'superseded', reason = 'newer occurrence', updated_at = ? WHERE workflow = ? AND state = 'queued' AND id <> (SELECT id FROM clock_runs WHERE workflow = ? AND state = 'queued' ORDER BY due_at DESC, id DESC LIMIT 1)", now.toISOString(), workflow, workflow).run();
+  return (inserted.meta?.changes ?? 0) === 1;
 }
 
 async function recordSkip(db: ClockDb, workflow: string, key: string, at: string, reason: string, now: Date): Promise<void> {
@@ -202,13 +215,14 @@ export async function clockTick(db: ClockDb, now: Date, notify: Notify): Promise
   const lastTick = lastTickRaw ? new Date(lastTickRaw) : undefined;
   const awake = lastTick !== undefined && now.getTime() - lastTick.getTime() <= AWAKE_MS;
   const zone = (await meta(db, "zone")) ?? DEFAULT_ZONE;
-  const rows = (await q(db, "SELECT name, spec, added_at FROM clock_workflows ORDER BY name").all<{ name: string; spec: string; added_at: string }>()).results ?? [];
+  const rows = (await q(db, "SELECT name, spec, added_at, fresh FROM clock_workflows ORDER BY name").all<{ name: string; spec: string; added_at: string; fresh: number }>()).results ?? [];
   const consumed = new Set(((await q(db, "SELECT workflow, at FROM clock_once").all<{ workflow: string; at: string }>()).results ?? []).map(r => `${r.workflow}|${r.at}`));
   for (const row of rows) {
     const added = Date.parse(row.added_at);
-    // A workflow new since the last tick starts at its added_at (the Mac's last evaluation), never further back.
-    const floor = lastTick && lastTick.getTime() >= added ? lastTick.getTime() : Math.max(added, lastTick ? 0 : now.getTime() - MAX_BACKFILL_MS);
-    const fresh = !(lastTick && lastTick.getTime() >= added);
+    // A workflow no tick has evaluated yet starts at its added_at (the Mac's last evaluation), also when the cron ticked
+    // between that and the sync: comparing it with last_tick dropped what fell in the cutover.
+    const fresh = row.fresh === 1;
+    const floor = Math.max(added, (!fresh && lastTick?.getTime()) || now.getTime() - MAX_BACKFILL_MS);
     // Pure computation first: a spec that cannot be evaluated is reported and skipped, and is never confused with a database failure.
     const plans: Array<{ trigger: TimeTrigger; plan: CatchUpPlan }> = [];
     try {
@@ -235,6 +249,7 @@ export async function clockTick(db: ClockDb, now: Date, notify: Notify): Promise
       if (plan.run && await enqueue(db, row.name, trigger, plan.run.key, plan.run.at, now)) summary.queued.push(`${row.name}|${plan.run.key}`);
       if (trigger.type === "once") await q(db, "INSERT INTO clock_once (workflow, at) VALUES (?, ?) ON CONFLICT DO NOTHING", row.name, trigger.at).run();
     }
+    if (fresh) await q(db, "UPDATE clock_workflows SET fresh = 0 WHERE name = ?", row.name).run();
   }
 
   // Leases the Mac never answered go back to the queue; one leased MAX_ATTEMPTS times fails loudly.
@@ -313,7 +328,7 @@ export async function leaseRuns(db: ClockDb, worker: string, max: number, now: D
     }
     const r = await q(db, "UPDATE clock_runs SET state = 'leased', lease_until = ?, leased_by = ?, attempts = attempts + 1, updated_at = ? WHERE id = ? AND state = 'queued'",
       iso(now.getTime() + LEASE_MS), worker, now.toISOString(), run.id).run();
-    if ((r.meta?.changes ?? 0) === 1) leased.push({ id: run.id, workflow: run.workflow, occurrence_key: run.occurrence_key, due_at: run.due_at, attempts: run.attempts + 1 });
+    if ((r.meta?.changes ?? 0) === 1) leased.push({ id: `${run.id}#${run.attempts + 1}`, workflow: run.workflow, occurrence_key: run.occurrence_key, due_at: run.due_at, attempts: run.attempts + 1 });
   }
   return { runs: leased, last_tick: lastTick };
 }
@@ -324,8 +339,9 @@ const OUTCOME_STATE: Record<Outcome, string> = { submitted: "done", duplicate: "
 export async function completeRun(db: ClockDb, id: string, outcome: Outcome, detail: string | undefined, now: Date): Promise<boolean> {
   invariant(outcome in OUTCOME_STATE, `"${outcome}" is not a run outcome`);
   await ensureSchema(db);
-  const r = await q(db, "UPDATE clock_runs SET state = ?, reason = ?, lease_until = NULL, updated_at = ? WHERE id = ? AND state = 'leased'",
-    OUTCOME_STATE[outcome], detail ? `${outcome}: ${detail.slice(0, 200)}` : outcome, now.toISOString(), id).run();
+  const cut = id.lastIndexOf("#");
+  const r = await q(db, "UPDATE clock_runs SET state = ?, reason = ?, lease_until = NULL, updated_at = ? WHERE id = ? AND attempts = ? AND state = 'leased'",
+    OUTCOME_STATE[outcome], detail ? `${outcome}: ${detail.slice(0, 200)}` : outcome, now.toISOString(), id.slice(0, Math.max(cut, 0)), Number(id.slice(cut + 1))).run();
   return (r.meta?.changes ?? 0) === 1;
 }
 
