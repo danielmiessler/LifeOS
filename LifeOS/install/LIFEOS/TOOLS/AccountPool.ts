@@ -180,7 +180,29 @@ export function activeOrgUuid(): string | null { return liveAccount()?.organizat
 export function slotServices(root = join(homedir(), ".claude-slots")): string[] {
   try { return readdirSync(root).filter((d) => /^[0-9a-f]{12}$/.test(d)).map((d) => serviceForDir(join(root, d))); } catch { return []; }
 }
+/**
+ * Linux has no Keychain: Claude Code keeps each login in `<config dir>/.credentials.json` (0600). Each store keeps the
+ * service name the Keychain would give it (the default login, or serviceForDir of an account's config dir), so the
+ * rest of the pool is unchanged. Only stores whose file exists are listed.
+ */
+export const KEYCHAIN = process.platform === "darwin";
+export function linuxStores(reg: Pick<Registry, "accounts" | "configDirRoot"> | null = (() => { try { return readRegistry(); } catch { return null; } })(), home = homedir()): Map<string, string> {
+  const out = new Map<string, string>();
+  const add = (service: string, dir: string) => { const f = join(dir, ".credentials.json"); if (existsSync(f)) out.set(service, f); };
+  add(DEFAULT_SERVICE, join(home, ".claude"));
+  for (const a of reg?.accounts ?? []) {
+    const dir = resolve((reg?.configDirRoot || "~/.claude-accounts").replace(/^~(?=\/|$)/, home), a.slug);
+    add(serviceForDir(dir), dir);
+  }
+  return out;
+}
+
 export async function listServices(): Promise<string[]> {
+  if (!KEYCHAIN) {
+    const out = new Set(linuxStores().keys());
+    for (const s of slotServices()) out.delete(s);
+    return [...out];
+  }
   // `security dump-keychain` without -d prints attributes only, never secrets.
   const { stdout } = await execFileP("security", ["dump-keychain"], { maxBuffer: 64 * 1024 * 1024 });
   const out = new Set<string>();
@@ -197,6 +219,10 @@ export async function listServices(): Promise<string[]> {
  *  Claude Code's refresh lock with it. A read that times out reads as null, which every caller treats as unreadable. */
 export const KEYCHAIN_TIMEOUT_MS = 20_000;
 export async function readCreds(service: string, run: typeof execFileP = execFileP): Promise<KeychainCreds | null> {
+  if (!KEYCHAIN && run === execFileP) {
+    const file = linuxStores().get(service);
+    try { return file ? (JSON.parse(readFileSync(file, "utf8")) as KeychainCreds) : null; } catch { return null; }
+  }
   try {
     const { stdout } = await run("security", ["find-generic-password", "-s", service, "-w"], { timeout: KEYCHAIN_TIMEOUT_MS });
     return JSON.parse(String(stdout).trim()) as KeychainCreds;
@@ -242,6 +268,14 @@ export async function runSecurityInput(args: string[], spawnImpl: SecuritySpawn 
 export async function writeCreds(service: string, creds: KeychainCreds, spawnImpl: SecuritySpawn = spawn): Promise<void> {
   invariant(service !== DEFAULT_SERVICE, "refusing to write the default keychain entry");
   invariant(creds.claudeAiOauth?.accessToken, "refusing to write creds without an access token");
+  if (!KEYCHAIN && spawnImpl === spawn) {
+    const file = linuxStores().get(service);
+    invariant(file, "a Linux login is written only over an existing account store");
+    const temp = `${file}.tmp.${process.pid}`;
+    writeFileSync(temp, JSON.stringify(creds), { mode: 0o600 });
+    renameSync(temp, file);
+    return;
+  }
   await runSecurityInput(["add-generic-password", "-U", "-a", process.env.USER || "claude", "-s", service, "-w", JSON.stringify(creds)], spawnImpl);
 }
 
