@@ -1484,6 +1484,34 @@ function expireStaleSeedlings(backlinks: Map<string, number>): string[] {
 // Commands
 // ============================================================================
 
+/**
+ * Appends one warn row per title collision to the memory health log, the file
+ * the 🩺 line in the memory surface reads, so an unattended harvest leaves a
+ * durable trace of what it skipped and why (#3443). Best-effort: a failed
+ * append must not break the harvest.
+ */
+function recordHarvestCollisions(
+  collisions: Array<{ title: string; sourcePath: string; dest: string }>,
+): void {
+  try {
+    const obsDir = path.join(MEMORY_DIR, "OBSERVABILITY");
+    fs.mkdirSync(obsDir, { recursive: true });
+    const logPath = path.join(obsDir, "memory-health.jsonl");
+    for (const collision of collisions) {
+      fs.appendFileSync(logPath, JSON.stringify({
+        ts: new Date().toISOString(),
+        overall: "warn",
+        counts: { critical: 0, warn: 1, ok: 0 },
+        findings: [{
+          id: "harvest-title-collision",
+          severity: "warn",
+          message: `harvest skipped "${collision.title}" (${collision.sourcePath}): another candidate of the run claimed ${collision.dest}`,
+        }],
+      }) + "\n");
+    }
+  } catch { /* observability is best-effort */ }
+}
+
 function cmdHarvest(sourceFilter: string | null, dryRun: boolean, maxNotes: number = MAX_NOTES_PER_HARVEST_DEFAULT): void {
   const state = loadHarvestState();
   let allCandidates: HarvestCandidate[] = [];
@@ -1518,14 +1546,35 @@ function cmdHarvest(sourceFilter: string | null, dryRun: boolean, maxNotes: numb
     allCandidates.push(...queueCandidates);
   }
 
-  // Deduplicate
+  // Deduplicate. A real duplicate (already in the archive) vanishes quietly;
+  // a title collision with another candidate of this run must not: its queue
+  // item stays behind and would be silently dropped again on every later
+  // run (#3443), so the collision is reported on stdout and in the memory
+  // health log the 🩺 surface reads.
   const reserved = new Set<string>();
+  const collisions: Array<{ candidate: HarvestCandidate; dest: string }> = [];
   allCandidates = allCandidates.filter(candidate => {
     const dest = stagedDestination(candidate);
-    if (reserved.has(dest) || isDuplicate(candidate, state)) return false;
+    if (reserved.has(dest)) {
+      collisions.push({ candidate, dest });
+      return false;
+    }
+    if (isDuplicate(candidate, state)) return false;
     reserved.add(dest);
     return true;
   });
+  if (collisions.length > 0) {
+    console.log(`\n  ⚠️  ${collisions.length} candidate(s) skipped — another candidate of this run already claimed their staged file name:`);
+    for (const { candidate, dest } of collisions) {
+      console.log(`     ${candidate.title} → ${path.relative(KNOWLEDGE_DIR, dest)}`);
+    }
+    console.log(`     They stay in _harvest-queue/ and are retried once the occupying note is removed.`);
+    recordHarvestCollisions(collisions.map(({ candidate, dest }) => ({
+      title: candidate.title,
+      sourcePath: candidate.sourcePath,
+      dest,
+    })));
+  }
   console.log(`\n  After dedup: ${allCandidates.length} candidates`);
 
   // Cap at max per harvest
