@@ -1742,8 +1742,6 @@ export function userDirNeverSetUp(dir: string): boolean {
 }
 
 // Memory Graph — serves MEMORY/GRAPH/graph.json (built by LIFEOS/TOOLS/MemoryGraph.ts)
-// shaped for the KnowledgeGraph D3 component: category = community id, backlinkCount = degree.
-// Colored/clustered by DISCOVERED community (not domain), sized by degree — all silos.
 /**
  * The Cortex graph. `redact` is the showcase view (/memory/graph?redact=1, Pulse ISA ISC-73): every id, title and silo
  * becomes its type code and tags keep only the theme tags, done here, before the answer leaves, so a recorded or streamed
@@ -1757,7 +1755,7 @@ function handleMemoryGraphApi(redact = false): Response {
     }
     const g = JSON.parse(readFileSync(graphPath, "utf-8")) as {
       generated: string; nodeCount: number; edgeCount: number
-      nodes: Array<{ id: string; silo: string; type: string; title: string; community: number; pagerank: number; degree: number; tags: string[] }>
+      nodes: Array<{ id: string; silo: string; type: string; title: string; community: number; pagerank: number; tags: string[] }>
       edges: Array<{ from: string; to: string; weight: number; kind: string }>
     }
     // Themes = tag frequencies. Tags are curated human vocabulary, so they make
@@ -1776,9 +1774,16 @@ function handleMemoryGraphApi(redact = false): Response {
       .sort((a, b) => b[1] - a[1])
       .slice(0, 48)
       .map(([tag, count]) => ({ tag, count }))
+    // MemoryGraph emits one edge per undirected pair. Shared tags aren't citations.
+    const backlinks = new Map<string, number>()
+    for (const { from, to, kind } of g.edges) {
+      if (kind === "tag") continue
+      backlinks.set(from, (backlinks.get(from) ?? 0) + 1)
+      backlinks.set(to, (backlinks.get(to) ?? 0) + 1)
+    }
     const nodes = g.nodes.map((n) => ({
       id: n.id, title: n.title, category: n.type,
-      backlinkCount: n.degree, silo: n.silo, type: n.type,
+      backlinkCount: backlinks.get(n.id) ?? 0, silo: n.silo, type: n.type,
       tags: (n.tags ?? []).slice(0, 8), pagerank: n.pagerank,
     }))
     const edges = g.edges.map((e) => ({ source: e.from, target: e.to, kind: e.kind }))
