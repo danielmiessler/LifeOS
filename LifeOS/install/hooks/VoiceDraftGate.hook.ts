@@ -25,10 +25,11 @@
  *
  * TRIGGER: Stop (through StopGates.hook.ts)
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { getClaudeDir } from "./lib/paths";
-import { openingLine } from "./lib/transcript-evidence";
+import { currentRun, openingLine } from "./lib/transcript-evidence";
+import { forEachTranscriptLine, readTranscriptTailView, TRANSCRIPT_TAIL_BYTES } from "./lib/transcript-tail";
 import { shQuote } from "./lib/subagent-sandbox-wrap";
 import type { HookInput } from "./lib/hook-io";
 
@@ -96,7 +97,14 @@ const isDraft = (c: Candidate): boolean => looksAuthored(c.text, c.leadIn) && !i
 
 /** One transcript entry, in the order it happened: words that came in, or words I wrote. Canonical form. */
 export type Segment = { side: "in" | "mine"; text: string };
-export type SessionText = { incoming: string; mine: string; turn: string[]; segments?: Segment[] };
+export type SessionText = {
+  incoming: string; mine: string; turn: string[]; segments?: Segment[];
+  /**
+   * Present when `segments` covers only a tail of the transcript: cameFromOutside over the whole file, with the
+   * earlier entries streamed one line at a time instead of held. Same verdict as a full read would give.
+   */
+  historyCheck?: (text: string, probe: string) => boolean;
+};
 
 /**
  * What the session holds, in canonical form: incoming is every prompt and tool result; mine is every assistant text block
@@ -104,10 +112,19 @@ export type SessionText = { incoming: string; mine: string; turn: string[]; segm
  * last prompt, so a draft shown before a tool call is checked even when the final message is short. segments keeps the
  * same words entry by entry, in order, so a quote can be told from an echo. A tool call made inside a script leaves its
  * output in the entry's toolUseResult and nothing in message.content, so both are read as incoming.
+ *
+ * Reads are bounded: the last 4 MiB is held as segments, never the whole file — a 1.25 GB transcript put
+ * Stop hooks into gigabytes of RSS. When the run opens before that window (one huge tool result can push it out), the
+ * opener is found by scanning back from the end and only the run's own lines are streamed for the turn; and the
+ * historyCheck closure answers the echo question over the whole file, streaming the earlier entries line by line.
  */
 export function sessionText(transcriptPath: string, canon: Canon): SessionText {
-  const empty = { incoming: "", mine: "", turn: [] };
+  const empty: SessionText = { incoming: "", mine: "", turn: [] };
   if (!transcriptPath || !existsSync(transcriptPath)) return empty;
+  const view = readTranscriptTailView(transcriptPath, TRANSCRIPT_TAIL_BYTES);
+  if (!view || view.size === 0) return empty;
+  // The cut-off first line is dropped (a partial row is not an entry); empty lines never carry one.
+  const lines = (view.cut ? view.text.split("\n").slice(1) : view.text.split("\n")).filter((l) => l.trim().length > 0);
   const segments: Segment[] = []; let turn: string[] = [];
   const add = (side: Segment["side"], parts: string[]): void => { const text = canon(parts.join("\n")); if (text) segments.push({ side, text }); };
   const strings = (v: unknown, acc: string[]): void => {
@@ -115,17 +132,41 @@ export function sessionText(transcriptPath: string, canon: Canon): SessionText {
     if (Array.isArray(v)) { for (const x of v) strings(x, acc); return; }
     if (v && typeof v === "object") for (const x of Object.values(v)) strings(x, acc);
   };
-  const lines = readFileSync(transcriptPath, "utf8").split("\n");
+  type Entry = { type?: string; message?: { content?: unknown }; toolUseResult?: unknown };
+  const entryOf = (line: string): Entry | null => {
+    if (!line.trim()) return null;
+    try { return JSON.parse(line) as Entry; } catch { return null; }
+  };
   // Scope (Upgrades c62f69): the run. Its text is what this Stop judges; a draft from an earlier run of the same prompt
   // was judged at that run's Stop. Withdrawn drafts do not hold later wakes. The
   // shared reader finds the run's start, so a reminder or hook feedback row no longer resets it mid-run.
   const promptLine = openingLine(lines, "run");
+  let openerBeforeTail = false;
+  if (view.cut && promptLine < 0) {
+    // The run opens before the tail. Find the opener by scanning back from the end of the file (bounded memory) and
+    // stream only the run's own lines for the turn, so an earlier run's drafts are never re-judged at this Stop.
+    const run = currentRun(transcriptPath);
+    if (run && typeof run.offset === "number") {
+      openerBeforeTail = true;
+      forEachTranscriptLine(transcriptPath, (line) => {
+        const e = entryOf(line);
+        if (!e) return;
+        const content = e.message?.content;
+        if (e.type === "assistant" && Array.isArray(content)) {
+          for (const c of content as Array<{ type?: string; text?: string }>) {
+            if (c?.type === "text" && typeof c.text === "string") turn.push(c.text);
+          }
+        }
+      }, { from: run.offset });
+    }
+    // Opener not locatable (an unreadable or marker-less file): the turn keeps every assistant text in the tail —
+    // more text is checked, never less, so the gate only grows stricter, never looser.
+  }
   for (let li = 0; li < lines.length; li++) {
     const line = lines[li]!;
     if (li === promptLine) turn = [];
-    if (!line.trim()) continue;
-    let e: { type?: string; message?: { content?: unknown }; toolUseResult?: unknown };
-    try { e = JSON.parse(line); } catch { continue; }
+    const e = entryOf(line);
+    if (!e) continue;
     const content = e.message?.content;
     if (e.type === "user") {
       const got: string[] = [];
@@ -134,14 +175,49 @@ export function sessionText(transcriptPath: string, canon: Canon): SessionText {
     } else if (e.type === "assistant" && Array.isArray(content)) {
       const wrote: string[] = [];
       for (const c of content as Array<{ type?: string; text?: string; input?: unknown }>) {
-        if (c?.type === "text" && typeof c.text === "string") { wrote.push(c.text); turn.push(c.text); }
+        if (c?.type === "text" && typeof c.text === "string") { wrote.push(c.text); if (!openerBeforeTail) turn.push(c.text); }
         else if (c?.type === "tool_use") strings(c.input, wrote);
       }
       add("mine", wrote);
     }
   }
   const side = (s: Segment["side"]) => segments.filter((g) => g.side === s).map((g) => g.text).join(" ");
-  return { incoming: side("in"), mine: side("mine"), turn, segments };
+  const out: SessionText = { incoming: side("in"), mine: side("mine"), turn, segments };
+  if (view.cut) {
+    // The segments stop at the tail, but a draft's provenance can be older: stream the earlier entries once per
+    // check (drafts are few) and answer the same question a full read would.
+    const tailStart = view.size - Math.min(view.size, TRANSCRIPT_TAIL_BYTES);
+    out.historyCheck = (text: string, probe: string): boolean => {
+      const at = segments.findIndex((g) => g.side === "in" && g.text.includes(text));
+      // Pre-tail state: the first in-segment holding the text decides; a mine-segment holding its opening
+      // before that one is an echo. `mineAny` also counts, because every pre-tail entry precedes a tail in-segment.
+      const st = { firstIn: false, mineBefore: false, mineAny: false };
+      forEachTranscriptLine(transcriptPath, (line) => {
+        const e = entryOf(line);
+        if (!e) return;
+        const content = e.message?.content;
+        if (e.type === "user") {
+          if (st.firstIn) return;
+          const got: string[] = [];
+          strings(content, got); strings(e.toolUseResult, got);
+          const seg = canon(got.join("\n"));
+          if (seg && seg.includes(text)) st.firstIn = true;
+        } else if (e.type === "assistant" && Array.isArray(content)) {
+          const wrote: string[] = [];
+          for (const c of content as Array<{ type?: string; text?: string; input?: unknown }>) {
+            if (c?.type === "text" && typeof c.text === "string") wrote.push(c.text);
+            else if (c?.type === "tool_use") strings(c.input, wrote);
+          }
+          const seg = canon(wrote.join("\n"));
+          if (seg && seg.includes(probe)) { st.mineAny = true; if (!st.firstIn) st.mineBefore = true; }
+        }
+      }, { to: tailStart });
+      if (st.firstIn) return !st.mineBefore;
+      if (at < 0) return false;
+      return !(st.mineAny || segments.slice(0, at).some((g) => g.side === "mine" && g.text.includes(probe)));
+    };
+  }
+  return out;
 }
 
 /**
@@ -150,6 +226,7 @@ export function sessionText(transcriptPath: string, canon: Canon): SessionText {
  * ordered entries (a caller that gives only the two joined sides) anything I ever wrote counts against it. Pure.
  */
 export function cameFromOutside(s: SessionText, text: string, probe: string): boolean {
+  if (s.historyCheck) return s.historyCheck(text, probe);
   if (!s.segments) return s.incoming.includes(text) && !s.mine.includes(probe);
   const at = s.segments.findIndex((g) => g.side === "in" && g.text.includes(text));
   if (at < 0) return false;

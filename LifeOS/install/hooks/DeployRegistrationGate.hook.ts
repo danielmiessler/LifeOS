@@ -59,6 +59,7 @@ import { readHookInput, parseTranscriptFromInput } from "./lib/hook-io";
 import { getClaudeDir, lifeosPath } from "./lib/paths";
 import { invariant } from "../LIFEOS/TOOLS/Invariant";
 import { turnBoundary } from "./lib/transcript-evidence";
+import { forEachTranscriptLine } from "./lib/transcript-tail";
 import { safeFetch, type SafeFetchOptions } from "../LIFEOS/TOOLS/lib/SafeFetch";
 
 const PROJECTS_MD = lifeosPath("USER", "PROJECTS.md");
@@ -203,28 +204,44 @@ export function commandRunsDeploy(command: string): boolean {
  * the scan could not see, never a clean record (security P1 batch 2, S037). A bad record is counted
  * on its own and never discards the deploys already found.
  */
-export function scanDeploys(raw: string, sessionId: string): { custom: string[]; workersDev: string[]; lastDeploy: Record<string, string>; unreadable: number } {
+export function scanDeploys(raw: string, sessionId: string): DeployScan {
+  const scan = deployScanner(sessionId);
+  for (const line of raw.split("\n")) scan.line(line);
+  return scan.result();
+}
+
+export interface DeployScan {
+  custom: string[]; workersDev: string[]; lastDeploy: Record<string, string>; unreadable: number;
+  /** This session's rows that can open a run: all currentTurnId needs of the transcript. */
+  openers: any[];
+}
+
+/** scanDeploys one line at a time, so a session of any size is scanned without being held. */
+function deployScanner(sessionId: string): { line: (line: string) => void; result: () => DeployScan } {
+  const openers: any[] = [];
   const lastDeploy: Record<string, string> = {};
   const calls = new Set<string>();
   const domains = new Set<string>();
   const devHosts = new Set<string>();
   let unreadable = 0;
-  for (const line of raw.split("\n")) {
-    if (!line.trim()) continue;
+  const take = (line: string): void => {
+    if (!line.trim()) return;
     let entry: any;
     try {
       entry = JSON.parse(line);
     } catch {
       unreadable++;
-      continue;
+      return;
     }
     // A `null` or non-object record (an array, a number, a string) is not a transcript record: it is counted as
     // unreadable evidence on its own, and it never discards the deploys already found (2026-10-13 audit,
     // finding 18; S037 final round).
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) { unreadable++; continue; }
-    if (entry.sessionId !== sessionId || entry.isSidechain === true) continue;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) { unreadable++; return; }
+    if (entry.sessionId !== sessionId) return;
+    if (entry.turnPosition || turnBoundary([entry], "run").index === 0) openers.push(entry);
+    if (entry.isSidechain === true) return;
     const blocks = entry.message?.content;
-    if (!Array.isArray(blocks)) continue;
+    if (!Array.isArray(blocks)) return;
     for (const block of blocks) {
       if (!block || typeof block !== "object") continue;
       if (entry.type === "assistant" && block.type === "tool_use" && block.name === "Bash") {
@@ -257,8 +274,8 @@ export function scanDeploys(raw: string, sessionId: string): { custom: string[];
       for (const d of custom) { domains.add(d); lastDeploy[d] = String(block.tool_use_id).replace(/[:\n]/g, "_"); }
       if (!custom.length) for (const d of dev) devHosts.add(d);
     }
-  }
-  return { custom: [...domains], workersDev: [...devHosts], lastDeploy, unreadable };
+  };
+  return { line: take, result: () => ({ custom: [...domains], workersDev: [...devHosts], lastDeploy, unreadable, openers }) };
 }
 
 /**
@@ -449,6 +466,11 @@ export function currentTurnId(raw: string, sessionId: string): string {
       return null;
     }
   });
+  return turnIdOf(rows);
+}
+
+/** currentTurnId over rows already parsed and limited to one session. */
+function turnIdOf(rows: any[]): string {
   const b = turnBoundary(rows, "run");
   if (b.index < 0) return "t0";
   const e = rows[b.index]!;
@@ -841,7 +863,7 @@ export function analyticsRegistryGaps(apex: string, files: AnalyticsRegistryFile
 }
 
 /**
- * TranscriptParser answers a read error with an empty transcript, so empty text is evidence only
+ * The streaming reader visits nothing when it cannot open the file, so no lines is evidence only
  * when the file really is an empty file; anything else (missing, not a file, unreadable bytes) throws.
  */
 function assertTranscriptEmpty(path: unknown): void {
@@ -871,8 +893,12 @@ export async function run(
   // were found are still checked first, and then the stop is held once for what could not be seen.
   const found = await runGate("enforce", "DeployRegistrationGate", async () => {
     const parsed = await parseTranscriptFromInput(input);
-    if (!parsed.raw) assertTranscriptEmpty(input.transcript_path);
-    return { t: parsed, ...scanDeploys(parsed.raw, input.session_id) };
+    const scan = deployScanner(input.session_id);
+    let lines = 0;
+    const read = forEachTranscriptLine(input.transcript_path, (line) => { lines++; scan.line(line); });
+    if (!lines) assertTranscriptEmpty(input.transcript_path);
+    if (!read) throw new Error("transcript could not be read to its end, so deployment evidence is unavailable");
+    return { t: parsed, ...scan.result() };
   });
   const stopActive = (input as { stop_hook_active?: unknown }).stop_hook_active === true;
   const unavailable = found.status === "failed" ? found.reason
@@ -885,7 +911,7 @@ export async function run(
   });
   if (found.status === "failed") return hold();
   try {
-    const { t, custom: domains, workersDev, lastDeploy } = found.value;
+    const { t, custom: domains, workersDev, lastDeploy, openers } = found.value;
     if (domains.length === 0 && workersDev.length === 0) return hold();
     detected = [...domains, ...workersDev];
 
@@ -940,7 +966,7 @@ export async function run(
     // gaps blocks once in each turn until a check comes back clean. A clean host is marked clean
     // for the deploy that printed it (review-code row 12): a later redeploy of the same host is a
     // new deploy id, so it is probed again, at most once per turn.
-    const turn = currentTurnId(t.raw, sid);
+    const turn = turnIdOf(openers);
     // Read once per run, shared by both legs. null = Bunker not installed: adoption not required.
     let bunkerConfigsCache: string | null | undefined;
     const bunkerConfigsOnce = () => (bunkerConfigsCache === undefined ? (bunkerConfigsCache = readBunkerConfigs()) : bunkerConfigsCache);

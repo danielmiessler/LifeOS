@@ -29,6 +29,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, closeSync, constants, existsSync, fchmodSync, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { stripPrivateContent } from "./CaptureEnvelope";
+import { forEachTranscriptLine } from "../../hooks/lib/transcript-tail";
 import { invariant } from "./Invariant";
 import { redact } from "./lib/Boundary";
 import { getClaudeDir, getMemoryDir } from "./Paths";
@@ -136,17 +137,17 @@ export function selectTargets(targets: Target[], state: VerifyState, opts: { lim
 /** The principal's own typed or dictated turns from a harness transcript; tool results and injected context excluded. */
 export function principalTurns(transcriptPath: string): string[] {
   const out: string[] = [];
-  for (const line of readFileSync(transcriptPath, "utf8").split("\n")) {
-    if (!line) continue;
+  forEachTranscriptLine(transcriptPath, (line) => {
+    if (!line) return;
     let row: any;
-    try { row = JSON.parse(line); } catch { continue; }
-    if (row?.type !== "user" || row?.isMeta || row?.message?.role !== "user") continue;
+    try { row = JSON.parse(line); } catch { return; }
+    if (row?.type !== "user" || row?.isMeta || row?.message?.role !== "user") return;
     const c = row.message.content;
     const parts: string[] = typeof c === "string" ? [c] : Array.isArray(c) ? c.filter((b: any) => b?.type === "text" && typeof b.text === "string").map((b: any) => b.text) : [];
     const text = safeText(stripPrivateContent(parts.join("\n")).replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "")
       .replace(/<command-[a-z]+>[\s\S]*?<\/command-[a-z]+>/g, ""));
     if (text) out.push(text);
-  }
+  });
   return out;
 }
 

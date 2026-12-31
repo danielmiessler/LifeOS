@@ -538,7 +538,7 @@ This is the actual "firehose" — every message, tool call, and response. LifeOS
 | File | Description |
 |------|-------------|
 | `CONTEXT.md` | Human-readable analysis with metadata, root cause notes |
-| `transcript.jsonl` | Full raw conversation up to the failure point |
+| `transcript.jsonl` | Raw conversation up to the failure point, redacted; a session over 16 MB keeps its newest 16 MB and `sentiment.json` records the bytes left out |
 | `sentiment.json` | Sentiment analysis output (rating, confidence, detailed analysis) |
 | `tool-calls.json` | Extracted tool calls with inputs and outputs |
 

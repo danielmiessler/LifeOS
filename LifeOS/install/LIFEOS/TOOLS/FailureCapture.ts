@@ -26,7 +26,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  * OUTPUT:
  * Creates a directory under MEMORY/LEARNING/FAILURES/<YYYY-MM>/ with:
  * - CONTEXT.md - Human-readable analysis with metadata
- * - transcript.jsonl - Raw conversation transcript
+ * - transcript.jsonl - Raw conversation transcript (its newest CAPTURE_TRANSCRIPT_BYTES when longer)
  * - sentiment.json - Sentiment analysis details
  * - tool-calls.json - Extracted tool invocations
  *
@@ -36,13 +36,14 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  */
 
 import { principalTimezone, principalTimezoneShort } from './lib/Timezone';
-import { existsSync, readFileSync, readdirSync, openSync, readSync, closeSync } from 'fs';
+import { existsSync, readdirSync, openSync, readSync, closeSync } from 'fs';
 import { join, basename, isAbsolute, relative } from 'path';
 import type { inference } from './Inference';
 import { getLifeosDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { invariant } from './Invariant';
 import { atomicWrite, redact, redactStructured as boundaryRedactStructured } from './lib/Boundary';
 import { stripPrivateContent } from './CaptureEnvelope';
+import { readTranscriptTailView } from '../../hooks/lib/transcript-tail';
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
 for (const k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
@@ -291,9 +292,25 @@ function userTextOnly(content: unknown): string {
 }
 
 /**
- * Parse transcript and extract all relevant data
+ * The most transcript one capture reads and copies. A capture explains the newest exchange, while a live session
+ * can pass a gigabyte, so a longer transcript is captured from its end.
  */
-export function parseTranscript(transcriptPath: string): {
+export const CAPTURE_TRANSCRIPT_BYTES = 16 * 1024 * 1024;
+
+/** The transcript text a capture keeps: all of it, or whole lines from its last `maxBytes`, and the bytes left out. */
+export function captureWindow(transcriptPath: string, maxBytes: number = CAPTURE_TRANSCRIPT_BYTES): { text: string; omittedBytes: number } {
+  const view = readTranscriptTailView(transcriptPath, maxBytes);
+  if (!view) throw new Error(`transcript unreadable: ${transcriptPath}`);
+  if (!view.cut) return { text: view.text, omittedBytes: 0 };
+  const nl = view.text.indexOf('\n');
+  const text = nl === -1 ? '' : view.text.slice(nl + 1);
+  return { text, omittedBytes: view.size - Buffer.byteLength(text, 'utf8') };
+}
+
+/**
+ * Parse transcript text and extract all relevant data
+ */
+export function parseTranscript(content: string): {
   entries: TranscriptEntry[];
   toolCalls: ToolCall[];
   conversations: { role: string; content: string; timestamp?: string }[];
@@ -305,7 +322,6 @@ export function parseTranscript(transcriptPath: string): {
   const toolCallsById = new Map<string, ToolCall>();
 
   try {
-    const content = readFileSync(transcriptPath, 'utf-8');
     const lines = content.trim().split('\n');
 
     for (const line of lines) {
@@ -619,8 +635,10 @@ export async function captureFailure(input: FailureCaptureInput): Promise<string
     return null;
   }
 
-  // Parse transcript
-  const { entries, toolCalls, conversations } = parseTranscript(transcriptPath);
+  // One read serves the parse and the copy, so both describe the same moment of a transcript still being written.
+  const { text: transcriptText, omittedBytes } = captureWindow(transcriptPath);
+  const { entries, toolCalls, conversations } = parseTranscript(transcriptText);
+  const omittedNote = omittedBytes > 0 ? `; the first ${Math.round(omittedBytes / 1024 / 1024)} MB of the session were left out` : '';
 
   // Generate description
   const description = await generateDescription(sentimentSummary, conversations, toolCalls);
@@ -643,7 +661,7 @@ export async function captureFailure(input: FailureCaptureInput): Promise<string
   // Files are written whole and owner-only; atomicWrite creates the capture directory (0700).
   // 1. Copy transcript — private spans and credentials scrubbed before disk.
   const transcriptDest = join(failureDir, 'transcript.jsonl');
-  atomicWrite(transcriptDest, redactJsonLines(readFileSync(transcriptPath, 'utf-8')));
+  atomicWrite(transcriptDest, redactJsonLines(transcriptText));
 
   // 2. Write sentiment.json — a correction capture has no numeric rating; the
   // caller's number only controls the internal severity gate.
@@ -655,6 +673,7 @@ export async function captureFailure(input: FailureCaptureInput): Promise<string
     session_id: sessionId || '',
     captured_at: new Date().toISOString(),
     transcript_source: basename(transcriptPath),
+    ...(omittedBytes > 0 ? { transcript_omitted_bytes: omittedBytes } : {}),
   };
   atomicWrite(
     join(failureDir, 'sentiment.json'),
@@ -708,7 +727,7 @@ ${toolCalls.length > 0 ? toolCalls.slice(-10).map(t => `- **${redactStructured(t
 | File | Description |
 |------|-------------|
 | \`CONTEXT.md\` | This analysis document |
-| \`transcript.jsonl\` | Full raw conversation (${entries.length} entries) |
+| \`transcript.jsonl\` | ${omittedBytes > 0 ? 'Newest part of the raw conversation' : 'Full raw conversation'} (${entries.length} entries${omittedNote}) |
 | \`sentiment.json\` | Sentiment analysis metadata |
 | \`tool-calls.json\` | Extracted tool invocations (${toolCalls.length} calls) |
 

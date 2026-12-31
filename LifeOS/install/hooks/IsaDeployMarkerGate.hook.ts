@@ -610,6 +610,10 @@ export async function run(input: GateInput): Promise<object | null> {
   };
 }
 
+/** All sessionDeploys reads of a result is its version lines, in order; keeping the rest would hold the whole session. */
+const versionLines = (c: ToolCall, text: string): string =>
+  c.name === "Bash" ? [...text.matchAll(VERSION_RE)].map((m) => m[0]).join("\n") : "";
+
 /**
  * One evaluation. Strict: the whole session, every line a valid entry, so a torn or unreadable
  * transcript is unknown (S043). Lenient (run's second look after a strict failure): malformed lines are
@@ -617,7 +621,7 @@ export async function run(input: GateInput): Promise<object | null> {
  */
 async function evaluate(input: GateInput, lenient: boolean): Promise<object | null> {
   const t = await parseTranscriptFromInput(input);
-  const read = transcriptToolCalls((input as { transcript_path?: unknown }).transcript_path, "session", { lenient });
+  const read = transcriptToolCalls((input as { transcript_path?: unknown }).transcript_path, "session", { lenient, keepResult: versionLines });
   if (!read.ok) throw new Error(read.reason);
   const cwd = (input as { cwd?: unknown }).cwd;
   const startCwd = typeof cwd === "string" && isAbsolute(cwd) ? cwd : null;

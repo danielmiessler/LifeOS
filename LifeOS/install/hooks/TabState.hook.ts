@@ -34,15 +34,12 @@ import { readHookInput, parseTranscriptFromInput, type HookInput } from './lib/h
 import { handleTabState } from './handlers/TabState';
 import { clearHerdrWait, liveAgentsWorking, liveInFlightCount, reportHerdrBlocked, reportHerdrTurnEnd } from './lib/herdr-tabs';
 import { rexBlocked, rexTurnEnd } from './lib/rex-status';
-import { closeSync, openSync, readSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { getClaudeDir } from './lib/paths';
 import { closeTurn, doctrineDir } from '../LIFEOS/TOOLS/DoctrineMark';
-import { turnBoundary } from './lib/transcript-evidence';
-import {
-  contentToText, detectResponseState, extractCompletionPlain, extractStructuredSections, extractVoiceCompletion,
-  type ParsedTranscript,
-} from '../LIFEOS/TOOLS/TranscriptParser';
+import { parseTranscriptTail, type ParsedTranscript } from '../LIFEOS/TOOLS/TranscriptParser';
+
+export { parseTranscriptTail };
 
 const FALLBACK_TITLE = getQuestionFallback();
 
@@ -282,79 +279,6 @@ function handlePostToolUse(input: HookInput): void {
 // the last real user prompt, the last assistant text, and the last assistant entry.
 // The result is field-for-field what parseTranscript() returns (parity-tested in
 // TabState.test.ts); `raw` carries only the window.
-
-const TAIL_START_BYTES = 256 * 1024;
-
-function readRange(path: string, start: number, end: number): string {
-  const fd = openSync(path, 'r');
-  try {
-    const buf = Buffer.allocUnsafe(end - start);
-    let got = 0;
-    while (got < buf.length) {
-      const n = readSync(fd, buf, got, buf.length - got, start + got);
-      if (n <= 0) break;
-      got += n;
-    }
-    return buf.subarray(0, got).toString('utf8');
-  } finally { closeSync(fd); }
-}
-
-/** The fields of parseTranscript() derived from `lines`, or null when the window is too short to be sure. */
-function scanWindow(lines: string[], windowIsWholeFile: boolean): ParsedTranscript | null {
-  const entries = lines.map((l): any => {
-    if (!l.trim()) return null;
-    try { const v = JSON.parse(l); return v && typeof v === 'object' && !Array.isArray(v) ? v : null; } catch { return null; }
-  });
-  // Scope (Upgrades c62f69): the run this Stop ends, from the shared turn reader. A window that cannot place its
-  // opener yet grows; the old test (the last user row with text) stopped at harness rows.
-  const b = turnBoundary(entries, 'run', windowIsWholeFile);
-  if (!b.certain) return null;
-  const lastHuman = b.index;
-  let lastMessageIdx = -1;
-  let lastAssistantIdx = -1;
-  const turnTexts: { idx: number; text: string }[] = [];
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const e = entries[i];
-    if (!e) continue;
-    if (e.type === 'assistant' && e.message?.content) {
-      if (lastAssistantIdx === -1) lastAssistantIdx = i;
-      const text = contentToText(e.message.content);
-      if (text) {
-        if (lastMessageIdx === -1) lastMessageIdx = i;
-        if (i > lastHuman) turnTexts.push({ idx: i, text });
-      }
-    }
-    if (i <= lastHuman && lastMessageIdx !== -1 && lastAssistantIdx !== -1) break;
-  }
-  if (!windowIsWholeFile && !(lastMessageIdx !== -1 && lastAssistantIdx !== -1)) return null;
-  const lastMessage = lastMessageIdx === -1 ? '' : contentToText(entries[lastMessageIdx].message.content);
-  const currentResponseText = turnTexts.reverse().map((t) => t.text).join('\n');
-  const rawFromLastAssistant = lastAssistantIdx === -1 ? '' : lines.slice(lastAssistantIdx).join('\n');
-  return {
-    raw: lines.join('\n'),
-    lastMessage,
-    currentResponseText,
-    voiceCompletion: extractVoiceCompletion(currentResponseText),
-    plainCompletion: extractCompletionPlain(currentResponseText),
-    structured: extractStructuredSections(currentResponseText),
-    responseState: detectResponseState(lastMessage, rawFromLastAssistant),
-  };
-}
-
-/** parseTranscript() for the Stop path, reading from the end of the file. Throws only if the file cannot be read. */
-export function parseTranscriptTail(path: string, startBytes = TAIL_START_BYTES): ParsedTranscript {
-  const size = statSync(path).size;
-  for (let want = Math.max(1, startBytes); ; want *= 4) {
-    const start = Math.max(0, size - want);
-    let text = readRange(path, start, size);
-    if (start > 0) { // the window opens mid-line: drop the partial first line
-      const nl = text.indexOf('\n');
-      text = nl === -1 ? '' : text.slice(nl + 1);
-    }
-    const parsed = scanWindow(text.trim().split('\n'), start === 0);
-    if (parsed) return parsed;
-  }
-}
 
 /**
  * The transcript parse for Stop. parseTranscriptFromInput() always waits 150ms for the harness to

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, readSync as readFd, statSync } from "node:fs";
 import { join } from "node:path";
 import { MIND_VENDOR, readMinds, type Minds } from "../../ROUTER/Minds";
 import { readSessionShape } from "../../ROUTER/Shape";
@@ -9,7 +9,7 @@ import { sessionUse, type UseRow } from "../../FLEET/lib/use";
 import { parseState as parseRouterMode } from "../../ROUTER/Mode";
 import { RESET } from "../Ansi";
 import { GLYPHS } from "../Glyphs";
-import { mtime, readText } from "../Cache";
+import { mtime } from "../Cache";
 import { docsStatePath, type State } from "../State";
 import { doctrineDir, doctrinePath, doctrineView, readDoctrine, type DoctrineView } from "../../TOOLS/DoctrineMark";
 import { isMuted, isOn, speechStanding, type SpeechStanding } from "../../TOOLS/VoiceMode";
@@ -179,16 +179,59 @@ export function fleetSessionChip(state: State, asked: boolean, obfuscate: boolea
   return { machines: fleetMachines(rows, state.nowMs, obfuscate), runs: rows.length };
 }
 
-/** The engine's own `/effort ultracode` rows say ultracode is on. The legacy session cache is shared; misses use the helper's pure transcript parser. */
+/** The incremental cache line: `on|off \t transcript path \t byte offset already folded in`. */
+function parseEngineCache(raw: string | null, transcript: string): { on: boolean; offset: number } | null {
+  if (raw === null) return null;
+  const [verdict, path, offset] = raw.trimEnd().split("\t");
+  if ((verdict !== "on" && verdict !== "off") || path !== transcript || !/^\d+$/.test(offset ?? "")) return null;
+  return { on: verdict === "on", offset: Number(offset) };
+}
+
+/**
+ * The engine's own `/effort ultracode` rows say ultracode is on. The session cache stores the verdict with the byte
+ * offset it has folded in, so a render reads only what was appended since the last one (a transcript can be over a
+ * gigabyte, and the statusline renders every few seconds); the first scan streams the file in 1 MiB chunks instead
+ * of loading it, and a row still being written is left for the next render.
+ */
 export function engineUltracode(state: State): boolean {
   if (!state.transcript || !mtime(state.transcript)) return false;
+  let size: number;
+  try {
+    const st = statSync(state.transcript);
+    if (!st.isFile()) return false;
+    size = st.size;
+  } catch { return false; }
   const key = `ultracode-${state.session}.txt`;
-  const cached = state.cache.text(key)?.trimEnd().split("\t");
-  if (cached && cached[1] === state.transcript && mtime(state.transcript) <= mtime(state.cache.path(key)) && /^(on|off)$/.test(cached[0])) return cached[0] === "on";
-  const rows = readText(state.transcript);
-  if (rows === null) return false;
-  const on = ultracodeFromRows(rows.slice(0, rows.lastIndexOf("\n") + 1));
-  state.cache.put(key, `${on ? "on" : "off"}\t${state.transcript}\n`);
+  let cached = parseEngineCache(state.cache.text(key), state.transcript);
+  if (cached && cached.offset > size) cached = null; // truncated or replaced: fold from the start
+  if (cached && cached.offset === size) return cached.on;
+  let on = cached ? cached.on : false;
+  let pos = cached ? cached.offset : 0;
+  let foldedTo = pos;
+  let fd: number;
+  try { fd = openSync(state.transcript, "r"); } catch { return on; }
+  try {
+    const chunk = Buffer.allocUnsafe(1024 * 1024);
+    let carry: Buffer = Buffer.alloc(0);
+    while (pos < size) {
+      const len = Math.min(chunk.length, size - pos);
+      let got = 0;
+      while (got < len) {
+        const n = readFd(fd, chunk, got, len - got, pos + got);
+        if (n <= 0) break;
+        got += n;
+      }
+      if (got <= 0) break;
+      pos += got;
+      const data = carry.length ? Buffer.concat([carry, chunk.subarray(0, got)]) : chunk.subarray(0, got);
+      const last = data.lastIndexOf(10);
+      if (last < 0) { carry = Buffer.from(data); continue; } // one line longer than a chunk: hold it
+      on = ultracodeFromRows(data.subarray(0, last + 1).toString("utf8"), on);
+      foldedTo = pos - (data.length - (last + 1));
+      carry = Buffer.from(data.subarray(last + 1));
+    }
+  } finally { closeSync(fd); }
+  state.cache.put(key, `${on ? "on" : "off"}\t${state.transcript}\t${foldedTo}\n`);
   return on;
 }
 
