@@ -136,6 +136,7 @@ export async function perplexityAgent(apiKey: string, r: AgentRequest, timeoutMs
       Authorization: `Bearer ${apiKey}`,
       'Content-Type': 'application/json',
       Accept: 'application/json',
+      'X-Pplx-Integration': 'lifeos',
     },
     body: JSON.stringify(agentRequestBody(r)),
     signal: AbortSignal.timeout(timeoutMs),
