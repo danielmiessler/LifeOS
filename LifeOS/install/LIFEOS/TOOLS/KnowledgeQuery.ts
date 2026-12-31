@@ -11,9 +11,9 @@
  *
  * Query surface (all AND-combined; repeatable/comma where noted):
  *   --type p,c,...        one of person|company|idea|blog|research (comma/repeat)
- *   --tag <t>             note's tags list contains <t> (repeatable → all must match)
- *   --source-name <s>     substring, case-insensitive
- *   --source-author <s>   substring, case-insensitive
+ *   --tag <t>             note's tags list contains <t>, accents and case folded (repeatable → all must match)
+ *   --source-name <s>     substring, case- and accent-insensitive
+ *   --source-author <s>   substring, case- and accent-insensitive
  *   --source-kind <k>     blog|video|paper|tweet|conversation|bookmark|internal
  *   --status <s>          inbox|seedling|budding|evergreen
  *   --created-after <d>   created >= <d>   (YYYY, YYYY-MM, or YYYY-MM-DD)
@@ -21,7 +21,7 @@
  *   --source-after <d>    source_date >= <d>
  *   --source-before <d>   source_date <  <d>
  *   --quality-min <n>     --quality-max <n>
- *   --text <s>            title contains <s> (case-insensitive)
+ *   --text <s>            title contains <s> (case- and accent-insensitive)
  *   --related-to <slug>   has any related edge whose slug is <slug>
  *   --related-type <rt>   has a related edge of type <rt> (e.g. contradicts)
  *   --dir <Dir>           limit to one KNOWLEDGE subdir
@@ -38,6 +38,7 @@
  */
 
 import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
+import { foldAccents } from "./lib/FoldText";
 import { parseNote, slugFromPath, ALL_DIRS, type ParsedNote } from "./KnowledgeSchema";
 import { isKnowledgeDir, listNotes } from "./MigrateKnowledge";
 import { lifeosPath } from "./Paths";
@@ -119,8 +120,8 @@ function main() {
   // first positional (not a --flag and not the value of one) → free-text title search
   const types = argMulti(args, "--type").map((s) => s.toLowerCase());
   const tags = argMulti(args, "--tag");
-  const srcName = argVal(args, "--source-name")?.toLowerCase();
-  const srcAuthor = argVal(args, "--source-author")?.toLowerCase();
+  const srcName = argVal(args, "--source-name");
+  const srcAuthor = argVal(args, "--source-author");
   const srcKind = argVal(args, "--source-kind");
   const status = argVal(args, "--status");
   const createdAfter = argVal(args, "--created-after");
@@ -128,7 +129,7 @@ function main() {
   const sourceAfter = argVal(args, "--source-after");
   const sourceBefore = argVal(args, "--source-before");
   const qMin = argVal(args, "--quality-min"); const qMax = argVal(args, "--quality-max");
-  const text = argVal(args, "--text")?.toLowerCase();
+  const text = argVal(args, "--text");
   const relatedTo = argVal(args, "--related-to");
   const relatedType = argVal(args, "--related-type");
   const onlyDir = argVal(args, "--dir");
@@ -154,9 +155,9 @@ function main() {
 
   let out = recs.filter((r) => {
     if (types.length && !types.includes(r.type.toLowerCase())) return false;
-    if (tags.length && !tags.every((t) => r.tags.map((x) => x.toLowerCase()).includes(t.toLowerCase()))) return false;
-    if (srcName && !r.source_name.toLowerCase().includes(srcName)) return false;
-    if (srcAuthor && !r.source_author.toLowerCase().includes(srcAuthor)) return false;
+    if (tags.length && !tags.every((t) => r.tags.map(foldAccents).includes(foldAccents(t)))) return false;
+    if (srcName && !foldAccents(r.source_name).includes(foldAccents(srcName))) return false;
+    if (srcAuthor && !foldAccents(r.source_author).includes(foldAccents(srcAuthor))) return false;
     if (srcKind && r.source_kind !== srcKind) return false;
     if (status && r.status !== status) return false;
     if (createdAfter && !(r.created >= createdAfter)) return false;
@@ -165,7 +166,7 @@ function main() {
     if (sourceBefore && !(r.source_date && r.source_date < sourceBefore)) return false;
     if (qMin && !(r.quality != null && r.quality >= Number(qMin))) return false;
     if (qMax && !(r.quality != null && r.quality <= Number(qMax))) return false;
-    if (text && !r.title.toLowerCase().includes(text)) return false;
+    if (text && !foldAccents(r.title).includes(foldAccents(text))) return false;
     if (relatedTo && !r.relatedSlugs.includes(relatedTo)) return false;
     if (relatedType && !r.relatedTypes.includes(relatedType)) return false;
     return true;
