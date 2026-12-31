@@ -241,22 +241,36 @@ function noteValidAt(
 // File Discovery
 // ============================================================================
 
+/** A note or folder the loaders had to leave out. The search goes on without it, but never silently (public issue #3523). */
+export interface SkippedPath {
+  path: string;
+  kind: "note" | "folder";
+  /** The errno code (EACCES, EIO, ...), or "unparseable" when the file was read but its content was not. */
+  code: string;
+}
+
+/** Record a failed read. ENOENT is an absent folder or a file deleted mid-walk, not an unreadable one. */
+function recordSkip(skipped: SkippedPath[], kind: SkippedPath["kind"], target: string, err: unknown): void {
+  const code = (err as NodeJS.ErrnoException)?.code ?? "unparseable";
+  if (code !== "ENOENT") skipped.push({ path: target, kind, code });
+}
+
 // Recursively walk a domain dir for `.md` files. Excludes `_`-prefixed dirs
 // (e.g. `_harvest-queue/`) and `.`-prefixed dirs (e.g. `.git/`).
-function walkMarkdown(root: string): string[] {
+function walkMarkdown(root: string, skipped: SkippedPath[]): string[] {
   const out: string[] = [];
-  if (!fs.existsSync(root)) return out;
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(root, { withFileTypes: true });
-  } catch {
+  } catch (err) {
+    recordSkip(skipped, "folder", root, err);
     return out;
   }
   for (const entry of entries) {
     if (entry.name.startsWith("_") || entry.name.startsWith(".")) continue;
     const full = path.join(root, entry.name);
     if (entry.isDirectory()) {
-      out.push(...walkMarkdown(full));
+      out.push(...walkMarkdown(full, skipped));
     } else if (entry.isFile() && entry.name.endsWith(".md")) {
       out.push(full);
     }
@@ -264,7 +278,7 @@ function walkMarkdown(root: string): string[] {
   return out;
 }
 
-function readNotes(filePaths: string[], noteClass: NoteClass): KnowledgeNote[] {
+function readNotes(filePaths: string[], noteClass: NoteClass, skipped: SkippedPath[]): KnowledgeNote[] {
   const notes: KnowledgeNote[] = [];
   for (const filePath of filePaths) {
     try {
@@ -272,17 +286,17 @@ function readNotes(filePaths: string[], noteClass: NoteClass): KnowledgeNote[] {
       const { frontmatter, body } = parseFrontmatter(content);
       const wordCount = body.split(/\s+/).filter(Boolean).length;
       notes.push({ filePath, frontmatter, body, wordCount, noteClass });
-    } catch {
-      // Skip unreadable files
+    } catch (err) {
+      recordSkip(skipped, "note", filePath, err);
     }
   }
   return notes;
 }
 
-function discoverNotes(): KnowledgeNote[] {
+function discoverNotes(skipped: SkippedPath[]): KnowledgeNote[] {
   const notes: KnowledgeNote[] = [];
   for (const domain of DOMAINS) {
-    notes.push(...readNotes(walkMarkdown(path.join(KNOWLEDGE_DIR, domain)), "knowledge"));
+    notes.push(...readNotes(walkMarkdown(path.join(KNOWLEDGE_DIR, domain), skipped), "knowledge", skipped));
   }
   return notes;
 }
@@ -312,15 +326,15 @@ function learningRecencyKey(segment: string): string {
  *
  * `limit === undefined` (the CLI) walks the whole tree, which is correct there.
  */
-function collectLearningPaths(limit?: number): string[] {
+function collectLearningPaths(skipped: SkippedPath[], limit?: number): string[] {
   if (!fs.existsSync(LEARNING_DIR)) return [];
-  if (limit === undefined) return walkMarkdown(LEARNING_DIR);
+  if (limit === undefined) return walkMarkdown(LEARNING_DIR, skipped);
 
-  const { direct, buckets } = learningLayout();
+  const { direct, buckets } = learningLayout(skipped);
   const out = [...direct];
   for (const bucket of buckets) {
     if (out.length >= limit) break;
-    out.push(...walkMarkdown(bucket.dir));
+    out.push(...walkMarkdown(bucket.dir, skipped));
   }
   return out.length > limit ? out.slice(0, limit) : out;
 }
@@ -331,7 +345,7 @@ function collectLearningPaths(limit?: number): string[] {
  * by the bounded slice above and the freshness walk, so both always agree on which
  * buckets the hot-path index covers.
  */
-function learningLayout(): { direct: string[]; categories: string[]; buckets: { key: string; dir: string }[] } {
+function learningLayout(skipped: SkippedPath[]): { direct: string[]; categories: string[]; buckets: { key: string; dir: string }[] } {
   const direct: string[] = []; // undated, curated — always kept
   const categories: string[] = [];
   const buckets: { key: string; dir: string }[] = [];
@@ -340,7 +354,8 @@ function learningLayout(): { direct: string[]; categories: string[]; buckets: { 
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
+    } catch (err) {
+      recordSkip(skipped, "folder", dir, err);
       return;
     }
     for (const entry of entries) {
@@ -366,8 +381,20 @@ function learningLayout(): { direct: string[]; categories: string[]; buckets: { 
  * passes nothing and gets the whole tree. Absent LEARNING dir → empty array,
  * never a throw (public issue #1776, @umair-a11y).
  */
-function discoverLearningNotes(limit?: number): KnowledgeNote[] {
-  return readNotes(collectLearningPaths(limit), "learning");
+function discoverLearningNotes(skipped: SkippedPath[], limit?: number): KnowledgeNote[] {
+  return readNotes(collectLearningPaths(skipped, limit), "learning", skipped);
+}
+
+const SKIPPED_SHOWN = 5;
+
+/** `skipped 1 unreadable: Ideas/locked.md (EACCES)`; the first few paths by name, the rest as a count. */
+export function describeSkipped(skipped: SkippedPath[]): string {
+  const shown = skipped.slice(0, SKIPPED_SHOWN).map((s) => {
+    const base = s.path.startsWith(KNOWLEDGE_DIR + path.sep) ? KNOWLEDGE_DIR : MEMORY_ROOT;
+    return `${path.relative(base, s.path)}${s.kind === "folder" ? path.sep : ""} (${s.code})`;
+  });
+  const more = skipped.length - shown.length;
+  return `skipped ${skipped.length} unreadable: ${shown.join(", ")}${more > 0 ? `, and ${more} more` : ""}`;
 }
 
 // ============================================================================
@@ -821,9 +848,11 @@ function formatResults(
   query: string,
   results: ScoredNote[],
   summaries: string[],
-  totalSearched: number
+  totalSearched: number,
+  unreadableNotes: number
 ): string {
   const lines: string[] = [];
+  const searched = unreadableNotes > 0 ? `${totalSearched} of ${totalSearched + unreadableNotes}` : `${totalSearched}`;
 
   lines.push(`\n  Memory Retrieval: "${query}"`);
   lines.push("  " + "-".repeat(45));
@@ -831,7 +860,7 @@ function formatResults(
   if (results.length === 0) {
     lines.push("  No matching memories found.");
     lines.push("  " + "-".repeat(45));
-    lines.push(`  Searched ${totalSearched} notes across ${DOMAINS.join(", ")}, LEARNING.`);
+    lines.push(`  Searched ${searched} notes across ${DOMAINS.join(", ")}, LEARNING.`);
     return lines.join("\n");
   }
 
@@ -857,7 +886,7 @@ function formatResults(
 
   lines.push("");
   lines.push("  " + "-".repeat(45));
-  lines.push(`  Retrieved ${results.length} results from ${totalSearched} notes searched.`);
+  lines.push(`  Retrieved ${results.length} results from ${searched} notes searched.`);
 
   return lines.join("\n");
 }
@@ -1018,6 +1047,8 @@ interface IndexMeta {
   /** [byteOffset, byteLength] of each shard's JSON object inside the postings file. */
   shards: Array<[number, number]>;
   notes: IndexRecord[];
+  /** What the build could not read, for MemoryHealthCheck. Absent when every note loaded. */
+  skipped?: SkippedPath[];
   /** Set only on a meta this process just built: its shards, so scoring skips re-reading them. Never persisted. */
   inMemory?: PostingsShard[];
 }
@@ -1156,7 +1187,8 @@ function coveredFingerprint(): string {
   const add = (p: string): boolean => {
     try {
       const st = fs.statSync(p);
-      hash.update(`${p}\0${st.mtimeMs}\0${st.size}\n`);
+      // ctime, because a chmod makes a note readable or unreadable without touching its mtime.
+      hash.update(`${p}\0${st.mtimeMs}\0${st.ctimeMs}\0${st.size}\n`);
       return true;
     } catch { return false; }
   };
@@ -1181,7 +1213,7 @@ function coveredFingerprint(): string {
     if (add(dir)) walk(dir);
   }
   if (add(LEARNING_DIR)) {
-    const { direct, categories, buckets } = learningLayout();
+    const { direct, categories, buckets } = learningLayout([]); // buildIndex records what is unreadable
     for (const category of categories) add(category);
     for (const file of direct) add(file);
     let covered = direct.length;
@@ -1253,7 +1285,8 @@ function loadIndexMeta(indexPath: string): IndexMeta | null {
     if (meta.version !== INDEX_VERSION || typeof meta.generation !== "string" || !Array.isArray(meta.notes)
       || !Array.isArray(meta.shards) || meta.shards.length !== POSTINGS_SHARDS || !isBareName(meta.postingsFile)
       || (meta.previousPostingsFile !== undefined && !isBareName(meta.previousPostingsFile))
-      || (meta.coveredFingerprint !== undefined && typeof meta.coveredFingerprint !== "string")) return null;
+      || (meta.coveredFingerprint !== undefined && typeof meta.coveredFingerprint !== "string")
+      || (meta.skipped !== undefined && !Array.isArray(meta.skipped))) return null;
     cachedMeta = { key, meta };
     return meta;
   } catch { return null; }
@@ -1406,9 +1439,8 @@ function ownsRebuildLock(lock: RebuildLock): boolean {
 /** Build the index from the covered corpus, in memory. `generation` and `fingerprint` were taken before any note is read. */
 function buildIndex(indexPath: string, generation: string, fingerprint: string): BuiltIndex {
   indexStats.builds++;
-  const knowledgePaths = DOMAINS.flatMap((d) => walkMarkdown(path.join(KNOWLEDGE_DIR, d)));
-  const learningPaths = collectLearningPaths(HOT_PATH_LEARNING_LIMIT);
-  const notes = [...readNotes(knowledgePaths, "knowledge"), ...readNotes(learningPaths, "learning")];
+  const skipped: SkippedPath[] = [];
+  const notes = [...discoverNotes(skipped), ...discoverLearningNotes(skipped, HOT_PATH_LEARNING_LIMIT)];
 
   const records: IndexRecord[] = [];
   const shardMaps: PostingsShard[] = Array.from({ length: POSTINGS_SHARDS }, () => Object.create(null) as PostingsShard);
@@ -1445,6 +1477,7 @@ function buildIndex(indexPath: string, generation: string, fingerprint: string):
     postingsFile: `${path.basename(indexPath)}.${Date.now()}-${process.pid}-${randomUUID().slice(0, 8)}.postings`,
     shards,
     notes: records,
+    ...(skipped.length > 0 ? { skipped } : {}),
     inMemory: shardMaps,
     postingsBytes: Buffer.concat(chunks),
   };
@@ -1472,6 +1505,7 @@ function persistIndex(indexPath: string, built: BuiltIndex, replaced: IndexMeta 
     ...(previous ? { previousPostingsFile: previous } : {}),
     shards: built.shards,
     notes: built.notes,
+    ...(built.skipped ? { skipped: built.skipped } : {}),
   };
 
   const dir = path.dirname(indexPath);
@@ -1624,6 +1658,11 @@ function refreshUnderWalk(indexPath: string): { rebuilt: boolean; generation: st
   };
 }
 
+/** What the per-turn index had to leave out when it was last built; empty when every note loaded or no index exists. */
+export function indexSkipped(indexPath: string = RETRIEVER_INDEX_PATH): SkippedPath[] {
+  return loadIndexMeta(indexPath)?.skipped ?? [];
+}
+
 /** Real paths of the declared corpus roots (KNOWLEDGE and LEARNING); a root that does not exist contributes nothing. */
 function corpusRealRoots(): string[] {
   const roots: string[] = [];
@@ -1667,8 +1706,8 @@ export function indexedNotes(opts: { indexPath?: string } = {}): KnowledgeNote[]
 }
 
 /** The unindexed path, kept for parity tests. */
-export function unindexedNotes(): KnowledgeNote[] {
-  return [...discoverNotes(), ...discoverLearningNotes(HOT_PATH_LEARNING_LIMIT)];
+export function unindexedNotes(skipped: SkippedPath[] = []): KnowledgeNote[] {
+  return [...discoverNotes(skipped), ...discoverLearningNotes(skipped, HOT_PATH_LEARNING_LIMIT)];
 }
 
 /**
@@ -2106,7 +2145,9 @@ async function main(): Promise<void> {
   // Discover all notes. The CLI searches the FULL LEARNING tree — unlike the
   // per-turn hot path, it is user-initiated and can afford the read.
   const now = new Date();
-  const notes = [...discoverNotes(), ...discoverLearningNotes()].filter((note) => noteValidAt(note, now));
+  const skipped: SkippedPath[] = [];
+  const notes = [...discoverNotes(skipped), ...discoverLearningNotes(skipped)].filter((note) => noteValidAt(note, now));
+  if (skipped.length > 0) console.error(describeSkipped(skipped));
   if (notes.length === 0) {
     console.log(`No prior work found on "${query}" in the knowledge corpus.`);
     process.exit(0);
@@ -2147,7 +2188,7 @@ async function main(): Promise<void> {
   }
 
   // Format and output
-  const output = formatResults(query, scored, summaries, notes.length);
+  const output = formatResults(query, scored, summaries, notes.length, skipped.filter((s) => s.kind === "note").length);
   console.log(output);
 }
 

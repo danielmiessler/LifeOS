@@ -28,6 +28,7 @@ import { join, dirname } from "node:path";
 import { invariant } from "./Invariant";
 import { isInstructionShaped } from "./InjectionShapes";
 import { parseMemoryContent, read as memoryRead, adoptBlockers, BEGIN_MARKER, END_MARKER } from "./MemoryWriter";
+import { describeSkipped, indexSkipped } from "./MemoryRetriever";
 import { assessCortexEvidence, collectCortexEvidence } from "./CortexHealth";
 import { atomicWriteJSON } from "../PULSE/lib/atomic-write";
 import { hookCommandScript } from "./LifeosUpgrade";
@@ -582,6 +583,15 @@ if (refusedWriteCount > 0) {
   add("refused-writes-none", "ok", "No refused memory writes in the last 24h.");
 }
 
+// CHECK 11: notes the per-turn recall cannot see (public issue #3523). The index build skips a note or folder it
+// cannot read and records it; without this finding the recall answers as if the note did not exist.
+const skippedNotes = indexSkipped(join(CLAUDE, "LIFEOS/MEMORY/STATE/retriever-index.json"));
+if (skippedNotes.length > 0) {
+  add("corpus-unreadable", "warn", `Memory recall ${describeSkipped(skippedNotes)}.`, { skipped: skippedNotes });
+} else {
+  add("corpus-readable", "ok", "The recall index skipped no unreadable notes.");
+}
+
 // F5: evidence-driven Cortex health. Paths and clock are injectable so tests never touch live state.
 function cortexThresholdEnv(name: string): number | undefined {
   const raw = process.env[name]; if (raw === undefined || raw === "") return undefined;
@@ -635,6 +645,7 @@ function summarize() {
     }
     if (id.startsWith("observability-over-budget:")) return `Find why ${id.slice("observability-over-budget:".length)} is growing`;
     if (id.startsWith("observability-")) return "Check the observability logs";
+    if (id === "corpus-unreadable") return "Make the unreadable memory notes readable: see MemoryHealthCheck.ts";
     if (id === "entries-withheld") return "Memory entries withheld as instruction-shaped: review the memory file";
     if (id === "reviewer-eat-cap") return "Memory cap-jam: run a curation now";
     if (id.startsWith("reviewer-") || id.startsWith("state-") || id === "review-stale") return "Check the memory reviewer";
