@@ -808,11 +808,16 @@ async function writeWorkDigest(
   const goals = parseActiveGoals();
   const haystack = openIssues.map((i) => `${i.title} ${i.labels.join(" ")}`).join("\n").toLowerCase();
   const goalsNoWork = goalsWithoutWork(goals, haystack);
+  const projectRows = parseProjectsMd();
   const staleProjects: string[] = [];
-  for (const row of parseProjectsMd()) {
+  let projectsChecked = 0;
+  for (const row of projectRows) {
     const age = await lastCommitAgeDays(row.pathLocal);
-    if (age !== null && age >= 14) staleProjects.push(`${row.name} (${age}d)`);
+    if (age === null) continue;
+    projectsChecked++;
+    if (age >= 14) staleProjects.push(`${row.name} (${age}d)`);
   }
+  const projectsUnavailable = projectRows.length - projectsChecked;
   // The TELOS links focus check (LIFEOS/DOCUMENTATION/Telos/TelosLinks.md): what serves nothing, and what nothing serves.
   const telosFocus = (() => { try { return focusLine(readGraph()); } catch (e) { return `unreadable (${(e as Error).message})`; } })();
   const ble = bleStatus();
@@ -832,7 +837,7 @@ async function writeWorkDigest(
     "## Attention (state, not tasks)",
     `- Goals with no open work: ${goalsNoWork.length ? goalsNoWork.join(", ") : "none"}`,
     ...(telosFocus ? [`- TELOS focus: ${telosFocus}`] : []),
-    `- Projects with no commits in 14d+: ${staleProjects.length ? staleProjects.slice(0, 8).join(", ") + (staleProjects.length > 8 ? ` +${staleProjects.length - 8} more` : "") : "none"}`,
+    `- Projects with no commits in 14d+: ${staleProjects.length ? staleProjects.slice(0, 8).join(", ") + (staleProjects.length > 8 ? ` +${staleProjects.length - 8} more` : "") : "none"} (checked ${projectsChecked} of ${projectRows.length})`,
     `- ${bleLine}`,
     "",
     ...openLoopsSection(now),
@@ -850,6 +855,9 @@ async function writeWorkDigest(
     goals_without_work: goalsNoWork,
     telos_focus: telosFocus,
     stale_projects: staleProjects,
+    projects_found: projectRows.length,
+    projects_checked: projectsChecked,
+    projects_unavailable: projectsUnavailable,
     ble,
   }, null, 2));
   console.error(`[WorkSweep] digest written: ${WORK_DIGEST.replace(HOME, "~")}`);
