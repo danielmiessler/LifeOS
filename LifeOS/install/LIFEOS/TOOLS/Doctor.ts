@@ -42,7 +42,7 @@ import { join, basename, dirname, delimiter, isAbsolute, resolve, sep } from 'pa
 import { createHash, randomBytes } from 'crypto';
 import { homedir } from "node:os";
 import { userDataRoot } from './lib/ForeignDataCheck';
-import { treeWalk } from './lib/TreeWalk';
+import { treeWalk, type WalkFailure } from './lib/TreeWalk';
 import { installHint, liveProbeTimeoutDetail, liveProbeTimeoutMs } from './lib/DoctorPlatform';
 import { PAGER_OFF_DETAIL, pagerChannel, pagerDoctor, readPagerFailure } from './SchedulerWatch'; // public issue #2780, @jeroensangers
 import { getClaudeDir, getLifeosDir } from './Paths'; // public issue #1968 @bytebyrobert, #1974 @sabo961
@@ -334,25 +334,37 @@ async function findShadowHomeDirs(): Promise<string[]> {
   return (await searchShadowHomeDirs()).found;
 }
 
-/** Search result that says whether the scan finished; incomplete is unknown, never "none found". */
-async function searchShadowHomeDirs(): Promise<{ found: string[]; incomplete: string[] }> {
+/** A folder under the root that this user may not read and does not own, such as a container's data volume. */
+function isForeignUnreadable(root: string, f: WalkFailure): boolean {
+  const uid = process.getuid?.();
+  if (uid === undefined || f.code !== 'EACCES' || f.path === root) return false;
+  try { return lstatSync(f.path).uid !== uid; } catch { return false; }
+}
+
+/**
+ * Search result that says whether the scan finished; incomplete is unknown, never "none found".
+ * skipped names the folders another user owns and this one cannot read: reclaim could not touch
+ * them either, so they do not make a root incomplete, but callers must name them.
+ */
+async function searchShadowHomeDirs(): Promise<{ found: string[]; incomplete: string[]; skipped: string[] }> {
   // The in-process walk (lib/TreeWalk.ts, machine-overload ISA ISC-12), no spawned `find`; prune heavy/irrelevant dirs and our
   // own reclaim backups (which contain moved '$HOME' dirs by construction —
   // without the prune every past reclaim would re-trigger detection forever).
   // Scoped to the roots above rather than $HOME: the old $HOME-wide walk tripped
   // macOS TCC consent prompts on Desktop/Movies/Pictures for a read-only probe.
   // ported from public PR #1884, @abseg (adapted: registry source is PROJECTS.md)
-  const { roots, skipped } = shadowSearchRoots();
-  if (skipped.length && !reportedSkippedRoots) {
+  const { roots, skipped: protectedRoots } = shadowSearchRoots();
+  if (protectedRoots.length && !reportedSkippedRoots) {
     reportedSkippedRoots = true;
     console.error(
-      `doctor: skipped ${skipped.length} search root(s) under macOS-protected folders (${skipped.join(', ')}) — ` +
+      `doctor: skipped ${protectedRoots.length} search root(s) under macOS-protected folders (${protectedRoots.join(', ')}) — ` +
       `scanning them would prompt for privacy access. To check them yourself:\n` +
-      `  fd --hidden --no-ignore --case-sensitive --type d --max-depth 6 --exclude node_modules --exclude .git --exclude Library --glob '$HOME' ${skipped.map(s => `"${s}"`).join(' ')}`,
+      `  fd --hidden --no-ignore --case-sensitive --type d --max-depth 6 --exclude node_modules --exclude .git --exclude Library --glob '$HOME' ${protectedRoots.map(s => `"${s}"`).join(' ')}`,
     );
   }
   const found = new Set<string>();
   const incomplete: string[] = [];
+  const skipped: string[] = [];
   for (const root of roots) {
     const r = treeWalk(root, {
       type: 'd', names: ['$HOME'], maxDepth: 6, deadline: Date.now() + 60_000,
@@ -360,13 +372,15 @@ async function searchShadowHomeDirs(): Promise<{ found: string[]; incomplete: st
     });
     // An unreadable subtree, a root that cannot be read, or the 60 s deadline means the
     // root was not fully searched, so it is unknown, never "none found".
-    if (r.failures.length || r.timedOut) incomplete.push(root);
+    const foreign = r.failures.filter((f) => isForeignUnreadable(root, f));
+    skipped.push(...foreign.map((f) => f.path));
+    if (r.failures.length > foreign.length || r.timedOut) incomplete.push(root);
     for (const line of r.paths) {
       try { if (shadowMemoryDir(line)) found.add(line); }
       catch { if (!incomplete.includes(root)) incomplete.push(root); }
     }
   }
-  return { found: [...found], incomplete };
+  return { found: [...found], incomplete, skipped };
 }
 
 // Disposable state — never worth merging (issue #1485's cache list).
@@ -418,12 +432,13 @@ function mergeJsonl(destPath: string, shadowPath: string): { added: number } {
 
 async function reclaimShadows(): Promise<void> {
   // public issue #2716, @drpaulobernardy: an unfinished scan is unknown, never "none found".
-  const { found: shadows, incomplete } = await searchShadowHomeDirs();
+  const { found: shadows, incomplete, skipped } = await searchShadowHomeDirs();
+  if (skipped.length) console.log(`skipped ${skipped.length} unreadable folder(s) owned by another user: ${skipped.join(', ')}`);
   if (!shadows.length && incomplete.length) {
     console.log(`scan did not finish: ${incomplete.length} root(s) could not be fully searched (${incomplete.join(', ')}), so shadow-$HOME trees may exist. Nothing was reclaimed; fix access to those roots and re-run.`);
     return;
   }
-  if (!shadows.length) { console.log('no shadow-$HOME trees found — nothing to reclaim.'); return; }
+  if (!shadows.length) { console.log(`no shadow-$HOME trees found${skipped.length ? ' in the folders searched' : ''} — nothing to reclaim.`); return; }
   if (incomplete.length) console.error(`doctor: scan did not finish for ${incomplete.join(', ')}; reclaiming only the trees found elsewhere.`);
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   let mergedLines = 0, copiedFiles = 0, skippedDisposable = 0, backedUpLedger = 0, reclaimed = 0;
@@ -723,16 +738,17 @@ const CAPS: CapSpec[] = [
     ttlHours: 24 * 7,
     configured: () => true, // every upgraded install could carry them
     probeOffline: async () => {
-      const { found: shadows, incomplete } = await searchShadowHomeDirs();
+      const { found: shadows, incomplete, skipped } = await searchShadowHomeDirs();
+      const skippedNote = skipped.length ? `; skipped ${skipped.length} unreadable folder(s) owned by another user: ${skipped.join(', ')}` : '';
       // Fail closed: an unfinished search cannot claim "none on disk".
       if (incomplete.length) {
-        return { ok: false, detail: `shadow-$HOME search incomplete (timed out or could not run) under ${incomplete.join(', ')}; status unknown${shadows.length ? `; ${shadows.length} found so far` : ''}` };
+        return { ok: false, detail: `shadow-$HOME search incomplete (timed out or could not run) under ${incomplete.join(', ')}; status unknown${shadows.length ? `; ${shadows.length} found so far` : ''}${skippedNote}` };
       }
-      if (!shadows.length) return { ok: true, detail: 'no shadow-$HOME trees on disk' };
+      if (!shadows.length) return { ok: true, detail: `${skipped.length ? 'no shadow-$HOME trees in the folders searched' : 'no shadow-$HOME trees on disk'}${skippedNote}` };
       const files = countShadowMemoryFiles(shadows);
       return {
         ok: false,
-        detail: `${shadows.length} shadow tree(s) holding ${files} orphaned memory file(s) — written by a pre-#1451 install and invisible to MemoryRetriever`,
+        detail: `${shadows.length} shadow tree(s) holding ${files} orphaned memory file(s) — written by a pre-#1451 install and invisible to MemoryRetriever${skippedNote}`,
       };
     },
     fixCmd: 'bun <configRoot>/LIFEOS/TOOLS/Doctor.ts --reclaim',
