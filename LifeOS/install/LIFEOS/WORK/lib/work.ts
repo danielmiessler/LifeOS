@@ -12,6 +12,7 @@
  */
 import { invariant } from "../../TOOLS/Invariant";
 import { attribute } from "../../TOOLS/AgentComment";
+import { redactWorkContent } from "../../TOOLS/lib/WorkRedact";
 import { GhAdapter, type RestIssue, type GhRunner } from "./gh";
 import { dispatchLabel, loadRepoBinding } from "./config";
 import { emitBoardRow, realReplayWriter, type Move, type Origin, type ReplayWriter } from "./replay";
@@ -175,7 +176,9 @@ export async function createCard(ctx: WorkCtx, input: CreateInput): Promise<{ nu
   }
   const labels = [...new Set([statusLabel("needs-triage"), BOARD_LABEL, ...(input.test ? [TEST_LABEL] : []), ...extra])];
   invariant(labels.filter((l) => l.startsWith(STATUS_PREFIX)).length === 1, "a new card must carry exactly one Status label");
-  const made = await ctx.gh.createIssue(title, input.body ?? "", labels);
+  // Issue 3583: card text reaches GitHub as typed unless it is redacted here,
+  // like every other writer (Socrates, Achilles, CommitmentLog) already does.
+  const made = await ctx.gh.createIssue(redactWorkContent(title).text, redactWorkContent(input.body ?? "").text, labels);
   await record(ctx, made.number, "create", { to: "needs-triage", labels });
   return made;
 }
@@ -212,7 +215,7 @@ export async function blockCard(ctx: WorkCtx, n: number, kind: BlockKind, reason
   const { add, remove } = relabel(issue.labels, status, kind);
   await ctx.gh.editLabels(n, add, remove);
   if (issue.state === "closed") await ctx.gh.reopen(n);
-  await ctx.gh.comment(n, ctx.attribute(`**Blocked (${kind}):** ${reason.trim()}`));
+  await ctx.gh.comment(n, ctx.attribute(`**Blocked (${kind}):** ${redactWorkContent(reason.trim()).text}`));
   await record(ctx, n, "block", { from, to: status, kind });
   return { status };
 }
@@ -221,7 +224,7 @@ export async function commentCard(ctx: WorkCtx, n: number, body: string): Promis
   assertCard(n);
   assertWritable(ctx);
   if (!body || !body.trim()) throw new WorkRefusal("comment needs a body");
-  await ctx.gh.comment(n, ctx.attribute(body));
+  await ctx.gh.comment(n, ctx.attribute(redactWorkContent(body).text));
   await record(ctx, n, "comment");
 }
 
@@ -256,7 +259,7 @@ export async function completeCard(ctx: WorkCtx, n: number, summary: string, evi
   const issue = await ctx.gh.getIssue(n);
   assertNoOpenChildren(issue);
   const from = statusOf(issue.labels, issue.state);
-  await ctx.gh.comment(n, ctx.attribute(`**Done:** ${summary.trim()}${evidence ? `\n\nEvidence: ${evidence.trim()}` : ""}`));
+  await ctx.gh.comment(n, ctx.attribute(`**Done:** ${redactWorkContent(summary.trim()).text}${evidence ? `\n\nEvidence: ${redactWorkContent(evidence.trim()).text}` : ""}`));
   const { add, remove } = relabel(issue.labels, "done", null);
   await ctx.gh.editLabels(n, add, remove);
   if (issue.state === "open") await ctx.gh.close(n);
@@ -294,7 +297,7 @@ export async function editBody(ctx: WorkCtx, n: number, body: string): Promise<v
   if (workerCard(ctx) && issue.labels.includes(ctx.dispatchLabel)) {
     throw new WorkRefusal(`refusing: a worker session may not edit the body of a card carrying ${ctx.dispatchLabel}`);
   }
-  await ctx.gh.editBody(n, body);
+  await ctx.gh.editBody(n, redactWorkContent(body).text);
   await record(ctx, n, "edit-body");
 }
 
