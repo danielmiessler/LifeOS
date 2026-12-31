@@ -47,7 +47,9 @@ export const SECRET_VALUE_SHAPES: readonly RegExp[] = [
   /(?<![A-Za-z0-9_](?<!\\[nrtfvb]))xoxe(?:\.xox[bp])?-[A-Za-z0-9-]{10,}/,                         // Slack config / rotation token (xoxe-, xoxe.xoxp-)
   // AWS secret access key: 40 base64 chars, matched ONLY directly after an aws secret label (a bare 40-char run is far too
   // common to be a shape). The lookbehind keeps the label out of the match, so redaction leaves the label and replaces the value.
-  /(?<=(?:aws[_ -]?secret[_ -]?(?:access[_ -]?)?key|secret[_ -]?access[_ -]?key)["']?\s*[:=]\s*["']?)[A-Za-z0-9\/+=]{40}(?![A-Za-z0-9\/+=])/i,
+  // The lookahead runs first so a position that cannot start the value never pays for the lookbehind's backward \s* walk;
+  // without it a long whitespace run scans in quadratic time.
+  /(?=[A-Za-z0-9\/+=]{40}(?![A-Za-z0-9\/+=]))(?<=(?:aws[_ -]?secret[_ -]?(?:access[_ -]?)?key|secret[_ -]?access[_ -]?key)["']?\s*[:=]\s*["']?)[A-Za-z0-9\/+=]{40}(?![A-Za-z0-9\/+=])/i,
 ];
 
 /** Sensitive path references — path list mirrored in

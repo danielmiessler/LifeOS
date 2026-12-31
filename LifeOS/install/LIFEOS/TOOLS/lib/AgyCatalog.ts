@@ -161,8 +161,9 @@ function takeLock(dir: string, now: number): (() => void) | null {
 
 /** One live `agy models` in the workers' home, under the read-only worker Seatbelt; its stdout, or null. */
 async function askPlan(bin: string, signal?: AbortSignal): Promise<string | null> {
-  const persistent = realpathSync(agyHome());
-  try { if (!statSync(signInFile(persistent)).isFile()) return null; } catch { return null; } // signed out: nothing to ask with
+  let persistent: string;
+  // A home never created (never signed in here) is signed out too; realpath would throw and crash the caller's fallback.
+  try { persistent = realpathSync(agyHome()); if (!statSync(signInFile(persistent)).isFile()) return null; } catch { return null; } // signed out: nothing to ask with
   let dir = "", runHome = "";
   try {
     dir = mkdtempSync(join(realpathSync(tmpdir()), "agy-models-"));

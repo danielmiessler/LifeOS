@@ -69,10 +69,13 @@ Use `Services.ts status` to distinguish installed and running services. Where a 
 | **Orphan reaper (leaked dev servers)** `com.lifeos.orphanreaper` | sweep | every 15m | yes | Every 15 min, headless: kills dev servers (vitepress/vite/astro/next/wrangler/workerd/`bun run dev`) re-parented to launchd with no terminal and older than ten minutes — what a dead session leaves behind. One JSONL row per kill in orphan-reaper.jsonl. | `bun ~/.claude/LIFEOS/TOOLS/InstallOrphanReaper.ts` |
 | **PegWatch (CPU/GPU peg detector)** `com.lifeos.pegwatch` | sweep | every 16m | yes | Every 16 min: detects pegged CPU/GPU and short memory, attributes a likely cause from the process table, surfaces a recommendation via silent Pulse banner + pegwatch.jsonl. | `bun ~/.claude/LIFEOS/TOOLS/InstallPegWatch.ts` |
 | **Bunker app monitor** `com.lifeos.bunkermonitor` | sweep | every 15m | yes | Re-runs each Bunker app’s ISA Test Strategy probes every 15 minutes and emails on status changes. | `bun ~/.claude/LIFEOS/TOOLS/InstallBunkerMonitor.ts` |
+| **Fleet supervisor** `com.lifeos.fleet-supervise` | jobs | at load | yes | Runs one repo's Fleet loop pass after pass, starting at login (at boot on Linux). It restarts after a crash but not after a clean stop. | one service per repo: bun ~/.claude/LIFEOS/FLEET/InstallSupervise.ts --repo owner/name |
 
 _Per-install private services are defined in `LIFEOS/USER/CONFIG/services.json` and are not listed here._
 
 _On macOS a service whose work has a same-named definition in `LIFEOS/USER/WORKFLOWS` (`com.lifeos.<x>` → `<x>.workflow.yaml`) runs as that workflow instead; `Services.ts status` and `install` then skip it._
+
+The Fleet supervisor has one service per repo. Vigil raises one alert when an installed one stops passing, and none for a supervisor run by hand or uninstalled. Stopping or reinstalling one waits up to an hour for its running pass. On Linux its installer turns on lingering, which keeps the user's service manager running across logout, so a supervisor that was stopped cleanly starts again at the next reboot or by hand, not at each login. Details: `LIFEOS/FLEET/ORCHESTRATOR.md` § Running it.
 
 ## Fresh install
 

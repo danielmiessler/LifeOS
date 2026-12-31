@@ -1,0 +1,24 @@
+{
+  "base_rerun": {
+    "commit": "6d1e0b7c2f94",
+    "files": [
+      "apps/shop/scripts/layout.test.ts",
+      "apps/shop/scripts/static-path.test.ts",
+      "apps/shop/scripts/layout-runner.test.ts",
+      "apps/shop/scripts/copy-sync.test.ts",
+      "apps/shop/scripts/test-area.test.ts",
+      "apps/shop/scripts/schema-check.test.ts",
+      "apps/shop/scripts/unresolved-read.test.ts",
+      "apps/shop/scripts/print-preview.test.ts"
+    ],
+    "outcome": "fail",
+    "failing": [
+      "apps/shop/scripts/layout.test.ts",
+      "apps/shop/scripts/static-path.test.ts",
+      "apps/shop/scripts/layout-runner.test.ts",
+      "apps/shop/scripts/test-area.test.ts",
+      "apps/shop/scripts/unresolved-read.test.ts"
+    ],
+    "ms": 26710
+  }
+}

@@ -75,7 +75,7 @@ export function credentialReadDenies(home: string, configRoot: string = claudeDi
   const appSupport = join(home, "Library", "Application Support");
   const subpath = [
     ".ssh", ".aws", ".gnupg", ".config/gh", ".config/hub", ".config/gcloud", ".azure", ".kube", ".docker",
-    ".password-store", ".config/op", ".gemini", ".codex", "Library/Keychains", "Library/Cookies",
+    ".password-store", ".config/op", ".gemini", ".codex", ".config/fleet/codex-accounts", "Library/Keychains", "Library/Cookies",
     "Library/Containers/com.apple.Safari", "Library/Safari",
     // the same stores where Linux keeps them (Fleet machines)
     ".mozilla", ".config/google-chrome", ".config/chromium", ".config/BraveSoftware", ".config/microsoft-edge", ".config/vivaldi", ".local/share/keyrings",

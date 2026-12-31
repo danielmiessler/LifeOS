@@ -3,7 +3,7 @@
  * writes one Replay row per capability that changed. A machine that loses a capability is degraded, never removed;
  * the job loop and the local lane read the state and stop using it at once (ISC-7).
  */
-import { installStatus } from "./manifest";
+import { macHeldLanes } from "./credentials";
 import { checkMachine, deriveCapabilities, LOAD_PROBE, parseLoad, selfLoad } from "./probe";
 import { loadRoster, loadState, runOn, saveState, transportFor } from "./roster";
 import type { Sink } from "./sink";
@@ -11,12 +11,14 @@ import type { FleetState, Load, MachineState, Transport } from "./types";
 
 export const STATE_STALE_S = 1800;
 
-export async function checkAll(o: { deep: boolean; transport?: Transport; sink?: Sink; roster?: string; state?: string; fetcher?: typeof fetch; host?: (a: string) => string | null; only?: string }): Promise<FleetState> {
+export async function checkAll(o: { deep: boolean; transport?: Transport; sink?: Sink; roster?: string; state?: string; fetcher?: typeof fetch; host?: (a: string) => string | null; only?: string; macHeld?: { claude: boolean; codex: boolean } }): Promise<FleetState> {
   const roster = loadRoster(o.roster);
   const prev = loadState(o.state);
   const prevBy = new Map((prev?.machines ?? []).map((m) => [m.name, m]));
   const targets = roster.machines.filter((m) => !o.only || m.name === o.only);
-  const fresh = await Promise.all(targets.map((m) => checkMachine(m, { transport: o.transport, deep: o.deep, previous: prevBy.get(m.name), fetcher: o.fetcher, host: o.host })));
+  // A box with no sign-in of its own is fine for a lane the Mac holds accounts for: the run carries one (credentials.ts).
+  const macHeld = o.macHeld ?? macHeldLanes();
+  const fresh = await Promise.all(targets.map((m) => checkMachine(m, { transport: o.transport, deep: o.deep, previous: prevBy.get(m.name), fetcher: o.fetcher, host: o.host, macHeld })));
   // Checks overlap (the status line's 5-minute check, the daily deep check, one run by hand), so the state is re-read at
   // save time: a model-server answer newer than the one this check started from is kept, never overwritten (ISC-47).
   const latestBy = new Map((loadState(o.state)?.machines ?? []).map((m) => [m.name, m]));
@@ -74,8 +76,8 @@ function keepNewerAnswer(now: MachineState, stored: MachineState | undefined): M
   const a = now.facts?.modelServer, b = stored?.facts?.modelServer;
   if (!now.facts || !a || !b?.answeredAt || (a.answeredAt && a.answeredAt >= b.answeredAt)) return now;
   const facts = { ...now.facts, modelServer: { ...a, answers: b.answers, answeredAt: b.answeredAt, ...(b.error ? { error: b.error } : {}) } };
-  const install = installStatus(facts, { self: now.self });
-  return { ...now, facts, capabilities: deriveCapabilities(facts, { self: now.self }), ...(install ? { install } : {}) };
+  // Answer freshness changes capabilities, but none of the install readings.
+  return { ...now, facts, capabilities: deriveCapabilities(facts, { self: now.self }) };
 }
 
 /**

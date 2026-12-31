@@ -287,6 +287,10 @@ export const SERVICES: Svc[] = [
     purpose: "Re-runs each Bunker app’s ISA Test Strategy probes every 15 minutes and emails on status changes.",
     install: cmd("bun", join(TOOLS, "InstallBunkerMonitor.ts")),
     uninstall: cmd("bun", join(TOOLS, "InstallBunkerMonitor.ts"), "--uninstall") },
+  // One service per repo, so the installer writes each repo's own row to USER/CONFIG/services.json; this row only says how.
+  { label: "com.lifeos.fleet-supervise", title: "Fleet supervisor", category: "jobs", optIn: true,
+    purpose: "Runs one repo's Fleet loop pass after pass, starting at login (at boot on Linux). It restarts after a crash but not after a clean stop.",
+    install: `# one service per repo: ${cmd("bun", join(LIFEOS, "FLEET", "InstallSupervise.ts"))} --repo owner/name` },
 ];
 
 // Per-instance services live OUTSIDE this file, in the USER tree — an entry
@@ -648,7 +652,7 @@ function findPlistDarwin(label: string): { path: string; installed: boolean } | 
   // Subsystems that keep their own installer and template beside their code
   // (People) are searched too, so a not-yet-installed service reads "available"
   // instead of "✗ missing" — the Linux side already searched outside TOOLS/PULSE.
-  for (const base of [TOOLS, PULSE, join(PULSE, "MenuBar"), join(PULSE, "Conduit"), join(LIFEOS, "PEOPLE")]) {
+  for (const base of [TOOLS, PULSE, join(PULSE, "MenuBar"), join(PULSE, "Conduit"), join(LIFEOS, "PEOPLE"), join(LIFEOS, "FLEET")]) {
     for (const cand of [`${label}.plist`, `${label}.plist.template`, `${short}.plist`]) {
       const p = join(base, cand);
       if (existsSync(p)) return { path: p, installed: false };

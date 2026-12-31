@@ -5,6 +5,8 @@ version: 1.0.6.1
 
 # Fleet
 
+Start with the [Fleet guide](FleetGuide.md) to enroll a box, run a worker and read the results.
+
 Fleet is the one system for the principal's own machines. You enroll a machine once, Fleet proves its SSH is key-only, reads what the hardware can do, and from then on that machine serves local inference, batch jobs, or both. The status line shows the whole fleet as one FL section.
 
 Fleet replaced two systems on 2026-11-06: Hydra, which ran batch jobs on SSH heads listed by hand, and the local inference lane's host list. Both knew about the same boxes from two hand-typed files.

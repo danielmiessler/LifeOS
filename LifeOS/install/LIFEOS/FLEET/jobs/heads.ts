@@ -1,17 +1,28 @@
 /**
  * The job loop's view of the fleet (Fleet ISA ISC-12, ISC-16). Heads are the enrolled machines whose last check says
- * they serve jobs; a head's status comes from that same check, so there is one probe and one owner (ISC-5).
+ * they serve jobs. Only the load can be refreshed independently of that check.
  */
 import { serving, STATE_STALE_S } from "../lib/check";
+import { loadRoster, loadState } from "../lib/roster";
+import { catchUp, catchUpTarget } from "../lib/catch-up";
+import { limitsFor, loadRefusal, refreshLoad } from "../lib/placement";
 import { AWAY_S } from "../lib/probe";
-import type { FleetState, HeadsConfig, HeadStatus, Machine, MachineState, Roster } from "../lib/types";
+import type { FleetState, HeadsConfig, HeadStatus, Machine, MachineState, Roster, Transport } from "../lib/types";
+
+function headRefusal(roster: Roster, m: MachineState, nowMs: number, transport?: Transport) {
+  const limits = limitsFor(roster, m.name);
+  const row = roster.machines.find(r => r.name === m.name);
+  return m.trouble?.detail ?? loadRefusal(refreshLoad(m, row, limits, nowMs, transport), [], limits, nowMs);
+}
 
 /** Every jobs-capable machine as a head, with the slot count its hardware earned. */
-export function jobHeads(roster: Roster, state: FleetState | null, nowMs = Date.now()): { cfg: HeadsConfig; statuses: HeadStatus[] } {
+export function jobHeads(roster: Roster, state: FleetState | null, nowMs = Date.now(), transport?: Transport): { cfg: HeadsConfig; statuses: HeadStatus[] } {
   const up = new Map(serving(state, "jobs", nowMs).map((m) => [m.name, m]));
   // The self machine is the coordinator: it plays through the run's local slots, never as an SSH head (ISC-54).
   // A manual-only machine is used only when named (ISC-263), and a job run names no head, so it takes no units.
-  const heads = roster.machines.filter((m) => !m.self && m.prefer !== "manual" && up.has(m.name)).map((m) => ({ name: m.name, ssh: m.ssh, os: m.os, owned: true as const, slots: up.get(m.name)!.capabilities.slots }));
+  const heads = roster.machines.filter((m) => !m.self && m.prefer !== "manual" &&
+    !roster.exclude?.includes(m.name) && up.has(m.name) && !headRefusal(roster, up.get(m.name)!, nowMs, transport))
+    .map((m) => ({ name: m.name, ssh: m.ssh, os: m.os, owned: true as const, slots: up.get(m.name)!.capabilities.slots }));
   const statuses = heads.map((h): HeadStatus => {
     const f = up.get(h.name)!.facts!;
     return { name: h.name, reachable: true, osVersion: f.osVersion, tools: { bun: f.tools.bun, claude: f.tools.claude, codex: f.tools.codex, rg: f.tools.rg }, logins: f.logins, sandbox: f.sandbox.confines, leftoverBytes: f.leftoverBytes };
@@ -19,19 +30,38 @@ export function jobHeads(roster: Roster, state: FleetState | null, nowMs = Date.
   return { cfg: { heads }, statuses };
 }
 
+export async function readyJobHeads(roster: Roster, state: FleetState, transport?: Transport) {
+  const initial = jobHeads(roster, state, Date.now(), transport);
+  const eligible = new Set(initial.cfg.heads.map(h => h.name));
+  const pending = state.machines.filter(m => eligible.has(m.name)).map(m => catchUpTarget(roster, m)).filter(m => m !== undefined);
+  if (!pending.length) return initial;
+  await Promise.all(pending.map(async row => {
+    if (await catchUp(row, transport)) eligible.delete(row.name);
+  }));
+  return jobHeads({ ...roster, machines: roster.machines.filter(m => eligible.has(m.name)) }, loadState(), Date.now(), transport);
+}
+
 /**
  * The batch run's mid-run trouble read (ISC-249): which heads are in trouble now, from the state the five-minute check
  * keeps, re-read at most every `everyMs`. A stale state says nothing about now, so it stops no head.
  */
 export function troubleReader(read: () => FleetState | null, now: () => number = Date.now, everyMs = 30_000): (head: string) => string | null {
-  let readAt = -Infinity, troubles = new Map<string, string>();
+  let readAt = -Infinity, roster: Roster, machines = new Map<string, MachineState>();
+  const troubles = new Map<string, string | null>();
   return (head) => {
-    if (now() - readAt > everyMs) {
-      readAt = now();
+    const time = now();
+    if (time - readAt > everyMs) {
+      readAt = time;
       const st = read();
-      const fresh = !!st && now() / 1000 - Date.parse(st.at) / 1000 <= STATE_STALE_S;
-      troubles = new Map(fresh ? st!.machines.flatMap((m) => (m.trouble ? [[m.name, m.trouble.detail] as const] : [])) : []);
+      roster = loadRoster();
+      const fresh = st && time - Date.parse(st.at) <= STATE_STALE_S * 1000;
+      machines = new Map(fresh ? st.machines.map(m => [m.name, m]) : []);
+      troubles.clear();
+      for (const name of roster.exclude ?? []) troubles.set(name, "excluded by fleet.json");
     }
+    // A slot should never wait for SSH probes of unrelated hosts.
+    const m = machines.get(head);
+    if (m && !troubles.has(head)) troubles.set(head, headRefusal(roster, m, time));
     return troubles.get(head) ?? null;
   };
 }

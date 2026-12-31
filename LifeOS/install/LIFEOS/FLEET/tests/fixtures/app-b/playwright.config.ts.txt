@@ -1,0 +1,27 @@
+import { defineConfig } from '@playwright/test';
+import { sharedPlaywrightConfig } from './playwright.shared';
+
+// Real-browser e2e against the running stack (Vite :5173 + API :3001).
+// Only *.spec.ts are Playwright tests (the vitest e2e file lives alongside).
+export default defineConfig({
+  ...sharedPlaywrightConfig,
+  timeout: 60_000,
+  // One retry, so a flake is reported as flaky instead of failing the suite.
+  // A retry does not make a red test green: Playwright reports it as `flaky`.
+  retries: 1,
+  use: {
+    baseURL: process.env.APP_E2E_BASE_URL ?? 'http://localhost:5173',
+    channel: 'chrome',
+    headless: true,
+  },
+  projects: [
+    {
+      name: 'desktop-1536',
+      use: { viewport: { width: 1536, height: 864 } },
+    },
+    {
+      name: 'desktop-1920',
+      use: { viewport: { width: 1920, height: 1080 } },
+    },
+  ],
+});

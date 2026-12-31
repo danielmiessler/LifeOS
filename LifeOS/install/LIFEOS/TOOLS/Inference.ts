@@ -57,6 +57,7 @@ import { modelForEffort, pinnedModelForEffort, parseClaudeId, resolveCarrierId, 
 import { DEFAULT_MAX_TOKENS, KEY_NAME, emptyUsage, addUsage, loadAnthropicApiKey, postMessages, recordAnthropicUsage, refusalError, textOf } from './AnthropicApi';
 import { recordModelUse } from "./lib/ModelUse";
 import { claudeChildEnv } from "./lib/ClaudeChildEnv";
+import { inferenceEndpoint, postInference } from "../FLEET/jobs/inference-endpoint";
 import { codexChildEnv } from "./lib/CodexChildEnv";
 import { codexHomesRoot } from "./lib/CacheDir";
 import { withModelSlot } from "./ModelSlots";
@@ -655,6 +656,22 @@ async function claudeCliAttempt(options: InferenceOptions, modelOverride?: strin
   const startTime = Date.now();
   const timeout = options.timeout || config.defaultTimeout;
   const model = modelOverride ?? options.model ?? config.model;
+  const endpoint = inferenceEndpoint(process.env);
+  if (endpoint) {
+    if (options.imagePaths?.length) {
+      return { success: false, output: '', error: 'Fleet inference does not support images', latencyMs: Date.now() - startTime, level };
+    }
+    const reply = await postInference(endpoint, {
+      system: options.systemPrompt, user: claudePromptInput(options.userPrompt, []).stdin, model, timeoutMs: timeout,
+    }, options.signal);
+    const latencyMs = Date.now() - startTime;
+    if (!reply.ok) return { success: false, output: '', error: reply.error, latencyMs, level };
+    const output = reply.text.trim();
+    if (!options.expectJson) return { success: true, output, latencyMs, level };
+    const parsed = parseLooseJson(output);
+    return parsed === null ? { success: false, output, error: 'Failed to parse JSON response', latencyMs, level }
+      : { success: true, output, parsed, latencyMs, level };
+  }
 
   return new Promise((resolve) => {
     // Unset CLAUDECODE so nested `claude` invocations don't trigger the
