@@ -65,6 +65,7 @@ import { isEnvelopeValidAt } from "./CaptureEnvelope";
 import { isInstructionShaped } from "./InjectionShapes";
 import { atomicWrite } from "./lib/Boundary";
 import { windowsOwnerOnly } from "./lib/WindowsAcl";
+import { foldAccents } from "./lib/FoldText"; // public issue #3446: the one accent fold for search terms
 import type { InferenceOptions } from "./Inference";
 
 // Normalize env path vars that Claude Code injects without shell expansion (LifeOS#1404)
@@ -377,6 +378,8 @@ function discoverLearningNotes(limit?: number): KnowledgeNote[] {
 // Unicode-aware: letters, combining marks and digits in any script stay in the word, so a
 // Cyrillic prompt yields terms and an accented word ("configuração") is one token, not pieces.
 // NFC first, so a decomposed accent joins its base letter instead of splitting the word.
+// foldAccents last, so "lítio" and "litio" are one term and an accent-free query finds the
+// accented note (public issue #3446). Cyrillic, Han and Greek pass through the fold unchanged.
 // public issue #2207, @xmasyx
 function tokenize(text: string): string[] {
   return text
@@ -384,6 +387,7 @@ function tokenize(text: string): string[] {
     .normalize("NFC")
     .replace(/[^\p{L}\p{M}\p{N}\s-]/gu, " ")
     .split(/\s+/)
+    .map(foldAccents)
     .filter((t) => t.length > 1);
 }
 
@@ -592,7 +596,7 @@ export function scoreNote(
 
   for (const term of new Set(queryTerms)) {
     // Title match: +10 per query term in title
-    if (containsTerm(titleLower, term)) {
+    if (containsTerm(foldAccents(titleLower), term)) {
       score += TITLE_MATCH_WEIGHT;
     }
 
@@ -604,7 +608,7 @@ export function scoreNote(
       // not a topic: scoring it lets a query containing "tag" or "untagged" rank every
       // placeholder note above real matches. (public issue #1985, @hjbrandt)
       if (tag === "untagged") continue;
-      if (containsTerm(tag, term)) {
+      if (containsTerm(foldAccents(tag), term)) {
         score += TAG_MATCH_WEIGHT;
         break; // One match per term per tag set
       }
@@ -612,7 +616,7 @@ export function scoreNote(
 
     // Related slug match: +3 per query term in related slugs
     for (const slug of relatedSlugs) {
-      if (containsTerm(slug, term)) {
+      if (containsTerm(foldAccents(slug), term)) {
         score += RELATED_MATCH_WEIGHT;
         break; // One match per term per related set
       }
@@ -986,8 +990,9 @@ const RETRIEVER_STATE_DIR = process.env.CORTEX_MEMORY_ROOT ? path.join(MEMORY_RO
 export const RETRIEVER_INDEX_PATH = path.join(RETRIEVER_STATE_DIR, "retriever-index.json");
 export const RETRIEVER_GENERATION_PATH = path.join(RETRIEVER_STATE_DIR, "retriever-index-generation.json");
 // 3: termFrequencies and bodyTokens now come from the Unicode-aware tokenizer (public issue #2207, @xmasyx);
-// loadIndexMeta rejects the old version, so one rebuild replaces the ASCII-tokenized index.
-const INDEX_VERSION = 3;
+// 4: search terms are accent-folded, so the stored tokens change shape (#3446);
+// loadIndexMeta rejects the old version, so one rebuild replaces the accented-token index.
+const INDEX_VERSION = 4;
 const INDEX_HEADER = `{"version":${INDEX_VERSION},`; // JSON.stringify writes `version` first; checked before parsing
 const POSTINGS_SHARDS = 256;
 const FRESHNESS_WALK_INTERVAL_MS = 60_000; // a default caller walks the covered folders at most once per 60s
