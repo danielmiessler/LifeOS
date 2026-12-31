@@ -84,7 +84,7 @@ export const KEY_GRAMMARS = Object.freeze({
   /** A repository: host, optional type, owner/name (`github:repo:owner/Name`). */
   repo: /^[a-z0-9-]+:(?:[a-z]+:)?[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9._-]+$/,
   /** A model: vendor, then the vendor's id (`anthropic:claude-haiku-4-5`, `replicate:google/nano-banana`). */
-  model: /^[a-z0-9][a-z0-9_-]*:[A-Za-z0-9][A-Za-z0-9._@/:-]*$/,
+  model: /^[a-z0-9][a-z0-9_-]*:[A-Za-z0-9@][A-Za-z0-9._@/:-]*$/,
   /** A credential's name, never its value: `CLOUDFLARE_API_TOKEN`, `example-token`. */
   env: /^[A-Za-z0-9][A-Za-z0-9_-]*$/,
   /** A machine-issued id: a UUID, a stamp, a minted run id (`3f1c2a9e-…`, `2026-10-17T05:00:00Z`). */
