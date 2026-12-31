@@ -27,6 +27,16 @@
             "command": "bun $HOME/.claude/hooks/BashRewrite.hook.ts"
           }
         ]
+      },
+      {
+        "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bun $HOME/.claude/hooks/SendGateGuard.hook.ts",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "PostToolUse": [
@@ -83,6 +93,11 @@
             "type": "command",
             "command": "bun $HOME/.claude/hooks/SessionTitle.hook.ts",
             "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "bun $HOME/.claude/hooks/GrantMint.hook.ts",
+            "timeout": 15
           }
         ]
       },

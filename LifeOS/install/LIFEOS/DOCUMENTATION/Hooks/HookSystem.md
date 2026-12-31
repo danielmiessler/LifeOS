@@ -255,6 +255,8 @@ Claude Code supports the following hook events:
 
 **Registered hooks:** the UserPromptSubmit rows of § Hook registry. The harness runs matching hooks in parallel, so registration order is not a sequence. `DispatchAdvisor` was unregistered 2026-10-17 (native-unblock ISC-14) and the Codex ModelRouter hook was removed 2026-10-16: neither Codex nor Pi runs a model router.
 
+> **GrantMint (registered on UserPromptSubmit, timeout 15).** `hooks/GrantMint.hook.ts` is the one place a waiver or ratification grant (`WaiverGrant.mintGrant`) is minted: the principal's own "y" (or "y <sha8>") in answer to a `Waiver <sha8>` / `Ratify <sha8>` line the assistant's last message showed. It mints only on positive evidence: a fresh principal record in prompt-origin for that exact text (`principalRecord`), the session's own transcript inside the Claude projects dir, the line in the trailing main-thread assistant message (never a tool result, an earlier turn or a sidechain), a request made in this session, under 60 minutes old and older than the reply, and the line on screen at least 2 s before the answer. It never mints a ship approval or a presence marker, and any error exits 0 with nothing minted. It is registered in `hooks/hooks.json`, synchronous.
+
 > **2026-09-03 — same-turn context, native registrations kept.** The five context emitters (VersionDrift, DriftReminder, AlgorithmNudge, TimeContext, ModelDriftGuard) were registered `async`, and the harness delivers async hook output on the NEXT turn — the time line was a turn stale and the FORMAT CONTRACT arrived glued to a later tool result. They are sync now (each still its own native registration; the harness runs them in parallel). Safety stays sync. PromptProcessing and SatisfactionCapture stay async. Separate registrations follow the harness's native hook model.
 
 **SessionTitle.hook.ts** — Claude Code's own session title follows the LifeOS name (timeout 5, synchronous)
@@ -417,6 +419,8 @@ Each Stop hook is a self-contained `.hook.ts` file that reads stdin via shared `
 - Context reduction (the RTK command rewrite, now done by the LifeOSHooks plugin)
 - Tab state updates on questions
 - Skill invocation validation: the Pulse `skill-guard` HTTP route is no longer registered (removed under native-unblock; the route and its code are not registered in settings.system.json)
+
+> **SendGateGuard (registered on PreToolUse, timeout 5).** `hooks/SendGateGuard.hook.ts` is the deterrent half of the send gate's protection, PreToolUse with matcher `Bash|Write|Edit|MultiEdit|NotebookEdit`. It denies a Bash command for which `touchesSendGateState` or `touchesMintAuthority` (SendGate.ts: the mint key's service name, a `secret-tool lookup`/`search`, a Secret Service client, the prompt-origin dir, the HookBridge `prompt-origin` call) is true, and a Write, Edit, MultiEdit or NotebookEdit whose path is inside the SendGate state dir or the prompt-origin dir. Unparseable input exits 0 silently; a check that throws denies, with a reason naming the hook. A text guard is a deterrent, not a boundary: uid is the boundary, and the HMAC on grants plus the mint log cover a script this cannot read.
 
 **Registered hooks:** the PreToolUse rows of § Hook registry (generated from settings.json; `ProofGate` and `McpSendGateWrapper` are no longer registered).
 

@@ -41,7 +41,7 @@
  */
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 import { invariant } from "../Invariant.ts";
@@ -100,8 +100,12 @@ export type GateDeps = {
   headless?: boolean;
   /** Session id stamped on pending records (default CLAUDE_SESSION_ID). */
   sessionId?: string;
-  /** HMAC key for override tokens and mint records. Test seam only: the default is the macOS Keychain item. */
+  /** HMAC key for override tokens and mint records. Test seam only: the default is the macOS Keychain item or the Linux Secret Service entry. */
   mintKey?: string;
+  /** Test seam: the platform whose keystore mintKey uses (default process.platform). No environment override exists. */
+  platform?: NodeJS.Platform;
+  /** Test seam: the secret-tool binary the Linux branch runs (default: resolveSecretTool(), never PATH). No environment override exists. */
+  secretToolBin?: string;
   /** Where the override-minting hook would be installed. Default: the hooks directory of the Claude home. */
   hooksDir?: string;
   /** Test seam: replaces the voice-audit lookup (voiceAuditFor), as runProofFn replaces the code tier. */
@@ -176,13 +180,90 @@ const MINT_LOG = "mints.jsonl";
 // Read both Claude Code session variables so a block binds to its session and approval can release it.
 const sessionIdOf = (deps: GateDeps): string => deps.sessionId ?? (process.env.CLAUDE_SESSION_ID || process.env.CLAUDE_CODE_SESSION_ID || "");
 
+/** Where the system secret-tool may live. Searched in this order; PATH is never consulted. */
+export const SECRET_TOOL_CANDIDATES: readonly string[] = ["/usr/bin/secret-tool", "/bin/secret-tool", "/usr/local/bin/secret-tool", "/run/current-system/sw/bin/secret-tool"];
+
 /**
- * The HMAC key: the macOS login Keychain item `lifeos-sendgate-mint`. `create` makes it on the first mint; the consume
- * side never creates one (no key means no token can verify, so nothing is admitted). Tests inject `deps.mintKey`.
- * No environment override exists: a key an agent could set for one command would let it sign its own token.
+ * The first candidate that exists, is a regular file owned by uid 0 and is not group- or world-writable, else null. A
+ * user-owned binary is refused: a key held in the Secret Service is only as private as the program asked to read it.
+ */
+export function resolveSecretTool(candidates: readonly string[] = SECRET_TOOL_CANDIDATES): string | null {
+  for (const c of candidates) {
+    try {
+      const st = statSync(c);
+      if (st.isFile() && st.uid === 0 && (st.mode & 0o022) === 0) return c;
+    } catch { /* absent: try the next */ }
+  }
+  return null;
+}
+
+const MINT_LOCK = "mint-key.lock";
+const LOCK_STALE_MS = 30_000;
+const LOCK_WAIT_MS = 2_000;
+const sleepMs = (ms: number): void => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
+
+/** Linux: the key lives in the Secret Service (libsecret) under service MINT_KEY_SERVICE, account lifeos. */
+function mintKeyLinux(deps: GateDeps, create: boolean): string | null {
+  const bin = deps.secretToolBin ?? resolveSecretTool();
+  if (!bin) return null;
+  // Three-way read: a key, ABSENT (exit 1, no signal, nothing on stdout or stderr), or UNREADABLE (a timeout, stderr
+  // text, any other status, a short or malformed value). Only a proven absence may lead to a store: a failed read must
+  // never replace a valid key, which would silently void every grant and ratification signed under it.
+  type Read = { key: string } | "absent" | "unreadable";
+  const lookup = (): Read => {
+    try {
+      const out = execFileSync(bin, ["lookup", "service", MINT_KEY_SERVICE, "account", "lifeos"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5000 }).trim();
+      return out.length >= 16 ? { key: out } : "unreadable";
+    } catch (e) {
+      const x = e as { status?: number | null; signal?: string | null; stdout?: unknown; stderr?: unknown };
+      const empty = (v: unknown): boolean => v === undefined || v === null || String(v).length === 0;
+      return x.status === 1 && !x.signal && empty(x.stdout) && empty(x.stderr) ? "absent" : "unreadable";
+    }
+  };
+  const read = (): string | null => { const r = lookup(); return typeof r === "object" ? r.key : null; };
+  const first = lookup();
+  if (typeof first === "object") return first.key;
+  if (!create || first === "unreadable") return null;
+  // Create under an exclusive lock so two first mints cannot store two keys.
+  const lock = join(privateDir(sendGateStateDir(deps)), MINT_LOCK);
+  let fd: number | null = null;
+  for (let attempt = 0; attempt < 2 && fd === null; attempt++) {
+    try { fd = openSync(lock, "wx", 0o600); } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") return read();
+      let stale = false;
+      try { stale = Date.now() - statSync(lock).mtimeMs > LOCK_STALE_MS; } catch { /* vanished: retry */ }
+      if (stale) { try { unlinkSync(lock); } catch { /* another process removed it */ } continue; }
+      // Someone else is creating the key: wait for what they store.
+      const until = Date.now() + LOCK_WAIT_MS;
+      for (;;) {
+        const k = read();
+        if (k || Date.now() >= until) return k;
+        sleepMs(50);
+      }
+    }
+  }
+  if (fd === null) return read();
+  try {
+    const again = lookup(); // re-read inside the lock: a racing creator may have finished first
+    if (typeof again === "object") return again.key;
+    if (again === "unreadable") return null;
+    try { execFileSync(bin, ["store", "--label=LifeOS send gate mint key", "service", MINT_KEY_SERVICE, "account", "lifeos"], { input: randomBytes(32).toString("hex"), stdio: ["pipe", "ignore", "ignore"], timeout: 5000 }); } catch { /* locked keyring or denied: the read below decides */ }
+    return read();
+  } finally {
+    try { closeSync(fd); } catch { /* closed */ }
+    try { unlinkSync(lock); } catch { /* gone */ }
+  }
+}
+
+/**
+ * The HMAC key lives in the macOS login Keychain or, on Linux, the Secret Service; both entries are named MINT_KEY_SERVICE.
+ * `create` makes it on the first mint; the consume side never creates one (no key means no token can verify, so nothing
+ * is admitted). Tests inject `deps.mintKey`. No environment override exists: a key an agent could set for one command
+ * would let it sign its own token.
  */
 export function mintKey(deps: GateDeps = {}, create = false): string | null {
   if (deps.mintKey !== undefined) return deps.mintKey.length >= 8 ? deps.mintKey : null;
+  if ((deps.platform ?? process.platform) === "linux") return mintKeyLinux(deps, create);
   const read = (): string | null => {
     try { const k = execFileSync("security", ["find-generic-password", "-s", MINT_KEY_SERVICE, "-w"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim(); return k.length >= 16 ? k : null; } catch { return null; }
   };
@@ -944,3 +1025,23 @@ export function touchesSendGateState(args: { paths?: string[]; command?: string 
   }
   return false;
 }
+
+/**
+ * True when a Bash command reaches for the mint key or for the evidence that a prompt came from the principal: the
+ * service name (also quote-split), a secret-tool lookup or search, a direct Secret Service client (D-Bus name, secretstorage),
+ * the prompt-origin state dir, or the HookBridge call that writes it. A deterrent like touchesSendGateState, not a boundary:
+ * uid is the boundary, and the HMAC and the mint log are what cover a script this text cannot read. Pure.
+ */
+export function touchesMintAuthority(command: string): boolean {
+  if (typeof command !== "string" || !command) return false;
+  const text = unglue(expandHome(command, homedir()));
+  const bare = text.replace(/["'`]/g, ""); // a quote splitting a word (lifeos-send"gate"-mint, secret-to'o'l) joins when removed
+  return MINT_AUTHORITY.some((re) => re.test(text) || re.test(bare));
+}
+const MINT_AUTHORITY: readonly RegExp[] = [
+  new RegExp(MINT_KEY_SERVICE, "i"),
+  /\bsecret-tool\b[^\n;|&]*\b(?:lookup|search)\b/i,
+  /org\.freedesktop\.secrets\b|org\.freedesktop\.Secret\.|\bsecretstorage\b/i,
+  /STATE\/+prompt-origin/i,
+  /\bHookBridge(?:\.ts)?["']?\s+["']?prompt-origin(?![\w./-])/i,
+];
