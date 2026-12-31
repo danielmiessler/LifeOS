@@ -61,6 +61,9 @@ curl -s -m 5 -X POST http://localhost:31337/notify \
 - `voice_enabled` (optional, default true) - `false` shows the desktop notification and skips the speech. Every cadence caller passes `false`.
 - `volume` (optional) - per-call playback volume; the server caps it at 1.0 so playback never clips. ElevenLabs voice settings are not a request field: they come from the voice's entry in the `[da.voices.*]` config.
 - `interruptible` (optional) - `true` lets a talk microphone opening cut this clip off (voice mode's barge-in).
+- `terminal` (optional) - `{ "tty": "/dev/ttys003", "program": "rex" }`, the caller's own terminal device and `TERM_PROGRAM`. The closer hook sends it (`hooks/lib/terminal-target.ts`). See § Desktop banner.
+
+**Desktop banner.** The banner is raised by the caller's own terminal when `/notify` names one that can (`LIFEOS/PULSE/VoiceServer/terminal-banner.ts`). Pulse writes the terminal's notification code to that device: OSC 777 for Ghostty, terminals built on it such as Rex, and WezTerm, and OSC 9 for iTerm2. The terminal then shows the banner as itself, with its own icon. A click brings back the tab that spoke, and no banner appears while that tab is in front. Every other case falls back to `osascript` (`notify-send` on Linux): Apple's Terminal, an unknown `TERM_PROGRAM`, no `terminal` field, or a path that is not one of the user's own terminal devices. macOS credits that fallback banner to Script Editor, so it carries Script Editor's icon and a click opens Script Editor. Before this, every banner took that path. The terminal path obeys the same mute and `notifications.desktop.enabled` switch, and the terminal's own notification permission in System Settings must be on: when it is off, the terminal takes the code and macOS shows nothing.
 
 **Phase tracking:** `/notify` is audio and desktop only. It ignores `phase` and `slug`: the phase-capture path in `VoiceServer/voice.ts` was removed 2026-04-27. Session phase reaches `work.json` only through the ISASync hook (ISA frontmatter edits), and the ascent table in `LIFEOS/TOOLS/ascent.ts` (`LIFEOS/DOCUMENTATION/Algorithm/AscentStates.md`) derives every icon, color, and label from the phase key.
 
@@ -112,7 +115,7 @@ These channels, except Discord (configuration only, no sender), are implemented,
 |---------|---------|---------|---------------|
 | **ntfy** | ntfy.sh | Mobile push | `LIFEOS/PULSE/PULSE.toml → [notifications.ntfy]` for `sendPush`; the `NTFY_TOPIC` environment variable for Pulse cron jobs with `output = "ntfy"` |
 | **Discord** | Webhook | Reserved: no sender reads the block yet | `LIFEOS/PULSE/PULSE.toml → [notifications.discord]` |
-| **Desktop** | macOS native | Local desktop alerts | Always available |
+| **Desktop** | The caller's terminal (OSC 777 / OSC 9), else macOS native | Local desktop alerts | Always available; § Desktop banner |
 | **Email** | Gmail CLI | System emails (alerts, digests, pings) | Brand config: `LIFEOS/USER/CONFIG/email-brand.json`. A Pulse cron job with `output = "email"` instead uses the Google Workspace CLI (`gws`) and `GMAIL_USER`, and skips with a warning when either is missing |
 
 **Every email LifeOS sends renders through `LIFEOS/TOOLS/EmailTemplate.ts`** — the one branded shell (brand banner + logo, severity band in red/amber/green for alert systems, white content card, brand footer). Enforced deterministically by the `email-branding` /ic check: a tracked `.ts` file that sends via the Gmail CLI without importing the template is a blocking finding. Brand identity (name, logo URL, company lines) lives in the USER-zone config, never in the public template file.
