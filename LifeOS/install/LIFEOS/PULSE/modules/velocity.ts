@@ -338,6 +338,15 @@ function repoAliaser(): (repo: string, target?: string) => string {
   };
 }
 
+/**
+ * The first day the "all" range starts from. A collector's `since` is a date, or a relative window such as "90d" or "all"
+ * (deeds writes the config value through), which is not a day: then the first week that was counted is the start.
+ */
+function firstDay(since: string | undefined, weeks: { week: string }[]): string | undefined {
+  if (since && /^\d{4}-\d\d-\d\d/.test(since)) return since.slice(0, 10);
+  return weeks.map((w) => w.week).sort()[0];
+}
+
 /** Range for the deeds and prs views: the same range values as /query, in the collector's timezone (meta.json when present). */
 function viewRange(params: URLSearchParams, since?: string) {
   const tz = (readState<Meta>("meta.json")?.timezone) || principalTimezone();
@@ -355,7 +364,7 @@ function mondaysIn(from: string, to: string): string[] {
 
 function deedsView(params: URLSearchParams) {
   const file = readState<DeedsFile>("deeds.json");
-  const range = viewRange(params, file?.since);
+  const range = viewRange(params, firstDay(file?.since, file?.repos.flatMap((e) => (e.ok ? e.weeks : [])) ?? []));
   if (!file) return { available: false, ...missingState("deeds.json", DEEDS_UNSET), generated: null, range, totals: { cap: 0, fix: 0, tend: 0 }, coverage: { repos: 0, commits: 0, judged: 0, notJudged: 0, cached: 0 }, weeks: [], repos: [], caps: [] };
   const mondays = mondaysIn(range.from, range.to); const inWeeks = new Set(mondays);
   const totals = { cap: 0, fix: 0, tend: 0 };
