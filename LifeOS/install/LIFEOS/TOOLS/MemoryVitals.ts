@@ -84,6 +84,7 @@ export interface Inputs {
   people: {
     available: boolean; records: number; ownWords: number; listWritten: number; listLanded: number; active: number; current: number;
     topKnown: number; topOf: number; refreshed: number[]; lastSync: number | null; sources: number; staleSources: number;
+    skippedSources: number;
     dossiers: { total: number; newest: number | null; quiet: number; stuck: number };
   };
   conversations: { ended: number[]; week: Record<string, number>; lagHours: number | null };
@@ -203,7 +204,7 @@ export function collect(now: number = Date.now(), paths: VitalsPaths = livePaths
   const identity: Inputs["identity"] = { changes: idTimes, last: Number.isFinite(idLast) ? idLast : null, source: commits ? "commits" : mtimes.length ? "files" : "none" };
 
   // people
-  let people: Inputs["people"] = { available: false, records: 0, ownWords: 0, listWritten: 0, listLanded: 0, active: 0, current: 0, topKnown: 0, topOf: 0, refreshed: [], lastSync: null, sources: 0, staleSources: 0, dossiers: { total: 0, newest: null, quiet: 0, stuck: 0 } };
+  let people: Inputs["people"] = { available: false, records: 0, ownWords: 0, listWritten: 0, listLanded: 0, active: 0, current: 0, topKnown: 0, topOf: 0, refreshed: [], lastSync: null, sources: 0, staleSources: 0, skippedSources: 0, dossiers: { total: 0, newest: null, quiet: 0, stuck: 0 } };
   try {
     const records = readContacts();
     const runs = readRuns();
@@ -214,11 +215,18 @@ export function collect(now: number = Date.now(), paths: VitalsPaths = livePaths
       const fresh = sourceFreshness(now, runs);
       const ran = fresh.filter((s) => s.lastOk || s.lastStatus);
       const synced = finite(runs.filter((r) => r.sources?.merge?.status === "ok").map((r) => Date.parse(r.at)));
+      // Expected states are not failures: `skipped` means the source is not configured,
+      // `blocked` is Apple Contacts under the launchd job (DOCUMENTATION/Setup/People.md).
+      // Only a failed source, or a synced-then-stale one, counts as stale (#3447).
+      const staleSources = ran.filter((s) =>
+        s.lastStatus === "failed" || (s.stale && (!s.lastStatus || s.lastStatus === "ok")),
+      ).length;
+      const skippedSources = ran.filter((s) => s.lastStatus === "skipped" || s.lastStatus === "blocked").length;
       people = {
         available: true, records: records.length, ownWords: records.filter((r) => !!r.relationship?.trim()).length,
         listWritten: cov.curated.written, listLanded: cov.curated.landed, active: cov.profiles.active, current: cov.profiles.current,
         topKnown: cov.top25.known, topOf: cov.top25.of, refreshed: finite(records.map((r) => (r.summary_updated ? Date.parse(r.summary_updated) : NaN))),
-        lastSync: synced.length ? Math.max(...synced) : null, sources: ran.length, staleSources: ran.filter((s) => s.stale || (s.lastStatus && s.lastStatus !== "ok")).length, dossiers,
+        lastSync: synced.length ? Math.max(...synced) : null, sources: ran.length, staleSources, skippedSources, dossiers,
       };
     }
   } catch { /* the People store is unreadable: it reads as no record, never as healthy */ }
@@ -386,8 +394,8 @@ function healthChecks(i: Inputs): Check[] {
     { key: "last-review", name: "Last finished review", state: r.lastOk === null ? "unknown" : now - r.lastOk > LIMITS.reviewerBadDays * DAY ? "bad" : now - r.lastOk > LIMITS.reviewerWatchHours * HOUR ? "watch" : "ok",
       readout: ago(r.lastOk === null ? null : now - r.lastOk), detail: "How long ago a memory review last ran to the end. More than a day is worth a look, more than a week is wrong." },
     { key: "people-sources", name: "People sources", state: !p.available || !p.sources ? "unknown" : p.staleSources === 0 ? "ok" : p.staleSources >= p.sources ? "bad" : "watch",
-      readout: !p.available || !p.sources ? "No record" : n(p.sources - p.staleSources) + " of " + n(p.sources) + " current",
-      detail: "The sources the people map is built from (contacts, mail, calendar, messages and the rest), and how many synced on their last run." },
+      readout: !p.available || !p.sources ? "No record" : n(p.sources - p.staleSources - p.skippedSources) + " of " + n(p.sources) + " current" + (p.skippedSources > 0 ? " (" + n(p.skippedSources) + " skipped: not configured, or needs a grant)" : ""),
+      detail: "The sources the people map is built from (contacts, mail, calendar, messages and the rest), and how many synced on their last run. A source that is not configured, or that the launchd job cannot reach (Apple Contacts), is skipped, not stale." },
     { key: "dossiers", name: "Dossiers that keep failing", state: !p.available ? "unknown" : d.stuck > 0 ? "watch" : "ok", readout: !p.available ? "No record" : d.total ? n(d.stuck) + " of " + n(d.total) : "None stored",
       detail: "Dossiers whose update was refused three times running. " + plural(d.quiet, "dossier") + " untouched for " + DUE_DAYS + " days or more, which is normal when no new messages arrived." },
     { key: "written-down", name: "Conversations written down", state: lag === null ? "unknown" : lag > LIMITS.lagBadHours ? "bad" : lag > LIMITS.lagWatchHours ? "watch" : "ok",
