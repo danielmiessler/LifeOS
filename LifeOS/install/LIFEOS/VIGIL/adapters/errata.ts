@@ -1,6 +1,6 @@
 /** Errata new-entry adapter over the monthly ledger and the tenant ledger: each event carries the entry's kind, system, severity and id, never its words (complaints, praise and wants are the principal's own text, and the ledger is where they live). Single entries go to the Pulse feed; Errata's daily roll-up (ERRATA/Report.ts) is what reaches the digest. @version 0.0.5.0 */
 import { lifeosPath } from "../../TOOLS/Paths";
-import { existsSync, readFileSync } from "node:fs"; import { homedir } from "node:os"; import { basename, join } from "node:path"; import type { VigilEvent } from "../../REPLAY/lib/refuse"; import { readJson, statePath } from "../../REPLAY/lib/collectState"; import { clip, event, need, requireSource, withCursor } from "./common";
+import { existsSync } from "node:fs"; import { homedir } from "node:os"; import { basename, join } from "node:path"; import type { VigilEvent } from "../../REPLAY/lib/refuse"; import { readJsonl } from "../State"; import { readJson, statePath } from "../../REPLAY/lib/collectState"; import { clip, event, need, requireSource, withCursor } from "./common";
 /** `about` holds the title, summary, kind and severity of each line new to the cursor, computed in live(); absent on cursors written before 0.3.0. */
 /** `months` names the ledger files read; an id from a month the previous read did not cover is history, never news. */
 export type Snapshot = { ids: string[]; months?: string[]; about?: Record<string, { title: string; summary: string; kind?: string; severity?: VigilEvent["severity"] }> };
@@ -69,7 +69,7 @@ export async function live(seen?: ReadonlySet<string>): Promise<Snapshot> {
   const now = new Date(), month = (d: Date) => `errata-${d.toISOString().slice(0, 7)}.jsonl`, last = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 1, 1));
   /** The previous month is read too, so a line written just before the month turns is never missed. A tenant dir that does not exist yet holds no lines. */
   const files = [ledger, ...(existsSync(tenants) ? [tenants] : [])].flatMap((dir) => [month(last), month(now)].map((f) => join(dir, f)));
-  const rows = files.filter((p) => existsSync(p)).flatMap((p) => readFileSync(p, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Line));
+  const rows = files.flatMap((p) => readJsonl<Line>(p));
   need(rows.every((r) => typeof r.id === "string"), "errata line id");
   /**
    * A patch line is never a new entry: it folds onto the earlier entry with its id, in ledger order, the way ERRATA/Store.ts all() does.
