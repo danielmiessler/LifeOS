@@ -39,7 +39,7 @@
  * and agent transcripts are found at any depth under <session>/subagents/, so
  * subagents/workflows/<wf>/agent-*.jsonl is counted and journal.jsonl is not.
  */
-import { existsSync, readFileSync, readdirSync, writeFileSync, statSync, mkdirSync } from "node:fs";
+import { existsSync, openSync, readSync, closeSync, readdirSync, writeFileSync, statSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { getClaudeDir } from "./Paths"; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { CURRENT, pricingFor } from "./models";
@@ -53,6 +53,39 @@ const OUT_PATH = join(OBS_DIR, "usage-daily.jsonl");
 const CHANNELS_PATH = join(OBS_DIR, "session-channels.jsonl");
 // Days are cut in the principal's zone (Timezone.ts: LIFEOS_TIMEZONE, location fix, config, machine), resolved once per run.
 const TZ = principalTimezone();
+
+const CHUNK_BYTES = 1 << 20;
+const chunk = Buffer.allocUnsafe(CHUNK_BYTES); // shared by every call, so eachLine is not reentrant
+
+/**
+ * Call onLine for each "\n"-separated line of a file, reading a chunk at a time (a very long line is held whole).
+ * With `needle`, lines that don't contain it are skipped before they are decoded into a string.
+ * Throws if the file can't be opened or read.
+ */
+export function eachLine(path: string, onLine: (line: string) => void, needle?: string): void {
+  const fd = openSync(path, "r");
+  try {
+    let held: Buffer[] = []; // pieces of a line that runs past the end of a chunk
+    const emit = (tail: Buffer) => {
+      const line = held.length ? Buffer.concat([...held, tail]) : tail;
+      held = [];
+      if (needle === undefined || line.includes(needle)) onLine(line.toString("utf8"));
+    };
+    let n: number;
+    while ((n = readSync(fd, chunk, 0, CHUNK_BYTES, null)) > 0) {
+      const data = chunk.subarray(0, n);
+      let start = 0;
+      for (let nl = data.indexOf(10); nl !== -1; nl = data.indexOf(10, start)) {
+        emit(data.subarray(start, nl));
+        start = nl + 1;
+      }
+      if (start < n) held.push(Buffer.from(data.subarray(start))); // copy: the chunk is reused
+    }
+    if (held.length) emit(chunk.subarray(0, 0));
+  } finally {
+    closeSync(fd);
+  }
+}
 
 /** $/MTok from the synced pricing table; an unknown id prices at the current Opus row (conservative). */
 export function priceFor(model: string) {
@@ -75,10 +108,10 @@ export function messageCost(model: string, u: any): number {
 export function automaticSessions(path = CHANNELS_PATH): Set<string> {
   const out = new Set<string>();
   if (!existsSync(path)) return out;
-  for (const line of readFileSync(path, "utf8").split("\n")) {
-    if (!line.trim()) continue;
+  eachLine(path, (line) => {
+    if (!line.trim()) return;
     try { const r = JSON.parse(line); if (r.sessionId && r.channel && r.channel !== "desktop") out.add(String(r.sessionId)); } catch { /* skip */ }
-  }
+  });
   return out;
 }
 
@@ -123,12 +156,12 @@ function ensureModel(d: DayAgg, model: string): ModelAgg {
 function ingestSessionCosts(): number {
   if (!existsSync(SESSION_COSTS)) return 0;
   let sessions = 0;
-  for (const line of readFileSync(SESSION_COSTS, "utf8").split("\n")) {
-    if (!line.trim()) continue;
+  eachLine(SESSION_COSTS, (line) => {
+    if (!line.trim()) return;
     let r: any;
-    try { r = JSON.parse(line); } catch { continue; }
+    try { r = JSON.parse(line); } catch { return; }
     const date = dayOf(r.firstTimestamp);
-    if (!date) continue;
+    if (!date) return;
     if (r.sessionId) countedSessions.add(r.sessionId);
     sessions++;
     const d = ensureDay(date);
@@ -159,7 +192,7 @@ function ingestSessionCosts(): number {
       m.totalTokens += r.totalTokens || 0;
       m.costUsd += r.costTotal || 0;
     }
-  }
+  });
   return sessions;
 }
 
@@ -199,6 +232,9 @@ function agentFiles(dir: string): string[] {
   return out;
 }
 
+/** The fields of one transcript line this rollup counts. The line's message text is not kept: the map below spans every file. */
+interface UsageLine { sessionId: string | undefined; parentSession: string | undefined; timestamp: string; model: string; usage: any }
+
 /** Fold live raw transcripts into byDay (skipping sessions already counted). */
 function ingestTranscripts(): { files: number; messages: number; automaticSessions: number } {
   let msgs = 0;
@@ -207,33 +243,35 @@ function ingestTranscripts(): { files: number; messages: number; automaticSessio
   const autoSeen = autoSeenByDay;
   // Streamed chunks repeat the usage block: keep one line per request, the one with the largest output_tokens.
   // The map spans every file, so a reply copied into a resumed session's transcript counts once (public issue #2594, @xmasyx).
-  const byRequest = new Map<string, any>();
-  const unkeyed: any[] = [];
+  const byRequest = new Map<string, UsageLine>();
+  const unkeyed: UsageLine[] = [];
   for (const f of files) {
-    let content: string;
-    try { content = readFileSync(f, "utf8"); } catch { continue; }
     // A subagent transcript belongs to its parent session: <project>/<session>/subagents/agent-*.jsonl
     const parentSession = /\/([0-9a-f-]{36})\/subagents\//.exec(f)?.[1];
-    for (const line of content.split("\n")) {
-      if (!line.includes('"usage"')) continue;
+    const onLine = (line: string) => {
       let r: any;
-      try { r = JSON.parse(line); } catch { continue; }
-      if (r.type !== "assistant" || !r.message?.usage) continue;
-      if (r.message.model === "<synthetic>") continue;
-      r.__parentSession = parentSession;
+      try { r = JSON.parse(line); } catch { return; }
+      if (r.type !== "assistant" || !r.message?.usage) return;
+      if (r.message.model === "<synthetic>") return;
+      const kept: UsageLine = { sessionId: r.sessionId, parentSession, timestamp: r.timestamp, model: r.message.model || "unknown", usage: r.message.usage };
       const rid: string | undefined = r.requestId ?? r.message.id;
-      if (!rid) { unkeyed.push(r); continue; }
+      if (!rid) { unkeyed.push(kept); return; }
       const prev = byRequest.get(rid);
-      if (!prev || (r.message.usage.output_tokens || 0) >= (prev.message.usage.output_tokens || 0)) byRequest.set(rid, r);
+      if (!prev || (kept.usage.output_tokens || 0) >= (prev.usage.output_tokens || 0)) byRequest.set(rid, kept);
+    };
+    try {
+      eachLine(f, onLine, '"usage"');
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (!code) throw e; // a bug in onLine, not a file error: fail the run and keep the old output
+      console.error(`[UsageAggregator] transcript unread or partly read (${code}): ${f}`);
     }
   }
   for (const r of [...byRequest.values(), ...unkeyed]) {
-    const parentSession: string | undefined = r.__parentSession;
+    const { parentSession, model, usage: u } = r;
     if (r.sessionId && countedSessions.has(r.sessionId)) continue; // de-dup vs session-costs
     const date = dayOf(r.timestamp);
     if (!date) continue;
-    const model: string = r.message.model || "unknown";
-    const u = r.message.usage;
     const inp = u.input_tokens || 0;
     const out = u.output_tokens || 0;
     const cr = u.cache_read_input_tokens || 0;
