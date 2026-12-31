@@ -385,7 +385,10 @@
       "setup": "optional",
       "guide": "skills/Writing/Setup.md",
       "requires": [
-        "CUSTOMIZATIONS/SKILLS/Writing/Config.md"
+        "CUSTOMIZATIONS/SKILLS/Writing/Config.md",
+        "PRINCIPAL/VOICE/Corpus.md",
+        "PRINCIPAL/VOICE/Exemplars.md",
+        "PRINCIPAL/VOICE/VoiceProfile.json"
       ],
       "probe": "bun skills/Writing/Tools/WritingConfig.ts status"
     },
