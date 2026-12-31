@@ -59,6 +59,7 @@ curl -s -m 5 -X POST http://localhost:31337/notify \
 - `voice_id` - the id of a configured voice (default: {DA_IDENTITY.NAME}'s voice)
 - `title` - Display name for the notification
 - `voice_enabled` (optional, default true) - `false` shows the desktop notification and skips the speech. Every cadence caller passes `false`.
+- `desktop_banner` (optional, default true) - `false` logs the post without a desktop notification. Codex step posts send it.
 - `volume` (optional) - per-call playback volume; the server caps it at 1.0 so playback never clips. ElevenLabs voice settings are not a request field: they come from the voice's entry in the `[da.voices.*]` config.
 - `interruptible` (optional) - `true` lets a talk microphone opening cut this clip off (voice mode's barge-in).
 
