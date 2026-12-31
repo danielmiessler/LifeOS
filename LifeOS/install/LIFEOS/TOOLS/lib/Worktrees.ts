@@ -24,6 +24,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSy
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { invariant } from "../Invariant";
+import { credentialRefusal } from "../../REPLAY/lib/refuse";
 
 export interface Lease { id: string; path: string; repo: string; run: string; pid: number | null; pidStart: string | null; made: string; hours: number; branch: string | null }
 export interface Held { path: string; run: string | null; repo: string; changes: string[] }
@@ -373,12 +374,17 @@ export function sweepEvent(rep: SweepReport, now = new Date()) {
   const title = rep.held.length || rep.failed.length
     ? `Worktree sweep held ${rep.held.length + rep.failed.length} it could not safely remove`
     : rep.unleased.length ? `Worktree sweep found ${rep.unleased.length} nobody owns` : `Worktree sweep ${rep.dryRun ? "would remove" : "removed"} ${rep.removed.length}`;
-  const parts = [`${rep.dryRun ? "Report only: would remove" : "Removed"} ${rep.removed.length}, kept ${rep.kept.length} live, released ${rep.forgotten.length} leases whose folder is gone, saw ${rep.pruned} dead entries git still lists, across ${rep.repos} repos.`];
+  const counts = `${rep.dryRun ? "Report only: would remove" : "Removed"} ${rep.removed.length}, kept ${rep.kept.length} live, released ${rep.forgotten.length} leases whose folder is gone, saw ${rep.pruned} dead entries git still lists, across ${rep.repos} repos.`;
+  const parts = [counts];
   const held = [...rep.held.map((h) => ({ path: h.path, repo: h.repo, extra: ` (${h.changes.length})` })), ...rep.failed.map((f) => ({ path: f.split(": ")[0], repo: dirname(f.split(": ")[0]), extra: " (failed)" }))];
   if (held.length) parts.push(`Held: ${names(held, 380)}.`);
   if (rep.unleased.length) parts.push(`Nobody owns: ${names(rep.unleased.map((u) => ({ path: u.path, repo: u.repo, extra: ` (${u.ageDays}d${u.changes ? `, ${u.changes} unsaved` : ""})` })), 380)}.`);
+  const detailed = parts.join(" ");
+  // A display name can look credential-shaped (a long worktree basename, a hex run). Keep the event by falling back
+  // to the counts-only summary instead of letting validateEvent refuse the whole record.
+  const summary = credentialRefusal(detailed) ? counts : detailed;
   const day = now.toISOString().slice(0, 10);
-  return { id: crypto.randomUUID(), source: "worktree-sweep", ts: now.toISOString(), kind: "infra" as const, severity: severity as "info" | "low" | "medium", title, summary: parts.join(" "), ref: `worktree-sweep:${day}`, url: null, privacy_class: "personal" as const, dedup_key: `worktree-sweep:${day}:${severity}` };
+  return { id: crypto.randomUUID(), source: "worktree-sweep", ts: now.toISOString(), kind: "infra" as const, severity: severity as "info" | "low" | "medium", title, summary, ref: `worktree-sweep:${day}`, url: null, privacy_class: "personal" as const, dedup_key: `worktree-sweep:${day}:${severity}` };
 }
 
 /** Write the sweep's event; a refused or failed write is an error, so a scheduled run never ends green with no record. */
