@@ -82,6 +82,26 @@ export function isScaffoldSentinel(value: string | null | undefined): boolean {
   return typeof value === 'string' && SCAFFOLD_SENTINELS.has(value.trim());
 }
 
+/**
+ * Names in LIFEOS_CONFIG.toml still equal to a scaffold default and not marked
+ * `confirmed = true`. Doctor's identity probe calls this; without it Doctor fell
+ * back to a check that ignored `confirmed` and flagged a real, confirmed name.
+ */
+export function unansweredIdentityNames(): string[] {
+  let cfg: ReturnType<typeof loadLifeosConfig>;
+  try {
+    cfg = loadLifeosConfig();
+  } catch {
+    return [];
+  }
+  const hits: string[] = [];
+  const da = cfg.da;
+  if (da?.name && !da.confirmed && isScaffoldSentinel(da.name)) hits.push(`DA name is still "${da.name}"`);
+  const p = cfg.principal;
+  if (p?.name && !p.confirmed && isScaffoldSentinel(p.name)) hits.push(`principal name is still "${p.name}"`);
+  return hits;
+}
+
 export interface VoiceProsody {
   volume?: number;
 }
