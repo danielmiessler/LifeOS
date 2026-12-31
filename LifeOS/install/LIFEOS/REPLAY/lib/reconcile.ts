@@ -143,19 +143,20 @@ function take(times: number[] | undefined, t: number, before: number, after: num
 function shipBacklog(dir: string, shipStateDir: string, nowMs: number): { count: number; ids: string[] } {
   const shipDir = join(shipStateDir, "ship");
   const cursors = existsSync(shipDir) ? readdirSync(shipDir).filter((f) => /^[0-9a-f]{12}\.json$/.test(f)) : [];
-  // The shipper writes one cursor per destination; the newest is the live one.
+  // The shipper writes one cursor per destination; the newest is the live one. No cursor file
+  // at all means shipping was never set up on this install (the cursor appears after the
+  // first successful ship), which is an optional state, not a backlog.
   const cursorFile = cursors.sort((a, b) => statSync(join(shipDir, b)).mtimeMs - statSync(join(shipDir, a)).mtimeMs)[0];
+  if (!cursorFile) return { count: 0, ids: [] };
   let segments: Record<string, { seq?: number }> = {};
   let floor = "";
   let cursorOk = false;
-  if (cursorFile) {
-    try {
-      const c = JSON.parse(readFileSync(join(shipDir, cursorFile), "utf8")) as { segments?: typeof segments; floor?: string };
-      segments = c.segments ?? {};
-      floor = typeof c.floor === "string" ? c.floor : "";
-      cursorOk = true;
-    } catch { /* unreadable: judged as a shipper that has sent nothing */ }
-  }
+  try {
+    const c = JSON.parse(readFileSync(join(shipDir, cursorFile), "utf8")) as { segments?: typeof segments; floor?: string };
+    segments = c.segments ?? {};
+    floor = typeof c.floor === "string" ? c.floor : "";
+    cursorOk = true;
+  } catch { /* unreadable: judged as a shipper that has sent nothing */ }
   let count = 0;
   const ids: string[] = [];
   for (const cls of ["system", "personal"]) {
