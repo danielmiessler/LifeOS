@@ -21,7 +21,7 @@
 import "../../LIFEOS/TOOLS/LoadSecrets.ts"; // keys from .env, not the shell (injection-defense ISC-7)
 import { readFileSync, writeFileSync, mkdirSync } from 'fs';
 import { join, dirname } from 'path';
-import { execSync } from 'child_process';
+import { execFileSync } from 'child_process';
 import { getLifeosDir, getClaudeDir } from '../lib/paths'; // public issue #1974 @sabo961, PR #1918 @PigLardLord
 import { readState as readPoolState, type PoolState } from '../../LIFEOS/TOOLS/AccountPool.ts';
 
@@ -58,10 +58,15 @@ async function refreshUsageCache(lifeosDir: string): Promise<void> {
     // Extract OAuth token — macOS Keychain or Linux credentials file
     let credJson: string;
     if (process.platform === 'darwin') {
-      credJson = execSync(
-        'security find-generic-password -s "Claude Code-credentials" -w 2>/dev/null',
-        { encoding: 'utf-8', timeout: 3000 }
-      ).trim();
+      // Two items can share this service: a legacy acct="claude-code-user" stub with empty tokens and the live
+      // acct=$USER item. A bare read returns whichever is listed first, so ask for the live one by account first.
+      const read = (extra: string[]): string => {
+        try { return execFileSync('security', ['find-generic-password', '-s', 'Claude Code-credentials', ...extra, '-w'], { encoding: 'utf-8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }).trim(); }
+        catch { return ''; }
+      };
+      const own = read(['-a', process.env.USER || 'claude']);
+      const hasLogin = (j: string): boolean => { try { return !!JSON.parse(j)?.claudeAiOauth?.accessToken; } catch { return false; } };
+      credJson = hasLogin(own) ? own : read([]);
     } else {
       const credPath = join(getClaudeDir(), '.credentials.json');
       credJson = readFileSync(credPath, 'utf-8').trim();
