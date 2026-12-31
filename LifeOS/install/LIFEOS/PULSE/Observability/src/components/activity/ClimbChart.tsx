@@ -3,12 +3,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { AlgorithmState, ClimbPoint } from "@/types/algorithm";
 import { LIFECYCLE_META } from "@/lib/lifecycle";
-import { fmtClock } from "@/lib/time";
+import { fmtClock, fmtDate, fmtDateTime } from "@/lib/time";
 import { SERIES } from "@/lib/halo-series";
 
 // ─── ClimbChart — the ascent of a run ───
 //
-// Two truths on one time axis (2026-07-22 redesign):
+// Two truths, each from its own first moment to the same end (2026-07-22 redesign):
 //   HILL PROFILE — total ISCs is the mountain's silhouette; closed ISCs the
 //     filled ascent. Adding criteria visibly raises the hill (+n markers);
 //     closing them gains altitude. Y is criterion COUNT, not ratio, so the hill
@@ -71,7 +71,7 @@ export default function ClimbChart({ state, variant }: ClimbChartProps) {
   }, [variant, W]);
   const FS = 12 * k;
 
-  const { donePath, doneArea, totalPath, dots, addMarkers, climbComplete, pct, maxTotal, start, end } =
+  const { donePath, doneArea, totalPath, dots, addMarkers, climbComplete, pct, maxTotal, startedAt, start, end } =
     useMemo(() => {
       const raw: ClimbPoint[] = state.climb?.length
         ? state.climb
@@ -79,8 +79,15 @@ export default function ClimbChart({ state, variant }: ClimbChartProps) {
           ? [{ ts: state.phaseStartedAt || Date.now(), done: state.progress.done, total: state.progress.total }]
           : [];
 
-      const start = Math.min(state.algorithmStartedAt || Date.now(), raw[0]?.ts ?? Date.now());
-      const end = state.active ? Date.now() : Math.max(raw[raw.length - 1]?.ts ?? start, state.completedAt ?? start);
+      // After the clock was set back the points are not in time order, so both ends look at all of them.
+      const times = raw.map((p) => p.ts);
+      const startedAt = Math.min(state.algorithmStartedAt || Date.now(), Date.now(), ...times);
+      const end = Math.max(state.active ? Date.now() : state.completedAt ?? startedAt, startedAt, ...times);
+      // The climb's axis starts at the first climb point: a run opened weeks before it would
+      // squeeze the whole climb against the right edge. With no time between the first
+      // point and the end there is no climb to spread, and the run's start stays.
+      const first = Math.min(...times);
+      const start = first < end ? first : startedAt;
       const span = Math.max(end - start, 1);
       const maxTotal = Math.max(1, ...raw.map((p) => p.total));
 
@@ -96,7 +103,8 @@ export default function ClimbChart({ state, variant }: ClimbChartProps) {
       for (const p of raw) {
         donePts.push({ x: xOf(p.ts), y: yOf(p.done), point: p });
         totalPts.push({ x: xOf(p.ts), y: yOf(p.total) });
-        if (p.total > prevTotal) {
+        // The total a climb starts with is no growth, and on the axis start its +n would cover the counts.
+        if (p.total > prevTotal && p.ts > start) {
           addMarkers.push({ x: xOf(p.ts), y: yOf(p.total), n: p.total - prevTotal });
         }
         prevTotal = p.total;
@@ -127,22 +135,25 @@ export default function ClimbChart({ state, variant }: ClimbChartProps) {
         climbComplete: lastTotal > 0 && lastDone >= lastTotal,
         pct: lastTotal > 0 ? Math.round((lastDone / lastTotal) * 100) : 0,
         maxTotal,
+        startedAt,
         start,
         end,
       };
     }, [state, W, H, PAD]);
 
-  // Ribbon buckets clipped to the chart's time domain.
+  // Ribbon buckets clipped to the run's time domain: work before the first criterion shows too.
+  // The server sends the last half hour only, so the ribbon starts at its first bar.
   const ribbon = useMemo(() => {
-    const buckets = state.activity?.ribbon ?? [];
+    const buckets = (state.activity?.ribbon ?? []).filter((r) => r.t + 60_000 >= startedAt && r.t <= end);
     if (variant === "mini" || buckets.length === 0) return [];
-    const span = Math.max(end - start, 1);
+    const from = Math.max(buckets[0].t, startedAt);
+    const span = Math.max(end - from, 1);
     const minuteW = Math.max(2, (60_000 / span) * (W - PAD * 2));
     const maxCalls = Math.max(...buckets.map((r) => r.e + r.b + r.v + r.d + r.o), 1);
     return buckets
-      .filter((r) => r.t + 60_000 >= start && r.t <= end)
       .map((r) => ({
-        x: PAD + ((Math.max(r.t, start) - start) / span) * (W - PAD * 2),
+        from,
+        x: PAD + ((Math.max(r.t, from) - from) / span) * (W - PAD * 2),
         w: Math.min(minuteW, W - PAD),
         segs: (["e", "b", "v", "d", "o"] as const)
           .map((k) => ({ k, n: r[k] as number }))
@@ -150,7 +161,9 @@ export default function ClimbChart({ state, variant }: ClimbChartProps) {
         total: r.e + r.b + r.v + r.d + r.o,
         maxCalls,
       }));
-  }, [state.activity, variant, start, end, W, PAD]);
+  }, [state.activity, variant, startedAt, end, W, PAD]);
+
+  const startDay = fmtDate(state.algorithmStartedAt);
 
   // Halo: the live ascent is the instrument (halo white); a finished climb is quiet ash.
   const lineColor = climbComplete ? DONE_TONE : state.active ? "var(--halo)" : "var(--pewter)";
@@ -228,6 +241,12 @@ export default function ClimbChart({ state, variant }: ClimbChartProps) {
             {LIFECYCLE_META.cairn.icon} {LIFECYCLE_META.cairn.label.toLowerCase()}
           </text>
         )}
+        {/* the axis leaves out the wait before the first point, so say when the run began */}
+        {state.algorithmStartedAt > 0 && state.algorithmStartedAt < start && startDay !== fmtDate(start) && (
+          <text x={PAD + 2 * k} y={H - 3 * k} fontSize={FS} fill="var(--pewter)" fontFamily="var(--mono)">
+            started {startDay}
+          </text>
+        )}
       </svg>
 
       {/* activity ribbon — tool calls per minute, colored by derived class */}
@@ -264,7 +283,7 @@ export default function ClimbChart({ state, variant }: ClimbChartProps) {
             );
           })}
           <text x={PAD} y={Math.min(FS, RIBBON_H - 2)} fontSize={Math.min(FS, RIBBON_H - 4)} fontWeight={600} fill="var(--pewter)">
-            activity
+            activity from {fmtDateTime(ribbon[0].from)}
           </text>
         </svg>
       )}

@@ -30,7 +30,7 @@ for (const __k of ["LIFEOS_DIR", "LIFEOS_CONFIG_DIR", "PROJECTS_DIR"]) {
  */
 
 import { basename, dirname, extname, isAbsolute, join, resolve } from "path"
-import { readFileSync, readdirSync, existsSync, realpathSync, statSync, watch, openSync, readSync, closeSync, writeFileSync, renameSync, unlinkSync, chmodSync, type FSWatcher } from "fs"
+import { readFileSync, readdirSync, existsSync, realpathSync, statSync, watch, openSync, readSync, closeSync, fstatSync, writeFileSync, renameSync, unlinkSync, chmodSync, type FSWatcher } from "fs"
 import { createHash } from "crypto"
 import { execFile, spawn, spawnSync } from "child_process"
 import { homedir } from "os"
@@ -48,6 +48,7 @@ import { invariant, InvariantViolation } from "../../TOOLS/Invariant"
 import { confinedPath } from "../../TOOLS/lib/Boundary"
 import { projectIsaRefs } from "../../TOOLS/lib/IsaScope"
 import { isWithin, rootRelativeKey } from "../../../hooks/lib/portable-path"
+import { workEventsArchiveDir } from "../../../hooks/lib/work-events"
 import { TelosLockTimeout, withTelosLockAsync, type TelosLockHandle, type TelosLockOptions } from "../../TOOLS/TelosLock"
 import { workflowsConfigPath } from "../../TOOLS/WorkflowsConfig"
 import { retiredPageRedirect } from "./src/lib/observer"
@@ -347,7 +348,7 @@ async function serveStaticFile(pathname: string, req?: Request): Promise<Respons
 // The work-events.jsonl log is the source of truth for HOW a run progressed:
 // every ISASync upsert that changed `progress` or `criteria` is an event with
 // a timestamp. Folding those per-slug yields the ascent — criteria closed over
-// time — with zero dependency on declared phases. Cached by (mtime,size) so
+// time — with zero dependency on declared phases. Cached by (inode,size) so
 // the 100ms SSE poll never re-reads an unchanged file.
 interface ClimbPoint {
   ts: number
@@ -357,13 +358,79 @@ interface ClimbPoint {
 
 // Suffix-fold cache: the event log is append-only,
 // so after the first full read we only parse bytes past the cached offset —
-// the same trick readLiveRegistry uses. Compaction (file shrinks below the
-// cached offset) resets to a full re-read. A torn final line (no trailing
+// the same trick readLiveRegistry uses. A torn final line (no trailing
 // newline yet) is left unconsumed until the writer completes it.
-const climbCache: { offset: number; data: Map<string, ClimbPoint[]> } = { offset: 0, data: new Map() }
+const climbCache: { ino: number; offset: number; data: Map<string, ClimbPoint[]> } = { ino: 0, offset: 0, data: new Map() }
+
+// A compaction moves the log into work-events-archive/ and puts a fresh file in its
+// place, so the live log alone holds only the newest stretch of a climb. Archives never
+// change: each is folded once per process, and a compaction folds only the new one.
+// `lines` are the climb lines of the newest archive, because events appended during a
+// compaction sit in both files and must count once.
+const climbArchive: { names: Set<string>; lines: Set<string>; data: Map<string, ClimbPoint[]>; tries: number } = {
+  names: new Set(),
+  lines: new Set(),
+  data: new Map(),
+  tries: 0,
+}
+
+// Most events move no criterion. Skipping those before JSON.parse keeps a long archive cheap.
+function isClimbLine(line: string): boolean {
+  return line.includes('"progress"') || line.includes('"criteria"')
+}
+
+// A first read of hundreds of archives takes over a second, so it runs in steps of this
+// length with the event loop free between them. climbNextStep is the one step waiting.
+const CLIMB_STEP_MS = 100
+const CLIMB_READ_TRIES = 3
+const CLIMB_RETRY_MS = 1000
+let climbNextStep: ReturnType<typeof setTimeout> | null = null
+
+/** Folds the archives not yet seen, oldest first. Returns the wait before the next step, or null after the last archive. */
+function foldClimbArchives(): number | null {
+  const dir = workEventsArchiveDir(WORK_EVENTS_PATH)
+  if (!existsSync(dir)) return null
+  const deadline = Date.now() + CLIMB_STEP_MS
+  let reading = dir
+  try {
+    // Names carry the compaction's ISO time, so name order is time order.
+    const unseen = readdirSync(dir).filter((n) => /^work-events-.+\.jsonl$/.test(n) && !climbArchive.names.has(n)).sort()
+    for (const [i, name] of unseen.entries()) {
+      if (i > 0 && Date.now() >= deadline) return 0
+      reading = join(dir, name)
+      const lines = readFileSync(reading, "utf-8").split("\n").filter(isClimbLine)
+      climbArchive.names.add(name)
+      climbArchive.tries = 0
+      for (const line of lines) if (!climbArchive.lines.has(line)) foldClimbLine(climbArchive.data, line)
+      climbArchive.lines = new Set(lines)
+      // After every archive, as a Pulse that saw each compaction happen would have done.
+      evictSeriesByCount(climbArchive.data, CLIMB_SERIES_CAP)
+    }
+  } catch (e) {
+    // The newer archives wait for this one, so the points stay in order. After the last
+    // try it is left out: one unreadable archive costs its own points, never the whole chart.
+    climbArchive.tries++
+    console.error(`[Observability] climb archive read failed (try ${climbArchive.tries} of ${CLIMB_READ_TRIES}): ${reading}`, e)
+    if (climbArchive.tries < CLIMB_READ_TRIES) return CLIMB_RETRY_MS
+    climbArchive.tries = 0
+    if (reading !== dir) {
+      climbArchive.names.add(basename(reading))
+      return 0
+    }
+  }
+  return null
+}
+
+/** One step of a fold under way: starts over from the archives, and tells open dashboards when the last one is in. */
+function stepClimbFold(): void {
+  climbNextStep = null
+  climbCache.ino = 0
+  getClimbData()
+  if (!climbNextStep) broadcastAlgorithmState()
+}
 
 function foldClimbLine(map: Map<string, ClimbPoint[]>, line: string): void {
-  if (!line) return
+  if (!isClimbLine(line)) return
   let ev: any
   try {
     ev = JSON.parse(line)
@@ -382,7 +449,7 @@ function foldClimbLine(map: Map<string, ClimbPoint[]>, line: string): void {
     // Exclude anti-criteria: the `progress` frontmatter convention counts only
     // real criteria, and mixing denominators made the chart's totals jump and the
     // delta fold overcount closes (caught on pixels).
-    const claims = ev.fields.criteria.filter((c: any) => c.type !== "anti-criterion")
+    const claims = ev.fields.criteria.filter((c: any) => c && c.type !== "anti-criterion")
     if (claims.length > 0) {
       done = claims.filter((c: any) => c.status === "completed").length
       total = claims.length
@@ -436,17 +503,22 @@ function evictSeriesByAge<T extends { ts: number }>(map: Map<string, T[]>, now: 
 export function getClimbData(): Map<string, ClimbPoint[]> {
   try {
     if (!existsSync(WORK_EVENTS_PATH)) return new Map()
-    const st = statSync(WORK_EVENTS_PATH)
-    if (st.size === climbCache.offset) return climbCache.data
-    if (st.size < climbCache.offset) {
-      // Compaction rewrote the log — start over.
-      climbCache.offset = 0
-      climbCache.data = new Map()
-    }
+    const seen = statSync(WORK_EVENTS_PATH)
+    if (seen.ino === climbCache.ino && seen.size === climbCache.offset) return climbCache.data
 
     const fd = openSync(WORK_EVENTS_PATH, "r")
     let chunk: string
     try {
+      const st = fstatSync(fd)
+      if (st.ino !== climbCache.ino || st.size < climbCache.offset) {
+        // First read, or a compaction swapped the log — start over from the archives.
+        // The inode tells, not the size: a fresh log can outgrow the cached offset.
+        const wait = foldClimbArchives()
+        if (wait !== null) climbNextStep ??= setTimeout(stepClimbFold, wait)
+        climbCache.data = new Map([...climbArchive.data].map(([slug, points]) => [slug, [...points]]))
+        climbCache.offset = 0
+        climbCache.ino = st.ino
+      }
       const len = st.size - climbCache.offset
       const buf = Buffer.alloc(len)
       readSync(fd, buf, 0, len, climbCache.offset)
@@ -461,7 +533,7 @@ export function getClimbData(): Map<string, ClimbPoint[]> {
     const complete = chunk.slice(0, lastNewline)
     climbCache.offset += Buffer.byteLength(complete, "utf-8") + 1
 
-    for (const line of complete.split("\n")) foldClimbLine(climbCache.data, line)
+    for (const line of complete.split("\n")) if (!climbArchive.lines.has(line)) foldClimbLine(climbCache.data, line)
     evictSeriesByCount(climbCache.data, CLIMB_SERIES_CAP)
     return climbCache.data
   } catch {
