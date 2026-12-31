@@ -25,10 +25,11 @@
  *
  * TRIGGER: Stop (through StopGates.hook.ts)
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { getClaudeDir } from "./lib/paths";
 import { openingLine } from "./lib/transcript-evidence";
+import { transcriptBytes, wholeText } from "./lib/transcript-cache";
 import { shQuote } from "./lib/subagent-sandbox-wrap";
 import type { HookInput } from "./lib/hook-io";
 
@@ -115,7 +116,7 @@ export function sessionText(transcriptPath: string, canon: Canon): SessionText {
     if (Array.isArray(v)) { for (const x of v) strings(x, acc); return; }
     if (v && typeof v === "object") for (const x of Object.values(v)) strings(x, acc);
   };
-  const lines = readFileSync(transcriptPath, "utf8").split("\n");
+  const lines = wholeText(transcriptBytes(transcriptPath)).split("\n");
   // Scope (Upgrades c62f69): the run. Its text is what this Stop judges; a draft from an earlier run of the same prompt
   // was judged at that run's Stop. Withdrawn drafts do not hold later wakes. The
   // shared reader finds the run's start, so a reminder or hook feedback row no longer resets it mid-run.

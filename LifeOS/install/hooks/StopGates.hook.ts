@@ -33,7 +33,7 @@
  * wrapper: the process exits non-zero and the harness shows that hook error itself.
  */
 
-import { readHookInputResult, gateInputFailureDecision, type HookInput } from "./lib/hook-io";
+import { readHookInputResult, transcriptSettled, gateInputFailureDecision, type HookInput } from "./lib/hook-io";
 import { runGate, type GateDeps } from "./lib/gate-run";
 import { run as formatGate } from "./FormatGate.hook";
 import { run as verificationGate } from "./VerificationGate.hook";
@@ -167,6 +167,8 @@ if (import.meta.main) {
     // A malformed or unreadable payload is reported and recorded, never silently passed.
     const read = await readHookInputResult();
     if (!read.ok) return gateInputFailureDecision(read, "StopGates");
+    // Before the first gate: the first gates read the transcript directly and must not read a half-written turn.
+    await transcriptSettled(read.input);
     return runGates(read.input);
   });
   if (run.status === "ok" && run.value) console.log(JSON.stringify(run.value));

@@ -17,6 +17,7 @@ import { basename, dirname, join } from 'node:path';
 import { lifeosPath } from '../../LIFEOS/TOOLS/Paths';
 import { parseTranscript, type ParsedTranscript } from '../../LIFEOS/TOOLS/TranscriptParser';
 import { parseHookStdin, isString } from './hook-input';
+import { transcriptBytes, wholeText } from './transcript-cache';
 import { gateInput, runGateSync, type GateDeps } from './gate-run';
 
 export interface HookInput {
@@ -171,6 +172,19 @@ export async function readHookInput(): Promise<HookInput | null> {
   return read.ok ? read.input : null;
 }
 
+const settledByInput = new WeakMap<HookInput, Promise<void>>();
+
+/**
+ * Resolves 150ms after the first call for this input: the harness may still be writing the turn when Stop fires.
+ * StopGates waits here before its first gate, so a gate that reads the transcript directly gets the same settled file
+ * as the gates that go through parseTranscriptFromInput. One input waits once, however many readers ask.
+ */
+export function transcriptSettled(input: HookInput): Promise<void> {
+  let p = settledByInput.get(input);
+  if (!p) settledByInput.set(input, (p = new Promise<void>((resolve) => setTimeout(resolve, 150))));
+  return p;
+}
+
 /**
  * Parse transcript from hook input. Waits 150ms for transcript to be
  * fully written to disk before parsing.
@@ -187,8 +201,8 @@ export function parseTranscriptFromInput(input: HookInput): Promise<ParsedTransc
     // still lack the last text block 150ms after Stop, so a gate reading it judged an older interim note: FormatGate logged
     // "no closer" on answers that ended on one (interaction-upgrade ISA ISC-1, 2026-11-30).
     const final = typeof input.last_assistant_message === "string" ? input.last_assistant_message.trim() : "";
-    p = new Promise<void>(resolve => setTimeout(resolve, 150))
-      .then(() => parseTranscript(input.transcript_path))
+    p = transcriptSettled(input)
+      .then(() => parseTranscript(input.transcript_path, (path) => wholeText(transcriptBytes(path))))
       .then((parsed) => (final ? { ...parsed, lastMessage: final } : parsed));
     parsedByInput.set(input, p);
   }
