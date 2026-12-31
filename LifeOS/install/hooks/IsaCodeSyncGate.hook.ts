@@ -633,11 +633,20 @@ export async function run(input: HookInput): Promise<object | null> {
     openedMs: currentPrompt(path)?.ms ?? turn.openedMs, memo: input, citedSincePrompt, checked,
   });
   try { recordSync(input, { calls: turn.calls, owed, checked }); } catch { /* the statusline note fails open */ }
-  if (recovering || owed.length === 0) return null;
+  if (recovering) return null;
+  return gateOutcome(owed);
+}
+
+/** The Stop-hook result for what is owed: null when there is nothing to say, a notice when only unpublished
+ * work or notes remain, a block when an ISA does not yet tell the truth. An owed entry with no problems, no
+ * unpublished work and no note says nothing, so no empty "Unpublished work and notes" heading prints. */
+export function gateOutcome(owed: Owed[]): object | null {
+  if (owed.length === 0) return null;
   const status = owed.flatMap((o) => [...(o.unpublished ? [`  ${o.isa}: ${o.unpublished}`] : []), ...(o.note ? [`  ${o.isa}: ${o.note}`] : [])]).join("\n");
   const lines = owed.filter((o) => o.problems.length > 0)
     .map((o) => `  ${o.isa}\n${o.problems.map((p) => `    ${p}`).join("\n")}`);
   if (lines.length === 0) {
+    if (!status) return null;
     const notice = `ISA CODE SYNC [IsaCodeSyncGate]. Unpublished work and notes\n${status}`;
     return { systemMessage: notice, reason: notice };
   }
