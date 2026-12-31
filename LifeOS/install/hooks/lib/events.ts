@@ -45,6 +45,7 @@
 import { appendFileSync, mkdirSync, openSync, readSync, fstatSync, closeSync } from 'fs';
 import { dirname } from 'path';
 import { lifeosPath } from './paths';
+import { writeEventOnce } from '../../LIFEOS/REPLAY/lib/event';
 
 // UTC via Date, not lib/time.ts: `timestamp` has been UTC in every event ever
 // written to this log, and lib/time.ts's getISOTimestamp() is local-with-offset —
@@ -99,6 +100,49 @@ export function eventsPath(): string {
   return lifeosPath('MEMORY', 'STATE', 'events.jsonl');
 }
 
+const EVENT_WRITE_FAILURE_REPORT_INTERVAL_MS = 60 * 60 * 1000;
+let lastEventWriteFailureReportAt = 0;
+
+/**
+ * Report a broken events.jsonl channel through a different channel (Vigil),
+ * at most once per hour, and fall back to stderr if that also fails. The
+ * emitting hook must still never break.
+ */
+function reportEventWriteFailure(path: string, error: unknown): void {
+  const now = Date.now();
+  if (now - lastEventWriteFailureReportAt < EVENT_WRITE_FAILURE_REPORT_INTERVAL_MS) return;
+  lastEventWriteFailureReportAt = now;
+
+  const detail = error instanceof Error ? error.message : String(error);
+  const summary = `Could not append to unified event log ${path}: ${detail}`.slice(0, 1000);
+  try {
+    const result = writeEventOnce(
+      {
+        source: 'hooks-events',
+        ts: eventTimestamp(),
+        kind: 'infra',
+        severity: 'medium',
+        title: 'Unified event log write failed',
+        summary,
+        ref: null,
+        url: null,
+        privacy_class: 'personal',
+        dedup_key: `events-jsonl-write-failure-${Math.floor(now / EVENT_WRITE_FAILURE_REPORT_INTERVAL_MS)}`,
+      },
+      { windowDays: 1, now },
+    );
+    if (!result.ok) {
+      throw new Error(result.refused);
+    }
+  } catch (reportError) {
+    try {
+      console.error('[events] failed to report event log write failure:', reportError);
+    } catch {
+      // No channel left; keep the hook unbroken.
+    }
+  }
+}
+
 /**
  * Append one event. `timestamp` and `session_id` are injected; an event may
  * override either by supplying its own. Never throws.
@@ -115,8 +159,10 @@ export function appendEvent(event: BaseEvent, path: string = eventsPath()): void
       ...event,
     };
     appendFileSync(path, JSON.stringify(record) + '\n', 'utf-8');
-  } catch {
-    // Observability must never break the hook that emitted.
+  } catch (error) {
+    // Observability must never break the hook that emitted, but a broken
+    // channel must not fail silently either.
+    reportEventWriteFailure(path, error);
   }
 }
 
