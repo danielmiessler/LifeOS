@@ -216,17 +216,13 @@ function freshCount(): string {
   return m ? m[1] : seg;
 }
 
-const HEALTH_FINDING_IDS = new Set([
-  "hook-file-missing", "tool-file-missing", "settings-missing", "settings-hook-missing",
-  "delta-surface-dead", "ledger-drift-invalid", "ledger-drift-redacted", "ledger-fold-drift",
-  "ledger-verify-error", "state-corrupt", "principal-memory-missing", "da-memory-missing",
-  "markers-corrupt", "reviewer-eat-cap", "cortex-threshold-invalid", "reviewer-evidence-invalid",
-  "reviewer-latest-failed", "reviewer-latest-parse-failed", "reviewer-latest-timed-out",
-  "index-integrity-mismatch", "index-manifest-invalid",
-]);
 const HEALTH_FILE_NAMES = new Set(["PRINCIPAL_MEMORY.md", "DA_MEMORY.md", "settings.json"]);
 
-/** Surface known diagnostic metadata from the latest critical health row. */
+/** Surface the latest critical health row: every critical finding id is named
+ * (up to three), so a new or unexpected id — like `health-gate-failed` from a
+ * timed-out check (#3444) — is never reduced to a bare count. The heal hint
+ * still keys on the ledger-drift id, and file names are appended only for the
+ * files this list knows. */
 function criticalHealthLine(): string | null {
   try {
     if (!existsSync(HEALTH_LOG)) return null;
@@ -242,7 +238,6 @@ function criticalHealthLine(): string | null {
     for (const { id } of critical) {
       if (typeof id !== "string") continue;
       const [code, file] = id.split(":", 2);
-      if (!HEALTH_FINDING_IDS.has(code!)) continue;
       if (code === "ledger-drift-redacted") heal = true;
       blockers.add(file && HEALTH_FILE_NAMES.has(file) ? `${code} (${file})` : code!);
     }
